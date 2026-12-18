@@ -39,9 +39,10 @@ pub use browseros::{
     LocalBrowserOsEndpoint, detect_local_browseros_neo,
 };
 pub use claude_local::{
-    ClaudeLocalAdapter, DEFAULT_CLAUDE_MODEL, extract_claude_result_usage, normalize_claude_model,
-    normalize_claude_model_and_effort, normalize_claude_tool_name, parse_claude_ask_user_question,
-    parse_claude_stream_events, parse_claude_stream_last_result, summarize_claude_raw_event,
+    ClaudeLocalAdapter, ClaudeStreamOutcome, DEFAULT_CLAUDE_MODEL, extract_claude_result_usage,
+    normalize_claude_model, normalize_claude_model_and_effort, normalize_claude_tool_name,
+    parse_claude_ask_user_question, parse_claude_stream_events, parse_claude_stream_last_result,
+    parse_claude_stream_outcome, summarize_claude_raw_event,
 };
 pub use claude_sessions::{
     default_claude_projects_root, discover_claude_external_sessions,

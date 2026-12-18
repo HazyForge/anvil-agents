@@ -333,18 +333,36 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
             })?;
 
         let stdout = String::from_utf8_lossy(&output.stdout);
-        if let Some(answer) = parse_claude_stream_last_result(&stdout) {
-            return Ok(answer);
+        let outcome = parse_claude_stream_outcome(&stdout);
+        if outcome.result_is_error {
+            let subtype = outcome.result_subtype.as_deref().unwrap_or("error");
+            let detail = outcome
+                .result_error_text
+                .as_deref()
+                .unwrap_or("claude returned an error result");
+            return Err(WorkerError::Process(format!(
+                "claude side consultation failed ({subtype}): {}",
+                truncate_line(detail, 240)
+            )));
         }
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = if stderr.trim().is_empty() {
+                truncate_line(&stdout, 240)
+            } else {
+                truncate_line(&stderr, 240)
+            };
             return Err(WorkerError::Process(format!(
                 "claude side consultation failed ({}): {}",
-                output.status,
-                truncate_line(&stderr, 240)
+                output.status, detail
             )));
         }
-        Ok("(claude side consultation completed with no assistant text)".to_string())
+        if let Some(answer) = outcome.final_answer() {
+            return Ok(answer.to_string());
+        }
+        Err(WorkerError::Process(
+            "claude side consultation completed with no final assistant text".to_string(),
+        ))
     }
 
     async fn run_ephemeral_specialist(
@@ -413,12 +431,11 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
         }));
 
         let mut lines = BufReader::new(stdout_pipe).lines();
-        let (mut in_tok, mut out_tok, mut cached_tok) = (0u64, 0u64, 0u64);
-        let mut collected_stdout = String::new();
-        let mut last_assistant_text: Option<String> = None;
-        let mut saw_result = false;
-        let mut result_is_error = false;
-        let mut result_error_text: Option<String> = None;
+        // Parse the entire stream incrementally without any byte cap so long multi-turn runs
+        // (with large file `Read` tool_results exceeding 512 KB) NEVER drop the final `assistant`
+        // or `result` frame and regress to stale mid-turn pre-tool narration.
+        let mut acc = ClaudeStreamAccumulator::default();
+        let mut diag_stdout_excerpt = String::new();
 
         let timed_out = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
             while let Ok(Some(line)) = lines.next_line().await {
@@ -426,46 +443,12 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
                 if trimmed.is_empty() {
                     continue;
                 }
-                if collected_stdout.len() < 512 * 1024 {
-                    collected_stdout.push_str(trimmed);
-                    collected_stdout.push('\n');
+                if diag_stdout_excerpt.len() < 8 * 1024 {
+                    diag_stdout_excerpt.push_str(trimmed);
+                    diag_stdout_excerpt.push('\n');
                 }
-                if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-                    if let Some((di, do_, dc)) = extract_claude_result_usage(&val) {
-                        in_tok = in_tok.saturating_add(di);
-                        out_tok = out_tok.saturating_add(do_);
-                        cached_tok = cached_tok.saturating_add(dc);
-                    }
-                    match val.get("type").and_then(|v| v.as_str()) {
-                        Some("assistant") => {
-                            if let Some(blocks) = val
-                                .pointer("/message/content")
-                                .and_then(|v| v.as_array())
-                            {
-                                let text: String = blocks
-                                    .iter()
-                                    .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("text"))
-                                    .filter_map(|b| b.get("text").and_then(|v| v.as_str()))
-                                    .collect::<Vec<_>>()
-                                    .join("\n");
-                                if !text.trim().is_empty() {
-                                    last_assistant_text = Some(text.trim().to_string());
-                                }
-                            }
-                        }
-                        Some("result") => {
-                            saw_result = true;
-                            if val.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false) {
-                                result_is_error = true;
-                                result_error_text = val
-                                    .get("result")
-                                    .and_then(|v| v.as_str())
-                                    .map(str::to_string);
-                            }
-                            break;
-                        }
-                        _ => {}
-                    }
+                if acc.push_line(trimmed) {
+                    break;
                 }
             }
         })
@@ -486,75 +469,76 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
         };
         drop(_pgid_guard);
 
+        let outcome = acc.finish();
         let resolved_model = match claude_effort {
             Some(ref e) => format!("{claude_base_model}:{e}"),
             None => claude_base_model,
         };
-        if result_is_error {
-            let err_detail = result_error_text.unwrap_or_else(|| "claude returned is_error=true".into());
+        if outcome.result_is_error {
+            let subtype = outcome.result_subtype.as_deref().unwrap_or("error");
+            let err_detail = outcome
+                .result_error_text
+                .unwrap_or_else(|| format!("claude returned {subtype}"));
             return Err(WorkerError::Process(format!(
-                "claude ephemeral specialist error: {}",
-                truncate_line(&err_detail, 240)
+                "claude ephemeral specialist failed ({subtype}): {}",
+                truncate_line(&err_detail, 320)
             )));
         }
-        if let Some(answer) = parse_claude_stream_last_result(&collected_stdout) {
-            return Ok(crate::types::EphemeralHarnessRunOutput {
-                final_text: answer,
-                resolved_model: Some(resolved_model),
-                input_tokens: in_tok,
-                output_tokens: out_tok,
-                cached_input_tokens: cached_tok,
-            });
-        }
-        if let Some(partial) = last_assistant_text {
-            let final_text = if timed_out {
-                format!(
-                    "{partial}\n\n[Note: claude ephemeral specialist reached its {timeout_secs}s time limit; partial findings collected before timeout were preserved.]"
-                )
-            } else {
-                partial
-            };
-            return Ok(crate::types::EphemeralHarnessRunOutput {
-                final_text,
-                resolved_model: Some(resolved_model),
-                input_tokens: in_tok,
-                output_tokens: out_tok,
-                cached_input_tokens: cached_tok,
-            });
-        }
-        if timed_out {
+        if timed_out && !outcome.saw_result {
+            let last_hint = outcome
+                .last_any_assistant_text
+                .as_deref()
+                .map(|t| format!(" (last assistant text before timeout: {})", truncate_line(t, 160)))
+                .unwrap_or_default();
             return Err(WorkerError::Process(format!(
-                "claude ephemeral specialist timed out after {timeout_secs}s"
+                "claude ephemeral specialist timed out after {timeout_secs}s before emitting a final result{last_hint}"
             )));
         }
+        if outcome.saw_result {
+            if let Some(answer) = outcome.final_answer() {
+                return Ok(crate::types::EphemeralHarnessRunOutput {
+                    final_text: answer.to_string(),
+                    resolved_model: Some(resolved_model),
+                    input_tokens: outcome.input_tokens,
+                    output_tokens: outcome.output_tokens,
+                    cached_input_tokens: outcome.cached_input_tokens,
+                });
+            }
+            let last_hint = outcome
+                .last_any_assistant_text
+                .as_deref()
+                .map(|t| format!(" (last pre-tool narration: {})", truncate_line(t, 160)))
+                .unwrap_or_default();
+            return Err(WorkerError::Process(format!(
+                "claude ephemeral specialist completed without a final assistant answer (empty result and no final non-tool assistant message){last_hint}"
+            )));
+        }
+
         let stderr = tokio::time::timeout(Duration::from_millis(500), stderr_task.into_inner())
             .await
             .ok()
             .and_then(|r| r.ok())
             .unwrap_or_default();
-        if status_opt.is_some_and(|s| !s.success()) || !stderr.trim().is_empty() {
-            let detail = if stderr.trim().is_empty() {
-                if !collected_stdout.trim().is_empty() {
-                    truncate_line(&collected_stdout, 240)
-                } else if let Some(s) = status_opt {
-                    format!("exited with {s}")
-                } else {
-                    "unknown error".to_string()
-                }
-            } else {
-                truncate_line(&stderr, 240)
-            };
-            return Err(WorkerError::Process(format!(
-                "claude ephemeral specialist failed: {detail}"
-            )));
-        }
-        Ok(crate::types::EphemeralHarnessRunOutput {
-            final_text: "(claude specialist completed with no assistant text)".to_string(),
-            resolved_model: Some(resolved_model),
-            input_tokens: in_tok,
-            output_tokens: out_tok,
-            cached_input_tokens: cached_tok,
-        })
+        let detail = if !stderr.trim().is_empty() {
+            truncate_line(&stderr, 240)
+        } else if let Some(s) = status_opt.filter(|s| !s.success()) {
+            format!("exited with {s} without emitting a final result event")
+        } else if let Some(ref last) = outcome.last_any_assistant_text {
+            format!(
+                "stream ended without a final result event (last assistant text: {})",
+                truncate_line(last, 160)
+            )
+        } else if !diag_stdout_excerpt.trim().is_empty() {
+            format!(
+                "stream ended without a final result event ({})",
+                truncate_line(&diag_stdout_excerpt, 200)
+            )
+        } else {
+            "exited without emitting a final result event".to_string()
+        };
+        Err(WorkerError::Process(format!(
+            "claude ephemeral specialist incomplete: {detail}"
+        )))
     }
 
     async fn discover_external_sessions(
@@ -2390,7 +2374,9 @@ pub fn parse_claude_stream_events(
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
 
-            if is_error {
+            let non_success_subtype =
+                !subtype.is_empty() && !subtype.eq_ignore_ascii_case("success");
+            if is_error || non_success_subtype {
                 out.push(CanonicalThreadEvent::Error {
                     project_id: project_id.clone(),
                     thread_id: thread_id.to_string(),
@@ -2415,7 +2401,7 @@ pub fn parse_claude_stream_events(
                 });
             }
 
-            let aborted = subtype == "error_during_execution"
+            let aborted = non_success_subtype
                 || val
                     .get("terminal_reason")
                     .and_then(|v| v.as_str())
@@ -2433,34 +2419,86 @@ pub fn parse_claude_stream_events(
     out
 }
 
-/// Extract final result text from `claude -p --output-format stream-json --verbose` stdout.
-pub fn parse_claude_stream_last_result(stdout: &str) -> Option<String> {
-    let mut last_assistant: Option<String> = None;
-    for line in stdout.lines() {
+/// Structured outcome parsed from a `claude -p --output-format stream-json --verbose` stream.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClaudeStreamOutcome {
+    /// Final text from a clean `type="result"` frame (`subtype == "success"` or absent, `!is_error`).
+    pub result_text: Option<String>,
+    /// True once a terminal `type="result"` frame has been observed.
+    pub saw_result: bool,
+    /// Raw `subtype` on the `type="result"` frame (e.g. `"success"`, `"error_max_turns"`).
+    pub result_subtype: Option<String>,
+    /// True when the `type="result"` frame signaled an error (`is_error == true` or non-`"success"` subtype).
+    pub result_is_error: bool,
+    /// Human-readable error diagnostic for error/non-success `result` frames.
+    pub result_error_text: Option<String>,
+    /// Last `type="assistant"` text that did NOT accompany or precede a `tool_use` / `tool_result`.
+    pub last_final_assistant_text: Option<String>,
+    /// Last `type="assistant"` text of any kind (including pre-tool narration) — diagnostics only.
+    pub last_any_assistant_text: Option<String>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_input_tokens: u64,
+}
+
+impl ClaudeStreamOutcome {
+    /// Return the clean final answer when the run did not end in an error `result`.
+    /// Prefers the `type="result"` text and falls back ONLY to a final non-tool assistant message
+    /// (never to pre-tool narration).
+    pub fn final_answer(&self) -> Option<&str> {
+        if self.result_is_error {
+            return None;
+        }
+        self.result_text
+            .as_deref()
+            .or(self.last_final_assistant_text.as_deref())
+    }
+}
+
+/// Incremental, unbounded-stream accumulator for Claude `stream-json` NDJSON lines.
+#[derive(Debug, Default)]
+struct ClaudeStreamAccumulator {
+    outcome: ClaudeStreamOutcome,
+    last_final_assistant_msg_id: Option<String>,
+}
+
+impl ClaudeStreamAccumulator {
+    /// Process one trimmed NDJSON stdout line. Returns `true` when a terminal `type="result"` frame
+    /// is observed.
+    fn push_line(&mut self, line: &str) -> bool {
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            continue;
+            return false;
         }
         let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
+            return false;
         };
+        if let Some((di, do_, dc)) = extract_claude_result_usage(&val) {
+            self.outcome.input_tokens = self.outcome.input_tokens.saturating_add(di);
+            self.outcome.output_tokens = self.outcome.output_tokens.saturating_add(do_);
+            self.outcome.cached_input_tokens = self.outcome.cached_input_tokens.saturating_add(dc);
+        }
         match val.get("type").and_then(|v| v.as_str()) {
-            Some("result") => {
-                if let Some(res) = val
-                    .get("result")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    return Some(res.to_string());
-                }
-            }
             Some("assistant") => {
                 if let Some(blocks) = val
-                    .get("message")
-                    .and_then(|m| m.get("content"))
-                    .and_then(|c| c.as_array())
+                    .pointer("/message/content")
+                    .and_then(|v| v.as_array())
                 {
+                    let has_tool_use = blocks.iter().any(|b| {
+                        matches!(
+                            b.get("type").and_then(|v| v.as_str()),
+                            Some("tool_use" | "server_tool_use" | "mcp_tool_use")
+                        )
+                    });
+                    let stop_is_non_final = matches!(
+                        val.pointer("/message/stop_reason").and_then(|v| v.as_str()),
+                        Some("tool_use" | "max_tokens" | "pause_turn" | "refusal")
+                    );
+                    let msg_id = val
+                        .pointer("/message/id")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
                     let joined: Vec<&str> = blocks
                         .iter()
                         .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("text"))
@@ -2468,15 +2506,153 @@ pub fn parse_claude_stream_last_result(stdout: &str) -> Option<String> {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .collect();
-                    if !joined.is_empty() {
-                        last_assistant = Some(joined.join("\n"));
+                    let text = if joined.is_empty() {
+                        None
+                    } else {
+                        Some(joined.join("\n"))
+                    };
+                    if let Some(ref t) = text {
+                        self.outcome.last_any_assistant_text = Some(t.clone());
+                    }
+                    if has_tool_use || stop_is_non_final {
+                        // This turn is mid-turn pre-tool narration or truncated/refused — NEVER
+                        // promote it (or an earlier split text block of the same message) as the
+                        // final completed answer!
+                        self.outcome.last_final_assistant_text = None;
+                        self.last_final_assistant_msg_id = None;
+                    } else if let Some(t) = text {
+                        if let Some(id) = msg_id
+                            && self.last_final_assistant_msg_id.as_deref() == Some(id)
+                            && let Some(ref mut prev) = self.outcome.last_final_assistant_text
+                        {
+                            if !prev.ends_with(&t) {
+                                prev.push('\n');
+                                prev.push_str(&t);
+                            }
+                        } else {
+                            self.outcome.last_final_assistant_text = Some(t);
+                            self.last_final_assistant_msg_id = msg_id.map(str::to_string);
+                        }
                     }
                 }
+                false
             }
-            _ => {}
+            Some("user") => {
+                // Any `tool_result` frame confirms that all preceding assistant text was mid-turn
+                // pre-tool narration rather than the final answer.
+                let has_tool_result = val
+                    .pointer("/message/content")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|blocks| {
+                        blocks
+                            .iter()
+                            .any(|b| b.get("type").and_then(|v| v.as_str()) == Some("tool_result"))
+                    });
+                if has_tool_result {
+                    self.outcome.last_final_assistant_text = None;
+                    self.last_final_assistant_msg_id = None;
+                }
+                false
+            }
+            Some("result") => {
+                self.outcome.saw_result = true;
+                let subtype = val
+                    .get("subtype")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let is_error_flag = val
+                    .get("is_error")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let non_success_subtype = subtype
+                    .as_deref()
+                    .is_some_and(|s| !s.eq_ignore_ascii_case("success"));
+                let raw_result = val
+                    .get("result")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let errors_list: Vec<String> = val
+                    .get("errors")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|e| {
+                                e.as_str()
+                                    .or_else(|| e.get("message").and_then(|m| m.as_str()))
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let denials_count = val
+                    .get("permission_denials")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+
+                self.outcome.result_subtype = subtype.clone();
+                if is_error_flag || non_success_subtype {
+                    self.outcome.result_is_error = true;
+                    let mut parts: Vec<String> = Vec::new();
+                    if let Some(ref res) = raw_result {
+                        parts.push(res.clone());
+                    }
+                    if !errors_list.is_empty() {
+                        parts.push(errors_list.join("; "));
+                    }
+                    if denials_count > 0 {
+                        parts.push(format!("permission_denials={denials_count}"));
+                    }
+                    if parts.is_empty() {
+                        let tag = subtype.as_deref().unwrap_or("is_error=true");
+                        if let Some(ref last) = self.outcome.last_any_assistant_text {
+                            parts.push(format!(
+                                "{tag} (last assistant text before stop: {})",
+                                truncate_line(last, 160)
+                            ));
+                        } else {
+                            parts.push(tag.to_string());
+                        }
+                    }
+                    self.outcome.result_error_text = Some(parts.join(" | "));
+                } else {
+                    self.outcome.result_is_error = false;
+                    self.outcome.result_text = raw_result;
+                }
+                true
+            }
+            _ => false,
         }
     }
-    last_assistant
+
+    fn finish(self) -> ClaudeStreamOutcome {
+        self.outcome
+    }
+}
+
+/// Parse a complete `claude -p --output-format stream-json --verbose` stdout transcript into a
+/// structured [`ClaudeStreamOutcome`].
+pub fn parse_claude_stream_outcome(stdout: &str) -> ClaudeStreamOutcome {
+    let mut acc = ClaudeStreamAccumulator::default();
+    for line in stdout.lines() {
+        acc.push_line(line);
+    }
+    acc.finish()
+}
+
+/// Extract final result text from `claude -p --output-format stream-json --verbose` stdout.
+/// Returns `None` on error/non-success `result` subtypes (e.g. `error_max_turns`, `is_error=true`)
+/// or when only pre-tool narration was emitted without a clean final answer.
+pub fn parse_claude_stream_last_result(stdout: &str) -> Option<String> {
+    parse_claude_stream_outcome(stdout)
+        .final_answer()
+        .map(str::to_string)
 }
 
 /// Classify substantive Claude Code `stream-json` events for durable verbatim persistence.

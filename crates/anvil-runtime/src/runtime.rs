@@ -17324,10 +17324,17 @@ impl AnvilRuntime {
                                     Ok(out) => {
                                         let summary_for_quota = out.content.clone();
                                         if let Some(ref did) = quota_dispatch_id {
+                                            let qa_succeeded =
+                                                !out.verdict.eq_ignore_ascii_case("blocked");
+                                            let outcome_label = if qa_succeeded {
+                                                "qa_delivered_to_pm"
+                                            } else {
+                                                "qa_blocked"
+                                            };
                                             rt.reconcile_goal_dispatch_from_agent_wake(
                                                 did,
-                                                true,
-                                                "qa_delivered_to_pm",
+                                                qa_succeeded,
+                                                outcome_label,
                                                 &summary_for_quota,
                                             )
                                             .await;

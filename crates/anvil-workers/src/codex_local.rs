@@ -612,36 +612,49 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let (mut in_tok, mut out_tok, mut cached_tok) = (0u64, 0u64, 0u64);
+        let mut turn_error: Option<String> = None;
         for line in stdout.lines() {
-            if let Ok(val) = serde_json::from_str::<Value>(line.trim())
-                && val.get("type").and_then(|v| v.as_str()) == Some("turn.completed")
-                && let Some(u) = val.get("usage")
-            {
-                in_tok = in_tok.saturating_add(
-                    u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
-                );
-                cached_tok = cached_tok.saturating_add(
-                    u.get("cached_input_tokens")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0),
-                );
-                out_tok = out_tok.saturating_add(
-                    u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
-                );
+            if let Ok(val) = serde_json::from_str::<Value>(line.trim()) {
+                match val.get("type").and_then(|v| v.as_str()) {
+                    Some("turn.completed") => {
+                        if let Some(u) = val.get("usage") {
+                            in_tok = in_tok.saturating_add(
+                                u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+                            );
+                            cached_tok = cached_tok.saturating_add(
+                                u.get("cached_input_tokens")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(0),
+                            );
+                            out_tok = out_tok.saturating_add(
+                                u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+                            );
+                        }
+                    }
+                    Some("turn.failed" | "error") => {
+                        let msg = val
+                            .pointer("/error/message")
+                            .or_else(|| val.get("message"))
+                            .or_else(|| val.get("error"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("codex turn failed");
+                        turn_error = Some(msg.to_string());
+                    }
+                    _ => {}
+                }
             }
         }
         let resolved_model = match codex_effort {
             Some(ref e) => format!("{codex_base_model}:{e}"),
             None => codex_base_model,
         };
-        if let Some(answer) = parse_codex_exec_last_agent_message(&stdout) {
-            return Ok(crate::types::EphemeralHarnessRunOutput {
-                final_text: answer,
-                resolved_model: Some(resolved_model),
-                input_tokens: in_tok,
-                output_tokens: out_tok,
-                cached_input_tokens: cached_tok,
-            });
+        if let Some(err_msg) = turn_error {
+            return Err(WorkerError::Process(format!(
+                "codex ephemeral specialist failed: {}",
+                truncate_line(&err_msg, 240)
+            )));
         }
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -655,13 +668,18 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
                 output.status, detail
             )));
         }
-        Ok(crate::types::EphemeralHarnessRunOutput {
-            final_text: "(codex specialist completed with no assistant text)".to_string(),
-            resolved_model: Some(resolved_model),
-            input_tokens: in_tok,
-            output_tokens: out_tok,
-            cached_input_tokens: cached_tok,
-        })
+        if let Some(answer) = parse_codex_exec_last_agent_message(&stdout) {
+            return Ok(crate::types::EphemeralHarnessRunOutput {
+                final_text: answer,
+                resolved_model: Some(resolved_model),
+                input_tokens: in_tok,
+                output_tokens: out_tok,
+                cached_input_tokens: cached_tok,
+            });
+        }
+        Err(WorkerError::Process(
+            "codex ephemeral specialist completed with no assistant text".to_string(),
+        ))
     }
 
     async fn discover_external_sessions(

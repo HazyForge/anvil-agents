@@ -7,7 +7,8 @@ use anvil_workers::{
     CanonicalThreadEvent, ClaudeLocalAdapter, DEFAULT_CLAUDE_MODEL, DispatchMode,
     WorkerHarnessAdapter, WorkerRegistry, discover_claude_external_sessions,
     encode_claude_project_dir_name, normalize_claude_model, normalize_claude_tool_name,
-    parse_claude_stream_events, parse_claude_stream_last_result, summarize_claude_raw_event,
+    parse_claude_stream_events, parse_claude_stream_last_result, parse_claude_stream_outcome,
+    summarize_claude_raw_event,
 };
 use serde_json::json;
 
@@ -869,6 +870,396 @@ print(json.dumps({{
         !trier_argv[trier_disallowed + 1]
             .split(',')
             .any(|t| t == "Bash")
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn claude_stream_outcome_ignores_pre_tool_narration_and_rejects_error_subtypes_and_truncation() {
+    let mid_turn_narration =
+        "Next I'll read the per-harness usage parsers and the delta/accumulation logic.";
+    let final_verdict = "Audit complete.\n```json\n{\"verdict\":\"issues_found\",\"summary\":\"Found telemetry gap.\"}\n```";
+
+    // 1. Multi-turn stream with BOTH combined (text+tool_use) AND split (text -> tool_use -> tool_result)
+    //    narration frames followed by final non-tool assistant + result(subtype=success):
+    //    must select the final verdict, NEVER mid-turn narration.
+    let multi_turn = [
+        json!({"type": "system", "subtype": "init", "session_id": "s-multi"}).to_string(),
+        json!({
+            "type": "assistant",
+            "message": {
+                "id": "msg_1",
+                "stop_reason": "tool_use",
+                "content": [
+                    {"type": "text", "text": "Let me inspect the runtime first."},
+                    {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {"file_path": "a.rs"}}
+                ]
+            }
+        })
+        .to_string(),
+        json!({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "fn main() {}"}]
+            }
+        })
+        .to_string(),
+        // Split frame: text emitted first under msg_2, then tool_use under msg_2.
+        json!({
+            "type": "assistant",
+            "message": {
+                "id": "msg_2",
+                "content": [{"type": "text", "text": mid_turn_narration}]
+            }
+        })
+        .to_string(),
+        json!({
+            "type": "assistant",
+            "message": {
+                "id": "msg_2",
+                "stop_reason": "tool_use",
+                "content": [{"type": "tool_use", "id": "toolu_2", "name": "Read", "input": {"file_path": "b.rs"}}]
+            }
+        })
+        .to_string(),
+        json!({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "toolu_2", "content": "pub fn usage() {}"}]
+            }
+        })
+        .to_string(),
+        json!({
+            "type": "assistant",
+            "message": {
+                "id": "msg_3",
+                "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": final_verdict}]
+            }
+        })
+        .to_string(),
+        json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "result": final_verdict,
+            "usage": {"input_tokens": 500, "output_tokens": 120, "cache_read_input_tokens": 100}
+        })
+        .to_string(),
+    ]
+    .join("\n");
+
+    let ok_outcome = parse_claude_stream_outcome(&multi_turn);
+    assert!(ok_outcome.saw_result);
+    assert!(!ok_outcome.result_is_error);
+    assert_eq!(ok_outcome.final_answer(), Some(final_verdict));
+    assert_eq!(
+        parse_claude_stream_last_result(&multi_turn).as_deref(),
+        Some(final_verdict)
+    );
+    assert_eq!(ok_outcome.input_tokens, 600);
+    assert_eq!(ok_outcome.output_tokens, 120);
+    assert_eq!(ok_outcome.cached_input_tokens, 100);
+
+    // 2. `subtype: "error_max_turns"` with `is_error: false` and no `result` text after pre-tool
+    //    narration MUST be flagged as an error and NEVER return mid-turn narration.
+    let max_turns = [
+        json!({"type": "system", "subtype": "init", "session_id": "s-max"}).to_string(),
+        json!({
+            "type": "assistant",
+            "message": {
+                "id": "msg_1",
+                "content": [
+                    {"type": "text", "text": mid_turn_narration},
+                    {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {"file_path": "a.rs"}}
+                ]
+            }
+        })
+        .to_string(),
+        json!({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "..."}]
+            }
+        })
+        .to_string(),
+        json!({
+            "type": "result",
+            "subtype": "error_max_turns",
+            "is_error": false,
+            "num_turns": 10,
+            "usage": {"input_tokens": 400, "output_tokens": 80}
+        })
+        .to_string(),
+    ]
+    .join("\n");
+
+    let max_turns_outcome = parse_claude_stream_outcome(&max_turns);
+    assert!(max_turns_outcome.saw_result);
+    assert!(max_turns_outcome.result_is_error);
+    assert_eq!(
+        max_turns_outcome.result_subtype.as_deref(),
+        Some("error_max_turns")
+    );
+    assert!(max_turns_outcome.final_answer().is_none());
+    assert!(parse_claude_stream_last_result(&max_turns).is_none());
+
+    // Also verify `parse_claude_stream_events` surfaces `error_max_turns` as Error + aborted=true.
+    let pid = ProjectId::new("audit-proj");
+    let mut tool_names = HashMap::new();
+    let max_turns_evs = parse_claude_stream_events(
+        &pid,
+        "claude-max",
+        &json!({
+            "type": "result",
+            "subtype": "error_max_turns",
+            "is_error": false
+        }),
+        &mut tool_names,
+    );
+    assert!(
+        max_turns_evs
+            .iter()
+            .any(|e| matches!(e, CanonicalThreadEvent::Error { .. })),
+        "error_max_turns must emit Error event: {max_turns_evs:?}"
+    );
+    assert!(
+        max_turns_evs
+            .iter()
+            .any(|e| matches!(e, CanonicalThreadEvent::AgentSettled { aborted: true, .. })),
+        "error_max_turns must settle with aborted=true: {max_turns_evs:?}"
+    );
+
+    // 3. Truncated mid-turn stream (early EOF after pre-tool narration + tool_use/tool_result, no
+    //    `result` event) MUST NOT return the pre-tool narration as a final result.
+    let truncated = [
+        json!({
+            "type": "assistant",
+            "message": {
+                "id": "msg_t1",
+                "content": [{"type": "text", "text": mid_turn_narration}]
+            }
+        })
+        .to_string(),
+        json!({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "toolu_t1", "content": "..."}]
+            }
+        })
+        .to_string(),
+    ]
+    .join("\n");
+    let trunc_outcome = parse_claude_stream_outcome(&truncated);
+    assert!(!trunc_outcome.saw_result);
+    assert!(trunc_outcome.last_final_assistant_text.is_none());
+    assert_eq!(
+        trunc_outcome.last_any_assistant_text.as_deref(),
+        Some(mid_turn_narration)
+    );
+    assert!(parse_claude_stream_last_result(&truncated).is_none());
+}
+
+#[tokio::test]
+async fn claude_ephemeral_specialist_handles_large_multiturn_stdout_and_fails_on_incomplete_or_max_turns() {
+    let tmp = std::env::temp_dir().join(format!(
+        "anvil-claude-ephemeral-stream-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let ws = tmp.join("ws");
+    let contracts = tmp.join("contracts");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&contracts).unwrap();
+
+    let mock_bin = tmp.join("fake-claude-stream");
+    let script = r#"#!/usr/bin/env python3
+import json, sys
+
+prompt = sys.stdin.read()
+mid = "Next I'll read the per-harness usage parsers and the delta/accumulation logic."
+
+print(json.dumps({"type": "system", "subtype": "init", "session_id": "s-test"}), flush=True)
+
+if "MODE=large_multiturn" in prompt:
+    print(json.dumps({
+        "type": "assistant",
+        "message": {
+            "id": "msg_1",
+            "content": [{"type": "text", "text": mid}]
+        }
+    }), flush=True)
+    print(json.dumps({
+        "type": "assistant",
+        "message": {
+            "id": "msg_1",
+            "stop_reason": "tool_use",
+            "content": [{"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {"file_path": "big.rs"}}]
+        }
+    }), flush=True)
+    # Emit >650 KB of tool_result stdout (well past the legacy 512 KB cap!)
+    big_chunk = "x" * 170000
+    for idx in range(4):
+        print(json.dumps({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": f"toolu_{idx}", "content": big_chunk}]
+            }
+        }), flush=True)
+    final_body = 'Audit complete.\n```json\n{"verdict":"issues_found","summary":"Telemetry delta bug confirmed."}\n```'
+    print(json.dumps({
+        "type": "assistant",
+        "message": {
+            "id": "msg_final",
+            "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": final_body}]
+        }
+    }), flush=True)
+    print(json.dumps({
+        "type": "result",
+        "subtype": "success",
+        "is_error": False,
+        "result": final_body,
+        "usage": {"input_tokens": 1200, "output_tokens": 300, "cache_read_input_tokens": 200}
+    }), flush=True)
+elif "MODE=error_max_turns" in prompt:
+    print(json.dumps({
+        "type": "assistant",
+        "message": {
+            "id": "msg_1",
+            "stop_reason": "tool_use",
+            "content": [
+                {"type": "text", "text": mid},
+                {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {"file_path": "a.rs"}}
+            ]
+        }
+    }), flush=True)
+    print(json.dumps({
+        "type": "result",
+        "subtype": "error_max_turns",
+        "is_error": False,
+        "num_turns": 15,
+        "usage": {"input_tokens": 900, "output_tokens": 110}
+    }), flush=True)
+elif "MODE=is_error_true" in prompt:
+    print(json.dumps({
+        "type": "result",
+        "subtype": "error_during_execution",
+        "is_error": True,
+        "result": "Tool permission denied"
+    }), flush=True)
+elif "MODE=early_eof" in prompt:
+    print(json.dumps({
+        "type": "assistant",
+        "message": {
+            "id": "msg_1",
+            "stop_reason": "tool_use",
+            "content": [
+                {"type": "text", "text": mid},
+                {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {"file_path": "a.rs"}}
+            ]
+        }
+    }), flush=True)
+elif "MODE=empty_result_after_narration" in prompt:
+    print(json.dumps({
+        "type": "assistant",
+        "message": {
+            "id": "msg_1",
+            "content": [{"type": "text", "text": mid}]
+        }
+    }), flush=True)
+    print(json.dumps({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "ok"}]
+        }
+    }), flush=True)
+    print(json.dumps({
+        "type": "result",
+        "subtype": "success",
+        "is_error": False,
+        "result": ""
+    }), flush=True)
+"#;
+    std::fs::write(&mock_bin, script).unwrap();
+    std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let adapter = ClaudeLocalAdapter::new(contracts).with_claude_binary(&mock_bin);
+    let binding = WorkspaceBinding::local(ws.to_string_lossy().to_string());
+    let make_spec = |mode: &str| anvil_workers::EphemeralHarnessRunSpec {
+        model: "claude-sonnet-5-5".to_string(),
+        prompt: format!("MODE={mode}"),
+        allow_web_research: false,
+        allow_browseros: true,
+        timeout_secs: 60,
+    };
+
+    // 1. >650 KB multi-turn stream selects the true final JSON verdict, NOT mid-turn narration.
+    let large_out = adapter
+        .run_ephemeral_specialist(&binding, &make_spec("large_multiturn"))
+        .await
+        .expect("large multi-turn stream must succeed");
+    assert!(
+        large_out.final_text.contains("Telemetry delta bug confirmed."),
+        "expected final verdict past 512 KB, got: {}",
+        large_out.final_text
+    );
+    assert!(
+        !large_out.final_text.contains("Next I'll read"),
+        "mid-turn narration must not replace final verdict: {}",
+        large_out.final_text
+    );
+    assert_eq!(large_out.input_tokens, 1400);
+    assert_eq!(large_out.output_tokens, 300);
+
+    // 2. `error_max_turns` MUST return Err naming `error_max_turns`.
+    let max_err = adapter
+        .run_ephemeral_specialist(&binding, &make_spec("error_max_turns"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        max_err.contains("error_max_turns"),
+        "expected error_max_turns error, got: {max_err}"
+    );
+
+    // 3. `is_error=true` MUST return Err with detail.
+    let exec_err = adapter
+        .run_ephemeral_specialist(&binding, &make_spec("is_error_true"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        exec_err.contains("Tool permission denied"),
+        "expected error detail, got: {exec_err}"
+    );
+
+    // 4. Truncated early EOF without `result` event MUST return Err.
+    let eof_err = adapter
+        .run_ephemeral_specialist(&binding, &make_spec("early_eof"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        eof_err.contains("without a final result"),
+        "expected incomplete/no-result error, got: {eof_err}"
+    );
+
+    // 5. Empty `result` after pre-tool narration MUST return Err (never return mid-turn narration).
+    let empty_err = adapter
+        .run_ephemeral_specialist(&binding, &make_spec("empty_result_after_narration"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        empty_err.contains("without a final assistant answer"),
+        "expected empty-final-answer error, got: {empty_err}"
     );
 
     let _ = std::fs::remove_dir_all(&tmp);

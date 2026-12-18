@@ -1283,25 +1283,25 @@ fn parse_ephemeral_specialist_verdict(raw: &str) -> ParsedEphemeralVerdict {
         };
     }
 
-    // Graceful plain-prose fallback: preserve the harness's findings verbatim.
+    // Graceful plain-prose fallback: preserve non-empty findings, and never stamp empty output as "pass".
     let cleaned = raw.trim();
-    let findings = if cleaned.is_empty() {
-        Vec::new()
-    } else {
-        vec![truncate_chars(cleaned, 2400)]
-    };
+    if cleaned.is_empty() {
+        return ParsedEphemeralVerdict {
+            outcome: "error".to_string(),
+            summary: "Specialist produced empty output without a structured verdict.".to_string(),
+            findings: vec!["empty specialist output (missing structured JSON verdict)".to_string()],
+            suggested_next_step: Some(
+                "Inspect harness logs or re-run this specialist.".to_string(),
+            ),
+            proposed_work_items: Vec::new(),
+            tune_schedule_interval_secs: None,
+            tune_schedule_reason: None,
+        };
+    }
     ParsedEphemeralVerdict {
-        outcome: if cleaned.is_empty() {
-            "pass".to_string()
-        } else {
-            "findings".to_string()
-        },
-        summary: if cleaned.is_empty() {
-            "Specialist completed with no text output.".to_string()
-        } else {
-            truncate_chars(cleaned, 600)
-        },
-        findings,
+        outcome: "findings".to_string(),
+        summary: truncate_chars(cleaned, 600),
+        findings: vec![truncate_chars(cleaned, 2400)],
         suggested_next_step: None,
         proposed_work_items: Vec::new(),
         tune_schedule_interval_secs: None,
@@ -3459,6 +3459,9 @@ mod tests {
         assert_eq!(prose.outcome, "findings");
         assert!(prose.summary.contains("Japan"));
         assert_eq!(prose.findings.len(), 1);
+
+        let empty = parse_ephemeral_specialist_verdict("   ");
+        assert_eq!(empty.outcome, "error");
     }
 
     #[test]

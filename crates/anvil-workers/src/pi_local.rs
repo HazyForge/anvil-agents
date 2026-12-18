@@ -545,8 +545,44 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
         };
 
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let mut last_assistant: Option<String> = None;
+        let mut last_final_assistant: Option<String> = None;
+        let mut assistant_err: Option<String> = None;
         let (mut in_tok, mut out_tok, mut cached_tok) = (0u64, 0u64, 0u64);
+        let is_non_final_pi_assistant = |msg: &Value| -> bool {
+            let stop_non_final = matches!(
+                msg.get("stopReason").and_then(|v| v.as_str()),
+                Some("toolUse" | "tool_use" | "error" | "aborted")
+            );
+            let has_tool_call = msg
+                .get("content")
+                .and_then(|v| v.as_array())
+                .is_some_and(|blocks| {
+                    blocks.iter().any(|b| {
+                        matches!(
+                            b.get("type").and_then(|v| v.as_str()),
+                            Some("toolCall" | "tool_use")
+                        )
+                    })
+                });
+            stop_non_final || has_tool_call
+        };
+        let extract_pi_assistant_error = |msg: &Value| -> Option<String> {
+            let stop = msg.get("stopReason").and_then(|v| v.as_str()).unwrap_or("");
+            let err_msg = msg
+                .get("errorMessage")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if matches!(stop, "error" | "aborted") || err_msg.is_some() {
+                Some(
+                    err_msg
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("pi assistant stopped with stopReason={stop}")),
+                )
+            } else {
+                None
+            }
+        };
         for line in stdout.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -565,9 +601,16 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
                     if let Some(msg) = val.get("message")
                         && msg.get("role").and_then(|v| v.as_str()) == Some("assistant")
                     {
-                        let text = extract_message_text(msg);
-                        if !text.is_empty() {
-                            last_assistant = Some(text);
+                        if let Some(err) = extract_pi_assistant_error(msg) {
+                            assistant_err = Some(err);
+                            last_final_assistant = None;
+                        } else if is_non_final_pi_assistant(msg) {
+                            last_final_assistant = None;
+                        } else {
+                            let text = extract_message_text(msg);
+                            if !text.is_empty() {
+                                last_final_assistant = Some(text);
+                            }
                         }
                     }
                 }
@@ -575,11 +618,18 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
                     if let Some(msgs) = val.get("messages").and_then(|v| v.as_array()) {
                         for msg in msgs.iter().rev() {
                             if msg.get("role").and_then(|v| v.as_str()) == Some("assistant") {
-                                let text = extract_message_text(msg);
-                                if !text.is_empty() {
-                                    last_assistant = Some(text);
-                                    break;
+                                if let Some(err) = extract_pi_assistant_error(msg) {
+                                    assistant_err = Some(err);
+                                    last_final_assistant = None;
+                                } else if is_non_final_pi_assistant(msg) {
+                                    last_final_assistant = None;
+                                } else {
+                                    let text = extract_message_text(msg);
+                                    if !text.is_empty() {
+                                        last_final_assistant = Some(text);
+                                    }
                                 }
+                                break;
                             }
                         }
                     }
@@ -588,14 +638,11 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
             }
         }
 
-        if let Some(answer) = last_assistant {
-            return Ok(crate::types::EphemeralHarnessRunOutput {
-                final_text: answer,
-                resolved_model: Some(normalized_model),
-                input_tokens: in_tok,
-                output_tokens: out_tok,
-                cached_input_tokens: cached_tok,
-            });
+        if let Some(err) = assistant_err {
+            return Err(WorkerError::Process(format!(
+                "pi ephemeral specialist failed: {}",
+                truncate_line(&err, 240)
+            )));
         }
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -609,13 +656,18 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
                 output.status, detail
             )));
         }
-        Ok(crate::types::EphemeralHarnessRunOutput {
-            final_text: "(pi specialist completed with no assistant text)".to_string(),
-            resolved_model: Some(normalized_model),
-            input_tokens: in_tok,
-            output_tokens: out_tok,
-            cached_input_tokens: cached_tok,
-        })
+        if let Some(answer) = last_final_assistant {
+            return Ok(crate::types::EphemeralHarnessRunOutput {
+                final_text: answer,
+                resolved_model: Some(normalized_model),
+                input_tokens: in_tok,
+                output_tokens: out_tok,
+                cached_input_tokens: cached_tok,
+            });
+        }
+        Err(WorkerError::Process(
+            "pi ephemeral specialist completed with no final assistant text".to_string(),
+        ))
     }
 
     async fn discover_external_sessions(

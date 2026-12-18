@@ -698,10 +698,12 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                 success: !parsed.verdict.eq_ignore_ascii_case("blocked"),
                 result_summary: truncate_chars(&summary_with_badge, 140),
             });
-            let bay_status = if parsed.verdict == "issues_found" || parsed.verdict == "blocked" {
-                "findings"
-            } else {
+            let bay_status = if parsed.incomplete_output {
+                "failed"
+            } else if parsed.verdict == "looks_good" {
                 "pass"
+            } else {
+                "findings"
             };
             let _ = ev_tx.send(CategorizerEvent::SpecialistAgentUpdated {
                 call_id: Some(req.call_id.clone()),
@@ -2496,7 +2498,7 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
                 .await
                 .map_err(CategorizerError::Harness)?;
 
-            let obs_snap = observations
+            let mut obs_snap = observations
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
@@ -2509,10 +2511,16 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
 
+            let mut native_incomplete = false;
             let (mut verdict, mut packet_id, mut packet_deployed, deployed_summary) = match deployed
             {
                 Some(d) => (
-                    d.verdict,
+                    if d.verdict.trim().is_empty() {
+                        native_incomplete = true;
+                        "blocked".to_string()
+                    } else {
+                        d.verdict
+                    },
                     Some(d.packet_id),
                     packet_sent.load(Ordering::SeqCst),
                     Some(d.summary),
@@ -2532,8 +2540,37 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
                         "issues_found".to_string()
                     } else if obs_snap.iter().any(|o| o.category == "question") {
                         "needs_clarification".to_string()
-                    } else {
+                    } else if obs_snap.iter().any(|o| o.category == "pass") {
                         "looks_good".to_string()
+                    } else {
+                        let fallback_parsed =
+                            parse_external_trier_feedback(&out.final_message.content);
+                        if fallback_parsed.structured_verdict {
+                            fallback_parsed.verdict
+                        } else {
+                            native_incomplete = true;
+                            if obs_snap.is_empty() {
+                                obs_snap.push(HumanTrierObservation {
+                                    category: "error".to_string(),
+                                    severity: "blocker".to_string(),
+                                    title: "Incomplete Human Trier run (no deployed packet or passing observations)".to_string(),
+                                    what_i_did: "Ran native Human Trier session".to_string(),
+                                    what_i_saw: {
+                                        let trimmed = out.final_message.content.trim();
+                                        if trimmed.is_empty() {
+                                            "Session finished without calling deploy_feedback_packet, logging any passing observation, or returning a structured JSON verdict.".to_string()
+                                        } else {
+                                            truncate_chars(trimmed, 400)
+                                        }
+                                    },
+                                    expected: Some(
+                                        "Call deploy_feedback_packet or record explicit passing observations before completing QA.".to_string(),
+                                    ),
+                                    evidence: None,
+                                });
+                            }
+                            "blocked".to_string()
+                        }
                     };
                     (inferred_verdict, None, false, None)
                 }
@@ -2650,7 +2687,8 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
             }
 
             if verdict.trim().is_empty() {
-                verdict = "looks_good".to_string();
+                native_incomplete = true;
+                verdict = "blocked".to_string();
             }
 
             let model = response_model(&out.final_message)
@@ -2669,10 +2707,12 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
             };
 
             if let Some(ev_tx) = events {
-                let bay_status = if verdict == "issues_found" || verdict == "blocked" {
-                    "findings"
-                } else {
+                let bay_status = if native_incomplete {
+                    "failed"
+                } else if verdict == "looks_good" {
                     "pass"
+                } else {
+                    "findings"
                 };
                 let _ = ev_tx.send(CategorizerEvent::SpecialistAgentUpdated {
                     call_id: Some(req.call_id.clone()),
@@ -3637,34 +3677,122 @@ pub struct ParsedExternalTrierFeedback {
     pub open_questions: Vec<String>,
     pub observations: Vec<HumanTrierObservation>,
     pub steps_taken: Vec<HumanTrierStepRecord>,
+    /// True only when an explicit valid structured JSON verdict object was parsed.
+    pub structured_verdict: bool,
+    /// True when output was empty, truncated, mid-turn narration, or missing a required verdict.
+    pub incomplete_output: bool,
 }
 
-/// Parse structured JSON feedback returned by an external-harness Human Trier run (with graceful
-/// fallback to plain prose so even small/simple models produce a clean Feedback Packet!).
+fn is_trier_verdict_object(val: &Value) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    if obj.get("verdict").and_then(|v| v.as_str()).is_some() {
+        return true;
+    }
+    obj.get("summary").and_then(|v| v.as_str()).is_some()
+        && (obj.contains_key("observations")
+            || obj.contains_key("steps_taken")
+            || obj.contains_key("open_questions")
+            || obj.contains_key("recommended_focus"))
+}
+
+fn looks_like_mid_turn_or_truncated_output(trimmed: &str) -> bool {
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    // Placeholder strings emitted when an external harness produced no text.
+    if lower.starts_with('(') && lower.contains("completed with no assistant text") {
+        return true;
+    }
+    // Unclosed markdown code fence indicates truncated output (e.g. cut off mid-JSON).
+    if trimmed.matches("```").count() % 2 == 1 {
+        return true;
+    }
+    // Explicit timeout / truncation notes.
+    if lower.contains("[note:") && (lower.contains("time limit") || lower.contains("partial findings")) {
+        return true;
+    }
+    // Classic pre-tool narration prefixes (e.g. "Next I'll read the per-harness usage parsers...").
+    let first_line = trimmed
+        .lines()
+        .map(|l| l.trim().trim_start_matches(|c: char| matches!(c, '-' | '*' | '>' | ' ')))
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    const MID_TURN_PREFIXES: &[&str] = &[
+        "next i'll ",
+        "next, i'll ",
+        "next i will ",
+        "next, i will ",
+        "now i'll ",
+        "now, i'll ",
+        "now i will ",
+        "now, i will ",
+        "now let me ",
+        "now, let me ",
+        "let me ",
+        "first, let me ",
+        "first let me ",
+        "first i'll ",
+        "first, i'll ",
+        "first i will ",
+        "first, i will ",
+        "i'll read ",
+        "i'll check ",
+        "i'll inspect ",
+        "i'll search ",
+        "i'll look ",
+        "i'll open ",
+        "i'll run ",
+        "i'll grep ",
+        "i'll examine ",
+        "i'll trace ",
+        "i will read ",
+        "i will check ",
+        "i will inspect ",
+        "i will search ",
+        "i will look ",
+        "i will open ",
+        "i will run ",
+        "i will grep ",
+        "i will examine ",
+        "i will trace ",
+        "i'm going to ",
+        "i am going to ",
+    ];
+    if MID_TURN_PREFIXES.iter().any(|p| first_line.starts_with(p)) {
+        return true;
+    }
+    if trimmed.chars().count() < 220
+        && ["reading ", "checking ", "inspecting ", "searching ", "looking at "]
+            .iter()
+            .any(|p| first_line.starts_with(p))
+    {
+        return true;
+    }
+    false
+}
+
+/// Parse structured JSON feedback returned by an external-harness Human Trier run.
+///
+/// Missing, unparseable, truncated, or mid-turn prose NEVER defaults to `looks_good`: only an
+/// explicit structured JSON verdict with `"verdict": "looks_good"` and non-empty summary/evidence
+/// may produce a passing `looks_good` packet.
 pub fn parse_external_trier_feedback(raw: &str) -> ParsedExternalTrierFeedback {
     let trimmed = raw.trim();
-    let json_candidate = extract_last_json_object(trimmed);
-    if let Some(val) = json_candidate.and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        && val.is_object()
-    {
-        let verdict = match val["verdict"]
+    if let Some(val) = extract_trier_verdict_json(trimmed) {
+        let raw_verdict = val["verdict"]
             .as_str()
             .unwrap_or("")
             .trim()
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "looks_good" | "issues_found" | "blocked" | "needs_clarification" => {
-                val["verdict"].as_str().unwrap().trim().to_ascii_lowercase()
-            }
-            _ => "issues_found".to_string(),
-        };
-        let summary = val["summary"]
+            .to_ascii_lowercase();
+        let explicit_summary = val["summary"]
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| truncate_chars(trimmed, 600));
+            .map(ToString::to_string);
         let recommended_focus = val["recommended_focus"]
             .as_str()
             .map(str::trim)
@@ -3680,7 +3808,7 @@ pub fn parse_external_trier_feedback(raw: &str) -> ParsedExternalTrierFeedback {
                     .collect()
             })
             .unwrap_or_default();
-        let observations = val["observations"]
+        let mut observations: Vec<HumanTrierObservation> = val["observations"]
             .as_array()
             .map(|arr| {
                 arr.iter()
@@ -3720,7 +3848,7 @@ pub fn parse_external_trier_feedback(raw: &str) -> ParsedExternalTrierFeedback {
                     .collect()
             })
             .unwrap_or_default();
-        let steps_taken = val["steps_taken"]
+        let steps_taken: Vec<HumanTrierStepRecord> = val["steps_taken"]
             .as_array()
             .map(|arr| {
                 arr.iter()
@@ -3751,6 +3879,75 @@ pub fn parse_external_trier_feedback(raw: &str) -> ParsedExternalTrierFeedback {
             })
             .unwrap_or_default();
 
+        let (verdict, structured_verdict, incomplete_output, summary) = match raw_verdict.as_str() {
+            "looks_good" => {
+                if explicit_summary.is_none() && observations.is_empty() && steps_taken.is_empty() {
+                    observations.push(HumanTrierObservation {
+                        category: "error".to_string(),
+                        severity: "blocker".to_string(),
+                        title: "Incomplete structured Human Trier verdict (empty looks_good payload)".to_string(),
+                        what_i_did: "Parsed external Human Trier JSON response".to_string(),
+                        what_i_saw: "JSON specified verdict=\"looks_good\" with empty summary, zero observations, and zero steps.".to_string(),
+                        expected: Some("A non-empty QA summary or verification observations/steps explaining what was tested.".to_string()),
+                        evidence: None,
+                    });
+                    (
+                        "blocked".to_string(),
+                        false,
+                        true,
+                        "Incomplete Human Trier verdict: received `looks_good` with no summary, observations, or steps (refusing false-green pass).".to_string(),
+                    )
+                } else {
+                    (
+                        "looks_good".to_string(),
+                        true,
+                        false,
+                        explicit_summary.unwrap_or_else(|| truncate_chars(trimmed, 600)),
+                    )
+                }
+            }
+            "issues_found" | "blocked" | "needs_clarification" => (
+                raw_verdict,
+                true,
+                false,
+                explicit_summary.unwrap_or_else(|| truncate_chars(trimmed, 600)),
+            ),
+            _ => {
+                let has_non_pass_obs = observations.iter().any(|o| o.category != "pass");
+                if has_non_pass_obs {
+                    (
+                        "issues_found".to_string(),
+                        false,
+                        false,
+                        explicit_summary.unwrap_or_else(|| truncate_chars(trimmed, 600)),
+                    )
+                } else {
+                    observations.push(HumanTrierObservation {
+                        category: "error".to_string(),
+                        severity: "blocker".to_string(),
+                        title: "Invalid or missing verdict field in Human Trier JSON".to_string(),
+                        what_i_did: "Parsed external Human Trier JSON response".to_string(),
+                        what_i_saw: format!("Unrecognized verdict `{raw_verdict}`"),
+                        expected: Some(
+                            "One of looks_good | issues_found | blocked | needs_clarification."
+                                .to_string(),
+                        ),
+                        evidence: None,
+                    });
+                    (
+                        "blocked".to_string(),
+                        false,
+                        true,
+                        explicit_summary.unwrap_or_else(|| {
+                            format!(
+                                "Incomplete Human Trier verdict: unrecognized `verdict` field `{raw_verdict}` (refusing false-green pass)."
+                            )
+                        }),
+                    )
+                }
+            }
+        };
+
         return ParsedExternalTrierFeedback {
             verdict,
             summary,
@@ -3758,57 +3955,173 @@ pub fn parse_external_trier_feedback(raw: &str) -> ParsedExternalTrierFeedback {
             open_questions,
             observations,
             steps_taken,
+            structured_verdict,
+            incomplete_output,
+        };
+    }
+
+    // No valid structured JSON verdict was found: NEVER default to `looks_good`.
+    if looks_like_mid_turn_or_truncated_output(trimmed) {
+        let excerpt = if trimmed.is_empty() {
+            "(empty output)".to_string()
+        } else {
+            truncate_chars(trimmed, 400)
+        };
+        let summary = if trimmed.is_empty() {
+            "Incomplete Human Trier session: harness returned empty output without a structured JSON verdict (refusing false-green looks_good).".to_string()
+        } else {
+            format!(
+                "Incomplete Human Trier session (mid-turn/truncated output without final structured JSON verdict — refusing false-green looks_good): {excerpt}"
+            )
+        };
+        return ParsedExternalTrierFeedback {
+            verdict: "blocked".to_string(),
+            summary,
+            recommended_focus: Some(
+                "Re-run Human Trier or inspect harness turn/timeout limits; previous run stopped before producing a final JSON verdict.".to_string(),
+            ),
+            open_questions: Vec::new(),
+            observations: vec![HumanTrierObservation {
+                category: "error".to_string(),
+                severity: "blocker".to_string(),
+                title: "Incomplete Human Trier output (missing final structured JSON verdict)"
+                    .to_string(),
+                what_i_did: "Parsed external Human Trier harness output".to_string(),
+                what_i_saw: excerpt,
+                expected: Some(
+                    "A complete QA walkthrough concluding with a fenced ```json verdict block."
+                        .to_string(),
+                ),
+                evidence: None,
+            }],
+            steps_taken: Vec::new(),
+            structured_verdict: false,
+            incomplete_output: true,
         };
     }
 
     let lower = trimmed.to_ascii_lowercase();
-    let verdict = if lower.contains("blocked") || lower.contains("failed to load") {
-        "blocked"
-    } else if lower.contains("bug")
+    if lower.contains("blocked") || lower.contains("failed to load") {
+        return ParsedExternalTrierFeedback {
+            verdict: "blocked".to_string(),
+            summary: truncate_chars(trimmed, 800),
+            recommended_focus: None,
+            open_questions: Vec::new(),
+            observations: Vec::new(),
+            steps_taken: Vec::new(),
+            structured_verdict: false,
+            incomplete_output: false,
+        };
+    }
+    if lower.contains("bug")
         || lower.contains("error")
         || lower.contains("broken")
         || lower.contains("issue")
         || lower.contains("clip")
         || lower.contains("confusing")
+        || lower.contains("crash")
+        || lower.contains("exception")
+        || lower.contains("fail")
     {
-        "issues_found"
-    } else {
-        "looks_good"
-    };
+        return ParsedExternalTrierFeedback {
+            verdict: "issues_found".to_string(),
+            summary: truncate_chars(trimmed, 800),
+            recommended_focus: None,
+            open_questions: Vec::new(),
+            observations: Vec::new(),
+            steps_taken: Vec::new(),
+            structured_verdict: false,
+            incomplete_output: false,
+        };
+    }
+
+    // Unstructured prose without a JSON verdict block and without explicit issue signals:
+    // refuse false-green `looks_good` and mark `blocked` (incomplete).
+    let excerpt = truncate_chars(trimmed, 500);
     ParsedExternalTrierFeedback {
-        verdict: verdict.to_string(),
-        summary: if trimmed.is_empty() {
-            "External Human Trier session completed with no text summary.".to_string()
-        } else {
-            truncate_chars(trimmed, 800)
-        },
-        recommended_focus: None,
+        verdict: "blocked".to_string(),
+        summary: format!(
+            "Unstructured Human Trier output (missing required JSON verdict block — refusing false-green looks_good): {excerpt}"
+        ),
+        recommended_focus: Some(
+            "Verify why the Human Trier run did not emit the required fenced JSON verdict block."
+                .to_string(),
+        ),
         open_questions: Vec::new(),
-        observations: Vec::new(),
+        observations: vec![HumanTrierObservation {
+            category: "error".to_string(),
+            severity: "blocker".to_string(),
+            title: "Missing structured JSON verdict in Human Trier output".to_string(),
+            what_i_did: "Parsed external Human Trier harness output".to_string(),
+            what_i_saw: excerpt,
+            expected: Some(
+                "A fenced ```json block with explicit `verdict` and `summary` fields.".to_string(),
+            ),
+            evidence: None,
+        }],
         steps_taken: Vec::new(),
+        structured_verdict: false,
+        incomplete_output: true,
     }
 }
 
-fn extract_last_json_object(raw: &str) -> Option<String> {
-    if raw.starts_with('{') && raw.ends_with('}') {
-        return Some(raw.to_string());
+fn extract_trier_verdict_json(raw: &str) -> Option<Value> {
+    if raw.is_empty() {
+        return None;
     }
-    if let Some(fence_pos) = raw.rfind("```json") {
-        let after = &raw[fence_pos + "```json".len()..];
-        if let Some(end_pos) = after.find("```") {
-            let block = after[..end_pos].trim();
-            if block.starts_with('{') && block.ends_with('}') {
-                return Some(block.to_string());
+    // 1. Direct JSON object payload.
+    if raw.starts_with('{')
+        && raw.ends_with('}')
+        && let Ok(val) = serde_json::from_str::<Value>(raw)
+        && is_trier_verdict_object(&val)
+    {
+        return Some(val);
+    }
+
+    // 2. Scan fenced code blocks (```json, ```JSON, or unlabeled ```) preferring the LAST valid
+    //    Trier verdict object so earlier code/log snippets never shadow the final verdict.
+    let mut best_fenced: Option<Value> = None;
+    let mut rest = raw;
+    while let Some(start) = rest.find("```") {
+        let after_ticks = &rest[start + 3..];
+        let Some(nl) = after_ticks.find('\n') else {
+            break;
+        };
+        let lang = after_ticks[..nl].trim();
+        let body_slice = &after_ticks[nl + 1..];
+        let Some(end) = body_slice.find("```") else {
+            break;
+        };
+        if lang.is_empty() || lang.eq_ignore_ascii_case("json") {
+            let candidate = body_slice[..end].trim();
+            if candidate.starts_with('{')
+                && candidate.ends_with('}')
+                && let Ok(val) = serde_json::from_str::<Value>(candidate)
+                && is_trier_verdict_object(&val)
+            {
+                best_fenced = Some(val);
+            }
+        }
+        rest = &body_slice[end + 3..];
+    }
+    if best_fenced.is_some() {
+        return best_fenced;
+    }
+
+    // 3. Reverse-scan `{` starts using streaming serde_json deserialization so a trailing raw JSON
+    //    verdict object still parses cleanly even when earlier prose contains `{braces}`.
+    for (idx, _) in raw.rmatch_indices('{') {
+        let mut de = serde_json::Deserializer::from_str(&raw[idx..]).into_iter::<Value>();
+        if let Some(Ok(val)) = de.next()
+            && is_trier_verdict_object(&val)
+        {
+            let trailing = raw[idx + de.byte_offset()..].trim();
+            if trailing.is_empty() || trailing.starts_with("```") {
+                return Some(val);
             }
         }
     }
-    let start = raw.find('{')?;
-    let end = raw.rfind('}')?;
-    if end > start {
-        Some(raw[start..=end].to_string())
-    } else {
-        None
-    }
+    None
 }
 
 #[derive(Debug)]
@@ -4984,6 +5297,582 @@ mod tests {
         assert!(
             preview_err.contains(&stale_ws.to_string_lossy().to_string()),
             "preview error must name nonexistent workspace path: {preview_err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parse_external_trier_feedback_never_defaults_incomplete_or_mid_turn_prose_to_looks_good() {
+        // 1. Exact defect reproduction from trier-pkt-a104c2d1da: mid-turn narration sentence.
+        let mid_turn = parse_external_trier_feedback(
+            "Next I'll read the per-harness usage parsers and the delta/accumulation logic.",
+        );
+        assert_eq!(mid_turn.verdict, "blocked");
+        assert!(!mid_turn.structured_verdict);
+        assert!(mid_turn.incomplete_output);
+        assert!(!mid_turn.observations.is_empty());
+        assert_eq!(mid_turn.observations[0].severity, "blocker");
+        assert!(mid_turn.summary.contains("Next I'll read"));
+
+        // 2. Mid-turn narration that happens to mention "error" or a non-verdict JSON snippet
+        //    must STILL classify as blocked/incomplete rather than issues_found or looks_good.
+        let mid_with_err = parse_external_trier_feedback(
+            "Next I'll inspect {\"type\": \"result\", \"subtype\": \"success\"} error handling in claude_local.rs.",
+        );
+        assert_eq!(mid_with_err.verdict, "blocked");
+        assert!(!mid_with_err.structured_verdict);
+        assert!(mid_with_err.incomplete_output);
+
+        // 3. Empty, placeholder, truncated fence, and generic unstructured prose NEVER become looks_good.
+        for raw in [
+            "",
+            "   \n  ",
+            "(claude specialist completed with no assistant text)",
+            "Findings:\n```json\n{\"verdict\": \"looks_good\", \"summary\": \"truncated",
+            "I opened the dashboard and scrolled around.",
+            "{\"verdict\": \"looks_good\"}",
+            "{\"verdict\": \"in_progress\", \"summary\": \"Still checking\"}",
+        ] {
+            let p = parse_external_trier_feedback(raw);
+            assert_ne!(
+                p.verdict, "looks_good",
+                "incomplete/unstructured output `{raw}` must NEVER default to looks_good"
+            );
+            assert_eq!(p.verdict, "blocked", "expected blocked for `{raw}`");
+            assert!(p.incomplete_output, "expected incomplete_output=true for `{raw}`");
+        }
+
+        // 4. Valid structured JSON reports parse cleanly across fenced ```json, unlabeled ```,
+        //    and trailing raw JSON preceded by prose with `{braces}`.
+        let valid_fenced_ok = parse_external_trier_feedback(
+            "Checked `struct Usage { in_tok: u64 }` and live Studio UI.\n```json\n{\"verdict\":\"looks_good\",\"summary\":\"All telemetry spans and proof links matched.\"}\n```",
+        );
+        assert_eq!(valid_fenced_ok.verdict, "looks_good");
+        assert!(valid_fenced_ok.structured_verdict);
+        assert!(!valid_fenced_ok.incomplete_output);
+        assert_eq!(
+            valid_fenced_ok.summary,
+            "All telemetry spans and proof links matched."
+        );
+
+        let valid_unlabeled = parse_external_trier_feedback(
+            "Summary:\n```\n{\"verdict\":\"needs_clarification\",\"summary\":\"Confirm whether empty search should reset zoom.\",\"open_questions\":[\"Reset zoom on empty query?\"]}\n```",
+        );
+        assert_eq!(valid_unlabeled.verdict, "needs_clarification");
+        assert!(valid_unlabeled.structured_verdict);
+        assert!(!valid_unlabeled.incomplete_output);
+        assert_eq!(valid_unlabeled.open_questions.len(), 1);
+
+        let valid_raw_after_braces = parse_external_trier_feedback(
+            "Inspected {foo: 1} in logs.\n{\"verdict\":\"looks_good\",\"summary\":\"Verified clean behavior.\"}",
+        );
+        assert_eq!(valid_raw_after_braces.verdict, "looks_good");
+        assert!(valid_raw_after_braces.structured_verdict);
+        assert!(!valid_raw_after_braces.incomplete_output);
+    }
+
+    #[tokio::test]
+    async fn trier_external_and_native_runs_never_dock_false_green_on_mid_turn_or_incomplete_output() {
+        use anvil_categorizer::{
+            ProjectOrganizeRequest, ProjectOrganizerOutput, ProjectStackOrganizer,
+        };
+        use anvil_projects::{NewWorkItem, TrackedThread};
+        use anvil_workers::{
+            BuilderLaunchScope, CanonicalThreadEvent, ClaudeLocalAdapter, DispatchMode,
+            EphemeralHarnessRunOutput, ExternalSessionSummary, HarnessCapabilities, RawHarnessEmit,
+            ThreadSnapshot, WorkerHarnessAdapter, WorkspaceCheckResult, WorkspaceEvidence,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        #[derive(Clone)]
+        struct FixedTextModel {
+            reply: String,
+        }
+        #[async_trait]
+        impl Model for FixedTextModel {
+            fn name(&self) -> &str {
+                "fixed-mock"
+            }
+            async fn complete(
+                &self,
+                _request: ModelRequest,
+                _ctx: &RunContext,
+            ) -> harness::Result<ModelResponse> {
+                Ok(ModelResponse::text(self.reply.clone()))
+            }
+        }
+
+        struct MidTurnAdapter {
+            worker_id: WorkerId,
+            harness: HarnessKind,
+            reply_text: String,
+        }
+        #[async_trait]
+        impl WorkerHarnessAdapter for MidTurnAdapter {
+            fn worker_id(&self) -> &WorkerId {
+                &self.worker_id
+            }
+            fn harness_kind(&self) -> HarnessKind {
+                self.harness
+            }
+            fn capabilities(&self) -> HarnessCapabilities {
+                HarnessCapabilities {
+                    harness_kind: self.harness,
+                    transport: "test".into(),
+                    contract_injection: "test".into(),
+                    native_follow_up_queue: false,
+                    supports_mid_turn_steer: false,
+                    native_plan_stream: false,
+                    side_thread_strategy: "test".into(),
+                    default_model: "gpt-6-luna".into(),
+                    persist_external_sessions: None,
+                }
+            }
+            fn subscribe(&self) -> broadcast::Receiver<CanonicalThreadEvent> {
+                let (tx, rx) = broadcast::channel(8);
+                let _ = tx;
+                rx
+            }
+            fn subscribe_raw(&self) -> broadcast::Receiver<RawHarnessEmit> {
+                let (tx, rx) = broadcast::channel(8);
+                let _ = tx;
+                rx
+            }
+            async fn verify_workspace(&self, path: &str) -> anvil_workers::Result<WorkspaceCheckResult> {
+                let exists = Path::new(path).is_dir();
+                Ok(WorkspaceCheckResult {
+                    exists,
+                    is_git_repo: exists,
+                    default_branch: Some("master".into()),
+                    git_remote: None,
+                })
+            }
+            async fn inspect_workspace_diff(&self, path: &str) -> anvil_workers::Result<WorkspaceEvidence> {
+                Ok(WorkspaceEvidence {
+                    workspace_path: path.into(),
+                    exists: Path::new(path).is_dir(),
+                    is_git_repo: true,
+                    branch: Some("master".into()),
+                    head_commit: None,
+                    status_short: String::new(),
+                    diff_stat: String::new(),
+                    changed_files: Vec::new(),
+                    recent_commits: Vec::new(),
+                    worktrees: Vec::new(),
+                })
+            }
+            async fn init_git_workspace(&self, path: &str) -> anvil_workers::Result<WorkspaceBinding> {
+                Ok(WorkspaceBinding::on_worker(self.worker_id.clone(), path.to_string()))
+            }
+            async fn sync_stack_contract(&self, _: &ProjectId, _: &str) -> anvil_workers::Result<()> {
+                Ok(())
+            }
+            async fn configure_launch_scope(
+                &self,
+                _: &ProjectId,
+                _: BuilderLaunchScope,
+            ) -> anvil_workers::Result<()> {
+                Ok(())
+            }
+            async fn consult_side_thread(
+                &self,
+                _: &WorkspaceBinding,
+                _: &str,
+                _: &str,
+            ) -> anvil_workers::Result<String> {
+                Ok("unused".into())
+            }
+            async fn run_ephemeral_specialist(
+                &self,
+                _: &WorkspaceBinding,
+                spec: &EphemeralHarnessRunSpec,
+            ) -> anvil_workers::Result<EphemeralHarnessRunOutput> {
+                Ok(EphemeralHarnessRunOutput {
+                    final_text: self.reply_text.clone(),
+                    resolved_model: Some(spec.model.clone()),
+                    input_tokens: 80,
+                    output_tokens: 20,
+                    cached_input_tokens: 0,
+                })
+            }
+            async fn discover_external_sessions(
+                &self,
+                _: &ProjectId,
+                _: &WorkspaceBinding,
+                _: usize,
+            ) -> anvil_workers::Result<Vec<ExternalSessionSummary>> {
+                Ok(Vec::new())
+            }
+            async fn ensure_managed_thread(
+                &self,
+                _: &ProjectId,
+                _: &WorkspaceBinding,
+                _: &str,
+            ) -> anvil_workers::Result<TrackedThread> {
+                unreachable!()
+            }
+            async fn dispatch(
+                &self,
+                _: &ProjectId,
+                _: DispatchMode,
+                _: &str,
+            ) -> anvil_workers::Result<String> {
+                unreachable!()
+            }
+            async fn abort(&self, _: &ProjectId) -> anvil_workers::Result<()> {
+                Ok(())
+            }
+            async fn clear_queue(&self, _: &ProjectId) -> anvil_workers::Result<()> {
+                Ok(())
+            }
+            async fn thread_snapshot(&self, _: &ProjectId) -> anvil_workers::Result<Option<ThreadSnapshot>> {
+                Ok(None)
+            }
+            async fn take_delta_since_last_check(
+                &self,
+                _: &ProjectId,
+            ) -> anvil_workers::Result<Option<(String, ThreadSnapshot)>> {
+                Ok(None)
+            }
+            async fn shutdown_project(&self, _: &ProjectId) -> anvil_workers::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct CaptureSignalsOrganizer {
+            captured: Arc<StdMutex<Vec<(String, String, String, Vec<String>)>>>,
+        }
+        #[async_trait]
+        impl ProjectStackOrganizer for CaptureSignalsOrganizer {
+            async fn organize(
+                &self,
+                _req: ProjectOrganizeRequest,
+                _registry: &anvil_projects::ProjectRegistry,
+                _events: &broadcast::Sender<CategorizerEvent>,
+            ) -> anvil_categorizer::Result<ProjectOrganizerOutput> {
+                Ok(ProjectOrganizerOutput {
+                    summary: "ok".into(),
+                    model: None,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cached_input_tokens: 0,
+                    uncached_input_tokens: 0,
+                    tool_calls_executed: 0,
+                    mutated_stack: false,
+                    published_to_outbound: false,
+                    accepted_receipt_hint: None,
+                    context_report_json: None,
+                })
+            }
+            async fn handle_trigger(
+                &self,
+                trigger: ProjectFloorTrigger,
+                _registry: &anvil_projects::ProjectRegistry,
+                _events: &broadcast::Sender<CategorizerEvent>,
+            ) -> anvil_categorizer::Result<Option<ProjectOrganizerOutput>> {
+                if let ProjectFloorTrigger::InternalSignal { project_id, signal } = trigger {
+                    self.captured.lock().unwrap().push((
+                        project_id.to_string(),
+                        signal.trigger_reason,
+                        signal.summary,
+                        signal.completed_work_ids,
+                    ));
+                }
+                Ok(None)
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "anvil-trier-false-green-{}",
+            Uuid::new_v4().simple()
+        ));
+        let ws = tmp.join("repo");
+        let contracts = tmp.join("contracts");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&contracts).unwrap();
+
+        let fake_claude_bin = tmp.join("fake-claude-trier");
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+prompt = sys.stdin.read()
+mid = "Next I'll read the per-harness usage parsers and the delta/accumulation logic."
+print(json.dumps({"type": "system", "subtype": "init", "session_id": "s-trier"}), flush=True)
+if "SCENARIO=large_success" in prompt:
+    print(json.dumps({
+        "type": "assistant",
+        "message": {"id": "m1", "content": [{"type": "text", "text": mid}]}
+    }), flush=True)
+    print(json.dumps({
+        "type": "assistant",
+        "message": {
+            "id": "m1",
+            "stop_reason": "tool_use",
+            "content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "a.rs"}}]
+        }
+    }), flush=True)
+    big = "z" * 180000
+    for i in range(4):
+        print(json.dumps({
+            "type": "user",
+            "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": f"t{i}", "content": big}]}
+        }), flush=True)
+    verdict_json = 'Audit complete.\n```json\n{"verdict":"issues_found","summary":"Usage delta parser drops cached tokens on reconnect.","observations":[{"category":"bug","severity":"high","title":"Cached token drop","what_i_did":"Read parsers","what_i_saw":"Counter reset"}]}\n```'
+    print(json.dumps({
+        "type": "assistant",
+        "message": {"id": "m2", "stop_reason": "end_turn", "content": [{"type": "text", "text": verdict_json}]}
+    }), flush=True)
+    print(json.dumps({
+        "type": "result",
+        "subtype": "success",
+        "is_error": False,
+        "result": verdict_json,
+        "usage": {"input_tokens": 500, "output_tokens": 120}
+    }), flush=True)
+elif "SCENARIO=max_turns" in prompt:
+    print(json.dumps({
+        "type": "assistant",
+        "message": {
+            "id": "m1",
+            "stop_reason": "tool_use",
+            "content": [
+                {"type": "text", "text": mid},
+                {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "a.rs"}}
+            ]
+        }
+    }), flush=True)
+    print(json.dumps({
+        "type": "result",
+        "subtype": "error_max_turns",
+        "is_error": False,
+        "num_turns": 10
+    }), flush=True)
+"#;
+        std::fs::write(&fake_claude_bin, script).unwrap();
+        std::fs::set_permissions(&fake_claude_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let captured = Arc::new(StdMutex::new(Vec::new()));
+        let runtime = AnvilRuntime::start_with_overrides(
+            crate::runtime::AnvilRuntimeConfig {
+                data_dir: Some(tmp.clone()),
+                node_id: Some("node-trier-fg".into()),
+                node_label: Some("fg-host".into()),
+                enable_live_llm: false,
+                ..crate::runtime::AnvilRuntimeConfig::default()
+            },
+            crate::runtime::AnvilRuntimeOverrides {
+                organizer: Some(Arc::new(CaptureSignalsOrganizer {
+                    captured: Arc::clone(&captured),
+                })),
+                ..crate::runtime::AnvilRuntimeOverrides::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        runtime
+            .workers()
+            .register(Arc::new(
+                ClaudeLocalAdapter::new(contracts).with_claude_binary(&fake_claude_bin),
+            ))
+            .await;
+        runtime
+            .workers()
+            .register(Arc::new(MidTurnAdapter {
+                worker_id: WorkerId::local(),
+                harness: HarnessKind::Codex,
+                reply_text: "Next I'll read the per-harness usage parsers and the delta/accumulation logic."
+                    .into(),
+            }))
+            .await;
+
+        let pid = ProjectId::new("audit-target");
+        runtime
+            .registry()
+            .register_project(
+                Project::new(pid.clone(), "Audit Target").with_workspace(
+                    WorkspaceBinding::local(ws.to_string_lossy().to_string())
+                        .with_git_verified(true),
+                ),
+            )
+            .await
+            .unwrap();
+
+        let agent = Arc::new(HarnessHumanTrierAgent::new(
+            FixedTextModel {
+                reply: "Next I'll read the per-harness usage parsers and the delta/accumulation logic."
+                    .into(),
+            },
+            runtime.clone(),
+        ));
+        let bridge = RuntimeProjectHumanTrierBridge::new(
+            runtime.clone(),
+            Arc::clone(&agent) as Arc<dyn HumanTrierAgent>,
+        );
+
+        let make_bridge_req = |goal: &str, harness: Option<&str>, work_id: &str| {
+            ProjectHumanTrierRequest {
+                project_id: pid.clone(),
+                goal: goal.to_string(),
+                target_url: None,
+                launch_hint: None,
+                target_node: None,
+                focus_areas: Vec::new(),
+                question: None,
+                work_ids: vec![work_id.to_string()],
+                harness_override: harness.map(str::to_string),
+                model_override: None,
+                profile_id: None,
+                persona_name: None,
+                persona_instructions: None,
+                origin: None,
+                delivery_mode: "sync".into(),
+            }
+        };
+
+        // 1. Real ClaudeLocalAdapter >650 KB multi-turn stream selects final structured verdict,
+        //    never the pre-tool narration.
+        let wi_ok = runtime
+            .registry()
+            .enqueue(&pid, NewWorkItem::human_trier_review("QA large audit", "Run audit"))
+            .await
+            .unwrap();
+        let (ev_tx, _ev_rx) = broadcast::channel(64);
+        let rep = bridge
+            .dispatch_human_trier(
+                make_bridge_req("SCENARIO=large_success", Some("claude"), wi_ok.id.as_str()),
+                &ev_tx,
+            )
+            .await
+            .expect("large multi-turn claude audit should succeed");
+        assert_eq!(rep.verdict, "issues_found");
+        assert!(rep.summary.contains("Cached token drop"));
+        assert!(!rep.summary.contains("Next I'll read"));
+
+        // 2. Real ClaudeLocalAdapter hitting `error_max_turns` fails cleanly and leaves QA item open.
+        let wi_max = runtime
+            .registry()
+            .enqueue(&pid, NewWorkItem::human_trier_review("QA max turns", "Run audit"))
+            .await
+            .unwrap();
+        runtime
+            .registry()
+            .sync_work_status(&pid, &wi_max.id, WorkItemStatus::Active, None)
+            .await
+            .unwrap();
+        let (ev_tx, mut ev_rx) = broadcast::channel(64);
+        let max_err = bridge
+            .dispatch_human_trier(
+                make_bridge_req("SCENARIO=max_turns", Some("claude"), wi_max.id.as_str()),
+                &ev_tx,
+            )
+            .await
+            .unwrap_err();
+        assert!(max_err.contains("error_max_turns"), "got: {max_err}");
+        let mut saw_resp_failed = false;
+        while let Ok(ev) = ev_rx.try_recv() {
+            if matches!(ev, CategorizerEvent::ResponderFailed { .. }) {
+                saw_resp_failed = true;
+            }
+            assert!(
+                !matches!(ev, CategorizerEvent::ResponderCompleted { .. }),
+                "error_max_turns must not emit ResponderCompleted"
+            );
+        }
+        assert!(saw_resp_failed);
+        let wi_max_after = runtime
+            .registry()
+            .store()
+            .get_work_item(&pid, &wi_max.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(wi_max_after.status, WorkItemStatus::Queued);
+
+        // 3. External harness exiting 0 with ONLY mid-turn narration (no JSON verdict) MUST dock
+        //    verdict="blocked" (NEVER looks_good), report FactoryCapabilityCompleted(success=false)
+        //    and SpecialistAgentUpdated(status="failed"), and keep linked QA item open!
+        let wi_mid = runtime
+            .registry()
+            .enqueue(&pid, NewWorkItem::human_trier_review("QA mid-turn", "Run audit"))
+            .await
+            .unwrap();
+        runtime
+            .registry()
+            .sync_work_status(&pid, &wi_mid.id, WorkItemStatus::Active, None)
+            .await
+            .unwrap();
+        let (ev_tx, mut ev_rx) = broadcast::channel(64);
+        let mid_rep = bridge
+            .dispatch_human_trier(
+                make_bridge_req("Check parsers", Some("codex"), wi_mid.id.as_str()),
+                &ev_tx,
+            )
+            .await
+            .expect("returns structured blocked report");
+        assert_eq!(mid_rep.verdict, "blocked");
+        assert!(mid_rep.summary.contains("refusing false-green looks_good"));
+        let mut saw_cap_false = false;
+        let mut saw_bay_failed = false;
+        while let Ok(ev) = ev_rx.try_recv() {
+            match ev {
+                CategorizerEvent::FactoryCapabilityCompleted { success, .. } => {
+                    assert!(!success, "mid-turn blocked output must not report success=true");
+                    saw_cap_false = true;
+                }
+                CategorizerEvent::SpecialistAgentUpdated { status, .. } if status == "failed" => {
+                    saw_bay_failed = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_cap_false);
+        assert!(saw_bay_failed);
+        let wi_mid_after = runtime
+            .registry()
+            .store()
+            .get_work_item(&pid, &wi_mid.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            wi_mid_after.status,
+            WorkItemStatus::Queued,
+            "mid-turn blocked QA run must NEVER auto-close linked QA item"
+        );
+
+        // 4. Native Human Trier returning mid-turn prose without deploy_feedback_packet or pass
+        //    observations MUST also return verdict="blocked" (NEVER looks_good) and keep item open!
+        let wi_native = runtime
+            .registry()
+            .enqueue(&pid, NewWorkItem::human_trier_review("QA native mid-turn", "Run audit"))
+            .await
+            .unwrap();
+        runtime
+            .registry()
+            .sync_work_status(&pid, &wi_native.id, WorkItemStatus::Active, None)
+            .await
+            .unwrap();
+        let (ev_tx, _ev_rx) = broadcast::channel(64);
+        let native_rep = bridge
+            .dispatch_human_trier(
+                make_bridge_req("Check parsers natively", None, wi_native.id.as_str()),
+                &ev_tx,
+            )
+            .await
+            .expect("returns blocked report");
+        assert_eq!(native_rep.verdict, "blocked");
+        let wi_native_after = runtime
+            .registry()
+            .store()
+            .get_work_item(&pid, &wi_native.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            wi_native_after.status,
+            WorkItemStatus::Queued,
+            "incomplete native QA run must NEVER auto-close linked QA item"
         );
 
         let _ = std::fs::remove_dir_all(&tmp);

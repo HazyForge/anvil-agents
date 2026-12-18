@@ -655,16 +655,18 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
                     Some("result") => {
                         saw_result_frame = true;
                         let res = val.get("result").unwrap_or(&val);
-                        if res
-                            .get("status")
-                            .and_then(|v| v.as_str())
-                            .is_some_and(|s| !s.eq_ignore_ascii_case("SUCCESS"))
+                        if let Some(status_str) = res.get("status").and_then(|v| v.as_str())
+                            && !status_str.eq_ignore_ascii_case("SUCCESS")
                         {
-                            result_err = res
-                                .get("error")
-                                .or_else(|| res.get("message"))
-                                .and_then(|v| v.as_str())
-                                .map(str::to_string);
+                            result_err = Some(
+                                res.get("error")
+                                    .or_else(|| res.get("message"))
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(|s| format!("{status_str}: {s}"))
+                                    .unwrap_or_else(|| format!("status={status_str}")),
+                            );
                         }
                         if let Some(text) = res
                             .get("structured_output")
@@ -744,54 +746,25 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
                 truncate_line(&err_msg, 240)
             )));
         }
-        if let Some(answer) = last_answer {
-            let final_text = if timed_out && !saw_result_frame {
-                format!(
-                    "{answer}\n\n[Note: agy ephemeral specialist reached its {timeout_secs}s time limit; partial findings collected before timeout were preserved.]"
-                )
-            } else {
-                answer
-            };
-            return Ok(crate::types::EphemeralHarnessRunOutput {
-                final_text,
-                resolved_model: Some(resolved_model),
-                input_tokens: in_tok,
-                output_tokens: out_tok,
-                cached_input_tokens: cached_tok,
-            });
-        }
-        if !streamed_text_buf.trim().is_empty() {
-            let final_text = if timed_out {
-                format!(
-                    "{}\n\n[Note: agy ephemeral specialist reached its {timeout_secs}s time limit; partial findings collected before timeout were preserved.]",
-                    streamed_text_buf.trim()
-                )
-            } else {
-                streamed_text_buf.trim().to_string()
-            };
-            return Ok(crate::types::EphemeralHarnessRunOutput {
-                final_text,
-                resolved_model: Some(resolved_model),
-                input_tokens: in_tok,
-                output_tokens: out_tok,
-                cached_input_tokens: cached_tok,
-            });
-        }
-        if timed_out {
+        if timed_out && !saw_result_frame {
+            let last_hint = last_answer
+                .as_deref()
+                .map(|t| format!(" (last streamed text before timeout: {})", truncate_line(t, 160)))
+                .unwrap_or_default();
             return Err(WorkerError::Process(format!(
-                "agy ephemeral specialist timed out after {timeout_secs}s"
+                "agy ephemeral specialist timed out after {timeout_secs}s before emitting a final result{last_hint}"
             )));
         }
-        let stderr = tokio::time::timeout(Duration::from_millis(500), stderr_task.into_inner())
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .unwrap_or_default();
-        if status_opt.is_some_and(|s| !s.success()) || !stderr.trim().is_empty() {
+        if !saw_result_frame && status_opt.is_some_and(|s| !s.success()) {
+            let stderr = tokio::time::timeout(Duration::from_millis(500), stderr_task.into_inner())
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or_default();
             let detail = if stderr.trim().is_empty() {
                 status_opt
-                    .map(|s| format!("exited with {s}"))
-                    .unwrap_or_else(|| "unknown error".into())
+                    .map(|s| format!("exited with {s} without emitting a final result"))
+                    .unwrap_or_else(|| "exited without emitting a final result".into())
             } else {
                 truncate_line(&stderr, 240)
             };
@@ -799,13 +772,47 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
                 "agy ephemeral specialist failed: {detail}"
             )));
         }
-        Ok(crate::types::EphemeralHarnessRunOutput {
-            final_text: "(agy specialist completed with no assistant text)".to_string(),
-            resolved_model: Some(resolved_model),
-            input_tokens: in_tok,
-            output_tokens: out_tok,
-            cached_input_tokens: cached_tok,
-        })
+        if saw_result_frame {
+            if let Some(answer) = last_answer {
+                return Ok(crate::types::EphemeralHarnessRunOutput {
+                    final_text: answer,
+                    resolved_model: Some(resolved_model),
+                    input_tokens: in_tok,
+                    output_tokens: out_tok,
+                    cached_input_tokens: cached_tok,
+                });
+            }
+            if !streamed_text_buf.trim().is_empty() {
+                return Ok(crate::types::EphemeralHarnessRunOutput {
+                    final_text: streamed_text_buf.trim().to_string(),
+                    resolved_model: Some(resolved_model),
+                    input_tokens: in_tok,
+                    output_tokens: out_tok,
+                    cached_input_tokens: cached_tok,
+                });
+            }
+            return Err(WorkerError::Process(
+                "agy ephemeral specialist completed with empty final result".to_string(),
+            ));
+        }
+        let stderr = tokio::time::timeout(Duration::from_millis(500), stderr_task.into_inner())
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or_default();
+        let detail = if !stderr.trim().is_empty() {
+            truncate_line(&stderr, 240)
+        } else if let Some(ref last) = last_answer {
+            format!(
+                "stream ended without a final result event (last streamed text: {})",
+                truncate_line(last, 160)
+            )
+        } else {
+            "stream ended without a final result event".to_string()
+        };
+        Err(WorkerError::Process(format!(
+            "agy ephemeral specialist incomplete: {detail}"
+        )))
     }
 
     async fn discover_external_sessions(
