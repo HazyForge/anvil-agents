@@ -70,10 +70,13 @@ pub use goals::{
     sanitize_project_quota_profiles, sanitize_project_quota_shares,
 };
 pub use model_spec::{
-    CANONICAL_BUILDING_SLOTS, DEFAULT_AGY_MODEL, DEFAULT_CODEX_MODEL, is_antigravity_3p_model,
-    is_lightweight_model_spec, is_valid_reasoning_effort, normalize_building_slot,
+    CANONICAL_BUILDING_SLOTS, CANONICAL_SUBSCRIPTION_QUOTA_POOLS, DEFAULT_AGY_MODEL,
+    DEFAULT_CODEX_MODEL, is_antigravity_3p_model, is_lightweight_model_spec,
+    is_valid_reasoning_effort, normalize_building_slot, normalize_subscription_quota_pool,
     qualify_response_model, quota_pool_for_harness_and_model, quota_pool_for_model_spec,
-    split_model_and_effort_spec,
+    resolve_effective_coding_min_tier, split_model_and_effort_spec,
+    validate_coding_model_against_min_tier, validate_revert_on_pool_reset,
+    validate_temporary_override_request,
 };
 pub use node::{
     ClusterHealthState, ClusterStatus, DiscoveredMeshPeer, FailoverPolicy, LOCAL_NODE_ALIAS,

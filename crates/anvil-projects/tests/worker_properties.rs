@@ -1257,3 +1257,134 @@ async fn work_item_terminal_guards_readonly_lease_fencing_and_reopen_clear_assig
     let rev_after = reg.get_project(&pid).await.unwrap().unwrap().stack_revision;
     assert!(rev_after > rev_before);
 }
+
+#[tokio::test]
+async fn temporary_model_override_persists_in_sqlite_enforces_exact_expiry_boundary_and_compare_and_clear() {
+    use anvil_projects::{BuilderPolicyUpdate, TemporaryModelOverride};
+    use chrono::{Duration, Utc};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "anvil-projects-temp-ov-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let db_path = tmp_dir.join("projects.db");
+
+    let pid = ProjectId::new("override-persist");
+    let created_at = Utc::now() - Duration::minutes(10);
+    let expires_at = created_at + Duration::minutes(60);
+    let ov1 = TemporaryModelOverride {
+        harness: HarnessKind::Codex,
+        model: "gpt-6.3-astra:xhigh".into(),
+        reason: "Temporary failover burst".into(),
+        created_at,
+        expires_at,
+        revert_on_pool_reset: Some("google-ai-ultra".into()),
+        approved_by: "operator".into(),
+    };
+
+    // 1. Persist project + TemporaryModelOverride to on-disk SQLite, then reopen fresh.
+    {
+        let store = Arc::new(SqliteProjectStore::open(&db_path).expect("open sqlite"));
+        let reg = ProjectRegistry::new(
+            store,
+            Arc::new(InMemoryKnowledgeBase::new()),
+            Arc::new(NoopGitLogReader),
+        );
+        let mut proj = Project::new("override-persist", "Override Persist")
+            .with_preferred_harness(HarnessKind::Agy, "gemini-4-neon-xhigh");
+        proj.properties.strict_model_lock = true;
+        proj.properties.coding_min_tier = Some("frontier_xhigh".into());
+        proj.properties.non_coding_flexible = false;
+        reg.register_project(proj).await.unwrap();
+        reg.set_preferred_builder_policy(
+            &pid,
+            BuilderPolicyUpdate {
+                temporary_model_override: Some(Some(ov1.clone())),
+                ..BuilderPolicyUpdate::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    let store = Arc::new(SqliteProjectStore::open(&db_path).expect("reopen sqlite"));
+    let reg = ProjectRegistry::new(
+        store,
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(NoopGitLogReader),
+    );
+    let reloaded = reg.get_project(&pid).await.unwrap().expect("project reloaded");
+    assert_eq!(reloaded.properties.preferred_harness, HarnessKind::Agy);
+    assert_eq!(reloaded.properties.preferred_model, "gemini-4-neon-xhigh");
+    assert!(reloaded.properties.strict_model_lock);
+    assert_eq!(
+        reloaded.properties.coding_min_tier.as_deref(),
+        Some("frontier_xhigh")
+    );
+    assert!(!reloaded.properties.non_coding_flexible);
+    assert_eq!(reloaded.properties.temporary_model_override, Some(ov1.clone()));
+
+    // 2. Exact `now == expires_at` boundary: active strictly BEFORE `expires_at`, expired AT `expires_at`.
+    let just_before = expires_at - Duration::milliseconds(1);
+    let just_after = expires_at + Duration::milliseconds(1);
+    assert!(ov1.is_active_at(just_before));
+    assert!(!ov1.is_active_at(expires_at));
+    assert!(!ov1.is_active_at(just_after));
+    assert_eq!(
+        reloaded.properties.effective_coding_builder(just_before),
+        (HarnessKind::Codex, "gpt-6.3-astra:xhigh")
+    );
+    assert_eq!(
+        reloaded.properties.effective_coding_builder(expires_at),
+        (HarnessKind::Agy, "gemini-4-neon-xhigh"),
+        "at exact now == expires_at boundary, effective_coding_builder must snap back to baseline"
+    );
+    assert_eq!(
+        reloaded.properties.effective_coding_builder(just_after),
+        (HarnessKind::Agy, "gemini-4-neon-xhigh")
+    );
+
+    // 3. Compare-and-clear MUST NOT wipe a concurrently installed newer override, and MUST clear
+    // when the expected override matches while leaving permanent baseline untouched.
+    let ov2 = TemporaryModelOverride {
+        harness: HarnessKind::Claude,
+        model: "claude-opus-5-5".into(),
+        reason: "Newer concurrent override".into(),
+        created_at: created_at + Duration::minutes(5),
+        expires_at: expires_at + Duration::minutes(60),
+        revert_on_pool_reset: Some("openai-codex".into()),
+        approved_by: "operator".into(),
+    };
+    reg.set_preferred_builder_policy(
+        &pid,
+        BuilderPolicyUpdate {
+            temporary_model_override: Some(Some(ov2.clone())),
+            ..BuilderPolicyUpdate::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // Clearing with stale `ov1` returns Ok(None) and preserves `ov2`.
+    let stale_clear = reg
+        .clear_temporary_override_if_matches(&pid, &ov1)
+        .await
+        .unwrap();
+    assert!(stale_clear.is_none());
+    let still_ov2 = reg.get_project(&pid).await.unwrap().unwrap();
+    assert_eq!(still_ov2.properties.temporary_model_override, Some(ov2.clone()));
+
+    // Clearing with matching `ov2` clears ONLY `temporary_model_override`, preserving permanent baseline.
+    let matched_clear = reg
+        .clear_temporary_override_if_matches(&pid, &ov2)
+        .await
+        .unwrap()
+        .expect("matching override must clear");
+    assert!(matched_clear.properties.temporary_model_override.is_none());
+    assert_eq!(matched_clear.properties.preferred_harness, HarnessKind::Agy);
+    assert_eq!(matched_clear.properties.preferred_model, "gemini-4-neon-xhigh");
+    assert!(matched_clear.properties.strict_model_lock);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

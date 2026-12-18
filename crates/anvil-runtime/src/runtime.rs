@@ -1272,20 +1272,25 @@ impl AnvilRuntime {
         clear_temporary_override: bool,
         approved_by: &str,
     ) -> Result<(ProjectOverviewDto, String, Option<String>)> {
+        let validated_ttl_mins = anvil_protocol::validate_temporary_override_request(
+            temporary_ttl_mins,
+            clear_temporary_override,
+        )
+        .map_err(RuntimeError::InvalidArgument)?;
+        let validated_revert_pool =
+            anvil_protocol::validate_revert_on_pool_reset(revert_on_pool_reset)
+                .map_err(RuntimeError::InvalidArgument)?;
+
         let pid = ProjectId::new(project_id.trim());
         let prev = self
             .registry()
             .get_project(&pid)
             .await
             .ok()
-            .flatten();
-        let prev_harness = prev
-            .as_ref()
-            .map(|p| p.properties.preferred_harness.to_string())
-            .unwrap_or_default();
-        let prev_model = prev
-            .as_ref()
-            .map(|p| p.properties.preferred_model.clone())
+            .flatten()
+            .ok_or_else(|| RuntimeError::InvalidArgument(format!("project `{pid}` not found")))?;
+        let prev_harness = prev.properties.preferred_harness.to_string();
+        let prev_model = Some(prev.properties.preferred_model.clone())
             .filter(|s| !s.trim().is_empty());
 
         let parsed_kind = match harness.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1294,11 +1299,9 @@ impl AnvilRuntime {
             })?),
             None => None,
         };
-        let target_kind = parsed_kind
-            .or_else(|| prev.as_ref().map(|p| p.properties.preferred_harness))
-            .ok_or_else(|| RuntimeError::InvalidArgument(format!("project `{pid}` not found")))?;
+        let target_kind = parsed_kind.unwrap_or(prev.properties.preferred_harness);
 
-        let resolved_model = match model.map(str::trim).filter(|m| !m.is_empty()) {
+        let normalized_explicit_model = match model.map(str::trim).filter(|m| !m.is_empty()) {
             Some(raw) => Some(match target_kind {
                 HarnessKind::Pi => normalize_pi_model(raw),
                 HarnessKind::Codex => normalize_codex_model(raw),
@@ -1309,7 +1312,7 @@ impl AnvilRuntime {
                     .map_err(RuntimeError::InvalidArgument)?
                     .canonical_spec(),
             }),
-            None => parsed_kind.map(|k| k.default_model().to_string()),
+            None => None,
         };
 
         let coding_min_tier_update = match coding_min_tier.map(str::trim) {
@@ -1326,6 +1329,12 @@ impl AnvilRuntime {
                 Some(Some(parsed.as_str().to_string()))
             }
         };
+        let resulting_floor = anvil_protocol::resolve_effective_coding_min_tier(
+            prev.properties.coding_min_tier.as_deref(),
+            coding_min_tier_update
+                .as_ref()
+                .map(|opt| opt.as_deref()),
+        );
 
         let mut update = anvil_projects::BuilderPolicyUpdate {
             harness: None,
@@ -1336,12 +1345,29 @@ impl AnvilRuntime {
             temporary_model_override: None,
         };
 
-        let effective_target_changed = if let Some(ttl_mins) = temporary_ttl_mins.filter(|m| *m > 0)
-        {
+        let effective_target_changed = if clear_temporary_override {
+            // Clearing a temporary override MUST ONLY drop `temporary_model_override` without
+            // mutating `preferred_harness`/`preferred_model` and without killing running builders.
+            update.temporary_model_override = Some(None);
+            false
+        } else if let Some(ttl_mins) = validated_ttl_mins {
             let now = Utc::now();
-            let ov_model = resolved_model
+            let ov_model = normalized_explicit_model
                 .clone()
-                .unwrap_or_else(|| target_kind.default_model().to_string());
+                .unwrap_or_else(|| {
+                    if parsed_kind.is_some() {
+                        target_kind.default_model().to_string()
+                    } else {
+                        prev.properties.preferred_model.clone()
+                    }
+                });
+            anvil_protocol::validate_coding_model_against_min_tier(
+                pid.as_str(),
+                target_kind.as_str(),
+                &ov_model,
+                resulting_floor,
+            )
+            .map_err(RuntimeError::InvalidArgument)?;
             update.temporary_model_override = Some(Some(anvil_projects::TemporaryModelOverride {
                 harness: target_kind,
                 model: ov_model,
@@ -1352,26 +1378,24 @@ impl AnvilRuntime {
                     .to_string(),
                 created_at: now,
                 expires_at: now + chrono::Duration::minutes(ttl_mins.min(10_080) as i64),
-                revert_on_pool_reset: revert_on_pool_reset
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string),
+                revert_on_pool_reset: validated_revert_pool,
                 approved_by: approved_by.trim().to_string(),
             }));
             true
         } else {
+            let resolved_model = normalized_explicit_model
+                .clone()
+                .or_else(|| parsed_kind.map(|k| k.default_model().to_string()));
             update.harness = parsed_kind;
             update.model = resolved_model.clone();
-            if clear_temporary_override {
-                update.temporary_model_override = Some(None);
-            }
-            let same_baseline = parsed_kind.is_none_or(|k| prev_harness.eq_ignore_ascii_case(k.as_str()))
+            let same_baseline = parsed_kind
+                .is_none_or(|k| prev_harness.eq_ignore_ascii_case(k.as_str()))
                 && resolved_model.as_deref().is_none_or(|rm| {
                     prev_model
                         .as_deref()
                         .is_some_and(|pm| pm.eq_ignore_ascii_case(rm))
                 });
-            !same_baseline || clear_temporary_override
+            !same_baseline
         };
 
         let saved = self
@@ -1383,6 +1407,26 @@ impl AnvilRuntime {
             self.workers().shutdown_all_for_project(&pid).await;
         }
         Ok((self.project_overview(&saved).await, prev_harness, prev_model))
+    }
+
+    /// Compare-and-clear a project's `TemporaryModelOverride` only when the persisted override still
+    /// matches `expected`, leaving `preferred_harness`, `preferred_model`, and any in-flight
+    /// builders completely undisturbed.
+    pub async fn clear_project_temporary_override_if_matches(
+        &self,
+        project_id: &str,
+        expected: &anvil_projects::TemporaryModelOverride,
+    ) -> Result<Option<ProjectOverviewDto>> {
+        let pid = ProjectId::new(project_id.trim());
+        let Some(saved) = self
+            .registry()
+            .clear_temporary_override_if_matches(&pid, expected)
+            .await
+            .map_err(|e| RuntimeError::InvalidArgument(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(self.project_overview(&saved).await))
     }
 
     /// Publish an interactive operator decision prompt from Quota Strategist into Chat & Execution

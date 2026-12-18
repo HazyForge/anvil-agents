@@ -726,6 +726,7 @@ pub enum ClientRequest {
     },
     SetBuilderHarness {
         project_id: String,
+        #[serde(default)]
         harness: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,

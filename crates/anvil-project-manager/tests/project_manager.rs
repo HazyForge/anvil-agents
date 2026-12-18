@@ -7883,3 +7883,743 @@ async fn read_thread_entries_enforces_output_budget_and_duplicate_read_loop_guar
         "truncated read_thread_entries output must include continuation cursor"
     );
 }
+
+struct StubPolicyAdapter {
+    harness: HarnessKind,
+    dispatches: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    ev_tx: broadcast::Sender<anvil_workers::CanonicalThreadEvent>,
+    raw_tx: broadcast::Sender<anvil_workers::RawHarnessEmit>,
+    last_scope: std::sync::Mutex<Option<anvil_workers::BuilderLaunchScope>>,
+}
+
+impl StubPolicyAdapter {
+    fn new(harness: HarnessKind) -> Self {
+        let (ev_tx, _) = broadcast::channel(16);
+        let (raw_tx, _) = broadcast::channel(16);
+        Self {
+            harness,
+            dispatches: Arc::new(std::sync::Mutex::new(Vec::new())),
+            ev_tx,
+            raw_tx,
+            last_scope: std::sync::Mutex::new(None),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl anvil_workers::WorkerHarnessAdapter for StubPolicyAdapter {
+    fn worker_id(&self) -> &WorkerId {
+        static LOCAL: std::sync::OnceLock<WorkerId> = std::sync::OnceLock::new();
+        LOCAL.get_or_init(WorkerId::local)
+    }
+    fn harness_kind(&self) -> HarnessKind {
+        self.harness
+    }
+    fn capabilities(&self) -> anvil_workers::HarnessCapabilities {
+        anvil_workers::HarnessCapabilities {
+            harness_kind: self.harness,
+            transport: "stub".into(),
+            contract_injection: "stub".into(),
+            native_follow_up_queue: false,
+            supports_mid_turn_steer: true,
+            native_plan_stream: false,
+            side_thread_strategy: "stub".into(),
+            default_model: self.harness.default_model().to_string(),
+            persist_external_sessions: None,
+        }
+    }
+    async fn verify_workspace(&self, path: &str) -> anvil_workers::Result<anvil_workers::WorkspaceCheckResult> {
+        Ok(anvil_workers::WorkspaceCheckResult {
+            exists: !path.is_empty(),
+            is_git_repo: true,
+            default_branch: Some("master".into()),
+            git_remote: None,
+        })
+    }
+    async fn inspect_workspace_diff(&self, path: &str) -> anvil_workers::Result<anvil_workers::WorkspaceEvidence> {
+        Ok(anvil_workers::WorkspaceEvidence {
+            workspace_path: path.to_string(),
+            exists: true,
+            is_git_repo: true,
+            branch: Some("master".into()),
+            head_commit: Some("abc1234".into()),
+            status_short: String::new(),
+            diff_stat: String::new(),
+            changed_files: Vec::new(),
+            recent_commits: Vec::new(),
+            worktrees: Vec::new(),
+        })
+    }
+    async fn init_git_workspace(&self, path: &str) -> anvil_workers::Result<WorkspaceBinding> {
+        Ok(WorkspaceBinding::local(path).with_git_verified(true))
+    }
+    async fn sync_stack_contract(&self, _: &ProjectId, _: &str) -> anvil_workers::Result<()> {
+        Ok(())
+    }
+    async fn configure_launch_scope(
+        &self,
+        _: &ProjectId,
+        scope: anvil_workers::BuilderLaunchScope,
+    ) -> anvil_workers::Result<()> {
+        *self.last_scope.lock().unwrap() = Some(scope);
+        Ok(())
+    }
+    async fn consult_side_thread(
+        &self,
+        _: &WorkspaceBinding,
+        _: &str,
+        _: &str,
+    ) -> anvil_workers::Result<String> {
+        Ok("ok".into())
+    }
+    async fn discover_external_sessions(
+        &self,
+        _: &ProjectId,
+        _: &WorkspaceBinding,
+        _: usize,
+    ) -> anvil_workers::Result<Vec<anvil_workers::ExternalSessionSummary>> {
+        Ok(Vec::new())
+    }
+    async fn ensure_managed_thread(
+        &self,
+        project_id: &ProjectId,
+        binding: &WorkspaceBinding,
+        model: &str,
+    ) -> anvil_workers::Result<anvil_projects::TrackedThread> {
+        let scope = self.last_scope.lock().unwrap().clone().unwrap_or_default();
+        Ok(anvil_projects::TrackedThread {
+            thread_id: format!("{}-{project_id}", self.harness.as_str()),
+            project_id: project_id.clone(),
+            worker_id: WorkerId::local(),
+            harness_kind: self.harness,
+            session_ref: binding.path.clone(),
+            model: model.to_string(),
+            requested_model: Some(model.to_string()),
+            effective_permissions: Some(anvil_projects::EffectiveLaunchPermissions {
+                requested_access: scope.access,
+                effective_access: scope.access,
+                sandbox_mode: if scope.access.is_read_only() {
+                    "read-only"
+                } else {
+                    "read-write"
+                }
+                .into(),
+                permission_mode: "stub".into(),
+                enforced_allowed_tools: scope.allowed_tools,
+                enforced_disallowed_tools: scope.disallowed_tools,
+                enforced_context_policy: scope.context_policy,
+                enforced_owned_paths: scope.owned_paths,
+                enforced_by_worker_id: "local".into(),
+                acknowledged_at: chrono::Utc::now(),
+            }),
+            ownership: anvil_projects::ThreadOwnership::Managed,
+            status: anvil_projects::ThreadStatus::Idle,
+            active_tool: None,
+            active_turn_id: None,
+            provider_backoff: None,
+            paired_state: None,
+            cursor: 0,
+            rolling_summary: String::new(),
+            active_work_ids: Vec::new(),
+            updated_at: chrono::Utc::now(),
+        })
+    }
+    async fn dispatch(
+        &self,
+        project_id: &ProjectId,
+        _: anvil_workers::DispatchMode,
+        prompt: &str,
+    ) -> anvil_workers::Result<String> {
+        self.dispatches
+            .lock()
+            .unwrap()
+            .push((project_id.to_string(), prompt.to_string()));
+        Ok("dispatched".into())
+    }
+    async fn abort(&self, _: &ProjectId) -> anvil_workers::Result<()> {
+        Ok(())
+    }
+    async fn clear_queue(&self, _: &ProjectId) -> anvil_workers::Result<()> {
+        Ok(())
+    }
+    async fn thread_snapshot(
+        &self,
+        _: &ProjectId,
+    ) -> anvil_workers::Result<Option<anvil_workers::ThreadSnapshot>> {
+        Ok(None)
+    }
+    async fn take_delta_since_last_check(
+        &self,
+        _: &ProjectId,
+    ) -> anvil_workers::Result<Option<(String, anvil_workers::ThreadSnapshot)>> {
+        Ok(None)
+    }
+    fn subscribe(&self) -> broadcast::Receiver<anvil_workers::CanonicalThreadEvent> {
+        self.ev_tx.subscribe()
+    }
+    fn subscribe_raw(&self) -> broadcast::Receiver<anvil_workers::RawHarnessEmit> {
+        self.raw_tx.subscribe()
+    }
+    async fn shutdown_project(&self, _: &ProjectId) -> anvil_workers::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn temporary_override_unlocked_rw_dispatch_preserves_baseline_and_pm_tool_validates_policy() {
+    let tmp = std::env::temp_dir().join(format!("anvil-ov-baseline-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    let pid = ProjectId::new("baseline-guard");
+    let mut proj = Project::new("baseline-guard", "Baseline Guard")
+        .with_workspace(
+            WorkspaceBinding::local(tmp.to_string_lossy().to_string()).with_git_verified(true),
+        )
+        .with_preferred_harness(HarnessKind::Agy, "gemini-4-neon-xhigh");
+    proj.properties.strict_model_lock = false;
+    proj.properties.coding_min_tier = Some("frontier_xhigh".into());
+    registry.register_project(proj).await.unwrap();
+    registry
+        .enqueue(&pid, NewWorkItem::new("Feature A", "Implement feature A"))
+        .await
+        .unwrap();
+
+    let workers = WorkerRegistry::new(tmp.clone());
+    let fake_agy = Arc::new(StubPolicyAdapter::new(HarnessKind::Agy));
+    let fake_codex = Arc::new(StubPolicyAdapter::new(HarnessKind::Codex));
+    let fake_pi = Arc::new(StubPolicyAdapter::new(HarnessKind::Pi));
+    workers.register(fake_agy.clone()).await;
+    workers.register(fake_codex.clone()).await;
+    workers.register(fake_pi.clone()).await;
+
+    let mock = MockModel::new()
+        .with_tool_call(
+            "tc-subfloor-ov",
+            "set_builder_harness",
+            json!({
+                "harness": "pi",
+                "model": "google-ai-ultra/gemini-3.5-flash-lite",
+                "temporary_ttl_mins": 60
+            }),
+        )
+        .with_tool_call(
+            "tc-conflict",
+            "set_builder_harness",
+            json!({
+                "harness": "codex",
+                "model": "gpt-6.3-astra:xhigh",
+                "temporary_ttl_mins": 60,
+                "clear_temporary_override": true
+            }),
+        )
+        .with_tool_call(
+            "tc-typo-pool",
+            "set_builder_harness",
+            json!({
+                "harness": "codex",
+                "model": "gpt-6.3-astra:xhigh",
+                "temporary_ttl_mins": 60,
+                "revert_on_pool_reset": "google-ai-ultr"
+            }),
+        )
+        .with_tool_call(
+            "tc-valid-ov",
+            "set_builder_harness",
+            json!({
+                "harness": "codex",
+                "model": "gpt-6.3-astra:xhigh",
+                "temporary_ttl_mins": 60,
+                "revert_on_pool_reset": "codex"
+            }),
+        )
+        .with_tool_call(
+            "tc-rw-dispatch",
+            "feed_builder",
+            json!({
+                "mode": "prompt",
+                "work_ids": ["wi-1"],
+                "prompt": "Implement feature A using active temporary override"
+            }),
+        )
+        .with_text("Dispatched under temporary override.");
+
+    let organizer = HarnessProjectOrganizer::new(mock).with_workers(workers.clone());
+    let (ev_tx, mut ev_rx) = broadcast::channel(64);
+    organizer
+        .organize(
+            ProjectOrganizeRequest {
+                call_id: "call-ov-1".into(),
+                burst_id: BurstId::generate(),
+                project_id: pid.clone(),
+                intent: ClauseIntent::Steer,
+                title: "Test temporary override".into(),
+                directive: "Install temporary override and dispatch.".into(),
+                priority: 5,
+                target_work_id: None,
+                source_message_ids: vec![],
+                history_tail: vec![],
+                project_context: String::new(),
+                global_context: anvil_projects::GlobalProjectContext::default(),
+            },
+            &registry,
+            &ev_tx,
+        )
+        .await
+        .expect("organize override test");
+
+    let mut saw_subfloor_err = false;
+    let mut saw_conflict_err = false;
+    let mut saw_pool_err = false;
+    let mut saw_valid_ov = false;
+    let mut saw_rw_dispatch = false;
+    while let Ok(ev) = ev_rx.try_recv() {
+        if let CategorizerEvent::ProjectToolCallCompleted {
+            tool_call_id,
+            success,
+            result_summary,
+            ..
+        } = ev
+        {
+            if tool_call_id == "tc-subfloor-ov" {
+                assert!(!success, "sub-floor temp override must be rejected");
+                assert!(result_summary.contains("CODING TIER FLOOR VIOLATION"));
+                saw_subfloor_err = true;
+            } else if tool_call_id == "tc-conflict" {
+                assert!(!success, "conflicting ttl + clear must be rejected");
+                assert!(result_summary.contains("conflicting builder policy request"));
+                saw_conflict_err = true;
+            } else if tool_call_id == "tc-typo-pool" {
+                assert!(!success, "typo revert_on_pool_reset must be rejected");
+                assert!(result_summary.contains("unknown revert_on_pool_reset"));
+                saw_pool_err = true;
+            } else if tool_call_id == "tc-valid-ov" {
+                assert!(success, "tc-valid-ov failed: {result_summary}");
+                saw_valid_ov = true;
+            } else if tool_call_id == "tc-rw-dispatch" {
+                assert!(success, "tc-rw-dispatch failed: {result_summary}");
+                saw_rw_dispatch = true;
+            }
+        }
+    }
+    assert!(saw_subfloor_err && saw_conflict_err && saw_pool_err && saw_valid_ov && saw_rw_dispatch);
+
+    // Codex received the RW dispatch, yet permanent baseline MUST STILL be Agy / gemini-4-neon-xhigh!
+    assert_eq!(fake_codex.dispatches.lock().unwrap().len(), 1);
+    assert_eq!(fake_agy.dispatches.lock().unwrap().len(), 0);
+    let after_dispatch = registry.get_project(&pid).await.unwrap().unwrap();
+    assert_eq!(
+        after_dispatch.properties.preferred_harness,
+        HarnessKind::Agy,
+        "unlocked RW dispatch via TemporaryModelOverride MUST NOT clobber preferred_harness"
+    );
+    assert_eq!(
+        after_dispatch.properties.preferred_model, "gemini-4-neon-xhigh",
+        "unlocked RW dispatch via TemporaryModelOverride MUST NOT clobber preferred_model"
+    );
+    let active_ov = after_dispatch
+        .properties
+        .temporary_model_override
+        .as_ref()
+        .expect("override still installed");
+    assert_eq!(active_ov.harness, HarnessKind::Codex);
+    assert_eq!(
+        active_ov.revert_on_pool_reset.as_deref(),
+        Some("openai-codex"),
+        "valid pool alias `codex` must canonicalize to `openai-codex`"
+    );
+
+    let mock2 = MockModel::new()
+        .with_tool_call(
+            "tc-clear-with-harness",
+            "set_builder_harness",
+            json!({
+                "harness": "agy",
+                "clear_temporary_override": true
+            }),
+        )
+        .with_tool_call(
+            "tc-raise-floor-subfloor",
+            "set_builder_harness",
+            json!({
+                "coding_min_tier": "frontier_xhigh",
+                "harness": "pi",
+                "model": "google-ai-ultra/gemini-4-hydrogen",
+                "temporary_ttl_mins": 30
+            }),
+        )
+        .with_tool_call(
+            "tc-clear-floor-allow",
+            "set_builder_harness",
+            json!({
+                "coding_min_tier": "none",
+                "harness": "pi",
+                "model": "google-ai-ultra/gemini-4-hydrogen",
+                "temporary_ttl_mins": 30
+            }),
+        )
+        .with_text("Cleared and re-tested floor evaluation.");
+    let organizer2 = HarnessProjectOrganizer::new(mock2).with_workers(workers);
+    organizer2
+        .organize(
+            ProjectOrganizeRequest {
+                call_id: "call-ov-2".into(),
+                burst_id: BurstId::generate(),
+                project_id: pid.clone(),
+                intent: ClauseIntent::Steer,
+                title: "Clear and floor check".into(),
+                directive: "Clear override and verify floor update.".into(),
+                priority: 5,
+                target_work_id: None,
+                source_message_ids: vec![],
+                history_tail: vec![],
+                project_context: String::new(),
+                global_context: anvil_projects::GlobalProjectContext::default(),
+            },
+            &registry,
+            &ev_tx,
+        )
+        .await
+        .expect("organize clear test");
+
+    let mut saw_clear_ok = false;
+    let mut saw_raise_rejected = false;
+    let mut saw_lowered_allowed = false;
+    while let Ok(ev) = ev_rx.try_recv() {
+        if let CategorizerEvent::ProjectToolCallCompleted {
+            tool_call_id,
+            success,
+            result_summary,
+            ..
+        } = ev
+        {
+            if tool_call_id == "tc-clear-with-harness" {
+                assert!(success, "clear_temporary_override must succeed: {result_summary}");
+                assert!(
+                    result_summary.contains("gemini-4-neon-xhigh"),
+                    "clear must preserve baseline preferred_model, got: {result_summary}"
+                );
+                saw_clear_ok = true;
+            } else if tool_call_id == "tc-raise-floor-subfloor" {
+                assert!(!success, "sub-floor override against resulting frontier_xhigh must fail");
+                saw_raise_rejected = true;
+            } else if tool_call_id == "tc-clear-floor-allow" {
+                assert!(
+                    success,
+                    "override must succeed when coding_min_tier is cleared to none in same update: {result_summary}"
+                );
+                saw_lowered_allowed = true;
+            }
+        }
+    }
+    assert!(saw_clear_ok && saw_raise_rejected && saw_lowered_allowed);
+
+    let final_proj = registry.get_project(&pid).await.unwrap().unwrap();
+    assert_eq!(final_proj.properties.preferred_harness, HarnessKind::Agy);
+    assert_eq!(final_proj.properties.preferred_model, "gemini-4-neon-xhigh");
+    assert!(final_proj.properties.coding_min_tier.is_none());
+    assert_eq!(
+        final_proj
+            .properties
+            .temporary_model_override
+            .as_ref()
+            .map(|o| (o.harness, o.model.as_str())),
+        Some((HarnessKind::Pi, "google-ai-ultra/gemini-4-hydrogen"))
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn try_fast_dispatch_honors_active_override_under_strict_lock_and_reverts_after_expiry() {
+    use anvil_projects::{LeaseAccess, StackLease, TemporaryModelOverride};
+
+    let tmp = std::env::temp_dir().join(format!("anvil-fast-ov-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    let workers = WorkerRegistry::new(tmp.clone());
+    let agy = Arc::new(StubPolicyAdapter::new(HarnessKind::Agy));
+    let codex = Arc::new(StubPolicyAdapter::new(HarnessKind::Codex));
+    workers.register(agy.clone()).await;
+    workers.register(codex.clone()).await;
+    let (cat_tx, _) = broadcast::channel(32);
+
+    // Case A: strict_model_lock=true + active TemporaryModelOverride -> fast path MUST use override!
+    let pid_locked = ProjectId::new("fast-locked");
+    let mut p_locked = Project::new("fast-locked", "Fast Locked")
+        .with_workspace(
+            WorkspaceBinding::local(tmp.to_string_lossy().to_string()).with_git_verified(true),
+        )
+        .with_preferred_harness(HarnessKind::Agy, "gemini-4-neon-xhigh");
+    p_locked.properties.strict_model_lock = true;
+    p_locked.properties.temporary_model_override = Some(TemporaryModelOverride {
+        harness: HarnessKind::Codex,
+        model: "gpt-6.3-astra:xhigh".into(),
+        reason: "Active override".into(),
+        created_at: chrono::Utc::now() - chrono::Duration::minutes(5),
+        expires_at: chrono::Utc::now() + chrono::Duration::minutes(30),
+        revert_on_pool_reset: None,
+        approved_by: "operator".into(),
+    });
+    registry.register_project(p_locked).await.unwrap();
+    let w1 = registry
+        .enqueue(&pid_locked, NewWorkItem::new("Step 1", "First item"))
+        .await
+        .unwrap();
+    let w2 = registry
+        .enqueue(&pid_locked, NewWorkItem::new("Step 2", "Follow-up item"))
+        .await
+        .unwrap();
+    registry
+        .sync_work_status(&pid_locked, &w1.id, WorkItemStatus::Active, None)
+        .await
+        .unwrap();
+    let mut lease_locked = StackLease::new(
+        "lease-fast-locked",
+        pid_locked.clone(),
+        "codex-fast-locked",
+        WorkerId::local(),
+        HarnessKind::Codex,
+        1,
+        vec![w1.id.clone()],
+    );
+    lease_locked.access = LeaseAccess::ReadWrite;
+    registry.upsert_lease(lease_locked).await.unwrap();
+
+    let locked_out = anvil_project_manager::try_fast_dispatch_next_queued_item(
+        &registry,
+        &workers,
+        &cat_tx,
+        &pid_locked,
+        HarnessKind::Codex,
+        "codex-fast-locked",
+        "Done step 1",
+        std::time::Instant::now(),
+        false,
+        false,
+    )
+    .await
+    .expect("strict_model_lock=true with active override MUST succeed on fast path");
+    assert_eq!(locked_out.dispatched_work_id, w2.id.as_str());
+    assert_eq!(locked_out.harness, HarnessKind::Codex);
+    assert_eq!(codex.dispatches.lock().unwrap().len(), 1);
+    assert_eq!(agy.dispatches.lock().unwrap().len(), 0);
+    let p_locked_after = registry.get_project(&pid_locked).await.unwrap().unwrap();
+    assert_eq!(p_locked_after.properties.preferred_harness, HarnessKind::Agy);
+    assert_eq!(p_locked_after.properties.preferred_model, "gemini-4-neon-xhigh");
+
+    // Case B: unlocked project + EXPIRED TemporaryModelOverride -> fast path MUST revert to baseline Agy!
+    let pid_exp = ProjectId::new("fast-expired");
+    let mut p_exp = Project::new("fast-expired", "Fast Expired")
+        .with_workspace(
+            WorkspaceBinding::local(tmp.to_string_lossy().to_string()).with_git_verified(true),
+        )
+        .with_preferred_harness(HarnessKind::Agy, "gemini-4-neon-xhigh");
+    p_exp.properties.strict_model_lock = false;
+    p_exp.properties.temporary_model_override = Some(TemporaryModelOverride {
+        harness: HarnessKind::Codex,
+        model: "gpt-6.3-astra:xhigh".into(),
+        reason: "Expired override".into(),
+        created_at: chrono::Utc::now() - chrono::Duration::minutes(90),
+        expires_at: chrono::Utc::now() - chrono::Duration::minutes(1),
+        revert_on_pool_reset: None,
+        approved_by: "operator".into(),
+    });
+    registry.register_project(p_exp).await.unwrap();
+    let e1 = registry
+        .enqueue(&pid_exp, NewWorkItem::new("Exp 1", "Ran under override"))
+        .await
+        .unwrap();
+    let e2 = registry
+        .enqueue(&pid_exp, NewWorkItem::new("Exp 2", "Should revert to baseline"))
+        .await
+        .unwrap();
+    registry
+        .sync_work_status(&pid_exp, &e1.id, WorkItemStatus::Active, None)
+        .await
+        .unwrap();
+    let mut lease_exp = StackLease::new(
+        "lease-fast-exp",
+        pid_exp.clone(),
+        "codex-fast-expired",
+        WorkerId::local(),
+        HarnessKind::Codex,
+        1,
+        vec![e1.id.clone()],
+    );
+    lease_exp.access = LeaseAccess::ReadWrite;
+    registry.upsert_lease(lease_exp).await.unwrap();
+
+    let exp_out = anvil_project_manager::try_fast_dispatch_next_queued_item(
+        &registry,
+        &workers,
+        &cat_tx,
+        &pid_exp,
+        HarnessKind::Codex,
+        "codex-fast-expired",
+        "Finished under expired override",
+        std::time::Instant::now(),
+        false,
+        false,
+    )
+    .await
+    .expect("expired override on unlocked project must fast-dispatch on baseline");
+    assert_eq!(exp_out.dispatched_work_id, e2.id.as_str());
+    assert_eq!(
+        exp_out.harness,
+        HarnessKind::Agy,
+        "unlocked follow-up after override expiry MUST revert to permanent baseline Agy, not stick to Codex"
+    );
+    assert_eq!(agy.dispatches.lock().unwrap().len(), 1);
+    assert_eq!(codex.dispatches.lock().unwrap().len(), 1);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn non_coding_flexible_false_enforces_lock_and_tier_on_read_only_dispatches() {
+    let tmp = std::env::temp_dir().join(format!("anvil-ro-strict-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    let pid = ProjectId::new("strict-ro");
+    let mut proj = Project::new("strict-ro", "Strict RO")
+        .with_workspace(
+            WorkspaceBinding::local(tmp.to_string_lossy().to_string()).with_git_verified(true),
+        )
+        .with_preferred_harness(HarnessKind::Agy, "gemini-4-neon-xhigh");
+    proj.properties.strict_model_lock = true;
+    proj.properties.coding_min_tier = Some("frontier_xhigh".into());
+    proj.properties.non_coding_flexible = false;
+    registry.register_project(proj).await.unwrap();
+    registry
+        .enqueue(&pid, NewWorkItem::new("Audit", "Research audit"))
+        .await
+        .unwrap();
+
+    let workers = WorkerRegistry::new(tmp.clone());
+    let agy = Arc::new(StubPolicyAdapter::new(HarnessKind::Agy));
+    let claude = Arc::new(StubPolicyAdapter::new(HarnessKind::Claude));
+    workers.register(agy.clone()).await;
+    workers.register(claude.clone()).await;
+
+    let mock = MockModel::new()
+        .with_tool_call(
+            "tc-ro-locked-blocked",
+            "feed_builder",
+            json!({
+                "mode": "prompt",
+                "harness": "claude",
+                "model": "claude-haiku-5-5",
+                "access": "read_only",
+                "work_ids": ["wi-1"],
+                "prompt": "Blocked by strict lock when non_coding_flexible=false"
+            }),
+        )
+        .with_tool_call(
+            "tc-unlock-keep-ro-strict",
+            "set_builder_harness",
+            json!({
+                "strict_model_lock": false
+            }),
+        )
+        .with_tool_call(
+            "tc-ro-tier-blocked",
+            "feed_builder",
+            json!({
+                "mode": "prompt",
+                "harness": "claude",
+                "model": "claude-haiku-5-5",
+                "access": "read_only",
+                "work_ids": ["wi-1"],
+                "prompt": "Blocked by coding_min_tier when non_coding_flexible=false"
+            }),
+        )
+        .with_tool_call(
+            "tc-enable-flex",
+            "set_builder_harness",
+            json!({
+                "non_coding_flexible": true
+            }),
+        )
+        .with_tool_call(
+            "tc-ro-flex-allowed",
+            "feed_builder",
+            json!({
+                "mode": "prompt",
+                "harness": "claude",
+                "model": "claude-haiku-5-5",
+                "access": "read_only",
+                "work_ids": ["wi-1"],
+                "prompt": "Allowed once non_coding_flexible=true"
+            }),
+        )
+        .with_text("Verified non_coding_flexible enforcement.");
+
+    let organizer = HarnessProjectOrganizer::new(mock).with_workers(workers);
+    let (ev_tx, mut ev_rx) = broadcast::channel(64);
+    organizer
+        .organize(
+            ProjectOrganizeRequest {
+                call_id: "call-ro-strict".into(),
+                burst_id: BurstId::generate(),
+                project_id: pid.clone(),
+                intent: ClauseIntent::Steer,
+                title: "Verify non_coding_flexible".into(),
+                directive: "Test read-only policy.".into(),
+                priority: 5,
+                target_work_id: None,
+                source_message_ids: vec![],
+                history_tail: vec![],
+                project_context: String::new(),
+                global_context: anvil_projects::GlobalProjectContext::default(),
+            },
+            &registry,
+            &ev_tx,
+        )
+        .await
+        .expect("organize ro strict test");
+
+    let mut saw_lock_block = false;
+    let mut saw_tier_block = false;
+    let mut saw_flex_ok = false;
+    while let Ok(ev) = ev_rx.try_recv() {
+        if let CategorizerEvent::ProjectToolCallCompleted {
+            tool_call_id,
+            success,
+            result_summary,
+            ..
+        } = ev
+        {
+            if tool_call_id == "tc-ro-locked-blocked" {
+                assert!(!success);
+                assert!(result_summary.contains("HARD NO-SUBSTITUTION LOCK VIOLATION"));
+                saw_lock_block = true;
+            } else if tool_call_id == "tc-ro-tier-blocked" {
+                assert!(!success);
+                assert!(result_summary.contains("CODING TIER FLOOR VIOLATION"));
+                saw_tier_block = true;
+            } else if tool_call_id == "tc-ro-flex-allowed" {
+                assert!(
+                    success,
+                    "expected flex read-only dispatch to pass: {result_summary}"
+                );
+                saw_flex_ok = true;
+            }
+        }
+    }
+    assert!(saw_lock_block && saw_tier_block && saw_flex_ok);
+    assert_eq!(claude.dispatches.lock().unwrap().len(), 1);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

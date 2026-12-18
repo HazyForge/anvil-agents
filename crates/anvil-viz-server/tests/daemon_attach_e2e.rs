@@ -1276,3 +1276,393 @@ async fn event_archive_compacts_live_snapshot_persists_across_restarts_and_can_r
     daemon.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn http_set_builder_harness_unified_clear_optional_harness_and_validation() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use anvil_projects::{HarnessKind, Project, ProjectId, TrackedThread, WorkerId, WorkspaceBinding};
+    use anvil_workers::{
+        CanonicalThreadEvent, DispatchMode, ExternalSessionSummary, HarnessCapabilities,
+        RawHarnessEmit, ThreadSnapshot, WorkerHarnessAdapter, WorkspaceCheckResult,
+        WorkspaceEvidence,
+    };
+    use async_trait::async_trait;
+    use tokio::sync::broadcast;
+
+    struct HttpCountingAdapter {
+        harness: HarnessKind,
+        shutdown_calls: Arc<AtomicUsize>,
+        ev_tx: broadcast::Sender<CanonicalThreadEvent>,
+        raw_tx: broadcast::Sender<RawHarnessEmit>,
+    }
+    impl HttpCountingAdapter {
+        fn new(harness: HarnessKind, shutdown_calls: Arc<AtomicUsize>) -> Self {
+            let (ev_tx, _) = broadcast::channel(8);
+            let (raw_tx, _) = broadcast::channel(8);
+            Self {
+                harness,
+                shutdown_calls,
+                ev_tx,
+                raw_tx,
+            }
+        }
+    }
+    #[async_trait]
+    impl WorkerHarnessAdapter for HttpCountingAdapter {
+        fn worker_id(&self) -> &WorkerId {
+            static LOCAL: std::sync::OnceLock<WorkerId> = std::sync::OnceLock::new();
+            LOCAL.get_or_init(WorkerId::local)
+        }
+        fn harness_kind(&self) -> HarnessKind {
+            self.harness
+        }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                harness_kind: self.harness,
+                transport: "stub".into(),
+                contract_injection: "stub".into(),
+                native_follow_up_queue: false,
+                supports_mid_turn_steer: true,
+                native_plan_stream: false,
+                side_thread_strategy: "stub".into(),
+                default_model: self.harness.default_model().to_string(),
+                persist_external_sessions: None,
+            }
+        }
+        async fn verify_workspace(&self, _: &str) -> anvil_workers::Result<WorkspaceCheckResult> {
+            Ok(WorkspaceCheckResult {
+                exists: true,
+                is_git_repo: true,
+                default_branch: Some("master".into()),
+                git_remote: None,
+            })
+        }
+        async fn inspect_workspace_diff(
+            &self,
+            path: &str,
+        ) -> anvil_workers::Result<WorkspaceEvidence> {
+            Ok(WorkspaceEvidence {
+                workspace_path: path.to_string(),
+                exists: true,
+                is_git_repo: true,
+                branch: Some("master".into()),
+                head_commit: Some("abc".into()),
+                status_short: String::new(),
+                diff_stat: String::new(),
+                changed_files: Vec::new(),
+                recent_commits: Vec::new(),
+                worktrees: Vec::new(),
+            })
+        }
+        async fn init_git_workspace(&self, path: &str) -> anvil_workers::Result<WorkspaceBinding> {
+            Ok(WorkspaceBinding::local(path).with_git_verified(true))
+        }
+        async fn sync_stack_contract(&self, _: &ProjectId, _: &str) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn configure_launch_scope(
+            &self,
+            _: &ProjectId,
+            _: anvil_workers::BuilderLaunchScope,
+        ) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn consult_side_thread(
+            &self,
+            _: &WorkspaceBinding,
+            _: &str,
+            _: &str,
+        ) -> anvil_workers::Result<String> {
+            Ok("ok".into())
+        }
+        async fn ensure_managed_thread(
+            &self,
+            pid: &ProjectId,
+            _: &WorkspaceBinding,
+            model: &str,
+        ) -> anvil_workers::Result<TrackedThread> {
+            Ok(TrackedThread::new_managed(
+                format!("{}-{pid}", self.harness),
+                pid.clone(),
+                WorkerId::local(),
+                self.harness,
+                "stub://sess",
+                model,
+            ))
+        }
+        async fn dispatch(
+            &self,
+            _: &ProjectId,
+            _: DispatchMode,
+            _: &str,
+        ) -> anvil_workers::Result<String> {
+            Ok("ok".into())
+        }
+        async fn discover_external_sessions(
+            &self,
+            _: &ProjectId,
+            _: &WorkspaceBinding,
+            _: usize,
+        ) -> anvil_workers::Result<Vec<ExternalSessionSummary>> {
+            Ok(Vec::new())
+        }
+        async fn abort(&self, _: &ProjectId) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn clear_queue(&self, _: &ProjectId) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn thread_snapshot(
+            &self,
+            _: &ProjectId,
+        ) -> anvil_workers::Result<Option<ThreadSnapshot>> {
+            Ok(None)
+        }
+        async fn take_delta_since_last_check(
+            &self,
+            _: &ProjectId,
+        ) -> anvil_workers::Result<Option<(String, ThreadSnapshot)>> {
+            Ok(None)
+        }
+        async fn shutdown_project(&self, _: &ProjectId) -> anvil_workers::Result<()> {
+            self.shutdown_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn subscribe(&self) -> broadcast::Receiver<CanonicalThreadEvent> {
+            self.ev_tx.subscribe()
+        }
+        fn subscribe_raw(&self) -> broadcast::Receiver<RawHarnessEmit> {
+            self.raw_tx.subscribe()
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "anvil-viz-http-temp-ov-{}",
+        Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let sock = dir.join("daemon.sock");
+
+    let cfg = DaemonConfig {
+        data_dir: Some(dir.clone()),
+        database_url: None,
+        socket_path: Some(sock.clone()),
+        http_bind: None,
+        advertise_addr: None,
+        node_id: Some("http-ov-node".into()),
+        node_label: Some("http-ov-host".into()),
+        mesh_provider: MeshProviderKind::Static,
+        peers: Vec::new(),
+        failover_policy: FailoverPolicy::Auto,
+        checkpoint_interval_secs: 0,
+        enable_live_llm: false,
+        ..DaemonConfig::default()
+    };
+    let daemon = DaemonServer::start(cfg).await.expect("start daemon");
+
+    let shutdown_calls = Arc::new(AtomicUsize::new(0));
+    daemon
+        .runtime
+        .workers()
+        .register(Arc::new(HttpCountingAdapter::new(
+            HarnessKind::Agy,
+            Arc::clone(&shutdown_calls),
+        )))
+        .await;
+    daemon
+        .runtime
+        .workers()
+        .register(Arc::new(HttpCountingAdapter::new(
+            HarnessKind::Codex,
+            Arc::clone(&shutdown_calls),
+        )))
+        .await;
+
+    let pid = ProjectId::new("http-ov-app");
+    let proj = Project::new("http-ov-app", "HTTP Override App")
+        .with_preferred_harness(HarnessKind::Agy, "gemini-4-neon-xhigh");
+    daemon.runtime.registry().register_project(proj).await.unwrap();
+
+    let client = DaemonClient::unix(&sock);
+    let bridge = LiveBridge::start_attached(client, BurstConfigDto::default())
+        .await
+        .expect("attach LiveBridge");
+
+    let router = anvil_viz_server::routes::build_router(bridge);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind studio test port");
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await;
+    });
+
+    let http = reqwest::Client::new();
+    let url = format!("http://{addr}/api/projects/builder/harness");
+
+    // 1. Policy-only update OMITTING `harness` must succeed and preserve baseline!
+    let r_pol = http
+        .post(&url)
+        .json(&serde_json::json!({
+            "project_id": "http-ov-app",
+            "coding_min_tier": "frontier_xhigh",
+            "non_coding_flexible": false
+        }))
+        .send()
+        .await
+        .expect("policy-only HTTP POST");
+    assert_eq!(r_pol.status(), reqwest::StatusCode::OK);
+    let pol_body: serde_json::Value = r_pol.json().await.unwrap();
+    assert_eq!(pol_body["properties"]["preferred_harness"], "agy");
+    assert_eq!(pol_body["properties"]["preferred_model"], "gemini-4-neon-xhigh");
+    assert_eq!(pol_body["properties"]["coding_min_tier"], "frontier_xhigh");
+    assert_eq!(pol_body["properties"]["non_coding_flexible"], false);
+    assert_eq!(shutdown_calls.load(Ordering::SeqCst), 0);
+
+    // 2. Sub-floor temporary override -> 400 Bad Request.
+    let r_sub = http
+        .post(&url)
+        .json(&serde_json::json!({
+            "project_id": "http-ov-app",
+            "harness": "pi",
+            "model": "google-ai-ultra/gemini-3.5-flash-lite",
+            "temporary_ttl_mins": 60
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_sub.status(), reqwest::StatusCode::BAD_REQUEST);
+    let sub_err = r_sub.text().await.unwrap();
+    assert!(sub_err.contains("CODING TIER FLOOR VIOLATION"), "got: {sub_err}");
+
+    // 3. Conflicting temporary_ttl_mins + clear_temporary_override=true -> 400 Bad Request.
+    let r_conf = http
+        .post(&url)
+        .json(&serde_json::json!({
+            "project_id": "http-ov-app",
+            "harness": "codex",
+            "model": "gpt-6.3-astra:xhigh",
+            "temporary_ttl_mins": 60,
+            "clear_temporary_override": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_conf.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert!(r_conf.text().await.unwrap().contains("conflicting"));
+
+    // 4. Unknown revert_on_pool_reset -> 400 Bad Request.
+    let r_pool = http
+        .post(&url)
+        .json(&serde_json::json!({
+            "project_id": "http-ov-app",
+            "harness": "codex",
+            "model": "gpt-6.3-astra:xhigh",
+            "temporary_ttl_mins": 60,
+            "revert_on_pool_reset": "google-ai-ultr"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_pool.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert!(r_pool.text().await.unwrap().contains("unknown revert_on_pool_reset"));
+
+    // 5. Valid temporary override installs cleanly over baseline.
+    let r_inst = http
+        .post(&url)
+        .json(&serde_json::json!({
+            "project_id": "http-ov-app",
+            "harness": "codex",
+            "model": "gpt-6.3-astra:xhigh",
+            "temporary_ttl_mins": 60,
+            "revert_on_pool_reset": "codex"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_inst.status(), reqwest::StatusCode::OK);
+    let inst_body: serde_json::Value = r_inst.json().await.unwrap();
+    assert_eq!(inst_body["properties"]["preferred_harness"], "agy");
+    assert_eq!(inst_body["properties"]["preferred_model"], "gemini-4-neon-xhigh");
+    assert_eq!(
+        inst_body["properties"]["temporary_model_override"]["revert_on_pool_reset"],
+        "openai-codex"
+    );
+
+    // 6. Clear override OMITTING `harness` -> 200 OK, drops ONLY override, keeps baseline & no shutdown!
+    shutdown_calls.store(0, Ordering::SeqCst);
+    let r_clr1 = http
+        .post(&url)
+        .json(&serde_json::json!({
+            "project_id": "http-ov-app",
+            "clear_temporary_override": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_clr1.status(), reqwest::StatusCode::OK);
+    let clr1_body: serde_json::Value = r_clr1.json().await.unwrap();
+    assert!(clr1_body["properties"]["temporary_model_override"].is_null());
+    assert_eq!(clr1_body["properties"]["preferred_harness"], "agy");
+    assert_eq!(clr1_body["properties"]["preferred_model"], "gemini-4-neon-xhigh");
+    assert_eq!(
+        shutdown_calls.load(Ordering::SeqCst),
+        0,
+        "HTTP clear_temporary_override (omitting harness) MUST NOT shut down running builders"
+    );
+
+    // 7. Re-install override, then clear WITH `harness: "agy"` echoed & `model` omitted -> MUST still
+    // preserve `gemini-4-neon-xhigh` (never reset to default!) and MUST NOT shut down builders!
+    let r_reinst = http
+        .post(&url)
+        .json(&serde_json::json!({
+            "project_id": "http-ov-app",
+            "harness": "codex",
+            "model": "gpt-6.3-astra:xhigh",
+            "temporary_ttl_mins": 30
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_reinst.status(), reqwest::StatusCode::OK);
+
+    shutdown_calls.store(0, Ordering::SeqCst);
+    let r_clr2 = http
+        .post(&url)
+        .json(&serde_json::json!({
+            "project_id": "http-ov-app",
+            "harness": "agy",
+            "clear_temporary_override": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_clr2.status(), reqwest::StatusCode::OK);
+    let clr2_body: serde_json::Value = r_clr2.json().await.unwrap();
+    assert!(clr2_body["properties"]["temporary_model_override"].is_null());
+    assert_eq!(clr2_body["properties"]["preferred_harness"], "agy");
+    assert_eq!(
+        clr2_body["properties"]["preferred_model"],
+        "gemini-4-neon-xhigh",
+        "HTTP clear_temporary_override with harness echoed MUST NOT reset preferred_model to default"
+    );
+    assert_eq!(
+        shutdown_calls.load(Ordering::SeqCst),
+        0,
+        "HTTP clear_temporary_override MUST NOT shut down running builders"
+    );
+
+    let saved = daemon.runtime.registry().get_project(&pid).await.unwrap().unwrap();
+    assert!(saved.properties.temporary_model_override.is_none());
+    assert_eq!(saved.properties.preferred_harness, HarnessKind::Agy);
+    assert_eq!(saved.properties.preferred_model, "gemini-4-neon-xhigh");
+
+    server_task.abort();
+    daemon.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

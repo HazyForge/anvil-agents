@@ -366,13 +366,7 @@ fn enforce_pool_health_gate(
 // Multi-Pool Quota Rotation Engine (Deterministic Pre-Flight Rescue & Balance)
 // ============================================================================
 
-const SUBSCRIPTION_POOLS: &[&str] = &[
-    "google-ai-ultra",
-    "anthropic-claude",
-    "antigravity-3p",
-    "openai-codex",
-    "google-ai-ultra-external",
-];
+const SUBSCRIPTION_POOLS: &[&str] = anvil_protocol::CANONICAL_SUBSCRIPTION_QUOTA_POOLS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PoolRotationHealth {
@@ -3728,27 +3722,63 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                         let coding_min_tier = str_arg("coding_min_tier");
                         let non_coding_flexible =
                             args.get("non_coding_flexible").and_then(Value::as_bool);
-                        let temporary_ttl_mins = args
-                            .get("temporary_ttl_mins")
-                            .and_then(Value::as_u64)
-                            .filter(|m| *m > 0);
-                        let revert_on_pool_reset = str_arg("revert_on_pool_reset");
+                        let raw_ttl_mins = match args.get("temporary_ttl_mins") {
+                            None | Some(Value::Null) => None,
+                            Some(v) => match v.as_i64() {
+                                Some(n) if n < 0 => {
+                                    return Ok(ToolOutput::error(
+                                        "`temporary_ttl_mins` must be >= 1 minute",
+                                    ));
+                                }
+                                Some(n) => Some(n as u64),
+                                None => {
+                                    return Ok(ToolOutput::error(
+                                        "`temporary_ttl_mins` must be a positive integer",
+                                    ));
+                                }
+                            },
+                        };
+                        let revert_on_pool_reset = match anvil_protocol::validate_revert_on_pool_reset(
+                            str_arg("revert_on_pool_reset").as_deref(),
+                        ) {
+                            Ok(pool) => pool,
+                            Err(err) => return Ok(ToolOutput::error(err)),
+                        };
                         let clear_temporary_override = args
                             .get("clear_temporary_override")
                             .and_then(Value::as_bool)
                             .unwrap_or(false);
+                        let temporary_ttl_mins = match anvil_protocol::validate_temporary_override_request(
+                            raw_ttl_mins,
+                            clear_temporary_override,
+                        ) {
+                            Ok(v) => v,
+                            Err(err) => return Ok(ToolOutput::error(err)),
+                        };
+                        let coding_min_tier_update = match coding_min_tier.as_deref().map(str::trim) {
+                            None => None,
+                            Some("") | Some("none") | Some("clear") | Some("any") => Some(None),
+                            Some(raw) => match ModelIntelligenceTier::parse_loose(raw) {
+                                Some(tier) => Some(Some(tier.as_str())),
+                                None => {
+                                    return Ok(ToolOutput::error(format!(
+                                        "unsupported coding_min_tier '{raw}' (use frontier_xhigh, frontier_high, balanced, fast_router, or none)"
+                                    )));
+                                }
+                            },
+                        };
                         let operator_approved = args
                             .get("operator_approved")
                             .and_then(Value::as_bool)
                             .unwrap_or(false);
 
-                        let is_policy_only = harness_opt.is_none()
-                            && model_opt.is_none()
-                            && temporary_ttl_mins.is_none()
-                            && (strict_model_lock.is_some()
-                                || coding_min_tier.is_some()
-                                || non_coding_flexible.is_some()
-                                || clear_temporary_override);
+                        let is_policy_only = clear_temporary_override
+                            || (harness_opt.is_none()
+                                && model_opt.is_none()
+                                && temporary_ttl_mins.is_none()
+                                && (strict_model_lock.is_some()
+                                    || coding_min_tier.is_some()
+                                    || non_coding_flexible.is_some()));
                         if !is_policy_only && (harness_opt.is_none() || model_opt.is_none()) {
                             return Ok(ToolOutput::error(
                                 "provide both `harness` and `model` to change/override the builder target, OR provide policy fields (`strict_model_lock`, `coding_min_tier`, `non_coding_flexible`, `clear_temporary_override`) for a policy-only update",
@@ -3771,6 +3801,7 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                         // `coding_min_tier` requires explicit operator approval.
                         if !operator_approved {
                             if proj.properties.strict_model_lock
+                                && !clear_temporary_override
                                 && (strict_model_lock == Some(false)
                                     || harness_opt.is_some()
                                     || model_opt.is_some()
@@ -3778,6 +3809,16 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                             {
                                 return Ok(ToolOutput::error(format!(
                                     "STRICT MODEL LOCK BLOCKED: project `{project_id}` has `strict_model_lock=true` ({}/{}). Do not unlock or swap its builder autonomously — call `ask_operator_model_decision` for explicit operator approval.",
+                                    proj.properties.preferred_harness.as_str(),
+                                    proj.properties.preferred_model
+                                )));
+                            }
+                            if proj.properties.strict_model_lock
+                                && clear_temporary_override
+                                && strict_model_lock == Some(false)
+                            {
+                                return Ok(ToolOutput::error(format!(
+                                    "STRICT MODEL LOCK BLOCKED: project `{project_id}` has `strict_model_lock=true` ({}/{}). Do not unlock it autonomously — call `ask_operator_model_decision` for explicit operator approval.",
                                     proj.properties.preferred_harness.as_str(),
                                     proj.properties.preferred_model
                                 )));
@@ -3806,7 +3847,9 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                         let kb = rt.model_expertise_kb();
                         let mut authorized_proof: Option<(String, String)> = None;
 
-                        if let (Some(harness), Some(model)) = (&harness_opt, &model_opt) {
+                        if !clear_temporary_override
+                            && let (Some(harness), Some(model)) = (&harness_opt, &model_opt)
+                        {
                             let combined_spec = format!("{harness}/{model}");
                             let quotas = rt.inspect_subscription_quotas(false).await;
                             let analytics = rt.daily_usage_analytics(3, Some(&quotas)).await;
@@ -3851,34 +3894,25 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                             ) {
                                 return Ok(ToolOutput::error(guard_err));
                             }
-                            // Also enforce project-specific `coding_min_tier` (e.g. `frontier_xhigh`).
-                            let effective_project_floor = coding_min_tier
-                                .as_deref()
-                                .and_then(|raw| {
-                                    if matches!(
-                                        raw.to_ascii_lowercase().as_str(),
-                                        "none" | "clear" | "any"
-                                    ) {
-                                        None
-                                    } else {
-                                        ModelIntelligenceTier::parse_loose(raw)
-                                    }
-                                })
-                                .or_else(|| {
-                                    proj.properties
-                                        .coding_min_tier
-                                        .as_deref()
-                                        .and_then(ModelIntelligenceTier::parse_loose)
-                                });
-                            if let Some(proj_floor) = effective_project_floor {
-                                let candidate_tier = infer_model_intelligence_tier(&combined_spec);
-                                if !candidate_tier.satisfies(proj_floor) && !operator_approved {
-                                    return Ok(ToolOutput::error(format!(
-                                        "CODING TIER FLOOR BLOCKED: project `{project_id}` requires coding builders >= `{}`, but `{combined_spec}` is tier `{}`. Pick an equal/higher tier model (e.g. `agy/gemini-4-neon-xhigh`, `claude/claude-opus-5-5`, `agy/claude-opus-5-5-high`, `codex/gpt-6.3-astra:xhigh`).",
-                                        proj_floor.as_str(),
-                                        candidate_tier.as_str()
-                                    )));
-                                }
+                            // Enforce project-specific `coding_min_tier` against the resulting floor
+                            // of this update. For temporary overrides this applies even when
+                            // `operator_approved=true` so we never install a sub-floor override that
+                            // would deadlock subsequent read-write dispatches.
+                            let effective_project_floor =
+                                anvil_protocol::resolve_effective_coding_min_tier(
+                                    proj.properties.coding_min_tier.as_deref(),
+                                    coding_min_tier_update,
+                                );
+                            if (temporary_ttl_mins.is_some() || !operator_approved)
+                                && let Err(floor_err) =
+                                    anvil_protocol::validate_coding_model_against_min_tier(
+                                        &project_id,
+                                        harness,
+                                        model,
+                                        effective_project_floor,
+                                    )
+                            {
+                                return Ok(ToolOutput::error(floor_err));
                             }
                             authorized_proof = match enforce_proof_gate(
                                 &kb,
@@ -3893,11 +3927,18 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                             };
                         }
 
+                        let pass_harness = (!clear_temporary_override)
+                            .then_some(harness_opt.as_deref())
+                            .flatten();
+                        let pass_model = (!clear_temporary_override)
+                            .then_some(model_opt.as_deref())
+                            .flatten();
+
                         match rt
                             .set_project_builder_policy_direct(
                                 &project_id,
-                                harness_opt.as_deref(),
-                                model_opt.as_deref(),
+                                pass_harness,
+                                pass_model,
                                 strict_model_lock,
                                 coding_min_tier.as_deref(),
                                 non_coding_flexible,
@@ -4552,80 +4593,31 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
         let mut actions_taken: Vec<String> = Vec::new();
 
         // Phase 0: Auto-revert expired or pool-recovered `TemporaryModelOverride`s on all projects
-        // so timed exceptions cleanly snap back to each project's permanent baseline!
+        // using compare-and-clear so concurrent newer overrides are never clobbered and in-flight
+        // builders are never shut down.
+        let recovered_pools: Vec<&str> = pool_health_map
+            .values()
+            .filter(|e| {
+                !e.health.avoid_new_work() && e.remaining_percent.is_some_and(|r| r >= 60.0)
+            })
+            .map(|e| e.pool)
+            .collect();
         let all_projects_pre = self
             .runtime
             .registry()
             .list_projects()
             .await
             .unwrap_or_default();
-        for proj in &all_projects_pre {
-            let Some(ref ov) = proj.properties.temporary_model_override else {
-                continue;
-            };
-            let expired = !ov.is_active_at(now);
-            let pool_recovered = ov.revert_on_pool_reset.as_deref().is_some_and(|pool_name| {
-                pool_health_map.values().any(|e| {
-                    e.pool.eq_ignore_ascii_case(pool_name)
-                        && !e.health.avoid_new_work()
-                        && e.remaining_percent.is_some_and(|r| r >= 60.0)
-                })
-            });
-            if expired || pool_recovered {
-                let trigger_why = if expired {
-                    format!("expired at {}", ov.expires_at.to_rfc3339())
-                } else {
-                    format!(
-                        "watched pool `{}` recovered >= 60%",
-                        ov.revert_on_pool_reset.as_deref().unwrap_or("")
-                    )
-                };
-                if self
-                    .runtime
-                    .set_project_builder_policy_direct(
-                        proj.id.as_str(),
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        true,
-                        "quota_strategist",
-                    )
-                    .await
-                    .is_ok()
-                {
-                    let rationale = format!(
-                        "Auto-reverted temporary builder override on `{}` ({}/{}) back to baseline ({}/{}) because {trigger_why}",
-                        proj.id,
-                        ov.harness,
-                        ov.model,
-                        proj.properties.preferred_harness,
-                        proj.properties.preferred_model
-                    );
-                    let rec = ModelExpertiseChangeRecordDto {
-                        id: format!("mc-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
-                        target_kind: "project_builder".to_string(),
-                        target_id: proj.id.as_str().to_string(),
-                        previous_model: Some(format!("TEMP({}/{})", ov.harness, ov.model)),
-                        new_model: proj.properties.preferred_model.clone(),
-                        previous_harness: Some(ov.harness.as_str().to_string()),
-                        new_harness: Some(proj.properties.preferred_harness.as_str().to_string()),
-                        rationale: rationale.clone(),
-                        operator_approved: false,
-                        proof_id: None,
-                        proof_summary: Some(trigger_why),
-                        changed_at: now,
-                    };
-                    self.runtime.record_model_expertise_change(rec.clone());
-                    kb.recent_changes.insert(0, rec);
-                    actions_taken.push(rationale);
-                }
-            }
-        }
+        actions_taken.extend(
+            reconcile_temporary_overrides_phase0(
+                &self.runtime,
+                &all_projects_pre,
+                &recovered_pools,
+                &mut kb,
+                now,
+            )
+            .await,
+        );
 
         // Build ordered building list with `quota_strategist` FIRST so this agent always rescues
         // itself before `run_prompt()` invokes its model!
@@ -5338,6 +5330,74 @@ fn sanitize_strategist_summary(raw: &str) -> String {
         }
     }
     trimmed.to_string()
+}
+
+/// Phase 0 reconciler for timed/pool-reset `TemporaryModelOverride`s: compares each observed
+/// override against live persisted state before clearing so a concurrently installed newer
+/// override is never wiped, and clears without shutting down in-flight builders.
+pub async fn reconcile_temporary_overrides_phase0(
+    runtime: &AnvilRuntime,
+    snapshot_projects: &[anvil_projects::Project],
+    recovered_pools: &[&str],
+    kb: &mut ModelExpertiseKbDto,
+    now: chrono::DateTime<Utc>,
+) -> Vec<String> {
+    let mut actions_taken = Vec::new();
+    for proj in snapshot_projects {
+        let Some(ref ov) = proj.properties.temporary_model_override else {
+            continue;
+        };
+        let expired = !ov.is_active_at(now);
+        let pool_recovered = ov.revert_on_pool_reset.as_deref().is_some_and(|pool_name| {
+            let canonical =
+                anvil_protocol::normalize_subscription_quota_pool(pool_name).unwrap_or(pool_name);
+            recovered_pools
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(canonical))
+        });
+        if !(expired || pool_recovered) {
+            continue;
+        }
+        let trigger_why = if expired {
+            format!("expired at {}", ov.expires_at.to_rfc3339())
+        } else {
+            format!(
+                "watched pool `{}` recovered >= 60%",
+                ov.revert_on_pool_reset.as_deref().unwrap_or("")
+            )
+        };
+        if let Ok(Some(overview)) = runtime
+            .clear_project_temporary_override_if_matches(proj.id.as_str(), ov)
+            .await
+        {
+            let rationale = format!(
+                "Auto-reverted temporary builder override on `{}` ({}/{}) back to baseline ({}/{}) because {trigger_why}",
+                proj.id,
+                ov.harness,
+                ov.model,
+                overview.preferred_harness,
+                overview.preferred_model
+            );
+            let rec = ModelExpertiseChangeRecordDto {
+                id: format!("mc-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+                target_kind: "project_builder".to_string(),
+                target_id: proj.id.as_str().to_string(),
+                previous_model: Some(format!("TEMP({}/{})", ov.harness, ov.model)),
+                new_model: overview.preferred_model.clone(),
+                previous_harness: Some(ov.harness.as_str().to_string()),
+                new_harness: Some(overview.preferred_harness.clone()),
+                rationale: rationale.clone(),
+                operator_approved: false,
+                proof_id: None,
+                proof_summary: Some(trigger_why),
+                changed_at: now,
+            };
+            runtime.record_model_expertise_change(rec.clone());
+            kb.recent_changes.insert(0, rec);
+            actions_taken.push(rationale);
+        }
+    }
+    actions_taken
 }
 
 #[cfg(test)]
@@ -6150,5 +6210,652 @@ mod tests {
             .is_ok(),
             "evacuating 29% Codex onto 97.8% Gemini must succeed!"
         );
+    }
+
+    struct CountingShutdownAdapter {
+        harness: HarnessKind,
+        shutdown_calls: Arc<AtomicUsize>,
+        ev_tx: tokio::sync::broadcast::Sender<anvil_workers::CanonicalThreadEvent>,
+        raw_tx: tokio::sync::broadcast::Sender<anvil_workers::RawHarnessEmit>,
+    }
+
+    impl CountingShutdownAdapter {
+        fn new(harness: HarnessKind, shutdown_calls: Arc<AtomicUsize>) -> Self {
+            let (ev_tx, _) = tokio::sync::broadcast::channel(16);
+            let (raw_tx, _) = tokio::sync::broadcast::channel(16);
+            Self {
+                harness,
+                shutdown_calls,
+                ev_tx,
+                raw_tx,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl anvil_workers::WorkerHarnessAdapter for CountingShutdownAdapter {
+        fn worker_id(&self) -> &anvil_projects::WorkerId {
+            static LOCAL: std::sync::OnceLock<anvil_projects::WorkerId> =
+                std::sync::OnceLock::new();
+            LOCAL.get_or_init(anvil_projects::WorkerId::local)
+        }
+        fn harness_kind(&self) -> HarnessKind {
+            self.harness
+        }
+        fn capabilities(&self) -> anvil_workers::HarnessCapabilities {
+            anvil_workers::HarnessCapabilities {
+                harness_kind: self.harness,
+                transport: "stub".into(),
+                contract_injection: "stub".into(),
+                native_follow_up_queue: false,
+                supports_mid_turn_steer: true,
+                native_plan_stream: false,
+                side_thread_strategy: "stub".into(),
+                default_model: self.harness.default_model().to_string(),
+                persist_external_sessions: None,
+            }
+        }
+        async fn verify_workspace(
+            &self,
+            path: &str,
+        ) -> anvil_workers::Result<anvil_workers::WorkspaceCheckResult> {
+            Ok(anvil_workers::WorkspaceCheckResult {
+                exists: !path.is_empty(),
+                is_git_repo: true,
+                default_branch: Some("master".into()),
+                git_remote: None,
+            })
+        }
+        async fn inspect_workspace_diff(
+            &self,
+            path: &str,
+        ) -> anvil_workers::Result<anvil_workers::WorkspaceEvidence> {
+            Ok(anvil_workers::WorkspaceEvidence {
+                workspace_path: path.to_string(),
+                exists: true,
+                is_git_repo: true,
+                branch: Some("master".into()),
+                head_commit: Some("abc1234".into()),
+                status_short: String::new(),
+                diff_stat: String::new(),
+                changed_files: Vec::new(),
+                recent_commits: Vec::new(),
+                worktrees: Vec::new(),
+            })
+        }
+        async fn init_git_workspace(
+            &self,
+            path: &str,
+        ) -> anvil_workers::Result<anvil_projects::WorkspaceBinding> {
+            Ok(anvil_projects::WorkspaceBinding::local(path).with_git_verified(true))
+        }
+        async fn sync_stack_contract(&self, _: &ProjectId, _: &str) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn configure_launch_scope(
+            &self,
+            _: &ProjectId,
+            _: anvil_workers::BuilderLaunchScope,
+        ) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn consult_side_thread(
+            &self,
+            _: &anvil_projects::WorkspaceBinding,
+            _: &str,
+            _: &str,
+        ) -> anvil_workers::Result<String> {
+            Ok("ok".into())
+        }
+        async fn ensure_managed_thread(
+            &self,
+            project_id: &ProjectId,
+            binding: &anvil_projects::WorkspaceBinding,
+            model: &str,
+        ) -> anvil_workers::Result<anvil_projects::TrackedThread> {
+            Ok(anvil_projects::TrackedThread::new_managed(
+                format!("{}-{}", self.harness, project_id),
+                project_id.clone(),
+                anvil_projects::WorkerId::local(),
+                self.harness,
+                binding.path.clone(),
+                model,
+            ))
+        }
+        async fn dispatch(
+            &self,
+            _: &ProjectId,
+            _: anvil_workers::DispatchMode,
+            _: &str,
+        ) -> anvil_workers::Result<String> {
+            Ok("ok".into())
+        }
+        async fn discover_external_sessions(
+            &self,
+            _: &ProjectId,
+            _: &anvil_projects::WorkspaceBinding,
+            _: usize,
+        ) -> anvil_workers::Result<Vec<anvil_workers::ExternalSessionSummary>> {
+            Ok(Vec::new())
+        }
+        async fn abort(&self, _: &ProjectId) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn clear_queue(&self, _: &ProjectId) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn thread_snapshot(
+            &self,
+            _: &ProjectId,
+        ) -> anvil_workers::Result<Option<anvil_workers::ThreadSnapshot>> {
+            Ok(None)
+        }
+        async fn take_delta_since_last_check(
+            &self,
+            _: &ProjectId,
+        ) -> anvil_workers::Result<Option<(String, anvil_workers::ThreadSnapshot)>> {
+            Ok(None)
+        }
+        async fn shutdown_project(&self, _: &ProjectId) -> anvil_workers::Result<()> {
+            self.shutdown_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn subscribe(
+            &self,
+        ) -> tokio::sync::broadcast::Receiver<anvil_workers::CanonicalThreadEvent> {
+            self.ev_tx.subscribe()
+        }
+        fn subscribe_raw(
+            &self,
+        ) -> tokio::sync::broadcast::Receiver<anvil_workers::RawHarnessEmit> {
+            self.raw_tx.subscribe()
+        }
+    }
+
+    #[tokio::test]
+    async fn phase0_reverts_expiry_and_pool_reset_without_killing_builders_and_preserves_concurrent_override()
+    {
+        use crate::runtime::AnvilRuntimeConfig;
+        use anvil_projects::{BuilderPolicyUpdate, LeaseAccess, StackLease, TemporaryModelOverride};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "anvil-qs-phase0-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let rt = AnvilRuntime::start(AnvilRuntimeConfig {
+            data_dir: Some(tmp.clone()),
+            database_url: None,
+            node_id: Some("qs-phase0-node".into()),
+            node_label: Some("qs-phase0".into()),
+            checkpoint_interval_secs: 0,
+            enable_live_llm: false,
+            ..AnvilRuntimeConfig::default()
+        })
+        .await
+        .expect("start runtime");
+
+        let shutdown_calls = Arc::new(AtomicUsize::new(0));
+        rt.workers()
+            .register(Arc::new(CountingShutdownAdapter::new(
+                HarnessKind::Codex,
+                Arc::clone(&shutdown_calls),
+            )))
+            .await;
+        rt.workers()
+            .register(Arc::new(CountingShutdownAdapter::new(
+                HarnessKind::Agy,
+                Arc::clone(&shutdown_calls),
+            )))
+            .await;
+
+        let now = Utc::now();
+
+        // 1. Project A: expired at exact `now == expires_at` boundary, with an active read-only lease.
+        let pid_exp = ProjectId::new("phase0-expired");
+        let mut p_exp = Project::new("phase0-expired", "Phase0 Expired")
+            .with_preferred_harness(HarnessKind::Agy, "gemini-4-neon-xhigh");
+        p_exp.properties.strict_model_lock = true;
+        p_exp.properties.temporary_model_override = Some(TemporaryModelOverride {
+            harness: HarnessKind::Codex,
+            model: "gpt-6.3-astra:xhigh".into(),
+            reason: "Expiry boundary test".into(),
+            created_at: now - ChronoDuration::minutes(30),
+            expires_at: now,
+            revert_on_pool_reset: None,
+            approved_by: "operator".into(),
+        });
+        rt.registry().register_project(p_exp).await.unwrap();
+        let mut ro_lease = StackLease::new(
+            "lease-ro-keep",
+            pid_exp.clone(),
+            "ro-thr-1",
+            anvil_projects::WorkerId::local(),
+            HarnessKind::Claude,
+            1,
+            Vec::new(),
+        );
+        ro_lease.access = LeaseAccess::ReadOnly;
+        rt.registry().upsert_lease(ro_lease).await.unwrap();
+
+        // 2. Project B: not expired, but watched pool (`codex` alias -> `openai-codex`) recovered >= 60%.
+        let pid_pool = ProjectId::new("phase0-pool");
+        let mut p_pool = Project::new("phase0-pool", "Phase0 Pool")
+            .with_preferred_harness(HarnessKind::Codex, "gpt-6.3-astra:xhigh");
+        p_pool.properties.temporary_model_override = Some(TemporaryModelOverride {
+            harness: HarnessKind::Agy,
+            model: "gemini-4-neon-xhigh".into(),
+            reason: "Wait for codex pool reset".into(),
+            created_at: now - ChronoDuration::minutes(5),
+            expires_at: now + ChronoDuration::minutes(90),
+            revert_on_pool_reset: Some("codex".into()),
+            approved_by: "quota_strategist".into(),
+        });
+        rt.registry().register_project(p_pool).await.unwrap();
+
+        // 3. Project C: snapshot has expired override `ov_old`, but `ov_new` is installed concurrently
+        // BEFORE Phase 0 executes clear -> compare-and-clear MUST preserve `ov_new`!
+        let pid_race = ProjectId::new("phase0-race");
+        let ov_old = TemporaryModelOverride {
+            harness: HarnessKind::Codex,
+            model: "gpt-6.3-astra:xhigh".into(),
+            reason: "Old expired override".into(),
+            created_at: now - ChronoDuration::minutes(60),
+            expires_at: now - ChronoDuration::minutes(1),
+            revert_on_pool_reset: None,
+            approved_by: "operator".into(),
+        };
+        let mut p_race = Project::new("phase0-race", "Phase0 Race")
+            .with_preferred_harness(HarnessKind::Agy, "gemini-4-neon-xhigh");
+        p_race.properties.temporary_model_override = Some(ov_old.clone());
+        rt.registry().register_project(p_race).await.unwrap();
+
+        // Capture Phase 0 snapshot BEFORE concurrent replacement on `phase0-race`.
+        let snapshot_projects = rt.registry().list_projects().await.unwrap();
+        let ov_new = TemporaryModelOverride {
+            harness: HarnessKind::Claude,
+            model: "claude-opus-5-5".into(),
+            reason: "Concurrently installed fresh override".into(),
+            created_at: now,
+            expires_at: now + ChronoDuration::minutes(120),
+            revert_on_pool_reset: Some("google-ai-ultra".into()),
+            approved_by: "operator".into(),
+        };
+        rt.registry()
+            .set_preferred_builder_policy(
+                &pid_race,
+                BuilderPolicyUpdate {
+                    temporary_model_override: Some(Some(ov_new.clone())),
+                    ..BuilderPolicyUpdate::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let mut kb = default_model_expertise_kb(now);
+        let actions = reconcile_temporary_overrides_phase0(
+            &rt,
+            &snapshot_projects,
+            &["openai-codex"],
+            &mut kb,
+            now,
+        )
+        .await;
+
+        assert_eq!(
+            actions.len(),
+            2,
+            "expected exactly 2 reverts (expired + pool_reset; race skipped), got: {actions:?}"
+        );
+        assert_eq!(
+            shutdown_calls.load(Ordering::SeqCst),
+            0,
+            "Phase 0 auto-reverts MUST NOT call shutdown_all_for_project on in-flight builders"
+        );
+
+        let after_exp = rt.registry().get_project(&pid_exp).await.unwrap().unwrap();
+        assert!(after_exp.properties.temporary_model_override.is_none());
+        assert_eq!(after_exp.properties.preferred_harness, HarnessKind::Agy);
+        assert_eq!(after_exp.properties.preferred_model, "gemini-4-neon-xhigh");
+        assert!(after_exp.properties.strict_model_lock);
+        // Active read-only lease remains undisturbed.
+        let leases = rt.registry().list_leases(&pid_exp, 10).await.unwrap();
+        assert!(leases.iter().any(|l| l.lease_id == "lease-ro-keep" && l.state.is_open()));
+
+        let after_pool = rt.registry().get_project(&pid_pool).await.unwrap().unwrap();
+        assert!(after_pool.properties.temporary_model_override.is_none());
+        assert_eq!(after_pool.properties.preferred_harness, HarnessKind::Codex);
+        assert_eq!(after_pool.properties.preferred_model, "gpt-6.3-astra:xhigh");
+
+        let after_race = rt.registry().get_project(&pid_race).await.unwrap().unwrap();
+        assert_eq!(
+            after_race.properties.temporary_model_override,
+            Some(ov_new),
+            "Phase 0 compare-and-clear MUST preserve a newer concurrently installed override"
+        );
+
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn quota_strategist_and_wire_validate_and_clear_temporary_overrides_cleanly() {
+        use crate::runtime::AnvilRuntimeConfig;
+        use anvil_protocol::{ClientRequest, ClientRequestFrame, DaemonWireFrame};
+
+        #[derive(Clone)]
+        struct NoopModel;
+        #[async_trait]
+        impl Model for NoopModel {
+            fn name(&self) -> &str {
+                "noop-test-model"
+            }
+            async fn complete(
+                &self,
+                _request: ModelRequest,
+                _ctx: &RunContext,
+            ) -> harness::Result<ModelResponse> {
+                Err(harness::HarnessError::custom(std::io::Error::other(
+                    "noop model",
+                )))
+            }
+        }
+
+        let exec_wire = |rt: &AnvilRuntime, id: &str, request: ClientRequest| {
+            let rt = rt.clone();
+            let frame = ClientRequestFrame {
+                request_id: id.to_string(),
+                idempotency_key: None,
+                request,
+            };
+            async move { rt.execute_request(frame, true).await }
+        };
+
+        let tmp = std::env::temp_dir().join(format!(
+            "anvil-qs-wire-ov-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let rt = AnvilRuntime::start(AnvilRuntimeConfig {
+            data_dir: Some(tmp.clone()),
+            database_url: None,
+            node_id: Some("qs-wire-node".into()),
+            node_label: Some("qs-wire".into()),
+            checkpoint_interval_secs: 0,
+            enable_live_llm: false,
+            ..AnvilRuntimeConfig::default()
+        })
+        .await
+        .expect("start runtime");
+
+        let shutdown_calls = Arc::new(AtomicUsize::new(0));
+        rt.workers()
+            .register(Arc::new(CountingShutdownAdapter::new(
+                HarnessKind::Agy,
+                Arc::clone(&shutdown_calls),
+            )))
+            .await;
+        rt.workers()
+            .register(Arc::new(CountingShutdownAdapter::new(
+                HarnessKind::Codex,
+                Arc::clone(&shutdown_calls),
+            )))
+            .await;
+
+        let pid = ProjectId::new("wire-policy");
+        let mut proj = Project::new("wire-policy", "Wire Policy")
+            .with_preferred_harness(HarnessKind::Agy, "gemini-4-neon-xhigh");
+        proj.properties.strict_model_lock = true;
+        proj.properties.coding_min_tier = Some("frontier_xhigh".into());
+        rt.registry().register_project(proj).await.unwrap();
+
+        // 1. Daemon wire rejects sub-floor override, conflict, and unknown revert_on_pool_reset.
+        let subfloor_resp = exec_wire(
+            &rt,
+            "req-subfloor",
+            ClientRequest::SetBuilderHarness {
+                project_id: "wire-policy".into(),
+                harness: "pi".into(),
+                model: Some("google-ai-ultra/gemini-3.5-flash-lite".into()),
+                strict_model_lock: None,
+                coding_min_tier: None,
+                non_coding_flexible: None,
+                temporary_ttl_mins: Some(60),
+                revert_on_pool_reset: None,
+                temporary_reason: None,
+                clear_temporary_override: false,
+            },
+        )
+        .await;
+        assert!(matches!(subfloor_resp, DaemonWireFrame::Response { ok: false, .. }));
+
+        let conflict_resp = exec_wire(
+            &rt,
+            "req-conflict",
+            ClientRequest::SetBuilderHarness {
+                project_id: "wire-policy".into(),
+                harness: "codex".into(),
+                model: Some("gpt-6.3-astra:xhigh".into()),
+                strict_model_lock: None,
+                coding_min_tier: None,
+                non_coding_flexible: None,
+                temporary_ttl_mins: Some(60),
+                revert_on_pool_reset: None,
+                temporary_reason: None,
+                clear_temporary_override: true,
+            },
+        )
+        .await;
+        assert!(matches!(conflict_resp, DaemonWireFrame::Response { ok: false, .. }));
+
+        let bad_pool_resp = exec_wire(
+            &rt,
+            "req-bad-pool",
+            ClientRequest::SetBuilderHarness {
+                project_id: "wire-policy".into(),
+                harness: "codex".into(),
+                model: Some("gpt-6.3-astra:xhigh".into()),
+                strict_model_lock: None,
+                coding_min_tier: None,
+                non_coding_flexible: None,
+                temporary_ttl_mins: Some(60),
+                revert_on_pool_reset: Some("not-a-real-pool".into()),
+                temporary_reason: None,
+                clear_temporary_override: false,
+            },
+        )
+        .await;
+        assert!(matches!(bad_pool_resp, DaemonWireFrame::Response { ok: false, .. }));
+
+        // 2. Valid frontier_xhigh temporary override installs cleanly over strict-locked baseline.
+        let install_resp = exec_wire(
+            &rt,
+            "req-install",
+            ClientRequest::SetBuilderHarness {
+                project_id: "wire-policy".into(),
+                harness: "codex".into(),
+                model: Some("gpt-6.3-astra:xhigh".into()),
+                strict_model_lock: None,
+                coding_min_tier: None,
+                non_coding_flexible: None,
+                temporary_ttl_mins: Some(60),
+                revert_on_pool_reset: Some("agy".into()),
+                temporary_reason: Some("Operator temporary burst".into()),
+                clear_temporary_override: false,
+            },
+        )
+        .await;
+        assert!(matches!(install_resp, DaemonWireFrame::Response { ok: true, .. }));
+        let installed = rt.registry().get_project(&pid).await.unwrap().unwrap();
+        assert_eq!(installed.properties.preferred_harness, HarnessKind::Agy);
+        assert_eq!(installed.properties.preferred_model, "gemini-4-neon-xhigh");
+        assert_eq!(
+            installed
+                .properties
+                .temporary_model_override
+                .as_ref()
+                .and_then(|o| o.revert_on_pool_reset.as_deref()),
+            Some("google-ai-ultra")
+        );
+
+        // Reset shutdown counter, then clear via daemon wire WITH `harness: "agy"` echoed & `model: None`:
+        // MUST preserve `gemini-4-neon-xhigh` (never reset to default) and MUST NOT call shutdown!
+        shutdown_calls.store(0, Ordering::SeqCst);
+        let clear_resp = exec_wire(
+            &rt,
+            "req-clear",
+            ClientRequest::SetBuilderHarness {
+                project_id: "wire-policy".into(),
+                harness: "agy".into(),
+                model: None,
+                strict_model_lock: None,
+                coding_min_tier: None,
+                non_coding_flexible: None,
+                temporary_ttl_mins: None,
+                revert_on_pool_reset: None,
+                temporary_reason: None,
+                clear_temporary_override: true,
+            },
+        )
+        .await;
+        assert!(matches!(clear_resp, DaemonWireFrame::Response { ok: true, .. }));
+        assert_eq!(
+            shutdown_calls.load(Ordering::SeqCst),
+            0,
+            "clearing temporary override over daemon wire MUST NOT shut down running builders"
+        );
+        let after_clear = rt.registry().get_project(&pid).await.unwrap().unwrap();
+        assert!(after_clear.properties.temporary_model_override.is_none());
+        assert_eq!(after_clear.properties.preferred_harness, HarnessKind::Agy);
+        assert_eq!(
+            after_clear.properties.preferred_model,
+            "gemini-4-neon-xhigh",
+            "clear_temporary_override MUST NOT reset preferred_model to harness default"
+        );
+
+        // 3. Quota Strategist `update_project_builder_model` tool validation.
+        let strategist = HarnessQuotaStrategistAgent::new(NoopModel, rt.clone());
+        let update_tool = strategist
+            .build_tools()
+            .into_iter()
+            .find(|t| t.spec().name == QuotaStrategistTool::UpdateProjectBuilderModel.name())
+            .expect("update_project_builder_model tool");
+        let run_ctx = harness::RunContext::new("qs-wire-test", harness::State::new());
+
+        // 3a. Sub-floor temporary override rejected EVEN with operator_approved=true if coding_min_tier remains frontier_xhigh!
+        let qs_subfloor = update_tool
+            .execute(
+                json!({
+                    "project_id": "wire-policy",
+                    "harness": "pi",
+                    "model": "google-ai-ultra/gemini-3.5-flash-lite",
+                    "temporary_ttl_mins": 45,
+                    "operator_approved": true,
+                    "rationale": "Try sub-floor temp override"
+                }),
+                &run_ctx,
+            )
+            .await
+            .unwrap();
+        assert!(
+            qs_subfloor.is_error && qs_subfloor.content.contains("CODING TIER FLOOR VIOLATION"),
+            "strategist must reject sub-floor temp override even with operator_approved=true: {:?}",
+            qs_subfloor
+        );
+
+        // 3b. Conflicting temporary_ttl_mins + clear_temporary_override rejected.
+        let qs_conflict = update_tool
+            .execute(
+                json!({
+                    "project_id": "wire-policy",
+                    "harness": "codex",
+                    "model": "gpt-6.3-astra:xhigh",
+                    "temporary_ttl_mins": 45,
+                    "clear_temporary_override": true,
+                    "operator_approved": true,
+                    "rationale": "Conflicting request"
+                }),
+                &run_ctx,
+            )
+            .await
+            .unwrap();
+        assert!(
+            qs_conflict.is_error
+                && qs_conflict
+                    .content
+                    .contains("conflicting builder policy request"),
+            "strategist must reject conflicting ttl+clear: {:?}",
+            qs_conflict
+        );
+
+        // 3c. Invalid revert_on_pool_reset rejected.
+        let qs_bad_pool = update_tool
+            .execute(
+                json!({
+                    "project_id": "wire-policy",
+                    "harness": "codex",
+                    "model": "gpt-6.3-astra:xhigh",
+                    "temporary_ttl_mins": 45,
+                    "revert_on_pool_reset": "google-ai-typo",
+                    "operator_approved": true,
+                    "rationale": "Typo pool"
+                }),
+                &run_ctx,
+            )
+            .await
+            .unwrap();
+        assert!(
+            qs_bad_pool.is_error && qs_bad_pool.content.contains("unknown revert_on_pool_reset"),
+            "strategist must reject typo pool: {:?}",
+            qs_bad_pool
+        );
+
+        // 3d. Strategist clearing override on strict_model_lock=true without harness/model succeeds
+        // without shutting down running builders and preserves permanent baseline.
+        let _ = rt
+            .set_project_builder_policy_direct(
+                "wire-policy",
+                Some("codex"),
+                Some("gpt-6.3-astra:xhigh"),
+                None,
+                None,
+                None,
+                Some(30),
+                Some("google-ai-ultra"),
+                Some("seed temp"),
+                false,
+                "operator",
+            )
+            .await
+            .unwrap();
+        shutdown_calls.store(0, Ordering::SeqCst);
+        let qs_clear = update_tool
+            .execute(
+                json!({
+                    "project_id": "wire-policy",
+                    "clear_temporary_override": true,
+                    "rationale": "Revert back to baseline early"
+                }),
+                &run_ctx,
+            )
+            .await
+            .unwrap();
+        assert!(
+            !qs_clear.is_error,
+            "strategist clear_temporary_override must succeed: {:?}",
+            qs_clear
+        );
+        assert_eq!(
+            shutdown_calls.load(Ordering::SeqCst),
+            0,
+            "strategist clear_temporary_override MUST NOT shut down running builders"
+        );
+        let final_p = rt.registry().get_project(&pid).await.unwrap().unwrap();
+        assert!(final_p.properties.temporary_model_override.is_none());
+        assert_eq!(final_p.properties.preferred_harness, HarnessKind::Agy);
+        assert_eq!(final_p.properties.preferred_model, "gemini-4-neon-xhigh");
+
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

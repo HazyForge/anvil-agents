@@ -7512,7 +7512,7 @@ impl LiveBridge {
     ) -> Result<ProjectProperties, String> {
         self.set_builder_harness_with_policy(
             project_id,
-            harness,
+            Some(harness),
             model,
             SetBuilderPolicyOpts::default(),
         )
@@ -7524,25 +7524,50 @@ impl LiveBridge {
     pub async fn set_builder_harness_with_policy(
         &self,
         project_id: String,
-        harness: String,
+        harness: Option<String>,
         model: Option<String>,
         opts: SetBuilderPolicyOpts,
     ) -> Result<ProjectProperties, String> {
-        let kind = HarnessKind::parse_loose(&harness).ok_or_else(|| {
-            format!("unsupported harness '{harness}' (supported: pi, codex, claude, agy, master)")
-        })?;
+        let validated_ttl = anvil_protocol::validate_temporary_override_request(
+            opts.temporary_ttl_mins,
+            opts.clear_temporary_override,
+        )?;
+        let validated_revert_pool =
+            anvil_protocol::validate_revert_on_pool_reset(opts.revert_on_pool_reset.as_deref())?;
+        let harness_trimmed = harness
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let parsed_kind = match harness_trimmed {
+            Some(raw) => Some(HarnessKind::parse_loose(raw).ok_or_else(|| {
+                format!("unsupported harness '{raw}' (supported: pi, codex, claude, agy, master)")
+            })?),
+            None => None,
+        };
+        let has_model = model.as_deref().is_some_and(|m| !m.trim().is_empty());
+        let has_policy_change = opts.strict_model_lock.is_some()
+            || opts.coding_min_tier.is_some()
+            || opts.non_coding_flexible.is_some()
+            || validated_ttl.is_some()
+            || opts.clear_temporary_override;
+        if parsed_kind.is_none() && !has_model && !has_policy_change {
+            return Err(
+                "provide `harness` or policy fields (`strict_model_lock`, `coding_min_tier`, `non_coding_flexible`, `clear_temporary_override`)".to_string(),
+            );
+        }
+
         if let Some(ref cli) = self.daemon_client {
             let resp = cli
                 .call(
                     anvil_protocol::ClientRequest::SetBuilderHarness {
                         project_id: project_id.clone(),
-                        harness,
+                        harness: harness_trimmed.unwrap_or_default().to_string(),
                         model: model.clone(),
                         strict_model_lock: opts.strict_model_lock,
                         coding_min_tier: opts.coding_min_tier.clone(),
                         non_coding_flexible: opts.non_coding_flexible,
-                        temporary_ttl_mins: opts.temporary_ttl_mins,
-                        revert_on_pool_reset: opts.revert_on_pool_reset.clone(),
+                        temporary_ttl_mins: validated_ttl,
+                        revert_on_pool_reset: validated_revert_pool.clone(),
                         temporary_reason: opts.temporary_reason.clone(),
                         clear_temporary_override: opts.clear_temporary_override,
                     },
@@ -7554,8 +7579,13 @@ impl LiveBridge {
                 return Ok(proj.properties);
             }
             let mut props = ProjectProperties::default();
-            props.preferred_harness = kind;
-            props.preferred_model = model.unwrap_or_else(|| kind.default_model().to_string());
+            if let Some(kind) = parsed_kind
+                && !opts.clear_temporary_override
+                && validated_ttl.is_none()
+            {
+                props.preferred_harness = kind;
+                props.preferred_model = model.unwrap_or_else(|| kind.default_model().to_string());
+            }
             if let Some(lock) = opts.strict_model_lock {
                 props.strict_model_lock = lock;
             }
@@ -7581,14 +7611,19 @@ impl LiveBridge {
             .as_acquired()
             .map(|b| b.worker_id.clone())
             .unwrap_or_default();
-        // Verify the requested adapter is actually registered on this worker before switching.
-        workers
-            .adapter_for(&wid, kind)
-            .await
-            .map_err(|e| e.to_string())?;
+        let target_kind = parsed_kind.unwrap_or(proj.properties.preferred_harness);
+
+        // Verify the requested adapter is actually registered on this worker when changing or
+        // temporarily overriding the builder target (not for policy-only or override-clear updates).
+        if !opts.clear_temporary_override && (parsed_kind.is_some() || validated_ttl.is_some()) {
+            workers
+                .adapter_for(&wid, target_kind)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
 
         let normalized_model = match model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
-            Some(raw) => Some(match kind {
+            Some(raw) => Some(match target_kind {
                 HarnessKind::Pi => normalize_pi_model(raw),
                 HarnessKind::Codex => normalize_codex_model(raw),
                 HarnessKind::Claude => normalize_claude_model(raw),
@@ -7613,6 +7648,12 @@ impl LiveBridge {
                 Some(Some(tier.as_str().to_string()))
             }
         };
+        let resulting_floor = anvil_protocol::resolve_effective_coding_min_tier(
+            proj.properties.coding_min_tier.as_deref(),
+            coding_min_tier_update
+                .as_ref()
+                .map(|opt| opt.as_deref()),
+        );
         let mut policy = anvil_projects::BuilderPolicyUpdate {
             harness: None,
             model: None,
@@ -7621,56 +7662,87 @@ impl LiveBridge {
             non_coding_flexible: opts.non_coding_flexible,
             temporary_model_override: None,
         };
-        if let Some(ttl_mins) = opts.temporary_ttl_mins.filter(|m| *m > 0) {
+        let effective_target_changed = if opts.clear_temporary_override {
+            // Clearing a temporary override MUST ONLY drop `temporary_model_override` without
+            // mutating `preferred_harness`/`preferred_model` and without killing running builders.
+            policy.temporary_model_override = Some(None);
+            false
+        } else if let Some(ttl_mins) = validated_ttl {
+            if parsed_kind.is_none() && normalized_model.is_none() {
+                return Err(
+                    "temporary_ttl_mins requires `harness` or `model` to specify the temporary builder target"
+                        .to_string(),
+                );
+            }
             let now = chrono::Utc::now();
-            let resolved = normalized_model
-                .clone()
-                .unwrap_or_else(|| kind.default_model().to_string());
+            let resolved = normalized_model.clone().unwrap_or_else(|| {
+                if parsed_kind.is_some() {
+                    target_kind.default_model().to_string()
+                } else {
+                    proj.properties.preferred_model.clone()
+                }
+            });
+            anvil_protocol::validate_coding_model_against_min_tier(
+                pid.as_str(),
+                target_kind.as_str(),
+                &resolved,
+                resulting_floor,
+            )?;
             policy.temporary_model_override = Some(Some(anvil_projects::TemporaryModelOverride {
-                harness: kind,
+                harness: target_kind,
                 model: resolved,
                 reason: opts
                     .temporary_reason
-                    .unwrap_or_else(|| "Operator temporary builder override".to_string()),
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Operator temporary builder override")
+                    .to_string(),
                 created_at: now,
                 expires_at: now + chrono::Duration::minutes(ttl_mins.min(10_080) as i64),
-                revert_on_pool_reset: opts
-                    .revert_on_pool_reset
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty()),
+                revert_on_pool_reset: validated_revert_pool,
                 approved_by: "operator".to_string(),
             }));
+            true
         } else {
-            policy.harness = Some(kind);
-            policy.model = normalized_model;
-            if opts.clear_temporary_override {
-                policy.temporary_model_override = Some(None);
-            }
-        }
-        workers.shutdown_all_for_project(&pid).await;
+            let resolved_model = normalized_model
+                .clone()
+                .or_else(|| parsed_kind.map(|k| k.default_model().to_string()));
+            policy.harness = parsed_kind;
+            policy.model = resolved_model.clone();
+            let same_baseline =
+                parsed_kind.is_none_or(|k| k == proj.properties.preferred_harness)
+                    && resolved_model
+                        .as_deref()
+                        .is_none_or(|rm| proj.properties.preferred_model.eq_ignore_ascii_case(rm));
+            !same_baseline
+        };
         let updated = reg
             .set_preferred_builder_policy(&pid, policy)
             .await
             .map_err(|e| e.to_string())?;
+        if effective_target_changed {
+            workers.shutdown_all_for_project(&pid).await;
 
-        if let Some(binding) = updated.properties.git_repo.as_acquired()
-            && let Ok(ext_list) = workers
-                .discover_external_sessions(&pid, binding, kind, 5)
-                .await
-        {
-            for ext in ext_list {
-                let mut t = TrackedThread::new_external(
-                    format!("ext-{}", ext.session_id),
-                    pid.clone(),
-                    ext.worker_id,
-                    ext.harness_kind,
-                    ext.session_ref,
-                    ext.model,
-                );
-                t.cursor = ext.cursor;
-                t.rolling_summary = ext.summary;
-                t.updated_at = ext.updated_at;
-                let _ = reg.upsert_thread(t).await;
+            if let Some(binding) = updated.properties.git_repo.as_acquired()
+                && let Ok(ext_list) = workers
+                    .discover_external_sessions(&pid, binding, target_kind, 5)
+                    .await
+            {
+                for ext in ext_list {
+                    let mut t = TrackedThread::new_external(
+                        format!("ext-{}", ext.session_id),
+                        pid.clone(),
+                        ext.worker_id,
+                        ext.harness_kind,
+                        ext.session_ref,
+                        ext.model,
+                    );
+                    t.cursor = ext.cursor;
+                    t.rolling_summary = ext.summary;
+                    t.updated_at = ext.updated_at;
+                    let _ = reg.upsert_thread(t).await;
+                }
             }
         }
         Ok(updated.properties)
@@ -12752,5 +12824,292 @@ mod tests {
         assert!(!loaded.events.is_empty());
 
         let _ = std::fs::remove_dir_all(&rec_dir);
+    }
+
+    #[tokio::test]
+    async fn standalone_bridge_temporary_override_validation_and_clear_preserve_baseline_without_shutdown()
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use anvil_workers::{
+            CanonicalThreadEvent, DispatchMode, ExternalSessionSummary, HarnessCapabilities,
+            RawHarnessEmit, ThreadSnapshot, WorkerHarnessAdapter, WorkspaceCheckResult,
+            WorkspaceEvidence,
+        };
+        use async_trait::async_trait;
+
+        struct BridgeCountingAdapter {
+            harness: HarnessKind,
+            shutdown_calls: Arc<AtomicUsize>,
+            ev_tx: broadcast::Sender<CanonicalThreadEvent>,
+            raw_tx: broadcast::Sender<RawHarnessEmit>,
+        }
+        impl BridgeCountingAdapter {
+            fn new(harness: HarnessKind, shutdown_calls: Arc<AtomicUsize>) -> Self {
+                let (ev_tx, _) = broadcast::channel(8);
+                let (raw_tx, _) = broadcast::channel(8);
+                Self {
+                    harness,
+                    shutdown_calls,
+                    ev_tx,
+                    raw_tx,
+                }
+            }
+        }
+        #[async_trait]
+        impl WorkerHarnessAdapter for BridgeCountingAdapter {
+            fn worker_id(&self) -> &WorkerId {
+                static LOCAL: std::sync::OnceLock<WorkerId> = std::sync::OnceLock::new();
+                LOCAL.get_or_init(WorkerId::local)
+            }
+            fn harness_kind(&self) -> HarnessKind {
+                self.harness
+            }
+            fn capabilities(&self) -> HarnessCapabilities {
+                HarnessCapabilities {
+                    harness_kind: self.harness,
+                    transport: "stub".into(),
+                    contract_injection: "stub".into(),
+                    native_follow_up_queue: false,
+                    supports_mid_turn_steer: true,
+                    native_plan_stream: false,
+                    side_thread_strategy: "stub".into(),
+                    default_model: self.harness.default_model().to_string(),
+                    persist_external_sessions: None,
+                }
+            }
+            async fn verify_workspace(&self, _: &str) -> anvil_workers::Result<WorkspaceCheckResult> {
+                Ok(WorkspaceCheckResult {
+                    exists: true,
+                    is_git_repo: true,
+                    default_branch: Some("master".into()),
+                    git_remote: None,
+                })
+            }
+            async fn inspect_workspace_diff(
+                &self,
+                path: &str,
+            ) -> anvil_workers::Result<WorkspaceEvidence> {
+                Ok(WorkspaceEvidence {
+                    workspace_path: path.to_string(),
+                    exists: true,
+                    is_git_repo: true,
+                    branch: Some("master".into()),
+                    head_commit: Some("abc".into()),
+                    status_short: String::new(),
+                    diff_stat: String::new(),
+                    changed_files: Vec::new(),
+                    recent_commits: Vec::new(),
+                    worktrees: Vec::new(),
+                })
+            }
+            async fn init_git_workspace(&self, path: &str) -> anvil_workers::Result<WorkspaceBinding> {
+                Ok(WorkspaceBinding::local(path).with_git_verified(true))
+            }
+            async fn sync_stack_contract(&self, _: &ProjectId, _: &str) -> anvil_workers::Result<()> {
+                Ok(())
+            }
+            async fn configure_launch_scope(
+                &self,
+                _: &ProjectId,
+                _: anvil_workers::BuilderLaunchScope,
+            ) -> anvil_workers::Result<()> {
+                Ok(())
+            }
+            async fn consult_side_thread(
+                &self,
+                _: &WorkspaceBinding,
+                _: &str,
+                _: &str,
+            ) -> anvil_workers::Result<String> {
+                Ok("ok".into())
+            }
+            async fn ensure_managed_thread(
+                &self,
+                pid: &ProjectId,
+                _: &WorkspaceBinding,
+                model: &str,
+            ) -> anvil_workers::Result<TrackedThread> {
+                Ok(TrackedThread::new_managed(
+                    format!("{}-{pid}", self.harness),
+                    pid.clone(),
+                    WorkerId::local(),
+                    self.harness,
+                    "stub://sess",
+                    model,
+                ))
+            }
+            async fn dispatch(
+                &self,
+                _: &ProjectId,
+                _: DispatchMode,
+                _: &str,
+            ) -> anvil_workers::Result<String> {
+                Ok("ok".into())
+            }
+            async fn discover_external_sessions(
+                &self,
+                _: &ProjectId,
+                _: &WorkspaceBinding,
+                _: usize,
+            ) -> anvil_workers::Result<Vec<ExternalSessionSummary>> {
+                Ok(Vec::new())
+            }
+            async fn abort(&self, _: &ProjectId) -> anvil_workers::Result<()> {
+                Ok(())
+            }
+            async fn clear_queue(&self, _: &ProjectId) -> anvil_workers::Result<()> {
+                Ok(())
+            }
+            async fn thread_snapshot(
+                &self,
+                _: &ProjectId,
+            ) -> anvil_workers::Result<Option<ThreadSnapshot>> {
+                Ok(None)
+            }
+            async fn take_delta_since_last_check(
+                &self,
+                _: &ProjectId,
+            ) -> anvil_workers::Result<Option<(String, ThreadSnapshot)>> {
+                Ok(None)
+            }
+            async fn shutdown_project(&self, _: &ProjectId) -> anvil_workers::Result<()> {
+                self.shutdown_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn subscribe(&self) -> broadcast::Receiver<CanonicalThreadEvent> {
+                self.ev_tx.subscribe()
+            }
+            fn subscribe_raw(&self) -> broadcast::Receiver<RawHarnessEmit> {
+                self.raw_tx.subscribe()
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-viz-standalone-ov-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let bridge = LiveBridge::start(Some(dir.clone()), BurstConfigDto::default())
+            .await
+            .expect("start standalone bridge");
+
+        let shutdown_calls = Arc::new(AtomicUsize::new(0));
+        let (reg, workers) = {
+            let g = bridge.inner.read().await;
+            (g.registry.clone(), g.workers.clone())
+        };
+        workers
+            .register(Arc::new(BridgeCountingAdapter::new(
+                HarnessKind::Agy,
+                Arc::clone(&shutdown_calls),
+            )))
+            .await;
+        workers
+            .register(Arc::new(BridgeCountingAdapter::new(
+                HarnessKind::Codex,
+                Arc::clone(&shutdown_calls),
+            )))
+            .await;
+        workers
+            .register(Arc::new(BridgeCountingAdapter::new(
+                HarnessKind::Pi,
+                Arc::clone(&shutdown_calls),
+            )))
+            .await;
+
+        let mut p = Project::new("standalone-ov", "Standalone Ov")
+            .with_preferred_harness(HarnessKind::Agy, "gemini-4-neon-xhigh");
+        p.properties.coding_min_tier = Some("frontier_xhigh".into());
+        reg.register_project(p).await.unwrap();
+
+        // 1. Sub-floor temporary override rejected; conflict rejected; typo pool rejected.
+        let sub = bridge
+            .set_builder_harness_with_policy(
+                "standalone-ov".into(),
+                Some("pi".into()),
+                Some("google-ai-ultra/gemini-3.5-flash-lite".into()),
+                SetBuilderPolicyOpts {
+                    temporary_ttl_mins: Some(30),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(sub.is_err() && sub.unwrap_err().contains("CODING TIER FLOOR VIOLATION"));
+
+        let conflict = bridge
+            .set_builder_harness_with_policy(
+                "standalone-ov".into(),
+                Some("codex".into()),
+                Some("gpt-6.3-astra:xhigh".into()),
+                SetBuilderPolicyOpts {
+                    temporary_ttl_mins: Some(30),
+                    clear_temporary_override: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(conflict.is_err() && conflict.unwrap_err().contains("conflicting"));
+
+        let bad_pool = bridge
+            .set_builder_harness_with_policy(
+                "standalone-ov".into(),
+                Some("codex".into()),
+                Some("gpt-6.3-astra:xhigh".into()),
+                SetBuilderPolicyOpts {
+                    temporary_ttl_mins: Some(30),
+                    revert_on_pool_reset: Some("bad-pool-name".into()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(bad_pool.is_err() && bad_pool.unwrap_err().contains("unknown revert_on_pool_reset"));
+
+        // 2. Valid temporary override installs cleanly, then clear WITHOUT `harness` preserves
+        // baseline and does NOT shut down workers.
+        let installed = bridge
+            .set_builder_harness_with_policy(
+                "standalone-ov".into(),
+                Some("codex".into()),
+                Some("gpt-6.3-astra:xhigh".into()),
+                SetBuilderPolicyOpts {
+                    temporary_ttl_mins: Some(45),
+                    revert_on_pool_reset: Some("agy".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("install valid temp override");
+        assert_eq!(installed.preferred_harness, HarnessKind::Agy);
+        assert_eq!(installed.preferred_model, "gemini-4-neon-xhigh");
+        assert_eq!(
+            installed
+                .temporary_model_override
+                .as_ref()
+                .and_then(|o| o.revert_on_pool_reset.as_deref()),
+            Some("google-ai-ultra")
+        );
+
+        shutdown_calls.store(0, Ordering::SeqCst);
+        let cleared = bridge
+            .set_builder_harness_with_policy(
+                "standalone-ov".into(),
+                None,
+                None,
+                SetBuilderPolicyOpts {
+                    clear_temporary_override: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("clear without harness");
+        assert!(cleared.temporary_model_override.is_none());
+        assert_eq!(cleared.preferred_harness, HarnessKind::Agy);
+        assert_eq!(cleared.preferred_model, "gemini-4-neon-xhigh");
+        assert_eq!(
+            shutdown_calls.load(Ordering::SeqCst),
+            0,
+            "standalone bridge clear_temporary_override MUST NOT shut down running builders"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

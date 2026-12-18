@@ -1708,7 +1708,8 @@ async fn set_project_focus_order(
 #[derive(Deserialize)]
 struct SetHarnessReq {
     project_id: String,
-    harness: String,
+    #[serde(default)]
+    harness: Option<String>,
     #[serde(default)]
     model: Option<String>,
     #[serde(default)]

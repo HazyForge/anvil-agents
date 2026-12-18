@@ -522,6 +522,29 @@ impl ProjectRegistry {
         self.update_properties(project_id, props).await
     }
 
+    /// Compare-and-clear `temporary_model_override` only when the currently persisted override
+    /// still matches `expected`, preventing an auto-revert sweep from clobbering a newer override
+    /// installed concurrently between snapshot and clear.
+    ///
+    /// Returns `Ok(Some(updated_project))` when the matching override was cleared, or `Ok(None)`
+    /// if the project was missing, no override was set, or a different override is now persisted.
+    pub async fn clear_temporary_override_if_matches(
+        &self,
+        project_id: &ProjectId,
+        expected: &TemporaryModelOverride,
+    ) -> Result<Option<Project>> {
+        let Some(project) = self.store.get_project(project_id).await? else {
+            return Ok(None);
+        };
+        if project.properties.temporary_model_override.as_ref() != Some(expected) {
+            return Ok(None);
+        }
+        let mut props = project.properties;
+        props.temporary_model_override = None;
+        let updated = self.update_properties(project_id, props).await?;
+        Ok(Some(updated))
+    }
+
     /// Configure the project's soft desired maximum worktree count (`1..=12`).
     pub async fn set_desired_worktree_limit(
         &self,

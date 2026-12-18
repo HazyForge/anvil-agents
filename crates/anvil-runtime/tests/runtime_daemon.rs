@@ -4384,10 +4384,11 @@ async fn aa012_and_aa013_compact_pm_context_token_separation_and_zero_llm_fast_f
         ("forgeplan", "Forgeplan"),
         ("minutejar", "Minutejar"),
     ] {
-        rt.registry()
-            .register_project(Project::new(id, name).with_summary("Benchmark application"))
-            .await
-            .unwrap();
+        let mut proj = Project::new(id, name).with_summary("Benchmark application");
+        if id == "stockroom" {
+            proj = proj.with_preferred_harness(HarnessKind::Codex, "gpt-6.3-astra:xhigh");
+        }
+        rt.registry().register_project(proj).await.unwrap();
     }
     let ws_path = dir.join("stockroom_ws");
     std::fs::create_dir_all(&ws_path).unwrap();

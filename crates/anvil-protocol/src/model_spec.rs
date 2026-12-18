@@ -29,6 +29,112 @@ pub const DEFAULT_CODEX_MODEL: &str = "gpt-6.3-astra";
 /// Canonical default model for the Antigravity (`agy`) harness.
 pub const DEFAULT_AGY_MODEL: &str = "gemini-4-neon-high";
 
+/// Canonical monitored subscription quota pools tracked by the Quota Strategist rotation engine.
+pub const CANONICAL_SUBSCRIPTION_QUOTA_POOLS: &[&str] = &[
+    "google-ai-ultra",
+    "anthropic-claude",
+    "antigravity-3p",
+    "openai-codex",
+    "google-ai-ultra-external",
+];
+
+/// Normalize a user-supplied quota pool name or recognized alias into one of
+/// [`CANONICAL_SUBSCRIPTION_QUOTA_POOLS`].
+///
+/// Returns `None` for unknown or misspelled pool names so callers validating
+/// `revert_on_pool_reset` fail fast instead of storing a dead pool watcher.
+pub fn normalize_subscription_quota_pool(raw: &str) -> Option<&'static str> {
+    let norm = raw.trim().to_ascii_lowercase().replace(['_', ' '], "-");
+    if norm.is_empty() {
+        return None;
+    }
+    match norm.as_str() {
+        "google-ai-ultra" | "google-ultra" | "gemini" | "agy" | "antigravity" => {
+            Some("google-ai-ultra")
+        }
+        "google-ai-ultra-external"
+        | "google-ultra-external"
+        | "ultra-external"
+        | "pi-external"
+        | "pi" => Some("google-ai-ultra-external"),
+        "antigravity-3p" | "agy-3p" | "antigravity3p" | "agy3p" => Some("antigravity-3p"),
+        "openai-codex" | "codex" | "openai" => Some("openai-codex"),
+        "anthropic-claude" | "claude" | "claude-cli" | "anthropic" => Some("anthropic-claude"),
+        _ => None,
+    }
+}
+
+/// Validate and canonicalize an optional `revert_on_pool_reset` quota pool name.
+/// `None` or blank strings resolve to `Ok(None)`; unknown/typo pool names return a descriptive error.
+pub fn validate_revert_on_pool_reset(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    normalize_subscription_quota_pool(trimmed)
+        .map(|canon| Some(canon.to_string()))
+        .ok_or_else(|| {
+            format!(
+                "unknown revert_on_pool_reset quota pool '{trimmed}' (supported pools: {})",
+                CANONICAL_SUBSCRIPTION_QUOTA_POOLS.join(", ")
+            )
+        })
+}
+
+/// Validate mutually exclusive temporary override request flags across all entry points
+/// (PM tool, HTTP bridge, daemon wire, and Quota Strategist).
+pub fn validate_temporary_override_request(
+    temporary_ttl_mins: Option<u64>,
+    clear_temporary_override: bool,
+) -> Result<Option<u64>, String> {
+    if clear_temporary_override && temporary_ttl_mins.is_some() {
+        return Err(
+            "conflicting builder policy request: cannot specify both `temporary_ttl_mins` and `clear_temporary_override=true`"
+                .to_string(),
+        );
+    }
+    match temporary_ttl_mins {
+        Some(0) => Err("`temporary_ttl_mins` must be >= 1 minute".to_string()),
+        other => Ok(other),
+    }
+}
+
+/// Resolve the resulting `coding_min_tier` after applying an optional policy update
+/// (`None` = unchanged, `Some(None)` = cleared, `Some(Some(tier))` = newly set).
+pub fn resolve_effective_coding_min_tier(
+    existing: Option<&str>,
+    update: Option<Option<&str>>,
+) -> Option<ModelIntelligenceTier> {
+    match update {
+        Some(None) => None,
+        Some(Some(raw)) => ModelIntelligenceTier::parse_loose(raw),
+        None => existing.and_then(ModelIntelligenceTier::parse_loose),
+    }
+}
+
+/// Validate that `(harness, model)` satisfies an optional `coding_min_tier` floor.
+/// Shared identically across install time (PM tool, HTTP bridge, daemon wire, Quota Strategist)
+/// and dispatch time (`dispatch_to_builder`).
+pub fn validate_coding_model_against_min_tier(
+    project_id: &str,
+    harness: &str,
+    model: &str,
+    floor_tier: Option<ModelIntelligenceTier>,
+) -> Result<(), String> {
+    let Some(floor) = floor_tier else {
+        return Ok(());
+    };
+    let candidate_spec = format!("{harness}/{model}");
+    let candidate_tier = infer_model_intelligence_tier(&candidate_spec);
+    if !candidate_tier.satisfies(floor) {
+        return Err(format!(
+            "CODING TIER FLOOR VIOLATION: project `{project_id}` requires read-write coding models >= `{}` — refusing `{candidate_spec}` (inferred tier `{}`; pass `access=\"read_only\"` for research/review leases).",
+            floor.as_str(),
+            candidate_tier.as_str()
+        ));
+    }
+    Ok(())
+}
+
 /// Returns `true` when `token` is a recognized reasoning/thinking effort suffix.
 pub fn is_valid_reasoning_effort(token: &str) -> bool {
     matches!(
@@ -428,5 +534,81 @@ mod tests {
         assert_eq!(normalize_building_slot("pm:world-economy").as_deref(), Some("project_manager:world-economy"));
         assert_eq!(normalize_building_slot("outbound_bus").as_deref(), Some("outbound_composer"));
         assert_eq!(normalize_building_slot("unknown_slot"), None);
+    }
+
+    #[test]
+    fn revert_on_pool_reset_normalizes_valid_pools_and_rejects_typos() {
+        assert_eq!(
+            validate_revert_on_pool_reset(Some("google-ai-ultra")).unwrap(),
+            Some("google-ai-ultra".to_string())
+        );
+        assert_eq!(
+            validate_revert_on_pool_reset(Some("  OPENAI_CODEX ")).unwrap(),
+            Some("openai-codex".to_string())
+        );
+        assert_eq!(
+            validate_revert_on_pool_reset(Some("codex")).unwrap(),
+            Some("openai-codex".to_string())
+        );
+        assert_eq!(
+            validate_revert_on_pool_reset(Some("agy-3p")).unwrap(),
+            Some("antigravity-3p".to_string())
+        );
+        assert_eq!(
+            validate_revert_on_pool_reset(Some("claude")).unwrap(),
+            Some("anthropic-claude".to_string())
+        );
+        assert_eq!(
+            validate_revert_on_pool_reset(Some("pi")).unwrap(),
+            Some("google-ai-ultra-external".to_string())
+        );
+        assert_eq!(validate_revert_on_pool_reset(Some("   ")).unwrap(), None);
+        assert_eq!(validate_revert_on_pool_reset(None).unwrap(), None);
+
+        let err = validate_revert_on_pool_reset(Some("google-ai-ultr")).unwrap_err();
+        assert!(err.contains("unknown revert_on_pool_reset"), "got: {err}");
+        assert!(err.contains("google-ai-ultra"), "got: {err}");
+    }
+
+    #[test]
+    fn temporary_override_request_and_coding_floor_validation() {
+        assert_eq!(validate_temporary_override_request(None, false), Ok(None));
+        assert_eq!(validate_temporary_override_request(None, true), Ok(None));
+        assert_eq!(
+            validate_temporary_override_request(Some(60), false),
+            Ok(Some(60))
+        );
+        assert!(validate_temporary_override_request(Some(60), true).is_err());
+        assert!(validate_temporary_override_request(Some(0), true).is_err());
+        assert!(validate_temporary_override_request(Some(0), false).is_err());
+
+        // Clearing floor (`Some(None)`) MUST NOT fall back to the old floor.
+        assert_eq!(
+            resolve_effective_coding_min_tier(Some("frontier_xhigh"), Some(None)),
+            None
+        );
+        assert_eq!(
+            resolve_effective_coding_min_tier(Some("frontier_xhigh"), None),
+            Some(ModelIntelligenceTier::FrontierXhigh)
+        );
+        assert_eq!(
+            resolve_effective_coding_min_tier(None, Some(Some("frontier_high"))),
+            Some(ModelIntelligenceTier::FrontierHigh)
+        );
+
+        assert!(validate_coding_model_against_min_tier(
+            "demo",
+            "codex",
+            "gpt-6.3-astra:xhigh",
+            Some(ModelIntelligenceTier::FrontierXhigh),
+        )
+        .is_ok());
+        assert!(validate_coding_model_against_min_tier(
+            "demo",
+            "pi",
+            "google-ai-ultra/gemini-3.5-flash-lite",
+            Some(ModelIntelligenceTier::FrontierXhigh),
+        )
+        .is_err());
     }
 }
