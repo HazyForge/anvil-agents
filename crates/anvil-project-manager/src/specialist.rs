@@ -1399,80 +1399,22 @@ async fn run_specialist_via_worker_harness(
         return report;
     };
 
-    // Resolve target workspace binding on a worker host that actually hosts `exec_harness`.
-    let project_binding = if let Some(deps) = runtime_deps {
-        deps.registry
-            .get_project(target_project_id)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|p| p.properties.git_repo.as_acquired().cloned())
-    } else {
-        None
-    };
-
-    let fallback_dir = workspace_path
-        .map(|p| p.to_string_lossy().to_string())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| std::env::temp_dir().to_string_lossy().to_string());
-
-    let mut chosen_binding: Option<WorkspaceBinding> = None;
-    if let Some(ref b) = project_binding
-        && workers.has_adapter(&b.worker_id, exec_harness).await
-    {
-        chosen_binding = Some(b.clone());
-    }
-    if chosen_binding.is_none() && workers.has_adapter(&WorkerId::local(), exec_harness).await {
-        chosen_binding = Some(WorkspaceBinding::local(
-            project_binding
-                .as_ref()
-                .map(|b| b.path.clone())
-                .filter(|p| Path::new(p).is_dir())
-                .unwrap_or_else(|| fallback_dir.clone()),
-        ));
-    }
-    if chosen_binding.is_none() {
-        for host in workers.list_worker_hosts().await {
-            if host.online
-                && !host
-                    .capabilities
-                    .iter()
-                    .any(|c| c.eq_ignore_ascii_case("sandbox"))
-                && host.harnesses.contains(&exec_harness)
-                && workers.has_adapter(&host.worker_id, exec_harness).await
-            {
-                let path = project_binding
-                    .as_ref()
-                    .filter(|b| b.worker_id == host.worker_id)
-                    .map(|b| b.path.clone())
-                    .unwrap_or_else(|| "/tmp".to_string());
-                chosen_binding = Some(WorkspaceBinding::on_worker(host.worker_id, path));
-                break;
-            }
-        }
-    }
-
-    let Some(binding) = chosen_binding else {
+    let emit_err_report = |summary: String, finding: String, suggested_next_step: String| {
         let report = SpecialistAgentReport {
             profile_id: profile.id.clone(),
             profile_name: profile.name.clone(),
             project_id: target_project_id.clone(),
             trigger: trigger.to_string(),
             access: effective_access,
-            target_harness,
+            target_harness: target_harness.clone(),
             outcome: "error".to_string(),
-            summary: format!(
-                "Specialist `{}` requested harness `{exec_harness}` (`{requested_model}`), which is not available on any online worker node (refusing silent substitution).",
-                profile.id
-            ),
-            findings: vec![format!("no online worker adapter found for harness `{exec_harness}`")],
-            suggested_next_step: Some(format!(
-                "Check `{exec_harness}` CLI/auth readiness or switch this agent profile to an online harness."
-            )),
+            summary,
+            findings: vec![finding],
+            suggested_next_step: Some(suggested_next_step),
             commands_run: Vec::new(),
             skills_loaded: loaded_skill_names.to_vec(),
             proposed_work_items: Vec::new(),
-            model: Some(model_badge),
+            model: Some(model_badge.clone()),
             input_tokens: 0,
             output_tokens: 0,
             cached_input_tokens: 0,
@@ -1494,7 +1436,183 @@ async fn run_specialist_via_worker_harness(
             input_tokens: 0,
             output_tokens: 0,
         });
-        return report;
+        report
+    };
+
+    // Resolve and verify target workspace binding on an online worker host that actually hosts
+    // `exec_harness`. Never silently swallow `get_project` errors or fall back to `/tmp` /
+    // `std::env::temp_dir()`.
+    let project_record = if let Some(deps) = runtime_deps {
+        match deps.registry.get_project(target_project_id).await {
+            Ok(Some(proj)) => Some(proj),
+            Ok(None) => {
+                return emit_err_report(
+                    format!(
+                        "Specialist `{}` cannot resolve workspace for project `{target_project_id}`: project is not registered in Anvil",
+                        profile.id
+                    ),
+                    format!("project `{target_project_id}` not found in registry"),
+                    "Register the project and bind a valid git_repo workspace before running this specialist.".to_string(),
+                );
+            }
+            Err(err) => {
+                return emit_err_report(
+                    format!(
+                        "Specialist `{}` failed loading project `{target_project_id}` from registry: {err}",
+                        profile.id
+                    ),
+                    format!("registry get_project(`{target_project_id}`) failed: {err}"),
+                    "Inspect registry storage health before re-running this specialist.".to_string(),
+                );
+            }
+        }
+    } else {
+        None
+    };
+
+    let primary_binding = project_record
+        .as_ref()
+        .and_then(|p| p.properties.git_repo.as_acquired().cloned());
+
+    let mut candidates: Vec<(WorkerId, String)> = Vec::new();
+    if let Some(ws) = workspace_path
+        .map(|p| p.to_string_lossy().trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        let wid = primary_binding
+            .as_ref()
+            .map(|b| b.worker_id.clone())
+            .unwrap_or_else(WorkerId::local);
+        candidates.push((wid, ws));
+    }
+    if let Some(ref b) = primary_binding {
+        let trimmed = b.path.trim().to_string();
+        let already = candidates
+            .iter()
+            .any(|(w, p)| w == &b.worker_id && p == &trimmed);
+        if !already {
+            candidates.push((b.worker_id.clone(), trimmed));
+        }
+    }
+    if let Some(ref proj) = project_record {
+        for rep in &proj.properties.workspace_replicas {
+            let trimmed = rep.path.trim().to_string();
+            let already = candidates
+                .iter()
+                .any(|(w, p)| w == &rep.worker_id && p == &trimmed);
+            if !already {
+                candidates.push((rep.worker_id.clone(), trimmed));
+            }
+        }
+    }
+
+    if candidates.is_empty() {
+        return emit_err_report(
+            format!(
+                "Specialist `{}` cannot resolve workspace for project `{target_project_id}` on harness `{exec_harness}`: no acquired git_repo workspace binding or replica is configured",
+                profile.id
+            ),
+            format!("no bound workspace path for project `{target_project_id}`"),
+            "Bind a valid project git_repo workspace before invoking an external-harness specialist.".to_string(),
+        );
+    }
+
+    let hosts = workers.list_worker_hosts().await;
+    let mut chosen_binding: Option<WorkspaceBinding> = None;
+    let mut saw_online_adapter = false;
+    let mut failure_reasons: Vec<String> = Vec::new();
+
+    for (cand_wid, cand_path) in candidates {
+        let is_local = workers.is_local_worker(&cand_wid).await;
+        let worker_label = workers.worker_label_for(&cand_wid).await;
+        if cand_path.is_empty() {
+            failure_reasons.push(format!(
+                "bound workspace path for project `{target_project_id}` on worker `{worker_label}` (`{cand_wid}`) is empty"
+            ));
+            continue;
+        }
+        let host_entry = hosts.iter().find(|h| {
+            h.worker_id == cand_wid
+                || h.worker_id.as_str().eq_ignore_ascii_case(cand_wid.as_str())
+                || (!h.label.is_empty() && h.label.eq_ignore_ascii_case(cand_wid.as_str()))
+                || (is_local && h.is_local)
+        });
+        if !is_local && let Some(host) = host_entry && !host.online {
+            failure_reasons.push(format!(
+                "worker `{worker_label}` (`{cand_wid}`) is offline for project `{target_project_id}` (expected path `{cand_path}`)"
+            ));
+            continue;
+        }
+
+        let resolved_wid = workers.resolve_worker_id(cand_wid.as_str()).await;
+        let exec_wid = if workers.has_adapter(&cand_wid, exec_harness).await {
+            Some(cand_wid.clone())
+        } else if workers.has_adapter(&resolved_wid, exec_harness).await {
+            Some(resolved_wid)
+        } else if is_local && workers.has_adapter(&WorkerId::local(), exec_harness).await {
+            Some(WorkerId::local())
+        } else {
+            None
+        };
+
+        let Some(exec_wid) = exec_wid else {
+            failure_reasons.push(format!(
+                "worker `{worker_label}` (`{cand_wid}`) does not have online harness `{exec_harness}` for project `{target_project_id}` (expected path `{cand_path}`)"
+            ));
+            continue;
+        };
+        saw_online_adapter = true;
+
+        if is_local && !Path::new(&cand_path).is_dir() {
+            failure_reasons.push(format!(
+                "workspace path `{cand_path}` for project `{target_project_id}` does not exist on executing worker `{worker_label}` (`{exec_wid}`)"
+            ));
+            continue;
+        }
+
+        match workers.verify_workspace(&exec_wid, exec_harness, &cand_path).await {
+            Ok(check) if check.exists => {
+                chosen_binding = Some(WorkspaceBinding::on_worker(exec_wid, cand_path));
+                break;
+            }
+            Ok(_) => {
+                failure_reasons.push(format!(
+                    "workspace path `{cand_path}` for project `{target_project_id}` does not exist on executing worker `{worker_label}` (`{exec_wid}`)"
+                ));
+            }
+            Err(err) => {
+                failure_reasons.push(format!(
+                    "failed verifying workspace path `{cand_path}` for project `{target_project_id}` on executing worker `{worker_label}` (`{exec_wid}`): {err}"
+                ));
+            }
+        }
+    }
+
+    let Some(binding) = chosen_binding else {
+        if !saw_online_adapter {
+            return emit_err_report(
+                format!(
+                    "Specialist `{}` requested harness `{exec_harness}` (`{requested_model}`), which is not available on any online worker hosting project `{target_project_id}` (refusing silent substitution): {}",
+                    profile.id,
+                    failure_reasons.join("; ")
+                ),
+                format!("no online worker adapter found for harness `{exec_harness}` on project `{target_project_id}`"),
+                format!(
+                    "Check `{exec_harness}` CLI/auth readiness on the workspace host or switch this agent profile to an online harness."
+                ),
+            );
+        }
+        let detail = failure_reasons.join("; ");
+        return emit_err_report(
+            format!(
+                "Specialist `{}` cannot run on project `{target_project_id}` (`{exec_harness}`): {detail}",
+                profile.id
+            ),
+            detail,
+            format!(
+                "Verify or rebind the workspace path for project `{target_project_id}` on its executing worker node."
+            ),
+        );
     };
 
     let has_web_tools =
@@ -1779,8 +1897,102 @@ where
     // Apply strictly project-scoped model/harness tuning overrides (if configured for this
     // `(target_project_id, profile.id)` pair) on an ephemeral clone without mutating the global profile.
     let mut effective_profile = profile.clone();
-    if let Some(ref deps) = runtime_deps
-        && let Ok(Some(proj)) = deps.registry.get_project(target_project_id).await
+    let project_record = if let Some(ref deps) = runtime_deps {
+        match deps.registry.get_project(target_project_id).await {
+            Ok(Some(proj)) => Some(proj),
+            Ok(None) => {
+                let summary = format!(
+                    "Specialist `{}` cannot run on project `{target_project_id}`: project is not registered in Anvil",
+                    profile.id
+                );
+                let _ = events_tx.send(CategorizerEvent::SpecialistAgentUpdated {
+                    call_id: None,
+                    requested_model: None,
+                    project_id: target_project_id.to_string(),
+                    profile_id: profile.id.clone(),
+                    profile_name: profile.name.clone(),
+                    trigger: trigger.to_string(),
+                    access: LeaseAccess::ReadOnly.as_str().to_string(),
+                    status: "error".to_string(),
+                    target_harness: target_harness.clone(),
+                    skills: Vec::new(),
+                    summary: summary.clone(),
+                    findings: vec![summary.clone()],
+                    model: profile.model.clone(),
+                    input_tokens: 0,
+                    output_tokens: 0,
+                });
+                return SpecialistAgentReport {
+                    profile_id: profile.id.clone(),
+                    profile_name: profile.name.clone(),
+                    project_id: target_project_id.clone(),
+                    trigger: trigger.to_string(),
+                    access: LeaseAccess::ReadOnly,
+                    target_harness,
+                    outcome: "error".to_string(),
+                    summary,
+                    findings: vec![format!("project `{target_project_id}` not found in registry")],
+                    suggested_next_step: Some(
+                        "Register the project and bind its workspace before invoking this specialist.".to_string(),
+                    ),
+                    commands_run: Vec::new(),
+                    skills_loaded: Vec::new(),
+                    proposed_work_items: Vec::new(),
+                    model: profile.model.clone(),
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cached_input_tokens: 0,
+                };
+            }
+            Err(err) => {
+                let summary = format!(
+                    "Specialist `{}` failed loading project `{target_project_id}` from registry: {err}",
+                    profile.id
+                );
+                let _ = events_tx.send(CategorizerEvent::SpecialistAgentUpdated {
+                    call_id: None,
+                    requested_model: None,
+                    project_id: target_project_id.to_string(),
+                    profile_id: profile.id.clone(),
+                    profile_name: profile.name.clone(),
+                    trigger: trigger.to_string(),
+                    access: LeaseAccess::ReadOnly.as_str().to_string(),
+                    status: "error".to_string(),
+                    target_harness: target_harness.clone(),
+                    skills: Vec::new(),
+                    summary: summary.clone(),
+                    findings: vec![summary.clone()],
+                    model: profile.model.clone(),
+                    input_tokens: 0,
+                    output_tokens: 0,
+                });
+                return SpecialistAgentReport {
+                    profile_id: profile.id.clone(),
+                    profile_name: profile.name.clone(),
+                    project_id: target_project_id.clone(),
+                    trigger: trigger.to_string(),
+                    access: LeaseAccess::ReadOnly,
+                    target_harness,
+                    outcome: "error".to_string(),
+                    summary,
+                    findings: vec![format!("registry get_project(`{target_project_id}`) failed: {err}")],
+                    suggested_next_step: Some(
+                        "Inspect registry storage health before re-running this specialist.".to_string(),
+                    ),
+                    commands_run: Vec::new(),
+                    skills_loaded: Vec::new(),
+                    proposed_work_items: Vec::new(),
+                    model: profile.model.clone(),
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cached_input_tokens: 0,
+                };
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(ref proj) = project_record
         && let Some(tuning) = proj.properties.tuning_for_agent(&profile.id)
     {
         if let Some(ref ho) = tuning.harness_override {
@@ -1844,6 +2056,91 @@ where
     // Enforce strict read-only execution for reusable Specialist Agents: they inspect one target
     // project and send a message/proposal back to its Project Manager (never editing code directly).
     let effective_access = LeaseAccess::ReadOnly;
+
+    // Verify that any supplied/bound local workspace path actually exists on disk before running
+    // native workspace tools against it (never run against a stale/nonexistent bound directory).
+    let resolved_native_ws: Option<PathBuf> = if let Some(ws) = workspace_path {
+        if ws.is_dir() {
+            Some(ws.to_path_buf())
+        } else {
+            let primary = project_record
+                .as_ref()
+                .and_then(|p| p.properties.git_repo.as_acquired());
+            let worker_desc = primary
+                .map(|b| b.worker_id.to_string())
+                .unwrap_or_else(|| "local".to_string());
+            let binding_is_remote = if let (Some(deps), Some(b)) = (runtime_deps.as_ref(), primary)
+                && let Some(ref w) = deps.workers
+            {
+                !w.is_local_worker(&b.worker_id).await
+            } else {
+                false
+            };
+            let local_replica = if binding_is_remote {
+                project_record.as_ref().and_then(|proj| {
+                    proj.properties.workspace_replicas.iter().find_map(|rep| {
+                        let p = PathBuf::from(rep.path.trim());
+                        p.is_dir().then_some(p)
+                    })
+                })
+            } else {
+                None
+            };
+            if let Some(rep_dir) = local_replica {
+                Some(rep_dir)
+            } else {
+                let summary = format!(
+                    "Specialist `{}` cannot inspect project `{target_project_id}`: expected workspace path `{}` (worker `{worker_desc}`) does not exist on the executing node",
+                    profile.id,
+                    ws.display()
+                );
+                let _ = events_tx.send(CategorizerEvent::SpecialistAgentUpdated {
+                    call_id: None,
+                    requested_model: None,
+                    project_id: target_project_id.to_string(),
+                    profile_id: profile.id.clone(),
+                    profile_name: profile.name.clone(),
+                    trigger: trigger.to_string(),
+                    access: effective_access.as_str().to_string(),
+                    status: "error".to_string(),
+                    target_harness: target_harness.clone(),
+                    skills: loaded_skill_names.clone(),
+                    summary: summary.clone(),
+                    findings: vec![summary.clone()],
+                    model: profile.model.clone(),
+                    input_tokens: 0,
+                    output_tokens: 0,
+                });
+                return SpecialistAgentReport {
+                    profile_id: profile.id.clone(),
+                    profile_name: profile.name.clone(),
+                    project_id: target_project_id.clone(),
+                    trigger: trigger.to_string(),
+                    access: effective_access,
+                    target_harness,
+                    outcome: "error".to_string(),
+                    summary,
+                    findings: vec![format!(
+                        "missing workspace `{}` for project `{target_project_id}` on worker `{worker_desc}`",
+                        ws.display()
+                    )],
+                    suggested_next_step: Some(format!(
+                        "Verify or rebind the workspace path for project `{target_project_id}` on worker `{worker_desc}`."
+                    )),
+                    commands_run: Vec::new(),
+                    skills_loaded: loaded_skill_names,
+                    proposed_work_items: Vec::new(),
+                    model: profile.model.clone(),
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cached_input_tokens: 0,
+                };
+            }
+        }
+    } else {
+        None
+    };
+
     let _ = events_tx.send(CategorizerEvent::SpecialistAgentUpdated {
         call_id: None,
         requested_model: None,
@@ -2001,7 +2298,7 @@ where
         None
     };
 
-    let ws_opt: Option<PathBuf> = workspace_path.map(Path::to_path_buf);
+    let ws_opt: Option<PathBuf> = resolved_native_ws;
 
     if profile_allows_tool(profile, "git_diff")
         && let Some(ws) = ws_opt.clone()

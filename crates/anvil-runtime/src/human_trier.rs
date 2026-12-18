@@ -29,8 +29,8 @@ use anvil_project_manager::{
     compose_project_contexts_for_agent, run_readonly_pm_consult,
 };
 use anvil_projects::{
-    HarnessKind, ProjectId, ProjectSignalPacket, ProjectSignalSourceKind, ScheduleTarget,
-    ScheduledTask, WorkItemId, WorkItemStatus, WorkerId, WorkspaceBinding,
+    HarnessKind, Project, ProjectId, ProjectSignalPacket, ProjectSignalSourceKind, PropertyState,
+    ScheduleTarget, ScheduledTask, WorkItemId, WorkItemStatus, WorkerId, WorkspaceBinding,
     default_specialist_model_for_harness, infer_specialist_harness_from_model,
 };
 use anvil_protocol::{
@@ -38,7 +38,7 @@ use anvil_protocol::{
     OpsCodeLanguage, PeerBrowserRpcRequest, PeerBrowserRpcResponse,
 };
 use anvil_tools::{CompositionRole, HumanTrierTool};
-use anvil_workers::EphemeralHarnessRunSpec;
+use anvil_workers::{EphemeralHarnessRunSpec, WorkerRegistry};
 use async_trait::async_trait;
 use base64::Engine as _;
 use harness::openai::{META_IMAGE_DATA_URL, response_model};
@@ -92,6 +92,331 @@ struct DeployedFeedbackState {
     summary: String,
 }
 
+#[derive(Debug, Clone)]
+struct ResolvedTrierWorkspace {
+    /// Canonical `(worker_id, path)` verified to exist on the executing worker node.
+    binding: WorkspaceBinding,
+    /// Verified local directory on this daemon host if available for local preview/doc tools.
+    local_workspace_root: Option<PathBuf>,
+}
+
+async fn is_worker_local(
+    workers: &WorkerRegistry,
+    local_node_id: &str,
+    local_node_label: &str,
+    worker_id: &WorkerId,
+) -> bool {
+    workers.is_local_worker(worker_id).await
+        || worker_id.as_str().eq_ignore_ascii_case(local_node_id)
+        || (!local_node_label.is_empty()
+            && worker_id.as_str().eq_ignore_ascii_case(local_node_label))
+}
+
+async fn resolve_worker_display_label(
+    workers: &WorkerRegistry,
+    local_node_id: &str,
+    local_node_label: &str,
+    worker_id: &WorkerId,
+) -> String {
+    let label = workers.worker_label_for(worker_id).await;
+    if !label.trim().is_empty() && !label.eq_ignore_ascii_case("local") {
+        return label;
+    }
+    if is_worker_local(workers, local_node_id, local_node_label, worker_id).await
+        && !local_node_label.trim().is_empty()
+    {
+        return local_node_label.to_string();
+    }
+    worker_id.to_string()
+}
+
+async fn load_trier_project(
+    registry: &anvil_projects::ProjectRegistry,
+    pid: &ProjectId,
+    worker_hint: &str,
+) -> CategorizerResult<Project> {
+    match registry.get_project(pid).await {
+        Ok(Some(proj)) => Ok(proj),
+        Ok(None) => Err(CategorizerError::Other(format!(
+            "Human Trier cannot resolve workspace for project `{pid}` on worker `{worker_hint}`: project is not registered in Anvil (expected bound git_repo workspace)"
+        ))),
+        Err(err) => Err(CategorizerError::Other(format!(
+            "Human Trier failed loading project `{pid}` from registry on worker `{worker_hint}`: {err}"
+        ))),
+    }
+}
+
+/// Resolve and verify that a project-scoped Human Trier run has a real, existing workspace on the
+/// executing worker node. Never falls back to `/tmp` or `std::env::temp_dir()`.
+async fn resolve_and_verify_trier_project_workspace(
+    workers: &WorkerRegistry,
+    local_node_id: &str,
+    local_node_label: &str,
+    proj: &Project,
+    explicit_target_node: Option<&str>,
+    exec_harness: Option<HarnessKind>,
+) -> std::result::Result<ResolvedTrierWorkspace, String> {
+    let primary_binding = proj.properties.git_repo.as_acquired();
+    let explicit_node = explicit_target_node
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut all_candidates: Vec<(WorkerId, String)> = Vec::new();
+    if let Some(b) = primary_binding {
+        all_candidates.push((b.worker_id.clone(), b.path.trim().to_string()));
+    }
+    for rep in &proj.properties.workspace_replicas {
+        let rep_path = rep.path.trim().to_string();
+        let mut already_same = false;
+        for (existing_wid, _) in &all_candidates {
+            if workers.is_same_worker(existing_wid, &rep.worker_id).await {
+                already_same = true;
+                break;
+            }
+        }
+        if !already_same {
+            all_candidates.push((rep.worker_id.clone(), rep_path));
+        }
+    }
+
+    if all_candidates.is_empty() {
+        let worker_hint = explicit_node.unwrap_or(if local_node_label.is_empty() {
+            local_node_id
+        } else {
+            local_node_label
+        });
+        let repo_state = match &proj.properties.git_repo {
+            PropertyState::Missing => "missing",
+            PropertyState::Dismissed => "dismissed",
+            PropertyState::Acquired(_) => "empty",
+        };
+        return Err(format!(
+            "Human Trier cannot resolve workspace for project `{}` on worker `{worker_hint}`: expected an acquired git_repo workspace binding, but project git_repo is {repo_state}",
+            proj.id
+        ));
+    }
+
+    let hosts = workers.list_worker_hosts().await;
+
+    let candidates_to_try: Vec<(WorkerId, String)> = if let Some(node_sel) = explicit_node {
+        let matched_host = hosts.iter().find(|h| {
+            h.worker_id.as_str().eq_ignore_ascii_case(node_sel)
+                || h.label.eq_ignore_ascii_case(node_sel)
+                || (node_sel.eq_ignore_ascii_case("local") && h.is_local)
+        });
+        let target_wid = matched_host
+            .map(|h| h.worker_id.clone())
+            .unwrap_or_else(|| {
+                if node_sel.eq_ignore_ascii_case("local")
+                    || node_sel.eq_ignore_ascii_case(local_node_id)
+                    || (!local_node_label.is_empty()
+                        && node_sel.eq_ignore_ascii_case(local_node_label))
+                {
+                    WorkerId::new(local_node_id)
+                } else {
+                    WorkerId::new(node_sel)
+                }
+            });
+        let target_is_local =
+            is_worker_local(workers, local_node_id, local_node_label, &target_wid).await;
+
+        let mut matched_path: Option<String> = None;
+        if let Some(b) = primary_binding {
+            let binding_is_local =
+                is_worker_local(workers, local_node_id, local_node_label, &b.worker_id).await;
+            if (target_is_local && binding_is_local)
+                || workers.is_same_worker(&b.worker_id, &target_wid).await
+                || b.worker_id.as_str().eq_ignore_ascii_case(node_sel)
+            {
+                matched_path = Some(b.path.trim().to_string());
+            }
+        }
+        if matched_path.is_none() {
+            for rep in &proj.properties.workspace_replicas {
+                let rep_is_local =
+                    is_worker_local(workers, local_node_id, local_node_label, &rep.worker_id).await;
+                if (target_is_local && rep_is_local)
+                    || workers.is_same_worker(&rep.worker_id, &target_wid).await
+                    || rep.worker_id.as_str().eq_ignore_ascii_case(node_sel)
+                    || (!rep.worker_label.is_empty()
+                        && rep.worker_label.eq_ignore_ascii_case(node_sel))
+                {
+                    matched_path = Some(rep.path.trim().to_string());
+                    break;
+                }
+            }
+        }
+
+        let Some(path) = matched_path else {
+            let expected_desc = all_candidates
+                .iter()
+                .map(|(w, p)| format!("`{p}` on worker `{w}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!(
+                "Human Trier cannot resolve workspace for project `{}` on requested worker `{node_sel}`: no bound workspace or replica exists on `{node_sel}` (configured workspaces: {expected_desc})",
+                proj.id
+            ));
+        };
+        vec![(target_wid, path)]
+    } else {
+        all_candidates
+    };
+
+    let mut local_verified_replica: Option<PathBuf> = None;
+    for rep in &proj.properties.workspace_replicas {
+        let rep_path = rep.path.trim();
+        if !rep_path.is_empty()
+            && is_worker_local(workers, local_node_id, local_node_label, &rep.worker_id).await
+            && Path::new(rep_path).is_dir()
+        {
+            local_verified_replica = Some(PathBuf::from(rep_path));
+            break;
+        }
+    }
+
+    let mut failure_reasons: Vec<String> = Vec::new();
+    for (cand_wid, cand_path) in candidates_to_try {
+        let is_local = is_worker_local(workers, local_node_id, local_node_label, &cand_wid).await;
+        let worker_label =
+            resolve_worker_display_label(workers, local_node_id, local_node_label, &cand_wid).await;
+
+        if cand_path.is_empty() {
+            failure_reasons.push(format!(
+                "bound workspace path for project `{}` on worker `{worker_label}` (`{cand_wid}`) is empty",
+                proj.id
+            ));
+            continue;
+        }
+
+        let host_entry = hosts.iter().find(|h| {
+            h.worker_id == cand_wid
+                || h.worker_id.as_str().eq_ignore_ascii_case(cand_wid.as_str())
+                || (!h.label.is_empty() && h.label.eq_ignore_ascii_case(cand_wid.as_str()))
+                || (is_local && h.is_local)
+        });
+        if !is_local && let Some(host) = host_entry && !host.online {
+            failure_reasons.push(format!(
+                "worker `{worker_label}` (`{cand_wid}`) is offline for project `{}` (expected path `{cand_path}`)",
+                proj.id
+            ));
+            continue;
+        }
+
+        match exec_harness {
+            Some(harness) => {
+                let resolved_wid = workers.resolve_worker_id(cand_wid.as_str()).await;
+                let exec_wid = if workers.has_adapter(&cand_wid, harness).await {
+                    Some(cand_wid.clone())
+                } else if workers.has_adapter(&resolved_wid, harness).await {
+                    Some(resolved_wid)
+                } else if is_local && workers.has_adapter(&WorkerId::local(), harness).await {
+                    Some(WorkerId::local())
+                } else {
+                    None
+                };
+
+                let Some(exec_wid) = exec_wid else {
+                    failure_reasons.push(format!(
+                        "worker `{worker_label}` (`{cand_wid}`) does not have online harness `{harness}` for project `{}` (expected path `{cand_path}`)",
+                        proj.id
+                    ));
+                    continue;
+                };
+
+                if is_local && !Path::new(&cand_path).is_dir() {
+                    failure_reasons.push(format!(
+                        "workspace path `{cand_path}` for project `{}` does not exist on executing worker `{worker_label}` (`{exec_wid}`)",
+                        proj.id
+                    ));
+                    continue;
+                }
+
+                match workers.verify_workspace(&exec_wid, harness, &cand_path).await {
+                    Ok(check) if check.exists => {
+                        let local_ws = if is_local {
+                            Some(PathBuf::from(&cand_path))
+                        } else {
+                            local_verified_replica.clone()
+                        };
+                        return Ok(ResolvedTrierWorkspace {
+                            binding: WorkspaceBinding::on_worker(exec_wid, cand_path),
+                            local_workspace_root: local_ws,
+                        });
+                    }
+                    Ok(_) => {
+                        failure_reasons.push(format!(
+                            "workspace path `{cand_path}` for project `{}` does not exist on executing worker `{worker_label}` (`{exec_wid}`)",
+                            proj.id
+                        ));
+                    }
+                    Err(err) => {
+                        failure_reasons.push(format!(
+                            "failed verifying workspace path `{cand_path}` for project `{}` on executing worker `{worker_label}` (`{exec_wid}`): {err}",
+                            proj.id
+                        ));
+                    }
+                }
+            }
+            None => {
+                if is_local {
+                    if Path::new(&cand_path).is_dir() {
+                        return Ok(ResolvedTrierWorkspace {
+                            binding: WorkspaceBinding::on_worker(cand_wid, cand_path.clone()),
+                            local_workspace_root: Some(PathBuf::from(cand_path)),
+                        });
+                    }
+                    failure_reasons.push(format!(
+                        "workspace path `{cand_path}` for project `{}` does not exist on executing worker `{worker_label}` (`{cand_wid}`)",
+                        proj.id
+                    ));
+                } else {
+                    let probe_wid = host_entry
+                        .map(|h| h.worker_id.clone())
+                        .unwrap_or_else(|| cand_wid.clone());
+                    let caps = workers.list_capabilities(&probe_wid).await;
+                    let Some(probe_harness) = caps.first().map(|c| c.harness_kind) else {
+                        failure_reasons.push(format!(
+                            "cannot verify workspace path `{cand_path}` for project `{}` on worker `{worker_label}` (`{cand_wid}`): worker is offline or has no reachable adapter",
+                            proj.id
+                        ));
+                        continue;
+                    };
+                    match workers
+                        .verify_workspace(&probe_wid, probe_harness, &cand_path)
+                        .await
+                    {
+                        Ok(check) if check.exists => {
+                            return Ok(ResolvedTrierWorkspace {
+                                binding: WorkspaceBinding::on_worker(probe_wid, cand_path),
+                                local_workspace_root: local_verified_replica.clone(),
+                            });
+                        }
+                        Ok(_) => {
+                            failure_reasons.push(format!(
+                                "workspace path `{cand_path}` for project `{}` does not exist on executing worker `{worker_label}` (`{probe_wid}`)",
+                                proj.id
+                            ));
+                        }
+                        Err(err) => {
+                            failure_reasons.push(format!(
+                                "failed verifying workspace path `{cand_path}` for project `{}` on executing worker `{worker_label}` (`{probe_wid}`): {err}",
+                                proj.id
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Err(format!(
+        "Human Trier failed to resolve a valid workspace for project `{}`: {}",
+        proj.id,
+        failure_reasons.join("; ")
+    ))
+}
+
 /// Real tool-calling Human Trier QA agent built directly on bare [`harness::Harness`].
 pub struct HarnessHumanTrierAgent<M: Model + Clone + 'static> {
     models: SlotModelResolver<M>,
@@ -122,8 +447,8 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
         req: &HumanTrierRequest,
         target_project: Option<&ProjectId>,
         project_summary: Option<&str>,
-        project_binding: Option<&WorkspaceBinding>,
-        workspace_root: Option<&Path>,
+        verified_project_binding: Option<WorkspaceBinding>,
+        local_workspace_root: Option<&Path>,
         default_node: Option<&str>,
         system_prompt: &str,
         persona_badge: &str,
@@ -132,65 +457,75 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
         let workers = self.runtime.workers();
         let model_badge = format!("{exec_harness}:{requested_model}");
 
-        // Resolve worker host with `exec_harness`, honoring explicit `default_node` (including
-        // explicit Sandbox targeting!) while NEVER silently spilling onto untargeted sandboxes.
-        let mut chosen_binding: Option<WorkspaceBinding> = None;
-        if let Some(node_sel) = default_node.map(str::trim).filter(|s| !s.is_empty()) {
-            for host in workers.list_worker_hosts().await {
-                let matches = host.worker_id.as_str().eq_ignore_ascii_case(node_sel)
-                    || host.label.eq_ignore_ascii_case(node_sel)
-                    || (node_sel.eq_ignore_ascii_case("local") && host.is_local);
-                if matches
-                    && host.online
-                    && workers.has_adapter(&host.worker_id, exec_harness).await
-                {
-                    let path = project_binding
-                        .filter(|b| b.worker_id == host.worker_id)
-                        .map(|b| b.path.clone())
-                        .or_else(|| workspace_root.map(|p| p.to_string_lossy().to_string()))
-                        .unwrap_or_else(|| "/tmp".to_string());
-                    chosen_binding = Some(WorkspaceBinding::on_worker(host.worker_id, path));
-                    break;
+        // Project-scoped runs MUST use an already-verified workspace binding on the executing
+        // worker node (never falling back to `/tmp` or `std::env::temp_dir()`). Only ad-hoc
+        // non-project (`target_project == None`) URL checks may use a scratch working directory.
+        let binding = if let Some(pid) = target_project {
+            match verified_project_binding {
+                Some(b) => b,
+                None => {
+                    let worker_hint = default_node
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(self.runtime.identity().label.as_str());
+                    return Err(CategorizerError::Other(format!(
+                        "Human Trier refused to run external harness `{exec_harness}` for project `{pid}` on worker `{worker_hint}`: no verified workspace binding resolved"
+                    )));
                 }
             }
-        }
-        if chosen_binding.is_none()
-            && let Some(b) = project_binding
-            && workers.has_adapter(&b.worker_id, exec_harness).await
-        {
-            chosen_binding = Some(b.clone());
-        }
-        if chosen_binding.is_none() && workers.has_adapter(&WorkerId::local(), exec_harness).await {
-            let local_dir = workspace_root
-                .filter(|p| p.is_dir())
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_else(|| std::env::temp_dir().to_string_lossy().to_string());
-            chosen_binding = Some(WorkspaceBinding::local(local_dir));
-        }
-        if chosen_binding.is_none() {
-            for host in workers.list_worker_hosts().await {
-                if host.online
-                    && !host
-                        .capabilities
-                        .iter()
-                        .any(|c| c.eq_ignore_ascii_case("sandbox"))
-                    && host.harnesses.contains(&exec_harness)
-                    && workers.has_adapter(&host.worker_id, exec_harness).await
-                {
-                    let path = project_binding
-                        .filter(|b| b.worker_id == host.worker_id)
-                        .map(|b| b.path.clone())
-                        .unwrap_or_else(|| "/tmp".to_string());
-                    chosen_binding = Some(WorkspaceBinding::on_worker(host.worker_id, path));
-                    break;
+        } else {
+            // Ad-hoc general check without a tracked project (`target_project == None`): pick
+            // an online worker host with `exec_harness`, honoring explicit `default_node` while
+            // never silently spilling onto untargeted sandboxes.
+            let mut chosen_binding: Option<WorkspaceBinding> = None;
+            if let Some(node_sel) = default_node.map(str::trim).filter(|s| !s.is_empty()) {
+                for host in workers.list_worker_hosts().await {
+                    let matches = host.worker_id.as_str().eq_ignore_ascii_case(node_sel)
+                        || host.label.eq_ignore_ascii_case(node_sel)
+                        || (node_sel.eq_ignore_ascii_case("local") && host.is_local);
+                    if matches
+                        && host.online
+                        && workers.has_adapter(&host.worker_id, exec_harness).await
+                    {
+                        let scratch = if host.is_local {
+                            std::env::temp_dir().to_string_lossy().to_string()
+                        } else {
+                            "/tmp".to_string()
+                        };
+                        chosen_binding = Some(WorkspaceBinding::on_worker(host.worker_id, scratch));
+                        break;
+                    }
                 }
             }
-        }
-
-        let Some(binding) = chosen_binding else {
-            return Err(CategorizerError::Other(format!(
-                "Human Trier requested harness `{exec_harness}` (`{requested_model}`), which is not available on any online worker node (refusing silent model substitution)."
-            )));
+            if chosen_binding.is_none() && workers.has_adapter(&WorkerId::local(), exec_harness).await {
+                chosen_binding = Some(WorkspaceBinding::local(
+                    std::env::temp_dir().to_string_lossy().to_string(),
+                ));
+            }
+            if chosen_binding.is_none() {
+                for host in workers.list_worker_hosts().await {
+                    if host.online
+                        && !host
+                            .capabilities
+                            .iter()
+                            .any(|c| c.eq_ignore_ascii_case("sandbox"))
+                        && host.harnesses.contains(&exec_harness)
+                        && workers.has_adapter(&host.worker_id, exec_harness).await
+                    {
+                        chosen_binding =
+                            Some(WorkspaceBinding::on_worker(host.worker_id, "/tmp".to_string()));
+                        break;
+                    }
+                }
+            }
+            match chosen_binding {
+                Some(b) => b,
+                None => {
+                    return Err(CategorizerError::Other(format!(
+                        "Human Trier requested harness `{exec_harness}` (`{requested_model}`), which is not available on any online worker node (refusing silent model substitution)."
+                    )));
+                }
+            }
         };
 
         // If a local loopback `target_url` isn't serving a healthy HTTP app yet (or its port is
@@ -199,9 +534,10 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
         let (effective_target_url, _preview_guard) = maybe_start_loopback_preview(
             req.target_url.as_deref(),
             req.launch_hint.as_deref(),
-            workspace_root,
+            local_workspace_root,
         )
-        .await;
+        .await
+        .map_err(CategorizerError::Other)?;
         let effective_url_ref = effective_target_url
             .as_deref()
             .or(req.target_url.as_deref());
@@ -359,7 +695,7 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                 invocation_id: format!("ext-trier-{}", &Uuid::new_v4().simple().to_string()[..8]),
                 capability_name: format!("external_harness:{exec_harness}"),
                 capability_kind: "tool".to_string(),
-                success: true,
+                success: !parsed.verdict.eq_ignore_ascii_case("blocked"),
                 result_summary: truncate_chars(&summary_with_badge, 140),
             });
             let bay_status = if parsed.verdict == "issues_found" || parsed.verdict == "blocked" {
@@ -420,6 +756,7 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
         active_persona_name: String,
         target_project: Option<ProjectId>,
         workspace_root: Option<PathBuf>,
+        ops_cwd: Option<String>,
         default_node: Option<String>,
         browser_profile: String,
         linked_work_ids: Vec<String>,
@@ -1029,9 +1366,11 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
         let t_run_app = {
             let rt = rt.clone();
             let default_node = default_node.clone();
-            let ws_cwd = workspace_root
-                .as_ref()
-                .map(|p| p.to_string_lossy().to_string());
+            let ws_cwd = ops_cwd.or_else(|| {
+                workspace_root
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string())
+            });
             Arc::new(FnTool::new(
                 ToolSpec::new(
                     HumanTrierTool::RunAppAsUser.name(),
@@ -1131,6 +1470,12 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                                 "No local workspace path is bound for this target. Use `ask_project_manager` or test via the provided URL directly.",
                             ));
                         };
+                        if !ws.is_dir() {
+                            return Ok(ToolOutput::error(format!(
+                                "workspace directory `{}` does not exist on local node",
+                                ws.display()
+                            )));
+                        }
                         let rel = args["path"]
                             .as_str()
                             .map(str::trim)
@@ -1722,26 +2067,26 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
         };
         req.profile_id = Some(active_profile_id.clone());
 
-        let project_record = match target_project.as_ref() {
-            Some(pid) => self
-                .runtime
-                .registry()
-                .get_project(pid)
-                .await
-                .ok()
-                .flatten(),
-            None => None,
+        let identity_for_lookup = self.runtime.identity();
+        let default_worker_hint = if identity_for_lookup.label.trim().is_empty() {
+            identity_for_lookup.node_id.as_str()
+        } else {
+            identity_for_lookup.label.as_str()
         };
-        if let Some(ref proj) = project_record
-            && proj.properties.is_agent_disabled(&active_profile_id)
-        {
-            return Err(CategorizerError::Other(format!(
-                "Human Trier profile `{active_profile_id}` is disabled for project `{}` in per-project tuning",
-                proj.id
-            )));
-        }
-        let project_tuning = project_record
-            .as_ref()
+        let lookup_worker_hint = req
+            .target_node
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_worker_hint);
+        let project_lookup: CategorizerResult<Option<Project>> = match target_project.as_ref() {
+            Some(pid) => load_trier_project(&self.runtime.registry(), pid, lookup_worker_hint)
+                .await
+                .map(Some),
+            None => Ok(None),
+        };
+        let project_record_preview = project_lookup.as_ref().ok().and_then(|p| p.as_ref());
+        let project_tuning = project_record_preview
             .and_then(|p| p.properties.tuning_for_agent(&active_profile_id))
             .cloned();
 
@@ -1765,7 +2110,7 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
                 req.model_override = tuning.model_override.clone();
             }
         }
-        if let Some(ref proj) = project_record {
+        if let Some(proj) = project_record_preview {
             if req.target_url.is_none() {
                 req.target_url = proj.properties.preview_url.clone();
             }
@@ -1808,15 +2153,12 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
             }
         }
 
-        let binding = project_record
-            .as_ref()
-            .and_then(|p| p.properties.git_repo.as_acquired());
-        let workspace_root: Option<PathBuf> = binding.map(|b| PathBuf::from(&b.path));
-        let default_node = req
+        let explicit_target_node = req
             .target_node
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| binding.map(|b| b.worker_id.to_string()));
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         let browser_profile = sanitize_profile_slug(&format!(
             "trier-{}",
             target_project
@@ -1960,6 +2302,46 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
             ));
         }
         let result = async {
+            let project_record = project_lookup?;
+            if let Some(ref proj) = project_record
+                && proj.properties.is_agent_disabled(&active_profile_id)
+            {
+                return Err(CategorizerError::Other(format!(
+                    "Human Trier profile `{active_profile_id}` is disabled for project `{}` in per-project tuning",
+                    proj.id
+                )));
+            }
+
+            let resolved_project_ws = if let Some(ref proj) = project_record {
+                let workers = self.runtime.workers();
+                let identity = self.runtime.identity();
+                Some(
+                    resolve_and_verify_trier_project_workspace(
+                        &workers,
+                        identity.node_id.as_str(),
+                        identity.label.as_str(),
+                        proj,
+                        explicit_target_node.as_deref(),
+                        external_harness,
+                    )
+                    .await
+                    .map_err(CategorizerError::Other)?,
+                )
+            } else {
+                None
+            };
+
+            let workspace_root: Option<PathBuf> = resolved_project_ws
+                .as_ref()
+                .and_then(|ws| ws.local_workspace_root.clone());
+            let ops_cwd: Option<String> = resolved_project_ws
+                .as_ref()
+                .map(|ws| ws.binding.path.clone());
+            let default_node: Option<String> = resolved_project_ws
+                .as_ref()
+                .map(|ws| ws.binding.worker_id.to_string())
+                .or_else(|| explicit_target_node.clone());
+
             if let (Some(exec_harness), Some(worker_model)) =
                 (external_harness, worker_model.as_deref())
             {
@@ -1970,7 +2352,7 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
                         &req,
                         target_project.as_ref(),
                         project_record.as_ref().map(|p| p.summary.as_str()),
-                        binding,
+                        resolved_project_ws.map(|ws| ws.binding),
                         workspace_root.as_deref(),
                         default_node.as_deref(),
                         &system_prompt,
@@ -2026,7 +2408,8 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
                 req.launch_hint.as_deref(),
                 workspace_root.as_deref(),
             )
-            .await;
+            .await
+            .map_err(CategorizerError::Other)?;
             if let Some(resolved_url) = native_effective_url {
                 req.target_url = Some(resolved_url);
             }
@@ -2046,6 +2429,7 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
                 active_persona_name.clone(),
                 target_project.clone(),
                 workspace_root.clone(),
+                ops_cwd.clone(),
                 default_node.clone(),
                 browser_profile,
                 req.work_ids.clone(),
@@ -3427,6 +3811,7 @@ fn extract_last_json_object(raw: &str) -> Option<String> {
     }
 }
 
+#[derive(Debug)]
 struct LoopbackPreviewGuard {
     child: tokio::process::Child,
 }
@@ -3488,12 +3873,12 @@ async fn maybe_start_loopback_preview(
     target_url: Option<&str>,
     launch_hint: Option<&str>,
     workspace_root: Option<&Path>,
-) -> (Option<String>, Option<LoopbackPreviewGuard>) {
+) -> std::result::Result<(Option<String>, Option<LoopbackPreviewGuard>), String> {
     let Some(raw_url) = target_url.map(str::trim).filter(|s| !s.is_empty()) else {
-        return (None, None);
+        return Ok((None, None));
     };
     let Some((host, mut port)) = parse_loopback_host_port(raw_url) else {
-        return (None, None);
+        return Ok((None, None));
     };
     let tcp_open = tokio::time::timeout(
         Duration::from_millis(350),
@@ -3504,18 +3889,24 @@ async fn maybe_start_loopback_preview(
 
     if tcp_open && probe_loopback_http_healthy(raw_url).await {
         // Already serving a healthy HTTP 2xx/3xx app — reuse cleanly without spawning a duplicate!
-        return (None, None);
+        return Ok((None, None));
     }
 
     let Some(hint_raw) = launch_hint.map(str::trim).filter(|s| !s.is_empty()) else {
-        return (None, None);
+        return Ok((None, None));
     };
     if validate_trier_user_command(hint_raw).is_err() {
-        return (None, None);
+        return Ok((None, None));
     }
-    let Some(ws) = workspace_root.filter(|p| p.is_dir()) else {
-        return (None, None);
+    let Some(ws) = workspace_root else {
+        return Ok((None, None));
     };
+    if !ws.is_dir() {
+        return Err(format!(
+            "Human Trier cannot launch loopback preview `{hint_raw}` for `{raw_url}`: expected workspace directory `{}` does not exist on local node",
+            ws.display()
+        ));
+    }
 
     let mut effective_hint = hint_raw.to_string();
     let mut effective_url: Option<String> = None;
@@ -3523,15 +3914,15 @@ async fn maybe_start_loopback_preview(
         // Port is occupied by an unrelated listener (e.g. HTTP 400 Invalid host on :8080).
         // Pick a free ephemeral loopback port and rewrite the launch hint & target URL cleanly!
         let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", 0)) else {
-            return (None, None);
+            return Ok((None, None));
         };
         let Ok(addr) = listener.local_addr() else {
-            return (None, None);
+            return Ok((None, None));
         };
         let free_port = addr.port();
         drop(listener);
         let Some(rewritten) = rewrite_port_in_launch_hint(hint_raw, port, free_port) else {
-            return (None, None);
+            return Ok((None, None));
         };
         effective_hint = rewritten;
         effective_url = Some(raw_url.replacen(&format!(":{port}"), &format!(":{free_port}"), 1));
@@ -3547,7 +3938,7 @@ async fn maybe_start_loopback_preview(
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
     let Ok(child) = cmd.spawn() else {
-        return (None, None);
+        return Ok((None, None));
     };
     let guard = LoopbackPreviewGuard { child };
     for _ in 0..35 {
@@ -3562,7 +3953,7 @@ async fn maybe_start_loopback_preview(
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
-    (effective_url, Some(guard))
+    Ok((effective_url, Some(guard)))
 }
 
 #[cfg(test)]
@@ -3705,5 +4096,896 @@ mod tests {
         );
         assert_eq!(prose.verdict, "issues_found");
         assert!(prose.summary.contains("confusing error"));
+    }
+
+    #[tokio::test]
+    async fn trier_load_project_propagates_registry_storage_error_and_missing_project() {
+        use anvil_projects::{
+            AgentProfile, ComposableContext, GlobalProjectContext, HarnessEventRecord,
+            InMemoryKnowledgeBase, InMemoryProjectStore, LeaseState, LocalGitLogReader,
+            NewHarnessEvent, NewWorkItem, ProjectError, ProjectProperties, ProjectRegistry,
+            ProjectSnapshot, ProjectStack, ProjectStore, ScheduledTask, StackLease, TrackedThread,
+            WorkItem,
+        };
+
+        struct FailingGetProjectStore {
+            inner: InMemoryProjectStore,
+            fail_get: bool,
+        }
+
+        #[async_trait]
+        impl ProjectStore for FailingGetProjectStore {
+            async fn upsert_project(&self, project: &Project) -> anvil_projects::Result<()> {
+                self.inner.upsert_project(project).await
+            }
+            async fn get_project(&self, id: &ProjectId) -> anvil_projects::Result<Option<Project>> {
+                if self.fail_get {
+                    return Err(ProjectError::Store("simulated db outage".into()));
+                }
+                self.inner.get_project(id).await
+            }
+            async fn list_projects(&self) -> anvil_projects::Result<Vec<Project>> {
+                self.inner.list_projects().await
+            }
+            async fn touch_project(&self, id: &ProjectId) -> anvil_projects::Result<()> {
+                self.inner.touch_project(id).await
+            }
+            async fn update_project_summary(
+                &self,
+                project_id: &ProjectId,
+                summary: &str,
+            ) -> anvil_projects::Result<()> {
+                self.inner.update_project_summary(project_id, summary).await
+            }
+            async fn update_project_properties(
+                &self,
+                project_id: &ProjectId,
+                properties: &ProjectProperties,
+            ) -> anvil_projects::Result<Project> {
+                self.inner
+                    .update_project_properties(project_id, properties)
+                    .await
+            }
+            async fn upsert_thread(&self, thread: &TrackedThread) -> anvil_projects::Result<()> {
+                self.inner.upsert_thread(thread).await
+            }
+            async fn list_threads(
+                &self,
+                project_id: &ProjectId,
+            ) -> anvil_projects::Result<Vec<TrackedThread>> {
+                self.inner.list_threads(project_id).await
+            }
+            async fn upsert_lease(&self, lease: &StackLease) -> anvil_projects::Result<()> {
+                self.inner.upsert_lease(lease).await
+            }
+            async fn get_active_lease(
+                &self,
+                project_id: &ProjectId,
+            ) -> anvil_projects::Result<Option<StackLease>> {
+                self.inner.get_active_lease(project_id).await
+            }
+            async fn list_active_leases(
+                &self,
+                project_id: &ProjectId,
+            ) -> anvil_projects::Result<Vec<StackLease>> {
+                self.inner.list_active_leases(project_id).await
+            }
+            async fn list_leases(
+                &self,
+                project_id: &ProjectId,
+                limit: usize,
+            ) -> anvil_projects::Result<Vec<StackLease>> {
+                self.inner.list_leases(project_id, limit).await
+            }
+            async fn upsert_agent_profile(
+                &self,
+                profile: &AgentProfile,
+            ) -> anvil_projects::Result<()> {
+                self.inner.upsert_agent_profile(profile).await
+            }
+            async fn get_agent_profile(
+                &self,
+                project_id: &ProjectId,
+                profile_id: &str,
+            ) -> anvil_projects::Result<Option<AgentProfile>> {
+                self.inner.get_agent_profile(project_id, profile_id).await
+            }
+            async fn list_agent_profiles(
+                &self,
+                project_id: &ProjectId,
+            ) -> anvil_projects::Result<Vec<AgentProfile>> {
+                self.inner.list_agent_profiles(project_id).await
+            }
+            async fn list_all_agent_profiles(&self) -> anvil_projects::Result<Vec<AgentProfile>> {
+                self.inner.list_all_agent_profiles().await
+            }
+            async fn delete_agent_profile(
+                &self,
+                project_id: &ProjectId,
+                profile_id: &str,
+            ) -> anvil_projects::Result<bool> {
+                self.inner.delete_agent_profile(project_id, profile_id).await
+            }
+            async fn upsert_scheduled_task(
+                &self,
+                task: &ScheduledTask,
+            ) -> anvil_projects::Result<()> {
+                self.inner.upsert_scheduled_task(task).await
+            }
+            async fn get_scheduled_task(
+                &self,
+                id: &str,
+            ) -> anvil_projects::Result<Option<ScheduledTask>> {
+                self.inner.get_scheduled_task(id).await
+            }
+            async fn list_scheduled_tasks(
+                &self,
+                project_id: Option<&ProjectId>,
+            ) -> anvil_projects::Result<Vec<ScheduledTask>> {
+                self.inner.list_scheduled_tasks(project_id).await
+            }
+            async fn delete_scheduled_task(&self, id: &str) -> anvil_projects::Result<bool> {
+                self.inner.delete_scheduled_task(id).await
+            }
+            async fn upsert_composable_context(
+                &self,
+                ctx: &ComposableContext,
+            ) -> anvil_projects::Result<()> {
+                self.inner.upsert_composable_context(ctx).await
+            }
+            async fn get_composable_context(
+                &self,
+                id: &str,
+            ) -> anvil_projects::Result<Option<ComposableContext>> {
+                self.inner.get_composable_context(id).await
+            }
+            async fn list_composable_contexts(
+                &self,
+            ) -> anvil_projects::Result<Vec<ComposableContext>> {
+                self.inner.list_composable_contexts().await
+            }
+            async fn delete_composable_context(&self, id: &str) -> anvil_projects::Result<bool> {
+                self.inner.delete_composable_context(id).await
+            }
+            async fn get_stack_drain_watermark(
+                &self,
+                project_id: &ProjectId,
+            ) -> anvil_projects::Result<Option<String>> {
+                self.inner.get_stack_drain_watermark(project_id).await
+            }
+            async fn set_stack_drain_watermark(
+                &self,
+                project_id: &ProjectId,
+                work_item_id: &str,
+            ) -> anvil_projects::Result<()> {
+                self.inner
+                    .set_stack_drain_watermark(project_id, work_item_id)
+                    .await
+            }
+            async fn append_harness_event(
+                &self,
+                event: NewHarnessEvent,
+            ) -> anvil_projects::Result<HarnessEventRecord> {
+                self.inner.append_harness_event(event).await
+            }
+            async fn upsert_harness_event(
+                &self,
+                record: &HarnessEventRecord,
+            ) -> anvil_projects::Result<()> {
+                self.inner.upsert_harness_event(record).await
+            }
+            async fn list_harness_events(
+                &self,
+                project_id: &ProjectId,
+                after_seq: u64,
+                limit: usize,
+            ) -> anvil_projects::Result<Vec<HarnessEventRecord>> {
+                self.inner
+                    .list_harness_events(project_id, after_seq, limit)
+                    .await
+            }
+            async fn list_recent_harness_events(
+                &self,
+                project_id: &ProjectId,
+                limit: usize,
+            ) -> anvil_projects::Result<(Vec<HarnessEventRecord>, u64)> {
+                self.inner.list_recent_harness_events(project_id, limit).await
+            }
+            async fn enqueue_work(
+                &self,
+                project_id: &ProjectId,
+                input: NewWorkItem,
+            ) -> anvil_projects::Result<WorkItem> {
+                self.inner.enqueue_work(project_id, input).await
+            }
+            async fn activate_next_work(
+                &self,
+                project_id: &ProjectId,
+            ) -> anvil_projects::Result<Option<WorkItem>> {
+                self.inner.activate_next_work(project_id).await
+            }
+            async fn get_work_item(
+                &self,
+                project_id: &ProjectId,
+                id: &WorkItemId,
+            ) -> anvil_projects::Result<Option<WorkItem>> {
+                self.inner.get_work_item(project_id, id).await
+            }
+            async fn update_work_item(&self, item: &WorkItem) -> anvil_projects::Result<()> {
+                self.inner.update_work_item(item).await
+            }
+            async fn settle_work_for_lease(
+                &self,
+                project_id: &ProjectId,
+                lease_id: &str,
+                expected_thread_id: Option<&str>,
+                work_ids: &[WorkItemId],
+                target_status: WorkItemStatus,
+                note: Option<&str>,
+                release_state: Option<LeaseState>,
+            ) -> anvil_projects::Result<(Vec<WorkItem>, StackLease)> {
+                self.inner
+                    .settle_work_for_lease(
+                        project_id,
+                        lease_id,
+                        expected_thread_id,
+                        work_ids,
+                        target_status,
+                        note,
+                        release_state,
+                    )
+                    .await
+            }
+            async fn upsert_work_item(&self, item: &WorkItem) -> anvil_projects::Result<()> {
+                self.inner.upsert_work_item(item).await
+            }
+            async fn list_work_items(
+                &self,
+                project_id: &ProjectId,
+            ) -> anvil_projects::Result<Vec<WorkItem>> {
+                self.inner.list_work_items(project_id).await
+            }
+            async fn project_stack(
+                &self,
+                project_id: &ProjectId,
+                recent_terminal_limit: usize,
+            ) -> anvil_projects::Result<ProjectStack> {
+                self.inner
+                    .project_stack(project_id, recent_terminal_limit)
+                    .await
+            }
+            async fn project_snapshot(
+                &self,
+                project_id: &ProjectId,
+                recent_terminal_limit: usize,
+            ) -> anvil_projects::Result<Option<ProjectSnapshot>> {
+                self.inner
+                    .project_snapshot(project_id, recent_terminal_limit)
+                    .await
+            }
+            async fn global_context(
+                &self,
+                recent_terminal_limit: usize,
+            ) -> anvil_projects::Result<GlobalProjectContext> {
+                self.inner.global_context(recent_terminal_limit).await
+            }
+            async fn clear_all(&self) -> anvil_projects::Result<()> {
+                self.inner.clear_all().await
+            }
+        }
+
+        let failing_reg = ProjectRegistry::new(
+            Arc::new(FailingGetProjectStore {
+                inner: InMemoryProjectStore::new(),
+                fail_get: true,
+            }),
+            Arc::new(InMemoryKnowledgeBase::new()),
+            Arc::new(LocalGitLogReader::new()),
+        );
+        let pid = ProjectId::new("ops-app");
+        let storage_err = load_trier_project(&failing_reg, &pid, "trier-host")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(storage_err.contains("ops-app"), "missing project name: {storage_err}");
+        assert!(storage_err.contains("trier-host"), "missing worker name: {storage_err}");
+        assert!(
+            storage_err.contains("simulated db outage"),
+            "get_project storage error must not be swallowed: {storage_err}"
+        );
+
+        let missing_reg = ProjectRegistry::new(
+            Arc::new(FailingGetProjectStore {
+                inner: InMemoryProjectStore::new(),
+                fail_get: false,
+            }),
+            Arc::new(InMemoryKnowledgeBase::new()),
+            Arc::new(LocalGitLogReader::new()),
+        );
+        let missing_err = load_trier_project(&missing_reg, &pid, "trier-host")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(missing_err.contains("ops-app"), "missing project name: {missing_err}");
+        assert!(missing_err.contains("trier-host"), "missing worker name: {missing_err}");
+        assert!(
+            missing_err.contains("not registered"),
+            "missing project error should explain missing registration: {missing_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn trier_fails_fast_on_unresolved_workspace_and_propagates_blocked_and_error_signal() {
+        use anvil_categorizer::{
+            ProjectOrganizeRequest, ProjectOrganizerOutput, ProjectStackOrganizer,
+        };
+        use anvil_projects::{NewWorkItem, TrackedThread};
+        use anvil_workers::{
+            BuilderLaunchScope, CanonicalThreadEvent, DispatchMode, EphemeralHarnessRunOutput,
+            ExternalSessionSummary, HarnessCapabilities, RawHarnessEmit, ThreadSnapshot,
+            WorkerHarnessAdapter, WorkspaceCheckResult, WorkspaceEvidence,
+        };
+
+        #[derive(Clone)]
+        struct CountingModel {
+            calls: Arc<AtomicUsize>,
+        }
+        #[async_trait]
+        impl Model for CountingModel {
+            fn name(&self) -> &str {
+                "counting-mock"
+            }
+            async fn complete(
+                &self,
+                _request: ModelRequest,
+                _ctx: &RunContext,
+            ) -> harness::Result<ModelResponse> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(ModelResponse::text("should never run on unresolved workspace"))
+            }
+        }
+
+        struct RecordingEphemeralAdapter {
+            worker_id: WorkerId,
+            harness: HarnessKind,
+            calls: Arc<StdMutex<Vec<String>>>,
+            reply_text: String,
+        }
+        #[async_trait]
+        impl WorkerHarnessAdapter for RecordingEphemeralAdapter {
+            fn worker_id(&self) -> &WorkerId {
+                &self.worker_id
+            }
+            fn harness_kind(&self) -> HarnessKind {
+                self.harness
+            }
+            fn capabilities(&self) -> HarnessCapabilities {
+                HarnessCapabilities {
+                    harness_kind: self.harness,
+                    transport: "test".into(),
+                    contract_injection: "test".into(),
+                    native_follow_up_queue: false,
+                    supports_mid_turn_steer: false,
+                    native_plan_stream: false,
+                    side_thread_strategy: "test".into(),
+                    default_model: "claude-haiku-5-5".into(),
+                    persist_external_sessions: None,
+                }
+            }
+            fn subscribe(&self) -> broadcast::Receiver<CanonicalThreadEvent> {
+                let (tx, rx) = broadcast::channel(8);
+                let _ = tx;
+                rx
+            }
+            fn subscribe_raw(&self) -> broadcast::Receiver<RawHarnessEmit> {
+                let (tx, rx) = broadcast::channel(8);
+                let _ = tx;
+                rx
+            }
+            async fn verify_workspace(&self, path: &str) -> anvil_workers::Result<WorkspaceCheckResult> {
+                let exists = Path::new(path).is_dir();
+                Ok(WorkspaceCheckResult {
+                    exists,
+                    is_git_repo: exists,
+                    default_branch: Some("master".into()),
+                    git_remote: None,
+                })
+            }
+            async fn inspect_workspace_diff(&self, path: &str) -> anvil_workers::Result<WorkspaceEvidence> {
+                Ok(WorkspaceEvidence {
+                    workspace_path: path.into(),
+                    exists: Path::new(path).is_dir(),
+                    is_git_repo: true,
+                    branch: Some("master".into()),
+                    head_commit: None,
+                    status_short: String::new(),
+                    diff_stat: String::new(),
+                    changed_files: Vec::new(),
+                    recent_commits: Vec::new(),
+                    worktrees: Vec::new(),
+                })
+            }
+            async fn init_git_workspace(&self, path: &str) -> anvil_workers::Result<WorkspaceBinding> {
+                Ok(WorkspaceBinding::on_worker(self.worker_id.clone(), path.to_string()))
+            }
+            async fn sync_stack_contract(&self, _: &ProjectId, _: &str) -> anvil_workers::Result<()> {
+                Ok(())
+            }
+            async fn configure_launch_scope(
+                &self,
+                _: &ProjectId,
+                _: BuilderLaunchScope,
+            ) -> anvil_workers::Result<()> {
+                Ok(())
+            }
+            async fn consult_side_thread(
+                &self,
+                _: &WorkspaceBinding,
+                _: &str,
+                _: &str,
+            ) -> anvil_workers::Result<String> {
+                Ok("unused".into())
+            }
+            async fn run_ephemeral_specialist(
+                &self,
+                binding: &WorkspaceBinding,
+                spec: &EphemeralHarnessRunSpec,
+            ) -> anvil_workers::Result<EphemeralHarnessRunOutput> {
+                self.calls.lock().unwrap().push(binding.path.clone());
+                Ok(EphemeralHarnessRunOutput {
+                    final_text: self.reply_text.clone(),
+                    resolved_model: Some(spec.model.clone()),
+                    input_tokens: 120,
+                    output_tokens: 45,
+                    cached_input_tokens: 0,
+                })
+            }
+            async fn discover_external_sessions(
+                &self,
+                _: &ProjectId,
+                _: &WorkspaceBinding,
+                _: usize,
+            ) -> anvil_workers::Result<Vec<ExternalSessionSummary>> {
+                Ok(Vec::new())
+            }
+            async fn ensure_managed_thread(
+                &self,
+                _: &ProjectId,
+                _: &WorkspaceBinding,
+                _: &str,
+            ) -> anvil_workers::Result<TrackedThread> {
+                unreachable!()
+            }
+            async fn dispatch(
+                &self,
+                _: &ProjectId,
+                _: DispatchMode,
+                _: &str,
+            ) -> anvil_workers::Result<String> {
+                unreachable!()
+            }
+            async fn abort(&self, _: &ProjectId) -> anvil_workers::Result<()> {
+                Ok(())
+            }
+            async fn clear_queue(&self, _: &ProjectId) -> anvil_workers::Result<()> {
+                Ok(())
+            }
+            async fn thread_snapshot(&self, _: &ProjectId) -> anvil_workers::Result<Option<ThreadSnapshot>> {
+                Ok(None)
+            }
+            async fn take_delta_since_last_check(
+                &self,
+                _: &ProjectId,
+            ) -> anvil_workers::Result<Option<(String, ThreadSnapshot)>> {
+                Ok(None)
+            }
+            async fn shutdown_project(&self, _: &ProjectId) -> anvil_workers::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct CaptureSignalsOrganizer {
+            captured: Arc<StdMutex<Vec<(String, ProjectSignalSourceKind, String, String, Vec<String>)>>>,
+        }
+        #[async_trait]
+        impl ProjectStackOrganizer for CaptureSignalsOrganizer {
+            async fn organize(
+                &self,
+                _req: ProjectOrganizeRequest,
+                _registry: &anvil_projects::ProjectRegistry,
+                _events: &broadcast::Sender<CategorizerEvent>,
+            ) -> anvil_categorizer::Result<ProjectOrganizerOutput> {
+                Ok(ProjectOrganizerOutput {
+                    summary: "ok".into(),
+                    model: None,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cached_input_tokens: 0,
+                    uncached_input_tokens: 0,
+                    tool_calls_executed: 0,
+                    mutated_stack: false,
+                    published_to_outbound: false,
+                    accepted_receipt_hint: None,
+                    context_report_json: None,
+                })
+            }
+
+            async fn handle_trigger(
+                &self,
+                trigger: ProjectFloorTrigger,
+                _registry: &anvil_projects::ProjectRegistry,
+                _events: &broadcast::Sender<CategorizerEvent>,
+            ) -> anvil_categorizer::Result<Option<ProjectOrganizerOutput>> {
+                if let ProjectFloorTrigger::InternalSignal { project_id, signal } = trigger {
+                    self.captured.lock().unwrap().push((
+                        project_id.to_string(),
+                        signal.source_kind,
+                        signal.trigger_reason,
+                        signal.summary,
+                        signal.completed_work_ids,
+                    ));
+                }
+                Ok(None)
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "anvil-trier-ws-guard-{}",
+            Uuid::new_v4().simple()
+        ));
+        let real_ws = tmp.join("real-repo");
+        std::fs::create_dir_all(&real_ws).unwrap();
+        let stale_ws = tmp.join("does-not-exist-stale-repo");
+
+        let captured_signals = Arc::new(StdMutex::new(Vec::new()));
+        let runtime = AnvilRuntime::start_with_overrides(
+            crate::runtime::AnvilRuntimeConfig {
+                data_dir: Some(tmp.clone()),
+                node_id: Some("node-trier-guard".into()),
+                node_label: Some("trier-host".into()),
+                enable_live_llm: false,
+                ..crate::runtime::AnvilRuntimeConfig::default()
+            },
+            crate::runtime::AnvilRuntimeOverrides {
+                organizer: Some(Arc::new(CaptureSignalsOrganizer {
+                    captured: Arc::clone(&captured_signals),
+                })),
+                ..crate::runtime::AnvilRuntimeOverrides::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let ephemeral_calls = Arc::new(StdMutex::new(Vec::new()));
+        let fake_claude = Arc::new(RecordingEphemeralAdapter {
+            worker_id: WorkerId::local(),
+            harness: HarnessKind::Claude,
+            calls: Arc::clone(&ephemeral_calls),
+            reply_text: "```json\n{\"verdict\":\"blocked\",\"summary\":\"Preview port unreachable.\"}\n```"
+                .into(),
+        });
+        runtime.workers().register(fake_claude).await;
+
+        let model_calls = Arc::new(AtomicUsize::new(0));
+        let agent = Arc::new(HarnessHumanTrierAgent::new(
+            CountingModel {
+                calls: Arc::clone(&model_calls),
+            },
+            runtime.clone(),
+        ));
+        let bridge = RuntimeProjectHumanTrierBridge::new(
+            runtime.clone(),
+            Arc::clone(&agent) as Arc<dyn HumanTrierAgent>,
+        );
+
+        let reg = runtime.registry();
+        reg.register_project(Project::new("unbound-app", "Unbound App"))
+            .await
+            .unwrap();
+        reg.register_project(
+            Project::new("stale-app", "Stale App").with_workspace(
+                WorkspaceBinding::local(stale_ws.to_string_lossy().to_string())
+                    .with_git_verified(true),
+            ),
+        )
+        .await
+        .unwrap();
+        reg.register_project(
+            Project::new("valid-app", "Valid App").with_workspace(
+                WorkspaceBinding::local(real_ws.to_string_lossy().to_string())
+                    .with_git_verified(true),
+            ),
+        )
+        .await
+        .unwrap();
+
+        let make_req = |project_id: &str, harness_override: Option<&str>, target_node: Option<&str>| {
+            HumanTrierRequest {
+                reply_context: None,
+                call_id: format!("call-{}", &Uuid::new_v4().simple().to_string()[..8]),
+                burst_id: anvil_messages::BurstId::generate(),
+                project_id: Some(project_id.to_string()),
+                topic: "qa_check".into(),
+                directive: "Verify live app behavior".into(),
+                target_url: Some("http://127.0.0.1:4177".into()),
+                launch_hint: None,
+                target_node: target_node.map(str::to_string),
+                focus_areas: Vec::new(),
+                question: None,
+                work_ids: Vec::new(),
+                harness_override: harness_override.map(str::to_string),
+                model_override: None,
+                profile_id: None,
+                persona_name: None,
+                persona_instructions: None,
+                origin: None,
+                auto_deploy_feedback_packet: true,
+                history_tail: Vec::new(),
+                global_context: anvil_projects::GlobalProjectContext::default(),
+            }
+        };
+
+        let assert_failed_events_only = |ev_rx: &mut broadcast::Receiver<CategorizerEvent>| {
+            let mut saw_failed = false;
+            let mut saw_hall_failed = false;
+            while let Ok(ev) = ev_rx.try_recv() {
+                match ev {
+                    CategorizerEvent::ResponderFailed { lane, .. } if lane == "human_trier" => {
+                        saw_failed = true;
+                    }
+                    CategorizerEvent::SpecialistAgentUpdated { status, .. }
+                        if status == "failed" =>
+                    {
+                        saw_hall_failed = true;
+                    }
+                    CategorizerEvent::ResponderCompleted { lane, .. } if lane == "human_trier" => {
+                        panic!("unresolved workspace must NEVER emit ResponderCompleted");
+                    }
+                    CategorizerEvent::FactoryCapabilityCompleted { success: true, .. } => {
+                        panic!("unresolved workspace must NEVER emit FactoryCapabilityCompleted(success=true)");
+                    }
+                    _ => {}
+                }
+            }
+            assert!(saw_failed, "expected ResponderFailed event");
+            assert!(saw_hall_failed, "expected SpecialistAgentUpdated(status=failed)");
+        };
+
+        // 1. Missing project (external harness + native) fails fast with project + worker details.
+        let (ev_tx, mut ev_rx) = broadcast::channel(64);
+        let err = agent
+            .handle(make_req("ghost-app", Some("claude"), None), Some(&ev_tx))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ghost-app"), "expected project name in error: {err}");
+        assert!(err.contains("trier-host"), "expected worker name in error: {err}");
+        assert_failed_events_only(&mut ev_rx);
+
+        // 2. Registered project with git_repo=Missing fails fast without /tmp or temp_dir fallback.
+        let (ev_tx, mut ev_rx) = broadcast::channel(64);
+        let err = agent
+            .handle(make_req("unbound-app", Some("claude"), None), Some(&ev_tx))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unbound-app"), "expected project name: {err}");
+        assert!(err.contains("trier-host"), "expected worker name: {err}");
+        assert!(err.contains("missing"), "expected missing binding detail: {err}");
+        assert_failed_events_only(&mut ev_rx);
+
+        // 3. Stale/nonexistent local bound path fails fast for BOTH native and external harness.
+        for harness_opt in [None, Some("claude")] {
+            let (ev_tx, mut ev_rx) = broadcast::channel(64);
+            let err = agent
+                .handle(make_req("stale-app", harness_opt, None), Some(&ev_tx))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("stale-app"), "expected project name: {err}");
+            assert!(
+                err.contains(&stale_ws.to_string_lossy().to_string()),
+                "expected stale workspace path in error: {err}"
+            );
+            assert!(err.contains("trier-host"), "expected worker name: {err}");
+            assert_failed_events_only(&mut ev_rx);
+        }
+
+        // 4. Explicit target_node with no workspace replica fails fast instead of falling back to /tmp.
+        let (ev_tx, mut ev_rx) = broadcast::channel(64);
+        let err = agent
+            .handle(
+                make_req("valid-app", Some("claude"), Some("archlinux")),
+                Some(&ev_tx),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("valid-app"), "expected project name: {err}");
+        assert!(err.contains("archlinux"), "expected requested worker name: {err}");
+        assert!(
+            err.contains(&real_ws.to_string_lossy().to_string()),
+            "expected configured workspace path in error: {err}"
+        );
+        assert_failed_events_only(&mut ev_rx);
+
+        // Neither native model nor external harness adapter ran for any unresolved case!
+        assert_eq!(model_calls.load(Ordering::SeqCst), 0);
+        assert!(
+            ephemeral_calls.lock().unwrap().is_empty(),
+            "external harness must never be invoked on unresolved workspace"
+        );
+
+        // 5. dispatch_human_trier (sync + async) records blocked outcome on linked work item and
+        //    emits human_trier:error signal to PM (never completes linked QA item).
+        let stale_pid = ProjectId::new("stale-app");
+        let wi_sync = reg
+            .enqueue(
+                &stale_pid,
+                NewWorkItem::human_trier_review("QA sync check", "Verify sync failure handling"),
+            )
+            .await
+            .unwrap();
+        reg.sync_work_status(&stale_pid, &wi_sync.id, WorkItemStatus::Active, None)
+            .await
+            .unwrap();
+
+        let (ev_tx, mut ev_rx) = broadcast::channel(64);
+        let sync_err = bridge
+            .dispatch_human_trier(
+                ProjectHumanTrierRequest {
+                    project_id: stale_pid.clone(),
+                    goal: "Sync QA check".into(),
+                    target_url: None,
+                    launch_hint: None,
+                    target_node: None,
+                    focus_areas: Vec::new(),
+                    question: None,
+                    work_ids: vec![wi_sync.id.to_string()],
+                    harness_override: Some("claude".into()),
+                    model_override: None,
+                    profile_id: None,
+                    persona_name: None,
+                    persona_instructions: None,
+                    origin: None,
+                    delivery_mode: "sync".into(),
+                },
+                &ev_tx,
+            )
+            .await
+            .unwrap_err();
+        assert!(sync_err.contains("stale-app"), "sync error must name project: {sync_err}");
+        assert!(
+            sync_err.contains(&stale_ws.to_string_lossy().to_string()),
+            "sync error must name expected path: {sync_err}"
+        );
+        assert_failed_events_only(&mut ev_rx);
+
+        let sync_item_after = reg
+            .store()
+            .get_work_item(&stale_pid, &wi_sync.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            sync_item_after.status,
+            WorkItemStatus::Queued,
+            "sync unresolved workspace must NOT complete QA item"
+        );
+        assert!(
+            sync_item_after
+                .verification_evidence
+                .iter()
+                .any(|e| e.kind == "human_trier" && e.status == "failed" && e.title.contains("blocked")),
+            "expected blocked/failed human_trier evidence on sync linked item: {:?}",
+            sync_item_after.verification_evidence
+        );
+
+        let wi_async = reg
+            .enqueue(
+                &stale_pid,
+                NewWorkItem::human_trier_review("QA async check", "Verify async error signal"),
+            )
+            .await
+            .unwrap();
+        reg.sync_work_status(&stale_pid, &wi_async.id, WorkItemStatus::Active, None)
+            .await
+            .unwrap();
+        let (ev_tx, mut ev_rx) = broadcast::channel(64);
+        let async_rep = bridge
+            .dispatch_human_trier(
+                ProjectHumanTrierRequest {
+                    project_id: stale_pid.clone(),
+                    goal: "Async QA check".into(),
+                    target_url: None,
+                    launch_hint: None,
+                    target_node: None,
+                    focus_areas: Vec::new(),
+                    question: None,
+                    work_ids: vec![wi_async.id.to_string()],
+                    harness_override: Some("claude".into()),
+                    model_override: None,
+                    profile_id: None,
+                    persona_name: None,
+                    persona_instructions: None,
+                    origin: None,
+                    delivery_mode: "async_packet".into(),
+                },
+                &ev_tx,
+            )
+            .await
+            .unwrap();
+        assert!(async_rep.dispatched_async);
+
+        // Wait briefly for the spawned async trier task to fail fast and dock `human_trier:error`.
+        for _ in 0..40 {
+            if !captured_signals.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_failed_events_only(&mut ev_rx);
+        let signals = captured_signals.lock().unwrap().clone();
+        assert!(
+            signals.iter().any(|(pid, kind, reason, body, completed)| {
+                pid == "stale-app"
+                    && *kind == ProjectSignalSourceKind::HumanTrier
+                    && reason == "human_trier:error"
+                    && body.contains(&stale_ws.to_string_lossy().to_string())
+                    && completed.is_empty()
+            }),
+            "expected human_trier:error PM signal with stale path and empty completed_work_ids: {signals:?}"
+        );
+        let async_item_after = reg
+            .store()
+            .get_work_item(&stale_pid, &wi_async.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(async_item_after.status, WorkItemStatus::Queued);
+        assert!(
+            async_item_after
+                .verification_evidence
+                .iter()
+                .any(|e| e.kind == "human_trier" && e.status == "failed" && e.title.contains("blocked")),
+            "expected blocked/failed evidence on async linked item: {:?}",
+            async_item_after.verification_evidence
+        );
+
+        // 6. Control check: valid local workspace runs on the exact verified path (not /tmp),
+        //    and a `blocked` verdict reports FactoryCapabilityCompleted(success=false).
+        let (ev_tx, mut ev_rx) = broadcast::channel(64);
+        let out = agent
+            .handle(make_req("valid-app", Some("claude"), None), Some(&ev_tx))
+            .await
+            .unwrap();
+        assert_eq!(out.verdict, "blocked");
+        assert_eq!(
+            ephemeral_calls.lock().unwrap().as_slice(),
+            &[real_ws.to_string_lossy().to_string()]
+        );
+        let mut saw_cap_blocked = false;
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let CategorizerEvent::FactoryCapabilityCompleted { success, .. } = ev {
+                assert!(!success, "blocked verdict must report FactoryCapabilityCompleted(success=false)");
+                saw_cap_blocked = true;
+            }
+        }
+        assert!(saw_cap_blocked, "expected FactoryCapabilityCompleted(success=false) on blocked verdict");
+
+        // 7. maybe_start_loopback_preview fails fast when given a nonexistent workspace directory.
+        let preview_err = maybe_start_loopback_preview(
+            Some("http://127.0.0.1:1"),
+            Some("echo preview"),
+            Some(&stale_ws),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            preview_err.contains(&stale_ws.to_string_lossy().to_string()),
+            "preview error must name nonexistent workspace path: {preview_err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

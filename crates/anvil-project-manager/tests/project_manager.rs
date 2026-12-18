@@ -8623,3 +8623,294 @@ async fn non_coding_flexible_false_enforces_lock_and_tier_on_read_only_dispatche
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn specialist_fails_fast_on_missing_or_stale_workspace_without_tmp_fallback() {
+    use anvil_workers::{
+        BuilderLaunchScope, CanonicalThreadEvent, DispatchMode, EphemeralHarnessRunOutput,
+        EphemeralHarnessRunSpec, ExternalSessionSummary, HarnessCapabilities, RawHarnessEmit,
+        ThreadSnapshot, WorkerHarnessAdapter, WorkerRegistry, WorkspaceCheckResult,
+        WorkspaceEvidence,
+    };
+    use std::sync::Mutex;
+
+    struct CountingEphemeralAdapter {
+        harness: HarnessKind,
+        calls: Mutex<Vec<String>>,
+    }
+    #[async_trait::async_trait]
+    impl WorkerHarnessAdapter for CountingEphemeralAdapter {
+        fn worker_id(&self) -> &WorkerId {
+            static LOCAL: std::sync::OnceLock<WorkerId> = std::sync::OnceLock::new();
+            LOCAL.get_or_init(WorkerId::local)
+        }
+        fn harness_kind(&self) -> HarnessKind {
+            self.harness
+        }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                harness_kind: self.harness,
+                transport: "fake".into(),
+                contract_injection: "fake".into(),
+                native_follow_up_queue: false,
+                supports_mid_turn_steer: false,
+                native_plan_stream: false,
+                side_thread_strategy: "fake".into(),
+                default_model: "claude-haiku-5-5".into(),
+                persist_external_sessions: None,
+            }
+        }
+        fn subscribe(&self) -> broadcast::Receiver<CanonicalThreadEvent> {
+            let (tx, rx) = broadcast::channel(8);
+            let _ = tx;
+            rx
+        }
+        fn subscribe_raw(&self) -> broadcast::Receiver<RawHarnessEmit> {
+            let (tx, rx) = broadcast::channel(8);
+            let _ = tx;
+            rx
+        }
+        async fn verify_workspace(&self, path: &str) -> anvil_workers::Result<WorkspaceCheckResult> {
+            let exists = std::path::Path::new(path).is_dir();
+            Ok(WorkspaceCheckResult {
+                exists,
+                is_git_repo: exists,
+                default_branch: Some("master".into()),
+                git_remote: None,
+            })
+        }
+        async fn inspect_workspace_diff(&self, path: &str) -> anvil_workers::Result<WorkspaceEvidence> {
+            Ok(WorkspaceEvidence {
+                workspace_path: path.into(),
+                exists: std::path::Path::new(path).is_dir(),
+                is_git_repo: true,
+                branch: Some("master".into()),
+                head_commit: None,
+                status_short: String::new(),
+                diff_stat: String::new(),
+                changed_files: Vec::new(),
+                recent_commits: Vec::new(),
+                worktrees: Vec::new(),
+            })
+        }
+        async fn init_git_workspace(&self, path: &str) -> anvil_workers::Result<WorkspaceBinding> {
+            Ok(WorkspaceBinding::local(path.to_string()))
+        }
+        async fn sync_stack_contract(&self, _: &ProjectId, _: &str) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn configure_launch_scope(
+            &self,
+            _: &ProjectId,
+            _: BuilderLaunchScope,
+        ) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn consult_side_thread(
+            &self,
+            _: &WorkspaceBinding,
+            _: &str,
+            _: &str,
+        ) -> anvil_workers::Result<String> {
+            Ok("unused".into())
+        }
+        async fn run_ephemeral_specialist(
+            &self,
+            binding: &WorkspaceBinding,
+            spec: &EphemeralHarnessRunSpec,
+        ) -> anvil_workers::Result<EphemeralHarnessRunOutput> {
+            self.calls.lock().unwrap().push(binding.path.clone());
+            Ok(EphemeralHarnessRunOutput {
+                final_text: "```json\n{\"outcome\":\"pass\",\"summary\":\"unexpected\"}\n```".into(),
+                resolved_model: Some(spec.model.clone()),
+                input_tokens: 10,
+                output_tokens: 10,
+                cached_input_tokens: 0,
+            })
+        }
+        async fn discover_external_sessions(
+            &self,
+            _: &ProjectId,
+            _: &WorkspaceBinding,
+            _: usize,
+        ) -> anvil_workers::Result<Vec<ExternalSessionSummary>> {
+            Ok(Vec::new())
+        }
+        async fn ensure_managed_thread(
+            &self,
+            _: &ProjectId,
+            _: &WorkspaceBinding,
+            _: &str,
+        ) -> anvil_workers::Result<anvil_projects::TrackedThread> {
+            unreachable!()
+        }
+        async fn dispatch(
+            &self,
+            _: &ProjectId,
+            _: DispatchMode,
+            _: &str,
+        ) -> anvil_workers::Result<String> {
+            unreachable!()
+        }
+        async fn abort(&self, _: &ProjectId) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn clear_queue(&self, _: &ProjectId) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn thread_snapshot(&self, _: &ProjectId) -> anvil_workers::Result<Option<ThreadSnapshot>> {
+            Ok(None)
+        }
+        async fn take_delta_since_last_check(
+            &self,
+            _: &ProjectId,
+        ) -> anvil_workers::Result<Option<(String, ThreadSnapshot)>> {
+            Ok(None)
+        }
+        async fn shutdown_project(&self, _: &ProjectId) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+    }
+
+    let tmp = std::env::temp_dir().join(format!(
+        "anvil-spec-ws-guard-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let stale_ws = tmp.join("nonexistent-specialist-repo");
+
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    registry
+        .register_project(Project::new("unbound-spec", "Unbound Spec"))
+        .await
+        .unwrap();
+    registry
+        .register_project(
+            Project::new("stale-spec", "Stale Spec").with_workspace(
+                WorkspaceBinding::local(stale_ws.to_string_lossy().to_string())
+                    .with_git_verified(true),
+            ),
+        )
+        .await
+        .unwrap();
+
+    let adapter = Arc::new(CountingEphemeralAdapter {
+        harness: HarnessKind::Claude,
+        calls: Mutex::new(Vec::new()),
+    });
+    let workers = WorkerRegistry::new(tmp.clone());
+    workers.register(adapter.clone()).await;
+
+    let ext_profile = AgentProfile::new_global(
+        "claude-auditor",
+        "Claude Auditor",
+        "External specialist",
+        "Inspect workspace.",
+    )
+    .with_harness(Some(HarnessKind::Claude))
+    .with_model("claude-haiku-5-5");
+
+    let (ev_tx, _ev_rx) = broadcast::channel(64);
+    let deps = || {
+        Some(
+            anvil_project_manager::SpecialistRuntimeDeps::new(registry.clone())
+                .with_workers(Some(workers.clone())),
+        )
+    };
+
+    // 1. Missing project -> error report, 0 ephemeral runs.
+    let rep_missing = anvil_project_manager::run_specialist_agent(
+        MockModel::new(),
+        &ProjectId::new("ghost-spec"),
+        &ext_profile,
+        None,
+        "manual",
+        "Audit",
+        None,
+        deps(),
+        &ev_tx,
+    )
+    .await;
+    assert_eq!(rep_missing.outcome, "error");
+    assert!(rep_missing.summary.contains("ghost-spec"), "{}", rep_missing.summary);
+
+    // 2. Unbound project -> error report, 0 ephemeral runs (no /tmp or temp_dir fallback).
+    let rep_unbound = anvil_project_manager::run_specialist_agent(
+        MockModel::new(),
+        &ProjectId::new("unbound-spec"),
+        &ext_profile,
+        None,
+        "manual",
+        "Audit",
+        None,
+        deps(),
+        &ev_tx,
+    )
+    .await;
+    assert_eq!(rep_unbound.outcome, "error");
+    assert!(rep_unbound.summary.contains("unbound-spec"), "{}", rep_unbound.summary);
+
+    // 3. Stale/nonexistent bound path -> error report naming project, path, and worker, 0 runs.
+    let rep_stale = anvil_project_manager::run_specialist_agent(
+        MockModel::new(),
+        &ProjectId::new("stale-spec"),
+        &ext_profile,
+        Some(&stale_ws),
+        "manual",
+        "Audit",
+        None,
+        deps(),
+        &ev_tx,
+    )
+    .await;
+    assert_eq!(rep_stale.outcome, "error");
+    assert!(rep_stale.summary.contains("stale-spec"), "{}", rep_stale.summary);
+    assert!(
+        rep_stale.summary.contains(&stale_ws.to_string_lossy().to_string()),
+        "{}",
+        rep_stale.summary
+    );
+    assert!(
+        adapter.calls.lock().unwrap().is_empty(),
+        "external specialist must never fall back to /tmp or run on nonexistent workspace"
+    );
+
+    // 4. Native specialist with stale workspace path fails fast with error report.
+    let native_profile = AgentProfile::new_global(
+        "native-auditor",
+        "Native Auditor",
+        "Native specialist",
+        "Inspect workspace.",
+    );
+    let rep_native_stale = anvil_project_manager::run_specialist_agent(
+        MockModel::new(),
+        &ProjectId::new("stale-spec"),
+        &native_profile,
+        Some(&stale_ws),
+        "manual",
+        "Audit",
+        None,
+        deps(),
+        &ev_tx,
+    )
+    .await;
+    assert_eq!(rep_native_stale.outcome, "error");
+    assert!(
+        rep_native_stale.summary.contains("stale-spec"),
+        "{}",
+        rep_native_stale.summary
+    );
+    assert!(
+        rep_native_stale
+            .summary
+            .contains(&stale_ws.to_string_lossy().to_string()),
+        "{}",
+        rep_native_stale.summary
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -7698,7 +7698,16 @@ impl AnvilRuntime {
         worker_id: Option<&str>,
         workspace_path: Option<&str>,
     ) -> std::result::Result<(WorkerId, String, bool, String), WireError> {
-        let proj = self.registry().get_project(project_id).await.ok().flatten();
+        let proj = self
+            .registry()
+            .get_project(project_id)
+            .await
+            .map_err(|e| {
+                WireError::new(
+                    WireErrorCode::Internal,
+                    format!("failed loading project '{project_id}': {e}"),
+                )
+            })?;
         let requested_wid = worker_id.map(str::trim).filter(|s| !s.is_empty());
 
         let resolved_wid = if let Some(raw) = requested_wid {
@@ -13417,10 +13426,28 @@ impl AnvilRuntime {
                     .map(ToString::to_string)
                     .or_else(|| profile.model.clone());
 
-                let target_project_record = self.registry().get_project(&pid).await.ok().flatten();
-                if let Some(ref proj_rec) = target_project_record
-                    && proj_rec.properties.is_agent_disabled(&profile.id)
-                {
+                let target_project_record = match self.registry().get_project(&pid).await {
+                    Ok(Some(proj)) => proj,
+                    Ok(None) => {
+                        return DaemonWireFrame::err(
+                            req_id,
+                            WireError::new(
+                                WireErrorCode::NotFound,
+                                format!("project `{pid}` is not registered in Anvil"),
+                            ),
+                        );
+                    }
+                    Err(err) => {
+                        return DaemonWireFrame::err(
+                            req_id,
+                            WireError::new(
+                                WireErrorCode::Internal,
+                                format!("failed loading project `{pid}`: {err}"),
+                            ),
+                        );
+                    }
+                };
+                if target_project_record.properties.is_agent_disabled(&profile.id) {
                     return DaemonWireFrame::err(
                         req_id,
                         WireError::new(
@@ -13516,7 +13543,21 @@ impl AnvilRuntime {
                             history_tail: Vec::new(),
                             global_context: scoped_context,
                         };
-                        let _ = trier_agent.handle(req, Some(&ev_tx)).await;
+                        if let Err(err) = trier_agent.handle(req, Some(&ev_tx)).await {
+                            let signal = ProjectSignalPacket::new(
+                                rid.clone(),
+                                pid_bg.clone(),
+                                ProjectSignalSourceKind::HumanTrier,
+                                prof_clone.id.clone(),
+                                format!("{} (error)", prof_clone.name),
+                                "human_trier:error",
+                                format!("Human Trier run failed: {err}"),
+                            );
+                            let _ = rt.floor_tx().send(ProjectFloorTrigger::InternalSignal {
+                                project_id: pid_bg,
+                                signal: Box::new(signal),
+                            });
+                        }
                         drop(ev_tx);
                         let _ = fwd_task.await;
                     });
@@ -13607,16 +13648,34 @@ impl AnvilRuntime {
                             model_override: eff_m_bg,
                             delivery_mode: "async_packet".to_string(),
                         };
-                        let _ = crate::artifact_producer::run_artifact_producer_once(
-                            rt,
+                        if let Err(err) = crate::artifact_producer::run_artifact_producer_once(
+                            rt.clone(),
                             bm,
-                            prof_clone,
+                            prof_clone.clone(),
                             req,
-                            rid,
+                            rid.clone(),
                             true,
                             ev_tx.clone(),
                         )
-                        .await;
+                        .await
+                        {
+                            let signal = ProjectSignalPacket::new(
+                                rid,
+                                pid_bg.clone(),
+                                ProjectSignalSourceKind::ArtifactProducer,
+                                prof_clone.id.clone(),
+                                format!("{} (failed)", prof_clone.name),
+                                "artifact_producer:failed",
+                                format!(
+                                    "Artifact Producer `{}` failed while producing deliverable: {err}",
+                                    prof_clone.id
+                                ),
+                            );
+                            let _ = rt.floor_tx().send(ProjectFloorTrigger::InternalSignal {
+                                project_id: pid_bg,
+                                signal: Box::new(signal),
+                            });
+                        }
                         drop(ev_tx);
                         let _ = fwd_task.await;
                     });
@@ -17276,6 +17335,17 @@ impl AnvilRuntime {
                                     }
                                     Err(err) => {
                                         let err_str = err.to_string();
+                                        let _ = crate::human_trier::record_trier_outcome_on_linked_work_items(
+                                            &rt,
+                                            &pid,
+                                            &wake_req.completed_work_ids,
+                                            &wake_req.wake_id,
+                                            "blocked",
+                                            &format!("Human Trier error: {err_str}"),
+                                            &[],
+                                            &[],
+                                        )
+                                        .await;
                                         if let Some(ref did) = quota_dispatch_id {
                                             rt.reconcile_goal_dispatch_from_agent_wake(
                                                 did,
@@ -17341,7 +17411,7 @@ impl AnvilRuntime {
                                 model_override: eff_m,
                                 delivery_mode: "async_packet".to_string(),
                             };
-                            let _ = crate::artifact_producer::run_artifact_producer_once(
+                            if let Err(err) = crate::artifact_producer::run_artifact_producer_once(
                                 rt.clone(),
                                 rt.ai_components.building_models.clone(),
                                 profile.clone(),
@@ -17350,7 +17420,34 @@ impl AnvilRuntime {
                                 true,
                                 ev_tx.clone(),
                             )
-                            .await;
+                            .await
+                            {
+                                if let Some(ref did) = quota_dispatch_id {
+                                    rt.reconcile_goal_dispatch_from_agent_wake(
+                                        did,
+                                        false,
+                                        "artifact_producer_failed",
+                                        &err,
+                                    )
+                                    .await;
+                                }
+                                let signal = ProjectSignalPacket::new(
+                                    wake_req.wake_id.clone(),
+                                    pid.clone(),
+                                    ProjectSignalSourceKind::ArtifactProducer,
+                                    profile.id.clone(),
+                                    format!("{} (failed)", profile.name),
+                                    "artifact_producer:failed",
+                                    format!(
+                                        "Scheduled Artifact Producer `{}` failed: {err}",
+                                        profile.id
+                                    ),
+                                );
+                                let _ = rt.floor_tx().send(ProjectFloorTrigger::InternalSignal {
+                                    project_id: pid.clone(),
+                                    signal: Box::new(signal),
+                                });
+                            }
                             return;
                         }
 

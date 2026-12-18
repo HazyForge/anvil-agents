@@ -169,9 +169,19 @@ impl ProjectArtifactProducerPort for RuntimeProjectArtifactProducerBridge {
                 req.project_id, profile.id
             ));
         }
-        if let Ok(Some(client_proj)) = self.runtime.registry().get_project(&req.project_id).await
-            && client_proj.properties.is_agent_disabled(&profile.id)
-        {
+        let client_proj = self
+            .runtime
+            .registry()
+            .get_project(&req.project_id)
+            .await
+            .map_err(|e| format!("failed loading client project `{}` from registry: {e}", req.project_id))?
+            .ok_or_else(|| {
+                format!(
+                    "artifact producer `{}` cannot run on project `{}`: project is not registered in Anvil",
+                    profile.id, req.project_id
+                )
+            })?;
+        if client_proj.properties.is_agent_disabled(&profile.id) {
             return Err(format!(
                 "artifact producer profile `{}` is disabled for project `{}` in per-project tuning",
                 profile.id, req.project_id
@@ -291,33 +301,98 @@ pub async fn run_artifact_producer_once(
         .registry()
         .get_project(&client_pid)
         .await
-        .ok()
-        .flatten();
-    if let Some(ref cp) = client_project
-        && cp.properties.is_agent_disabled(&profile.id)
-    {
+        .map_err(|e| format!("failed loading client project `{client_pid}` from registry: {e}"))?
+        .ok_or_else(|| {
+            format!(
+                "artifact producer `{}` cannot run on project `{client_pid}`: project is not registered in Anvil",
+                profile.id
+            )
+        })?;
+    if client_project.properties.is_agent_disabled(&profile.id) {
         return Err(format!(
             "artifact producer profile `{}` is disabled for project `{client_pid}` in per-project tuning",
             profile.id
         ));
     }
     let client_tuning = client_project
-        .as_ref()
-        .and_then(|p| p.properties.tuning_for_agent(&profile.id))
+        .properties
+        .tuning_for_agent(&profile.id)
         .cloned();
-    let client_workspace: Option<PathBuf> = client_project
-        .as_ref()
-        .and_then(|p| p.properties.git_repo.as_acquired())
-        .map(|b| PathBuf::from(&b.path));
+    let client_workspace: Option<PathBuf> = if let Some(binding) =
+        client_project.properties.git_repo.as_acquired()
+    {
+        let trimmed = binding.path.trim();
+        let workers = runtime.workers();
+        let is_local = workers.is_local_worker(&binding.worker_id).await
+            || binding
+                .worker_id
+                .as_str()
+                .eq_ignore_ascii_case(runtime.identity().node_id.as_str())
+            || binding
+                .worker_id
+                .as_str()
+                .eq_ignore_ascii_case(runtime.identity().label.as_str());
+        if is_local && (trimmed.is_empty() || !Path::new(trimmed).is_dir()) {
+            let worker_label = workers.worker_label_for(&binding.worker_id).await;
+            return Err(format!(
+                "artifact producer `{}` cannot resolve workspace for project `{client_pid}`: bound path `{}` does not exist on executing worker `{worker_label}` (`{}`)",
+                profile.id, binding.path, binding.worker_id
+            ));
+        }
+        Some(PathBuf::from(trimmed))
+    } else {
+        None
+    };
 
     let backing_project = match backing_pid.as_ref() {
-        Some(bpid) => runtime.registry().get_project(bpid).await.ok().flatten(),
+        Some(bpid) => {
+            let bp = runtime
+                .registry()
+                .get_project(bpid)
+                .await
+                .map_err(|e| {
+                    format!("failed loading backing capability project `{bpid}` from registry: {e}")
+                })?
+                .ok_or_else(|| {
+                    format!(
+                        "artifact producer `{}` cannot resolve backing capability project `{bpid}`: project is not registered in Anvil",
+                        profile.id
+                    )
+                })?;
+            Some(bp)
+        }
         None => None,
     };
-    let backing_workspace: Option<PathBuf> = backing_project
-        .as_ref()
-        .and_then(|p| p.properties.git_repo.as_acquired())
-        .map(|b| PathBuf::from(&b.path));
+    let backing_workspace: Option<PathBuf> = if let (Some(bpid), Some(bp)) =
+        (backing_pid.as_ref(), backing_project.as_ref())
+    {
+        if let Some(binding) = bp.properties.git_repo.as_acquired() {
+            let trimmed = binding.path.trim();
+            let workers = runtime.workers();
+            let is_local = workers.is_local_worker(&binding.worker_id).await
+                || binding
+                    .worker_id
+                    .as_str()
+                    .eq_ignore_ascii_case(runtime.identity().node_id.as_str())
+                || binding
+                    .worker_id
+                    .as_str()
+                    .eq_ignore_ascii_case(runtime.identity().label.as_str());
+            if is_local && (trimmed.is_empty() || !Path::new(trimmed).is_dir()) {
+                let worker_label = workers.worker_label_for(&binding.worker_id).await;
+                return Err(format!(
+                    "artifact producer `{}` cannot resolve backing workspace for project `{bpid}`: bound path `{}` does not exist on executing worker `{worker_label}` (`{}`)",
+                    profile.id, binding.path, binding.worker_id
+                ));
+            }
+            Some(PathBuf::from(trimmed))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let client_project = Some(client_project);
 
     let staging_dir = runtime
         .artifact_store()
@@ -848,7 +923,12 @@ pub async fn dispatch_artifact_feedback(
         ));
     };
     let backing_pid = ProjectId::new(backing_id_str.clone());
-    if reg.get_project(&backing_pid).await.ok().flatten().is_none() {
+    if reg
+        .get_project(&backing_pid)
+        .await
+        .map_err(|e| format!("failed loading backing capability project `{backing_pid}`: {e}"))?
+        .is_none()
+    {
         return Err(format!(
             "backing capability project `{backing_pid}` is not registered in Anvil"
         ));
@@ -2967,6 +3047,107 @@ mod tests {
                     && body.contains("--wait-canvas-ready")
             }),
             "expected proactive improvement_note docked at hazy-media-suite, got: {signals:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn artifact_producer_fails_fast_on_missing_project_and_stale_local_workspace() {
+        use anvil_projects::{AgentKind, AgentOrigin, Project, WorkspaceBinding};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "anvil-artifact-producer-ws-guard-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let stale_ws = tmp.join("missing-client-repo");
+
+        let runtime = AnvilRuntime::start_with_overrides(
+            crate::runtime::AnvilRuntimeConfig {
+                data_dir: Some(tmp.clone()),
+                node_id: Some("node-prod-ws-guard".into()),
+                node_label: Some("prod-host".into()),
+                enable_live_llm: false,
+                ..crate::runtime::AnvilRuntimeConfig::default()
+            },
+            crate::runtime::AnvilRuntimeOverrides::default(),
+        )
+        .await
+        .unwrap();
+        let reg = runtime.registry();
+        reg.register_project(
+            Project::new("stale-client", "Stale Client").with_workspace(
+                WorkspaceBinding::local(stale_ws.to_string_lossy().to_string())
+                    .with_git_verified(true),
+            ),
+        )
+        .await
+        .unwrap();
+
+        let producer = AgentProfile::new_global(
+            "videographer",
+            "Videographer",
+            "Artifact producer",
+            "Record demo.",
+        )
+        .with_origin(AgentOrigin::Builtin, None)
+        .with_agent_kind(AgentKind::ArtifactProducer);
+        let (ev_tx, _ev_rx) = broadcast::channel(32);
+
+        let missing_err = run_artifact_producer_once(
+            runtime.clone(),
+            None,
+            producer.clone(),
+            ProjectArtifactProducerRequest {
+                project_id: ProjectId::new("ghost-client"),
+                profile_id: "videographer".into(),
+                directive: "Record demo".into(),
+                target_url: None,
+                launch_hint: None,
+                target_node: None,
+                work_ids: Vec::new(),
+                requested_by_user: true,
+                harness_override: None,
+                model_override: None,
+                delivery_mode: "sync".into(),
+            },
+            "pkt-missing".into(),
+            false,
+            ev_tx.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert!(missing_err.contains("ghost-client"), "unexpected err: {missing_err}");
+        assert!(missing_err.contains("not registered"), "unexpected err: {missing_err}");
+
+        let stale_err = run_artifact_producer_once(
+            runtime.clone(),
+            None,
+            producer,
+            ProjectArtifactProducerRequest {
+                project_id: ProjectId::new("stale-client"),
+                profile_id: "videographer".into(),
+                directive: "Record demo".into(),
+                target_url: None,
+                launch_hint: None,
+                target_node: None,
+                work_ids: Vec::new(),
+                requested_by_user: true,
+                harness_override: None,
+                model_override: None,
+                delivery_mode: "sync".into(),
+            },
+            "pkt-stale".into(),
+            false,
+            ev_tx,
+        )
+        .await
+        .unwrap_err();
+        assert!(stale_err.contains("stale-client"), "unexpected err: {stale_err}");
+        assert!(
+            stale_err.contains(&stale_ws.to_string_lossy().to_string()),
+            "unexpected err: {stale_err}"
         );
 
         let _ = std::fs::remove_dir_all(&tmp);

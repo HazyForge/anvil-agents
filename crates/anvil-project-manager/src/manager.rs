@@ -8662,7 +8662,9 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                     origin: Some(profile.origin.as_str().to_string()),
                     delivery_mode: "async_packet".to_string(),
                 };
-                let _ = port.dispatch_human_trier(trier_req, events).await;
+                port.dispatch_human_trier(trier_req, events)
+                    .await
+                    .map_err(anvil_categorizer::CategorizerError::Other)?;
             }
             return Ok(None);
         }
@@ -8688,7 +8690,9 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                         .or_else(|| profile.model.clone()),
                     delivery_mode: "async_packet".to_string(),
                 };
-                let _ = port.dispatch_artifact_producer(prod_req, events).await;
+                port.dispatch_artifact_producer(prod_req, events)
+                    .await
+                    .map_err(anvil_categorizer::CategorizerError::Other)?;
             }
             return Ok(None);
         }
@@ -8907,7 +8911,10 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
         }
 
         // 3. Build the Agent's outgoing message packet to deliver back to the Project Manager's Docking Pad!
-        let trigger_reason = if report.proposed_work_items.is_empty() {
+        let is_error_report = report.outcome == "error";
+        let trigger_reason = if is_error_report {
+            format!("{}:error", req.trigger_reason)
+        } else if report.proposed_work_items.is_empty() {
             format!("{}:handoff", req.trigger_reason)
         } else {
             format!("{}:proposal", req.trigger_reason)
@@ -8921,7 +8928,11 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
             trigger_reason,
             report.render_for_pm(),
         );
-        pkt.completed_work_ids = req.completed_work_ids;
+        pkt.completed_work_ids = if is_error_report {
+            Vec::new()
+        } else {
+            req.completed_work_ids
+        };
         pkt.required_harness = req.required_harness;
         pkt.required_model = req.required_model;
         pkt.proposed_work_items = report.proposed_work_items;
