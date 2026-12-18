@@ -492,6 +492,7 @@ checksum = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
             ready_harnesses: Vec::new(),
             sandbox: false,
             sandbox_root: None,
+            worker_only: false,
         };
 
         let report = inspect_workspace_readiness(&repo, &arch_platform, Some(&cargo_home), true);

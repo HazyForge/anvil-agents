@@ -1080,7 +1080,7 @@ impl PeerUpdateManager {
                 skipped.push(format!("{}: no advertise_addr", peer.label));
                 continue;
             }
-            if !peer.platform.is_sandbox() && !quorum_headroom_ok {
+            if !peer.platform.is_non_voting() && !quorum_headroom_ok {
                 skipped.push(format!(
                     "{}: deferred for quorum protection ({}/{} online, quorum={})",
                     peer.label,

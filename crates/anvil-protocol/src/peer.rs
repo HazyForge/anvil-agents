@@ -36,6 +36,10 @@ pub struct PeerVoteResponse {
     pub current_leader_id: Option<NodeId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_leader_addr: Option<String>,
+    /// True when the responder is a non-voting peer (`--worker-only` or `--sandbox`), so the
+    /// candidate excludes it from reachable voting-quorum denominators even before `/v1/peer/announce`.
+    #[serde(default)]
+    pub voter_non_voting: bool,
 }
 
 /// Periodic heartbeat sent from the elected Leader to every peer.
@@ -97,8 +101,8 @@ pub struct PeerHeartbeatResponse {
     pub update_status: Option<PeerUpdateNodeStatus>,
 }
 
-/// Non-disruptive peer announcement (`POST /v1/peer/announce`) used by non-voting Sandbox nodes
-/// to join a running cluster and advertise their endpoint, harnesses, and sandbox boundary
+/// Non-disruptive peer announcement (`POST /v1/peer/announce`) used by non-voting worker and
+/// Sandbox nodes to join a running cluster and advertise their endpoint, harnesses, and platform
 /// without starting an election or disturbing the current Leader's term or voting quorum.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerAnnounceRequest {

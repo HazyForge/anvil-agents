@@ -698,6 +698,48 @@ impl DaemonStore {
         })
     }
 
+    /// Return the smallest retained event `seq` recorded in `term`, if any.
+    pub fn min_seq_for_term(&self, term: u64) -> Result<Option<u64>> {
+        self.with_conn(|conn| {
+            let seq: Option<i64> = conn
+                .query_row(
+                    "SELECT MIN(seq) FROM daemon_events WHERE term = ?1",
+                    params![term as i64],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?
+                .flatten();
+            Ok(seq.map(|s| s.max(0) as u64))
+        })
+    }
+
+    /// Scan **all** retained events with `seq >= min_seq_inclusive` (across all terms, with no
+    /// row-count cap) and return `true` if any event is a durable state mutation (`AA-007`).
+    /// Fails closed (`Ok(true)`) if any row cannot be decoded so diverged data is never silently wiped.
+    pub fn has_durable_state_mutation_from_seq(&self, min_seq_inclusive: u64) -> Result<bool> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT envelope_json FROM daemon_events WHERE seq >= ?1 ORDER BY seq ASC")
+                .map_err(sqlite_err)?;
+            let mut rows = stmt
+                .query(params![min_seq_inclusive as i64])
+                .map_err(sqlite_err)?;
+            while let Some(row) = rows.next().map_err(sqlite_err)? {
+                let raw: String = row.get(0).map_err(sqlite_err)?;
+                match serde_json::from_str::<DaemonEventEnvelope>(&raw) {
+                    Ok(env) => {
+                        if env.event.is_durable_state_mutation() {
+                            return Ok(true);
+                        }
+                    }
+                    Err(_) => return Ok(true),
+                }
+            }
+            Ok(false)
+        })
+    }
+
     /// Clear conversational runtime tables (`daemon_events`, `idempotency_keys`, `pending_replies`)
     /// for a clean-slate runtime reset while preserving `cluster_meta`, `paired_devices`,
     /// `pairing_codes`, and `notification_hooks`.
@@ -773,6 +815,41 @@ impl DaemonStore {
             tx.commit().map_err(sqlite_err)?;
             Ok(())
         })
+    }
+
+    /// Load any persisted unresolved partition-divergence summary across restarts (`ANV-07`).
+    pub fn load_pending_reconciliation(&self) -> Result<Option<anvil_protocol::ReconciliationSummaryDto>> {
+        let Some(raw) = self.get_meta("runtime:pending_reconciliation_json")? else {
+            return Ok(None);
+        };
+        if raw.trim().is_empty() {
+            return Ok(None);
+        }
+        serde_json::from_str(&raw)
+            .map(Some)
+            .map_err(|e| RuntimeError::Storage(format!("decode pending_reconciliation: {e}")))
+    }
+
+    /// Persist or clear the unresolved partition-divergence summary in `cluster_meta` (`ANV-07`).
+    pub fn save_pending_reconciliation(
+        &self,
+        pending: Option<&anvil_protocol::ReconciliationSummaryDto>,
+    ) -> Result<()> {
+        match pending {
+            Some(summary) => {
+                let raw = serde_json::to_string(summary)
+                    .map_err(|e| RuntimeError::Storage(format!("encode pending_reconciliation: {e}")))?;
+                self.set_meta("runtime:pending_reconciliation_json", &raw)
+            }
+            None => self.with_conn(|conn| {
+                conn.execute(
+                    "DELETE FROM cluster_meta WHERE key = 'runtime:pending_reconciliation_json'",
+                    [],
+                )
+                .map_err(sqlite_err)?;
+                Ok(())
+            }),
+        }
     }
 
     /// Read a persistent key from `cluster_meta` (preserved across restarts and `ResetRuntime`).
@@ -6165,5 +6242,87 @@ mod quota_burn_tests {
         assert_eq!(store.count_events().unwrap(), 10);
         assert_eq!(store.head_cursor().unwrap().seq, 30);
         store.checkpoint_wal(true).unwrap();
+    }
+
+    #[test]
+    fn min_seq_for_term_and_unbounded_durable_mutation_scan_beyond_64_events() {
+        use super::{DaemonEvent, DaemonStore, NodeId};
+        let store = DaemonStore::open_in_memory().expect("in-memory daemon store");
+        let node = NodeId::new("node-a");
+        let ephemeral = || DaemonEvent::LeadershipChanged {
+            term: 1,
+            role: anvil_protocol::NodeRole::Leader {
+                term: 1,
+                elected_at: Utc::now(),
+            },
+            leader_id: Some(node.clone()),
+            leader_addr: Some("http://127.0.0.1:4180".into()),
+        };
+
+        // Term 1: seq 1..=3 (durable at seq 1, ephemeral at seq 2..=3)
+        store
+            .append_event(1, &node, DaemonEvent::ProfilesCatalogChanged)
+            .unwrap();
+        store.append_event(1, &node, ephemeral()).unwrap();
+        store.append_event(1, &node, ephemeral()).unwrap();
+
+        // Term 2: 80 ephemeral events (seq 4..=83), then 1 durable mutation at seq 84,
+        // then 1 trailing ephemeral event at seq 85.
+        for _ in 0..80 {
+            store.append_event(2, &node, ephemeral()).unwrap();
+        }
+        store
+            .append_event(
+                2,
+                &node,
+                DaemonEvent::PendingReplyResolved {
+                    message_id: "msg-durable-84".into(),
+                    destination: "main".into(),
+                    resolved_by_seq: 84,
+                },
+            )
+            .unwrap();
+        store.append_event(2, &node, ephemeral()).unwrap();
+
+        assert_eq!(store.min_seq_for_term(1).unwrap(), Some(1));
+        assert_eq!(store.min_seq_for_term(2).unwrap(), Some(4));
+        assert_eq!(store.min_seq_for_term(99).unwrap(), None);
+
+        // Must detect the durable mutation at seq 84 even though it lies >64 rows past seq 4
+        // and precedes the trailing ephemeral head event at seq 85.
+        assert!(store.has_durable_state_mutation_from_seq(4).unwrap());
+        assert!(store.has_durable_state_mutation_from_seq(84).unwrap());
+        // Only the final ephemeral event at seq 85 has no durable mutation.
+        assert!(!store.has_durable_state_mutation_from_seq(85).unwrap());
+    }
+
+    #[test]
+    fn pending_reconciliation_roundtrips_through_cluster_meta() {
+        use super::DaemonStore;
+        let store = DaemonStore::open_in_memory().expect("in-memory daemon store");
+        assert_eq!(store.load_pending_reconciliation().unwrap(), None);
+
+        let summary = anvil_protocol::ReconciliationSummaryDto {
+            detected_at: Utc::now(),
+            local_term: 4,
+            local_seq: 120,
+            leader_id: anvil_protocol::NodeId::new("node-leader"),
+            leader_term: 5,
+            leader_seq: 115,
+            reason: "diverged durable history".into(),
+            recovery_snapshot_id: Some("snap-1".into()),
+        };
+        store.save_pending_reconciliation(Some(&summary)).unwrap();
+        let loaded = store
+            .load_pending_reconciliation()
+            .unwrap()
+            .expect("persisted reconciliation");
+        assert_eq!(loaded.local_term, 4);
+        assert_eq!(loaded.local_seq, 120);
+        assert_eq!(loaded.leader_id.as_str(), "node-leader");
+        assert_eq!(loaded.recovery_snapshot_id.as_deref(), Some("snap-1"));
+
+        store.save_pending_reconciliation(None).unwrap();
+        assert_eq!(store.load_pending_reconciliation().unwrap(), None);
     }
 }

@@ -275,3 +275,498 @@ async fn sandbox_node_attaches_non_voting_skips_replication_and_jails_ops_and_fs
     leader.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn worker_only_node_attaches_non_voting_runs_all_ops_forwards_reads_and_reconnects_after_leader_restart() {
+    use anvil_agentd::client::DaemonClient;
+    use anvil_protocol::{
+        QuestionOptionDto, QuestionPromptDto, QuestionPromptSource, QuestionPromptStatus,
+        StructuredQuestionDto,
+    };
+
+    let root = temp_dir("worker-only");
+    let leader_dir = root.join("leader");
+    let worker_dir = root.join("worker");
+    std::fs::create_dir_all(&leader_dir).unwrap();
+    std::fs::create_dir_all(&worker_dir).unwrap();
+
+    let port_leader = free_port();
+    let port_worker = free_port();
+    let addr_leader = format!("http://127.0.0.1:{port_leader}");
+    let addr_worker = format!("http://127.0.0.1:{port_worker}");
+    let token = format!("wrk-tok-{}", Uuid::new_v4().simple());
+
+    // 1. Start single-node voting Leader (no static voting peers).
+    let leader_cfg = base_cfg(
+        leader_dir.clone(),
+        "node-leader",
+        "ubuntu-wsl",
+        port_leader,
+        Vec::new(),
+        &token,
+    );
+    let leader = DaemonServer::start(leader_cfg).await.expect("start leader");
+    assert!(leader.runtime.leadership().is_leader());
+    let initial_term = leader.runtime.leadership().role().term();
+
+    // Seed a project and an open question prompt on Leader so we can verify worker-only:
+    // (a) does NOT replicate Leader's SQLite DBs locally, AND
+    // (b) transparently forwards cluster-state reads (ListProjects, ListQuestionPrompts) to Leader!
+    let prod_proj = Project::new("wishlist-prod", "Wishlist Prod");
+    leader
+        .runtime
+        .registry()
+        .store()
+        .upsert_project(&prod_proj)
+        .await
+        .expect("seed project on leader");
+    let now = chrono::Utc::now();
+    let prompt = QuestionPromptDto {
+        prompt_id: "qprompt-worker-fwd-1".into(),
+        source: QuestionPromptSource::AnvilAgent,
+        title: "Confirm worker read forwarding".into(),
+        summary: Some("Testing transparent read forwarding from --worker-only peer".into()),
+        project_id: Some("wishlist-prod".into()),
+        harness: None,
+        worker_id: None,
+        thread_id: None,
+        destination: Some("main".into()),
+        topic_key: None,
+        fingerprint: None,
+        superseded_by: None,
+        questions: vec![StructuredQuestionDto {
+            id: "q1".into(),
+            header: Some("Decision".into()),
+            question: "Should worker-only forward reads?".into(),
+            multi_select: false,
+            allow_other: true,
+            is_secret: false,
+            options: vec![QuestionOptionDto {
+                label: "Yes".into(),
+                description: Some("Always read live Leader state".into()),
+                recommended: true,
+            }],
+        }],
+        status: QuestionPromptStatus::Pending,
+        answers: Vec::new(),
+        resolved_by: None,
+        created_at: now,
+        resolved_at: None,
+    };
+    leader
+        .runtime
+        .store()
+        .upsert_question_prompt(&prompt, None)
+        .expect("seed question prompt on leader");
+
+    // 2. Start persistent `--worker-only` peer pointing at Leader.
+    let mut worker_cfg = base_cfg(
+        worker_dir,
+        "node-arch",
+        "archlinux",
+        port_worker,
+        vec![addr_leader.clone()],
+        &token,
+    );
+    worker_cfg.worker_only = true;
+    let worker = DaemonServer::start(worker_cfg).await.expect("start worker");
+    assert!(worker.runtime.is_worker_only());
+    assert!(worker.runtime.is_non_voting());
+    assert!(!worker.runtime.is_sandbox());
+    assert!(!worker.runtime.leadership().is_leader());
+
+    // 3. Wait for worker to announce and receive Leader heartbeat.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    let mut attached = false;
+    while tokio::time::Instant::now() < deadline {
+        let cluster = leader.runtime.cluster_status().await;
+        if let Some(peer) = cluster.peers.iter().find(|p| p.node_id.as_str() == "node-arch")
+            && peer.online
+            && worker.runtime.leadership().leader_addr().is_some()
+        {
+            assert_eq!(peer.role, "worker");
+            assert!(peer.platform.is_worker_only());
+            assert!(peer.platform.is_non_voting());
+            assert!(!peer.platform.is_sandbox());
+            attached = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(attached, "Leader must observe archlinux worker online via /v1/peer/announce");
+
+    // Verify Leader term, leadership, and 1-node voting quorum are completely undisturbed.
+    let cluster = leader.runtime.cluster_status().await;
+    assert!(leader.runtime.leadership().is_leader());
+    assert_eq!(cluster.term, initial_term);
+    assert_eq!(cluster.total_voting_nodes, 1);
+    assert_eq!(cluster.quorum_size, 1);
+
+    // 4. Worker must NOT replicate Leader's projects into its local SQLite DB.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let local_worker_projects = worker
+        .runtime
+        .registry()
+        .store()
+        .list_projects()
+        .await
+        .expect("list local worker projects");
+    assert!(
+        local_worker_projects.is_empty(),
+        "worker-only node must not replicate Leader SQLite DBs locally"
+    );
+
+    // 5. Broadcast `target_node = "all"` executes on BOTH Leader AND worker-only (full citizen, NOT sandbox).
+    let all_res = leader
+        .runtime
+        .execute_ops_code(OpsCodeExecRequest {
+            exec_id: "ops-all-includes-worker".into(),
+            language: OpsCodeLanguage::Sh,
+            code: "printf 'sbx=%s' \"${ANVIL_SANDBOX:-0}\"".into(),
+            args: vec![],
+            cwd: None,
+            timeout_secs: Some(10),
+            target_node: Some("all".into()),
+            principal: OpsCallerPrincipal::default(),
+        })
+        .await;
+    assert!(all_res.all_ok, "ops all failed: {:?}", all_res.results);
+    assert_eq!(
+        all_res.results.len(),
+        2,
+        "expected both Leader and worker-only in `all`, got {:?}",
+        all_res.results
+    );
+    let arch_ops = all_res
+        .results
+        .iter()
+        .find(|r| r.node_id.as_str() == "node-arch")
+        .expect("archlinux worker should participate in target_node=all");
+    assert_eq!(arch_ops.stdout.trim(), "sbx=0");
+
+    // 6. Client hitting worker-only directly receives live Leader projects & questions via forwarding!
+    let worker_client = DaemonClient::remote(addr_worker.clone(), Some(token.clone()));
+    let forwarded_projects = worker_client
+        .list_projects()
+        .await
+        .expect("list_projects forwarded from worker-only to leader");
+    assert!(
+        forwarded_projects.iter().any(|p| p.project_id == "wishlist-prod"),
+        "expected Leader's wishlist-prod project via worker forwarding, got {:?}",
+        forwarded_projects.iter().map(|p| &p.project_id).collect::<Vec<_>>()
+    );
+    let forwarded_prompts = worker_client
+        .list_question_prompts(Some("main".into()), false)
+        .await
+        .expect("list_question_prompts forwarded from worker-only to leader");
+    assert!(
+        forwarded_prompts
+            .iter()
+            .any(|q| q.prompt_id == "qprompt-worker-fwd-1"),
+        "expected Leader's open question prompt via worker forwarding"
+    );
+
+    // 7. Shut down Leader: worker-only MUST NOT elect itself, and MUST automatically re-announce
+    //    when Leader restarts!
+    leader.shutdown().await;
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert!(
+        !worker.runtime.leadership().is_leader(),
+        "worker-only node must never self-elect when Leader goes down"
+    );
+
+    let restarted_leader = DaemonServer::start(base_cfg(
+        leader_dir,
+        "node-leader",
+        "ubuntu-wsl",
+        port_leader,
+        Vec::new(),
+        &token,
+    ))
+    .await
+    .expect("restart leader");
+    assert!(restarted_leader.runtime.leadership().is_leader());
+
+    let reconnect_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    let mut reconnected = false;
+    while tokio::time::Instant::now() < reconnect_deadline {
+        let cluster = restarted_leader.runtime.cluster_status().await;
+        if let Some(peer) = cluster.peers.iter().find(|p| p.node_id.as_str() == "node-arch")
+            && peer.online
+            && peer.role == "worker"
+        {
+            reconnected = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert!(
+        reconnected,
+        "worker-only node must automatically re-announce after Leader restarts"
+    );
+
+    worker.shutdown().await;
+    restarted_leader.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn diverged_follower_with_durable_mutation_beyond_64_events_flags_reconciliation_persists_and_forwards_reads() {
+    use anvil_agentd::client::DaemonClient;
+    use anvil_protocol::{ClusterHealthState, DaemonEvent, NodeId, NodeRole};
+    use anvil_runtime::DaemonStore;
+
+    let root = temp_dir("diverge-64");
+    let dir_a = root.join("node-a");
+    let dir_b = root.join("node-b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+
+    let port_a = free_port();
+    let port_b = free_port();
+    let addr_a = format!("http://127.0.0.1:{port_a}");
+    let addr_b = format!("http://127.0.0.1:{port_b}");
+    let token = format!("div-tok-{}", Uuid::new_v4().simple());
+
+    // 1. Start node-a first with node-b as its peer so it wins leadership and heartbeats node-b immediately on join.
+    let node_a = DaemonServer::start(base_cfg(
+        dir_a.clone(),
+        "node-a",
+        "ubuntu-wsl",
+        port_a,
+        vec![addr_b.clone()],
+        &token,
+    ))
+    .await
+    .expect("start node-a");
+    let init_leader_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < init_leader_deadline {
+        if node_a.runtime.leadership().is_leader() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(node_a.runtime.leadership().is_leader());
+    let base_term = node_a.runtime.leadership().role().term();
+    let shared_proj = Project::new("shared-app", "Shared App");
+    node_a
+        .runtime
+        .registry()
+        .store()
+        .upsert_project(&shared_proj)
+        .await
+        .expect("seed shared project");
+    node_a
+        .runtime
+        .store()
+        .append_event(
+            base_term,
+            &NodeId::new("node-a"),
+            DaemonEvent::ProfilesCatalogChanged,
+        )
+        .expect("append baseline durable event on node-a");
+    assert!(node_a.runtime.head_cursor().seq > 0);
+
+    // 2. Start node-b as a voting follower of node-a and wait until it completes initial snapshot sync.
+    let node_b = DaemonServer::start(base_cfg(
+        dir_b.clone(),
+        "node-b",
+        "archlinux",
+        port_b,
+        vec![addr_a.clone()],
+        &token,
+    ))
+    .await
+    .expect("start node-b");
+    let sync_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while tokio::time::Instant::now() < sync_deadline {
+        let projs = node_b
+            .runtime
+            .registry()
+            .store()
+            .list_projects()
+            .await
+            .unwrap_or_default();
+        if projs.iter().any(|p| p.id.as_str() == "shared-app")
+            && node_b.runtime.head_cursor().seq >= node_a.runtime.head_cursor().seq
+            && node_b.runtime.head_cursor().seq > 0
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    let base_term = node_a.runtime.leadership().role().term();
+    assert!(
+        node_b.runtime.head_cursor().seq > 0,
+        "node-b must sync baseline log (a_role={:?}, a_head={:?}, b_role={:?}, b_head={:?}, b_rec={:?}, a_peers={:?})",
+        node_a.runtime.leadership().role(),
+        node_a.runtime.head_cursor(),
+        node_b.runtime.leadership().role(),
+        node_b.runtime.head_cursor(),
+        node_b.runtime.leadership().pending_reconciliation(),
+        node_a.runtime.cluster_status().await.peers,
+    );
+
+    // 3. Shut down BOTH nodes to deterministically construct split-brain divergence:
+    //    - node-b gets 70 ephemeral events + 1 durable mutation (#71) + 1 trailing ephemeral (#72)
+    //      in term `base_term + 1` (reproducing BOTH the >64-row cap bug AND the trailing-ephemeral bug!).
+    //    - node-a advances to term `base_term + 2` (so `head_b.term < leader_a.term`) and adds `leader-only-app`.
+    node_b.shutdown().await;
+    node_a.shutdown().await;
+
+    {
+        let store_b = DaemonStore::open(dir_b.join("daemon.db")).expect("open node-b daemon.db");
+        let nid_b = NodeId::new("node-b");
+        let div_term = base_term + 1;
+        store_b.save_election_state(div_term, Some(&nid_b)).unwrap();
+        let make_ephemeral = || DaemonEvent::LeadershipChanged {
+            term: div_term,
+            role: NodeRole::Leader {
+                term: div_term,
+                elected_at: chrono::Utc::now(),
+            },
+            leader_id: Some(nid_b.clone()),
+            leader_addr: Some(addr_b.clone()),
+        };
+        for _ in 0..70 {
+            store_b.append_event(div_term, &nid_b, make_ephemeral()).unwrap();
+        }
+        store_b
+            .append_event(
+                div_term,
+                &nid_b,
+                DaemonEvent::PendingReplyResolved {
+                    message_id: "msg-diverged-durable-71".into(),
+                    destination: "main".into(),
+                    resolved_by_seq: 71,
+                },
+            )
+            .unwrap();
+        store_b.append_event(div_term, &nid_b, make_ephemeral()).unwrap();
+    }
+
+    {
+        let store_a = DaemonStore::open(dir_a.join("daemon.db")).expect("open node-a daemon.db");
+        let nid_a = NodeId::new("node-a");
+        let higher_term = base_term + 2;
+        store_a.save_election_state(higher_term, Some(&nid_a)).unwrap();
+        for _ in 0..5 {
+            store_a
+                .append_event(higher_term, &nid_a, DaemonEvent::ProfilesCatalogChanged)
+                .unwrap();
+        }
+    }
+
+    // 4. Restart node-a (single-node Leader at `base_term + 2`) with a new project `leader-only-app`,
+    //    then restart node-b pointing at node-a!
+    let node_a = DaemonServer::start(base_cfg(
+        dir_a.clone(),
+        "node-a",
+        "ubuntu-wsl",
+        port_a,
+        vec![addr_b.clone()],
+        &token,
+    ))
+    .await
+    .expect("restart node-a");
+    // Let node-a win leadership immediately while node-b is still stopped.
+    let leader_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < leader_deadline {
+        if node_a.runtime.leadership().is_leader() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(node_a.runtime.leadership().is_leader(), "node-a must hold leadership at higher term");
+    let leader_only_proj = Project::new("leader-only-app", "Leader Only App");
+    node_a
+        .runtime
+        .registry()
+        .store()
+        .upsert_project(&leader_only_proj)
+        .await
+        .expect("seed leader-only-app");
+
+    let node_b = DaemonServer::start(base_cfg(
+        dir_b.clone(),
+        "node-b",
+        "archlinux",
+        port_b,
+        vec![addr_a.clone()],
+        &token,
+    ))
+    .await
+    .expect("restart node-b");
+
+    // Wait for node-b to detect divergence and enter Reconciling (NEVER silently auto-wiping!).
+    let rec_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    let mut flagged = false;
+    while tokio::time::Instant::now() < rec_deadline {
+        if node_b.runtime.leadership().pending_reconciliation().is_some()
+            && node_b.runtime.leadership().cluster_health() == ClusterHealthState::Reconciling
+        {
+            flagged = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(
+        flagged,
+        "diverged follower with durable mutation past 64 events + trailing ephemeral must flag pending_reconciliation instead of silently auto-wiping"
+    );
+
+    // 5. Verify pending_reconciliation is durably persisted to node-b's daemon.db.
+    assert!(
+        node_b
+            .runtime
+            .store()
+            .load_pending_reconciliation()
+            .expect("read persisted pending_reconciliation")
+            .is_some(),
+        "pending_reconciliation must be persisted in daemon.db"
+    );
+
+    // 6. Verify cluster-state reads against reconciling node-b transparently forward to live Leader!
+    let client_b = DaemonClient::remote(addr_b.clone(), Some(token.clone()));
+    let projects_via_b = client_b
+        .list_projects()
+        .await
+        .expect("reconciling follower must forward ListProjects to Leader");
+    assert!(
+        projects_via_b.iter().any(|p| p.project_id == "leader-only-app"),
+        "expected Leader's leader-only-app via reconciling follower read forwarding, got {:?}",
+        projects_via_b.iter().map(|p| &p.project_id).collect::<Vec<_>>()
+    );
+
+    // 7. Shut down BOTH nodes and restart ONLY node-b: persisted pending_reconciliation must survive
+    //    restart and prevent node-b from electing itself while diverged!
+    node_b.shutdown().await;
+    node_a.shutdown().await;
+
+    let node_b_restarted = DaemonServer::start(base_cfg(
+        dir_b,
+        "node-b",
+        "archlinux",
+        port_b,
+        vec![addr_a],
+        &token,
+    ))
+    .await
+    .expect("restart node-b while leader offline");
+    assert!(
+        node_b_restarted
+            .runtime
+            .leadership()
+            .pending_reconciliation()
+            .is_some(),
+        "persisted pending_reconciliation must be restored on restart"
+    );
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert!(
+        !node_b_restarted.runtime.leadership().is_leader(),
+        "reconciling node must NOT self-elect across restarts while diverged"
+    );
+
+    node_b_restarted.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}

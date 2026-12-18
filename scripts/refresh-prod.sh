@@ -164,8 +164,8 @@ restart_prod_services() {
   systemctl --user restart anvil-agentd.service anvil-viz-server.service
 }
 
-# Verify both services are active, /v1/health reports ok=true with an active cluster role
-# (leader or follower), /api/state is healthy, and both stay up past a brief stability check.
+# Verify both services are active, /v1/health reports ok=true with an active non-reconciling
+# cluster role (leader or follower), /api/state is healthy, and both stay up past a brief stability check.
 verify_prod_health() {
   local health_json=""
   local ready=0
@@ -179,7 +179,8 @@ verify_prod_health() {
 import json, sys
 d = json.loads(sys.argv[1])
 role = (d.get("role") or {}).get("role")
-sys.exit(0 if d.get("ok") is True and role in ("leader", "follower") else 1)
+health = d.get("cluster_health")
+sys.exit(0 if d.get("ok") is True and role in ("leader", "follower") and health != "reconciling" else 1)
 ' "$health_json" 2>/dev/null; then
           ready=1
           break
@@ -232,6 +233,18 @@ restore_prev_artifacts() {
 ARCH_REFRESHED=0
 refresh_archlinux_peer() {
   ARCH_REFRESHED=0
+  # Guard: only refresh the archlinux worker peer after ubuntu-wsl is confirmed as the healthy Leader.
+  local leader_health=""
+  leader_health="$(curl -fsS --max-time 2 http://127.0.0.1:4180/v1/health 2>/dev/null || true)"
+  if ! python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+role = (d.get("role") or {}).get("role")
+sys.exit(0 if d.get("ok") is True and role == "leader" and d.get("cluster_health") != "reconciling" else 1)
+' "$leader_health" 2>/dev/null; then
+    echo "WARNING: Skipping archlinux peer refresh because ubuntu-wsl (:4180) is not a healthy leader." >&2
+    return 0
+  fi
   local cluster_token_val=""
   cluster_token_val="$(grep '^ANVIL_CLUSTER_TOKEN=' "$SECRETS_FILE" | head -n1 | cut -d= -f2- || true)"
   if [[ -n "$cluster_token_val" && -d "$STAGE_DIR" ]]; then
@@ -239,12 +252,24 @@ refresh_archlinux_peer() {
     printf 'ANVIL_CLUSTER_TOKEN=%s\n' "$cluster_token_val" > "$STAGE_DIR/cluster-secrets.env"
   fi
   if /mnt/c/Windows/System32/wsl.exe -l -q >/dev/null 2>&1; then
-    local arch_flags="--binary $STAGE_DIR/anvil-agentd --leader http://127.0.0.1:4180 --advertise http://127.0.0.1:4181"
+    local arch_flags="--binary $STAGE_DIR/anvil-agentd --leader http://127.0.0.1:4180 --advertise http://127.0.0.1:4181 --worker-only"
     if [[ "$FRESH_START" -eq 1 ]]; then
       arch_flags="$arch_flags --fresh-start"
     fi
     if timeout 30 /mnt/c/Windows/System32/wsl.exe -d archlinux --cd /root -- bash "$STAGE_DIR/setup-archlinux-peer.sh" $arch_flags < /dev/null; then
       ARCH_REFRESHED=1
+      # Wait briefly for archlinux worker announce + heartbeat registration on Leader.
+      for _ in $(seq 1 20); do
+        if curl -fsS --max-time 2 http://127.0.0.1:4180/v1/cluster 2>/dev/null | python3 -c '
+import json, sys
+c = json.load(sys.stdin)
+ok = any(p.get("label") == "archlinux" and p.get("online") is True for p in c.get("peers", []))
+sys.exit(0 if ok else 1)
+' 2>/dev/null; then
+          break
+        fi
+        sleep 0.25
+      done
     fi
   fi
 }
@@ -432,7 +457,7 @@ Type=simple
 WorkingDirectory=$DATA_DIR
 Environment=PATH=$SERVICE_PATH
 EnvironmentFile=-$HOME/.config/anvil-agents/secrets.env
-ExecStart=$BIN_DIR/anvil-agentd run --data-dir $DATA_DIR --http-bind ${BIND_HOST}:4180 --advertise http://127.0.0.1:4180 --node-label ubuntu-wsl --mesh static --failover auto --auth-mode paired --peer http://127.0.0.1:4181
+ExecStart=$BIN_DIR/anvil-agentd run --data-dir $DATA_DIR --http-bind ${BIND_HOST}:4180 --advertise http://127.0.0.1:4180 --node-label ubuntu-wsl --mesh static --failover auto --auth-mode paired
 Restart=always
 RestartSec=2
 

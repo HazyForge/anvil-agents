@@ -129,6 +129,7 @@ pub fn probe_local_platform(extra_capabilities: &[String]) -> NodePlatform {
         ready_harnesses,
         sandbox: false,
         sandbox_root: None,
+        worker_only: false,
     }
 }
 
@@ -707,6 +708,7 @@ mod tests {
             ready_harnesses: Vec::new(),
             sandbox: false,
             sandbox_root: None,
+            worker_only: false,
         };
         let updated = apply_capability_updates(
             base,

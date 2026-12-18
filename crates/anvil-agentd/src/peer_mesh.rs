@@ -275,6 +275,40 @@ impl PeerMeshManager {
                     | anvil_protocol::ReconciliationStrategy::AdoptLeader,
             }
         );
+
+        // Non-voting workers (`--worker-only` / `--sandbox`, which do not replicate control-plane
+        // SQLite DBs) and reconciling Followers (whose local DB is frozen due to divergence) must
+        // transparently forward cluster-state reads to the authoritative Leader rather than serving
+        // empty or stale local tables.
+        let leadership = self.runtime.leadership();
+        let must_forward_cluster_reads = !leadership.is_leader()
+            && (leadership.is_non_voting() || leadership.pending_reconciliation().is_some())
+            && !is_node_local_request(&frame.request);
+        if must_forward_cluster_reads {
+            return match leadership.leader_addr() {
+                Some(leader_addr) => match self
+                    .forward_to_leader(&leader_addr, frame.clone(), caller_scopes, caller_device_id)
+                    .await
+                {
+                    Ok(forwarded) => forwarded,
+                    Err(err) => DaemonWireFrame::err(
+                        frame.request_id,
+                        WireError::not_leader(
+                            Some(leader_addr.clone()),
+                            format!("failed forwarding request to leader {leader_addr}: {err}"),
+                        ),
+                    ),
+                },
+                None => DaemonWireFrame::err(
+                    frame.request_id,
+                    WireError::not_leader(
+                        None,
+                        "no active leader reachable to serve cluster state from non-voting or reconciling node",
+                    ),
+                ),
+            };
+        }
+
         let resp = self
             .runtime
             .execute_request_with_scopes(frame.clone(), caller_scopes, caller_device_id)
@@ -314,7 +348,8 @@ impl PeerMeshManager {
             {
                 Ok(forwarded) => {
                     if !matches!(frame.request, ClientRequest::GetClusterDoctor)
-                        && !self.runtime.leadership().is_sandbox()
+                        && !self.runtime.leadership().is_non_voting()
+                        && self.runtime.leadership().pending_reconciliation().is_none()
                     {
                         let _ = self.replicate_once_from_leader(leader_addr).await;
                     }
@@ -558,7 +593,7 @@ impl PeerMeshManager {
                 let tick = mgr.heartbeat_interval.min(Duration::from_millis(100));
                 let mut interval = tokio::time::interval(tick);
                 let mut last_hb_sent = std::time::Instant::now()
-                    .checked_sub(mgr.heartbeat_interval)
+                    .checked_sub(mgr.heartbeat_interval * 2)
                     .unwrap_or_else(std::time::Instant::now);
                 let max_jitter_ms = (mgr.election_timeout.as_millis() as u64).max(100);
                 let mut current_jitter_ms = random_election_jitter_ms(max_jitter_ms);
@@ -570,18 +605,22 @@ impl PeerMeshManager {
                         continue;
                     }
 
-                    if mgr.runtime.leadership().is_sandbox() {
-                        // Non-voting Sandbox nodes NEVER run leader elections or disturb Main's
-                        // term/quorum. Instead, announce cleanly to configured peers whenever no
-                        // live leader heartbeat has arrived recently so the Leader registers this
-                        // node as an explicit-only remote worker.
+                    if mgr.runtime.leadership().is_non_voting() {
+                        // Non-voting nodes (`--worker-only` and `--sandbox`) NEVER run leader
+                        // elections or disturb the Leader's term/quorum. Instead, announce cleanly
+                        // to configured peers on startup and whenever no live Leader heartbeat has
+                        // arrived recently so the Leader registers (or re-registers after a Leader
+                        // restart) this node immediately.
                         let announce_interval =
-                            (mgr.heartbeat_interval * 2).max(Duration::from_millis(500));
+                            (mgr.heartbeat_interval * 2).max(Duration::from_millis(250));
+                        let heartbeat_stale = mgr.runtime.leadership().last_leader_contact_elapsed()
+                            >= (mgr.heartbeat_interval * 3).max(Duration::from_millis(600));
                         let needs_announce = mgr.runtime.leadership().leader_addr().is_none()
+                            || heartbeat_stale
                             || last_hb_sent.elapsed() >= (mgr.election_timeout * 2).max(Duration::from_secs(6));
                         if needs_announce && last_hb_sent.elapsed() >= announce_interval {
                             last_hb_sent = std::time::Instant::now();
-                            mgr.announce_sandbox_to_peers(&peers).await;
+                            mgr.announce_non_voting_to_peers(&peers).await;
                         }
                     } else if mgr.runtime.leadership().is_leader() {
                         // ANV-07: Immediately fence writes and step down if continuing quorum lease expired.
@@ -619,10 +658,11 @@ impl PeerMeshManager {
                 let mut interval = tokio::time::interval(mgr.replication_interval);
                 loop {
                     interval.tick().await;
-                    // Sandbox nodes are isolated non-voting workers: never replicate Main's
-                    // production SQLite state, chat history, or KB onto the sandbox host.
+                    // Non-voting nodes (`--worker-only` and `--sandbox`) never replicate the
+                    // Leader's control-plane SQLite DBs (messages, projects, KB, events); all
+                    // cluster reads and writes are transparently forwarded to the Leader.
                     if mgr.runtime.leadership().is_leader()
-                        || mgr.runtime.leadership().is_sandbox()
+                        || mgr.runtime.leadership().is_non_voting()
                     {
                         continue;
                     }
@@ -688,7 +728,7 @@ impl PeerMeshManager {
         }
     }
 
-    async fn announce_sandbox_to_peers(&self, peers: &[String]) {
+    async fn announce_non_voting_to_peers(&self, peers: &[String]) {
         let leadership = self.runtime.leadership();
         let req_body = PeerAnnounceRequest {
             node_id: self.runtime.identity().node_id.clone(),
@@ -785,7 +825,7 @@ impl PeerMeshManager {
                     self.missed_heartbeats.lock().await.remove(&addr);
                     if ack.accepted
                         && ack.term == current_term
-                        && !ack.follower_platform.is_sandbox()
+                        && !ack.follower_platform.is_non_voting()
                     {
                         acks_in_term += 1;
                     }
@@ -1038,9 +1078,17 @@ impl PeerMeshManager {
 
         for f in futs {
             if let Ok(Some((addr_used, vresp))) = f.await {
-                reachable_peers += 1;
                 self.remember_reachable_peer_addr(vresp.voter_id.as_str(), &addr_used)
                     .await;
+                if vresp.voter_non_voting {
+                    self.runtime.leadership().mark_peer_non_voting(
+                        vresp.voter_id,
+                        vresp.voter_label,
+                        &addr_used,
+                    );
+                    continue;
+                }
+                reachable_peers += 1;
                 if vresp.term > highest_seen_term {
                     highest_seen_term = vresp.term;
                 }
@@ -1179,21 +1227,10 @@ impl PeerMeshManager {
                 && batch.state_epoch == local_epoch
                 && (batch.term_diverged || head.seq > batch.head_cursor.seq)
             {
-                let check_from = head
-                    .seq
-                    .min(batch.head_cursor.seq)
-                    .saturating_sub(1);
-                let tail_events = self
-                    .runtime
-                    .store()
-                    .all_events_after(check_from, 64)
-                    .unwrap_or_default();
-                let has_diverged_durable_mutation = tail_events.iter().any(|env| {
-                    env.cursor.term == head.term
-                        && (env.cursor.seq >= head.seq || env.cursor.seq > batch.head_cursor.seq)
-                        && env.event.is_durable_state_mutation()
-                });
-                if !has_diverged_durable_mutation && head.term < batch.term {
+                let safe_ephemeral_only = self
+                    .can_safely_auto_adopt_ephemeral_tail(&base, head, local_epoch, &batch)
+                    .await;
+                if safe_ephemeral_only {
                     self.force_full_snapshot_replace.store(true, Ordering::SeqCst);
                 } else {
                     if batch.leader_id == self.runtime.identity().node_id
@@ -1402,6 +1439,75 @@ impl PeerMeshManager {
 
     pub fn invalidate_snapshot_sync(&self) {
         self.snapshot_synced.store(false, Ordering::SeqCst);
+    }
+
+    pub async fn clear_missed_heartbeats(&self, peer_addr: &str) {
+        let norm = peer_addr.trim().trim_end_matches('/').to_string();
+        let mut map = self.missed_heartbeats.lock().await;
+        map.remove(peer_addr);
+        map.remove(&norm);
+    }
+
+    /// Fail-closed check proving whether a diverged local tail on reconnect contains strictly
+    /// ephemeral operational events (zero durable state mutations) in a single older term whose
+    /// immediately preceding sequence matches the Leader's exact `(seq, term)` prefix.
+    ///
+    /// Returns `true` ONLY when every check succeeds unambiguously; any SQLite error, network
+    /// failure, pruned anchor, multi-term divergence, or durable mutation returns `false` so
+    /// explicit reconciliation is surfaced instead of silently overwriting local history.
+    async fn can_safely_auto_adopt_ephemeral_tail(
+        &self,
+        leader_base: &str,
+        head: anvil_protocol::EventCursor,
+        local_epoch: u64,
+        batch: &PeerEventsResponse,
+    ) -> bool {
+        if head.term >= batch.term || head.seq == 0 {
+            return false;
+        }
+        let store = self.runtime.store();
+        let Ok(Some(term_start)) = store.min_seq_for_term(head.term) else {
+            return false;
+        };
+        let check_start_seq = term_start.min(batch.head_cursor.seq.saturating_add(1)).max(1);
+        let anchor_seq = check_start_seq.saturating_sub(1);
+
+        // If there is a non-empty prefix before `check_start_seq`, prove the Leader agrees on the
+        // exact `(anchor_seq, anchor_term)` so multi-term divergence is NEVER silently wiped.
+        if anchor_seq > 0 {
+            let Ok(Some(anchor_term)) = store.event_term_at_seq(anchor_seq) else {
+                return false;
+            };
+            let anchor_url = format!(
+                "{leader_base}/v1/peer/events?after_seq={anchor_seq}&after_seq_term={anchor_term}&limit=1&state_epoch={local_epoch}"
+            );
+            let mut req = self.http.get(&anchor_url).timeout(Duration::from_secs(5));
+            if let Some(tok) = &self.cluster_token {
+                req = req.header(CLUSTER_TOKEN_HEADER, tok);
+            }
+            let Ok(resp) = req.send().await else {
+                return false;
+            };
+            if !resp.status().is_success() {
+                return false;
+            }
+            let Ok(anchor_batch) = resp.json::<PeerEventsResponse>().await else {
+                return false;
+            };
+            if anchor_batch.state_epoch != local_epoch
+                || anchor_batch.term_diverged
+                || anchor_batch.term_at_after_seq != Some(anchor_term)
+                || anchor_seq > anchor_batch.head_cursor.seq
+            {
+                return false;
+            }
+        }
+
+        // Unbounded fail-closed scan of EVERY local event from `check_start_seq` through `head.seq`.
+        match store.has_durable_state_mutation_from_seq(check_start_seq) {
+            Ok(false) => true,
+            Ok(true) | Err(_) => false,
+        }
     }
 
     async fn send_single_heartbeat(&self, addr: &str) -> Result<PeerHeartbeatResponse, String> {
@@ -2959,6 +3065,31 @@ fn normalize_peer_endpoint(raw: &str, default_port: u16) -> Option<String> {
     } else {
         Some(format!("http://{trimmed}:{default_port}"))
     }
+}
+
+fn is_node_local_request(req: &ClientRequest) -> bool {
+    matches!(
+        req,
+        ClientRequest::Hello { .. }
+            | ClientRequest::Ping
+            | ClientRequest::GetHealth
+            | ClientRequest::GetClusterStatus
+            | ClientRequest::GetReconciliationStatus
+            | ClientRequest::ReconcileCluster { .. }
+            | ClientRequest::DiscoverMeshPeers
+            | ClientRequest::ProbePeer { .. }
+            | ClientRequest::GetOpsPolicy
+            | ClientRequest::Subscribe { .. }
+            | ClientRequest::Unsubscribe
+            | ClientRequest::FetchEventsPage { .. }
+            | ClientRequest::ClaimPairingCode { .. }
+            | ClientRequest::CreatePairingCode { .. }
+            | ClientRequest::ListDevices
+            | ClientRequest::UpdateDeviceScopes { .. }
+            | ClientRequest::RevokeDevice { .. }
+            | ClientRequest::ListActiveSessions
+            | ClientRequest::DisconnectSession { .. }
+    )
 }
 
 fn random_election_jitter_ms(max_jitter_ms: u64) -> u64 {

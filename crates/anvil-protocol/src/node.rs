@@ -283,6 +283,12 @@ pub struct NodePlatform {
     /// Canonical host root directory confining workspaces, path syncs, and ops commands on a Sandbox Node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_root: Option<String>,
+    /// True when this node runs as a permanent non-voting worker peer (executes builds/ops/CUA and
+    /// forwards client RPCs to the Leader, never votes in elections, never becomes Leader, and
+    /// never replicates the Leader's control-plane SQLite state). Unlike `sandbox`, worker-only
+    /// nodes are persistent full-citizen workers eligible for normal placement and not path-jailed.
+    #[serde(default)]
+    pub worker_only: bool,
 }
 
 impl NodePlatform {
@@ -292,6 +298,14 @@ impl NodePlatform {
                 .capabilities
                 .iter()
                 .any(|c| c.eq_ignore_ascii_case("sandbox"))
+    }
+    pub fn is_worker_only(&self) -> bool {
+        self.worker_only
+    }
+    /// True when this node does not participate in leader elections, voting quorum, or
+    /// control-plane SQLite replication (either `--sandbox` or `--worker-only`).
+    pub fn is_non_voting(&self) -> bool {
+        self.is_sandbox() || self.is_worker_only()
     }
     pub fn is_empty(&self) -> bool {
         self.os.trim().is_empty()

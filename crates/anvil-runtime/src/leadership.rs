@@ -75,8 +75,14 @@ impl LeadershipController {
         store: Arc<DaemonStore>,
     ) -> Self {
         let (persisted_term, persisted_vote) = store.load_election_state().unwrap_or((0, None));
-        let is_sandbox = self_platform.is_sandbox();
-        let single_node = configured_peer_addrs.is_empty() && !is_sandbox;
+        let is_non_voting = self_platform.is_non_voting();
+        let single_node = configured_peer_addrs.is_empty() && !is_non_voting;
+        let persisted_reconciliation = if single_node || is_non_voting {
+            let _ = store.save_pending_reconciliation(None);
+            None
+        } else {
+            store.load_pending_reconciliation().ok().flatten()
+        };
         let initial_term = persisted_term.max(1);
         let role = if single_node {
             let _ = store.save_election_state(initial_term, Some(&self_node.node_id));
@@ -95,6 +101,10 @@ impl LeadershipController {
         } else {
             persisted_vote
         };
+        let (initial_health, initial_degraded_reason) = match persisted_reconciliation.as_ref() {
+            Some(rec) => (ClusterHealthState::Reconciling, Some(rec.reason.clone())),
+            None => (ClusterHealthState::Healthy, None),
+        };
 
         Self {
             self_node,
@@ -109,9 +119,9 @@ impl LeadershipController {
                 lease_valid_until: None,
                 lease_valid_until_utc: None,
                 missed_quorum_rounds: 0,
-                cluster_health: ClusterHealthState::Healthy,
-                degraded_reason: None,
-                pending_reconciliation: None,
+                cluster_health: initial_health,
+                degraded_reason: initial_degraded_reason,
+                pending_reconciliation: persisted_reconciliation,
                 reconciling_takeover: false,
                 draining_shutdown: false,
                 peers_by_id: HashMap::new(),
@@ -166,7 +176,7 @@ impl LeadershipController {
 
     pub fn is_leader(&self) -> bool {
         let guard = self.state.read().expect("leadership lock");
-        !guard.self_platform.is_sandbox() && guard.role.is_leader()
+        !guard.self_platform.is_non_voting() && guard.role.is_leader()
     }
 
     /// True when this daemon runs in isolated Sandbox Node mode (non-voting observer,
@@ -177,6 +187,34 @@ impl LeadershipController {
             .expect("leadership lock")
             .self_platform
             .is_sandbox()
+    }
+
+    /// True when this daemon runs as a permanent non-voting worker peer (`--worker-only`).
+    pub fn is_worker_only(&self) -> bool {
+        self.state
+            .read()
+            .expect("leadership lock")
+            .self_platform
+            .is_worker_only()
+    }
+
+    /// True when this daemon never votes in elections, never becomes Leader, and never replicates
+    /// the Leader's control-plane SQLite DBs (`--sandbox` or `--worker-only`).
+    pub fn is_non_voting(&self) -> bool {
+        self.state
+            .read()
+            .expect("leadership lock")
+            .self_platform
+            .is_non_voting()
+    }
+
+    /// Elapsed duration since this node last received a Leader heartbeat or election vote update.
+    pub fn last_leader_contact_elapsed(&self) -> Duration {
+        self.state
+            .read()
+            .expect("leadership lock")
+            .last_leader_contact
+            .elapsed()
     }
 
     /// True if this node is a 3+ voting-node cluster or explicitly configured for `FailoverPolicy::Quorum`,
@@ -206,10 +244,10 @@ impl LeadershipController {
         }
     }
 
-    /// Count of voting nodes currently considered online (excluding non-voting Sandbox nodes).
+    /// Count of voting nodes currently considered online (excluding non-voting worker/Sandbox nodes).
     pub fn reachable_voting_nodes(&self) -> usize {
         let guard = self.state.read().expect("leadership lock");
-        let self_vote = usize::from(!guard.self_platform.is_sandbox());
+        let self_vote = usize::from(!guard.self_platform.is_non_voting());
         self_vote
             + guard
                 .peers_by_id
@@ -217,7 +255,7 @@ impl LeadershipController {
                 .filter(|p| {
                     p.online
                         && p.node_id != self.self_node.node_id
-                        && !p.platform.is_sandbox()
+                        && !p.platform.is_non_voting()
                 })
                 .count()
     }
@@ -289,7 +327,7 @@ impl LeadershipController {
             .draining_shutdown
     }
 
-    /// Return advertise addresses of online non-sandbox peers whose `last_applied_seq < target_seq`.
+    /// Return advertise addresses of online voting peers whose `last_applied_seq < target_seq`.
     pub fn lagging_online_voting_peer_addrs(&self, target_seq: u64) -> Vec<String> {
         let guard = self.state.read().expect("leadership lock");
         guard
@@ -298,7 +336,7 @@ impl LeadershipController {
             .filter(|p| {
                 p.online
                     && p.node_id != self.self_node.node_id
-                    && !p.platform.is_sandbox()
+                    && !p.platform.is_non_voting()
                     && p.last_applied_seq < target_seq
                     && !p.advertise_addr.trim().is_empty()
             })
@@ -306,7 +344,7 @@ impl LeadershipController {
             .collect()
     }
 
-    /// Lowest `last_applied_seq` among currently online non-sandbox peers (used to protect
+    /// Lowest `last_applied_seq` among currently online voting peers (used to protect
     /// unreplicated tail events from periodic event-log retention pruning).
     pub fn min_online_voting_peer_seq(&self) -> Option<u64> {
         let guard = self.state.read().expect("leadership lock");
@@ -316,7 +354,7 @@ impl LeadershipController {
             .filter(|p| {
                 p.online
                     && p.node_id != self.self_node.node_id
-                    && !p.platform.is_sandbox()
+                    && !p.platform.is_non_voting()
                     && p.last_applied_seq > 0
             })
             .map(|p| p.last_applied_seq)
@@ -357,14 +395,14 @@ impl LeadershipController {
         if !expired {
             return false;
         }
-        let reachable = usize::from(!guard.self_platform.is_sandbox())
+        let reachable = usize::from(!guard.self_platform.is_non_voting())
             + guard
                 .peers_by_id
                 .values()
                 .filter(|p| {
                     p.online
                         && p.node_id != self.self_node.node_id
-                        && !p.platform.is_sandbox()
+                        && !p.platform.is_non_voting()
                 })
                 .count();
         guard.role = NodeRole::Electing { term: guard.term };
@@ -437,6 +475,7 @@ impl LeadershipController {
         let mut guard = self.state.write().expect("leadership lock");
         guard.cluster_health = ClusterHealthState::Reconciling;
         guard.degraded_reason = Some(summary.reason.clone());
+        let _ = self.store.save_pending_reconciliation(Some(&summary));
         guard.pending_reconciliation = Some(summary);
     }
 
@@ -457,6 +496,7 @@ impl LeadershipController {
         }
         guard.cluster_health = ClusterHealthState::Reconciling;
         guard.degraded_reason = Some(summary.reason.clone());
+        let _ = self.store.save_pending_reconciliation(Some(&summary));
         guard.pending_reconciliation = Some(summary);
         true
     }
@@ -478,6 +518,7 @@ impl LeadershipController {
             && pending.recovery_snapshot_id.is_none()
         {
             pending.recovery_snapshot_id = Some(snapshot_id);
+            let _ = self.store.save_pending_reconciliation(Some(pending));
             return true;
         }
         false
@@ -494,7 +535,11 @@ impl LeadershipController {
     pub fn clear_pending_reconciliation(&self) {
         let mut guard = self.state.write().expect("leadership lock");
         guard.pending_reconciliation = None;
-        if guard.role.is_leader() || matches!(guard.role, NodeRole::Follower { .. }) {
+        let _ = self.store.save_pending_reconciliation(None);
+        if guard.cluster_health == ClusterHealthState::Reconciling
+            || guard.role.is_leader()
+            || matches!(guard.role, NodeRole::Follower { .. })
+        {
             guard.cluster_health = ClusterHealthState::Healthy;
             guard.degraded_reason = None;
         }
@@ -657,14 +702,14 @@ impl LeadershipController {
         1 + peer_count
     }
 
-    /// Total voting nodes participating in Raft elections & quorum (excludes non-voting Sandbox nodes).
+    /// Total voting nodes participating in Raft elections & quorum (excludes non-voting worker/Sandbox nodes).
     pub fn total_voting_nodes(&self) -> usize {
         let guard = self.state.read().expect("leadership lock");
-        let self_vote = usize::from(!guard.self_platform.is_sandbox());
+        let self_vote = usize::from(!guard.self_platform.is_non_voting());
         let known_voting_peers = guard
             .peers_by_id
             .values()
-            .filter(|p| p.node_id != self.self_node.node_id && !p.platform.is_sandbox())
+            .filter(|p| p.node_id != self.self_node.node_id && !p.platform.is_non_voting())
             .count();
         let uncontacted_configured_peers = guard
             .configured_peer_addrs
@@ -675,6 +720,52 @@ impl LeadershipController {
             })
             .count();
         self_vote + known_voting_peers + uncontacted_configured_peers
+    }
+
+    /// Record that a peer responding to an election vote request is non-voting (`--worker-only` or
+    /// `--sandbox`) so `total_voting_nodes()` excludes it immediately even before `/v1/peer/announce`.
+    pub fn mark_peer_non_voting(&self, node_id: NodeId, label: String, addr: &str) {
+        if node_id == self.self_node.node_id {
+            return;
+        }
+        let mut guard = self.state.write().expect("leadership lock");
+        let current_term = guard.term;
+        let norm = normalize_addr(addr);
+        if !norm.is_empty() {
+            guard.peers_by_addr.insert(norm.clone(), node_id.clone());
+        }
+        guard
+            .peers_by_id
+            .entry(node_id.clone())
+            .and_modify(|p| {
+                if !p.platform.is_non_voting() {
+                    p.platform.worker_only = true;
+                }
+                p.online = true;
+                p.last_seen_at = Utc::now();
+                if !norm.is_empty() {
+                    p.advertise_addr = norm.clone();
+                }
+            })
+            .or_insert_with(|| {
+                let mut platform = NodePlatform::default();
+                platform.worker_only = true;
+                PeerInfo {
+                    node_id,
+                    label,
+                    advertise_addr: norm,
+                    role: "worker".to_string(),
+                    term: current_term,
+                    online: true,
+                    last_seen_at: Utc::now(),
+                    last_applied_seq: 0,
+                    harnesses: Vec::new(),
+                    mesh_provider: None,
+                    platform,
+                    build: None,
+                    update_status: None,
+                }
+            });
     }
 
     pub fn effective_failover_policy(&self) -> FailoverPolicy {
@@ -691,10 +782,14 @@ impl LeadershipController {
     }
 
     /// True if enough time elapsed without hearing from the current leader to start an election.
-    /// Non-voting Sandbox nodes NEVER start elections.
+    /// Non-voting nodes (`--sandbox`/`--worker-only`) and nodes with unresolved partition
+    /// divergence (`pending_reconciliation`) NEVER start elections.
     pub fn election_timeout_elapsed(&self, timeout: Duration) -> bool {
         let guard = self.state.read().expect("leadership lock");
-        if guard.self_platform.is_sandbox() || guard.role.is_leader() {
+        if guard.self_platform.is_non_voting()
+            || guard.role.is_leader()
+            || guard.pending_reconciliation.is_some()
+        {
             return false;
         }
         guard.last_leader_contact.elapsed() >= timeout
@@ -754,7 +849,10 @@ impl LeadershipController {
         let requires_quorum = self.requires_quorum();
         let quorum = self.quorum_size();
         let mut guard = self.state.write().expect("leadership lock");
-        if guard.self_platform.is_sandbox() || guard.draining_shutdown {
+        if guard.self_platform.is_non_voting()
+            || guard.draining_shutdown
+            || guard.pending_reconciliation.is_some()
+        {
             return None;
         }
 
@@ -831,8 +929,8 @@ impl LeadershipController {
         let mut guard = self.state.write().expect("leadership lock");
         let was_leader = guard.role.is_leader();
 
-        // Non-voting Sandbox nodes NEVER grant election votes or disturb voting quorum.
-        if guard.self_platform.is_sandbox() {
+        // Non-voting nodes (`--sandbox` / `--worker-only`) NEVER grant election votes or disturb voting quorum.
+        if guard.self_platform.is_non_voting() {
             let (cur_id, cur_addr) = match &guard.role {
                 NodeRole::Follower {
                     leader_id,
@@ -849,6 +947,7 @@ impl LeadershipController {
                     voter_label: self.self_node.label.clone(),
                     current_leader_id: cur_id,
                     current_leader_addr: cur_addr,
+                    voter_non_voting: true,
                 },
                 false,
             );
@@ -875,6 +974,7 @@ impl LeadershipController {
                     voter_label: self.self_node.label.clone(),
                     current_leader_id: cur_id,
                     current_leader_addr: cur_addr,
+                    voter_non_voting: false,
                 },
                 false,
             );
@@ -951,6 +1051,7 @@ impl LeadershipController {
                 voter_label: self.self_node.label.clone(),
                 current_leader_id: None,
                 current_leader_addr: None,
+                voter_non_voting: false,
             },
             stepped_down,
         )
@@ -976,11 +1077,11 @@ impl LeadershipController {
             && req.term >= guard.term
             && my_applied_cursor.seq > req.head_cursor.seq;
 
-        let accepted = guard.self_platform.is_sandbox()
+        let accepted = guard.self_platform.is_non_voting()
             || (req.term >= guard.term && !stale_two_node_takeover);
         let mut role_changed = false;
 
-        if stale_two_node_takeover && !guard.self_platform.is_sandbox() {
+        if stale_two_node_takeover && !guard.self_platform.is_non_voting() {
             let new_term = req.term.saturating_add(1);
             guard.term = new_term;
             guard.voted_for = Some(self.self_node.node_id.clone());
@@ -999,7 +1100,7 @@ impl LeadershipController {
                 NodeRole::Electing { .. } => None,
             };
             let prev_term = guard.term;
-            if req.term != guard.term && (req.term > guard.term || guard.self_platform.is_sandbox()) {
+            if req.term != guard.term && (req.term > guard.term || guard.self_platform.is_non_voting()) {
                 guard.term = req.term;
                 guard.voted_for = None;
                 let _ = self.store.save_election_state(guard.term, None);
@@ -1175,7 +1276,7 @@ impl LeadershipController {
         let addr = normalize_addr(peer_addr);
         let mut stepped_down = false;
 
-        if ack.term > guard.term && !ack.follower_platform.is_sandbox() {
+        if ack.term > guard.term && !ack.follower_platform.is_non_voting() {
             let stale_two_node_peer = !requires_quorum
                 && guard.role.is_leader()
                 && my_head_seq > ack.last_applied_cursor.seq;
@@ -1216,6 +1317,8 @@ impl LeadershipController {
             advertise_addr: addr,
             role: if ack.follower_platform.is_sandbox() {
                 "sandbox".to_string()
+            } else if ack.follower_platform.is_worker_only() {
+                "worker".to_string()
             } else if ack.accepted {
                 "follower".to_string()
             } else {
@@ -1262,6 +1365,8 @@ impl LeadershipController {
         }
         let role_str = if req.platform.is_sandbox() {
             "sandbox".to_string()
+        } else if req.platform.is_worker_only() {
+            "worker".to_string()
         } else {
             "follower".to_string()
         };
@@ -1422,13 +1527,13 @@ impl LeadershipController {
         let guard = self.state.read().expect("leadership lock");
         let mut peers: Vec<PeerInfo> = guard.peers_by_id.values().cloned().collect();
         peers.sort_by(|a, b| a.node_id.cmp(&b.node_id));
-        let reachable_voting_nodes = usize::from(!guard.self_platform.is_sandbox())
+        let reachable_voting_nodes = usize::from(!guard.self_platform.is_non_voting())
             + peers
                 .iter()
                 .filter(|p| {
                     p.online
                         && p.node_id != self.self_node.node_id
-                        && !p.platform.is_sandbox()
+                        && !p.platform.is_non_voting()
                 })
                 .count();
         let has_quorum = if !requires_quorum {
@@ -1646,5 +1751,174 @@ mod tests {
         assert!(hb.follower_platform.is_sandbox());
         assert_eq!(sbx.leader_addr().as_deref(), Some("http://127.0.0.1:4180"));
         assert!(!sbx.is_leader());
+    }
+
+    #[test]
+    fn worker_only_peer_is_non_voting_full_citizen_distinct_from_sandbox() {
+        let store_leader = Arc::new(DaemonStore::open_in_memory().unwrap());
+        let store_worker = Arc::new(DaemonStore::open_in_memory().unwrap());
+
+        // Single-node Leader (no static voting peers).
+        let leader = LeadershipController::new(
+            test_identity("node-a", "ubuntu-wsl"),
+            Some("http://127.0.0.1:4180".into()),
+            FailoverPolicy::Auto,
+            Vec::new(),
+            vec!["codex".into()],
+            NodePlatform::default(),
+            store_leader,
+        );
+        assert!(leader.is_leader());
+        let initial_term = leader.role().term();
+        assert_eq!(leader.total_voting_nodes(), 1);
+        assert_eq!(leader.quorum_size(), 1);
+
+        // Persistent worker-only peer (NOT sandbox, no path jail).
+        let mut worker_plat = NodePlatform::default();
+        worker_plat.os = "linux".into();
+        worker_plat.environment = "wsl".into();
+        worker_plat.arch = "x86_64".into();
+        worker_plat.worker_only = true;
+        worker_plat.capabilities = vec!["linux".into(), "wsl".into()];
+
+        let (resp, info) = leader.record_peer_announce(PeerAnnounceRequest {
+            node_id: NodeId::new("node-arch"),
+            label: "archlinux".into(),
+            advertise_addr: "http://127.0.0.1:4181".into(),
+            harnesses: vec!["codex".into()],
+            mesh_provider: None,
+            platform: worker_plat.clone(),
+            build: None,
+        });
+        assert!(resp.accepted);
+        assert_eq!(resp.term, initial_term);
+        assert_eq!(info.role, "worker");
+        assert!(info.platform.is_worker_only());
+        assert!(info.platform.is_non_voting());
+        assert!(!info.platform.is_sandbox());
+
+        // Leader term, leadership, and 1-node voting quorum are untouched.
+        assert!(leader.is_leader());
+        assert_eq!(leader.role().term(), initial_term);
+        assert_eq!(leader.total_voting_nodes(), 1);
+        assert_eq!(leader.quorum_size(), 1);
+
+        let summaries = leader.cluster_node_summaries();
+        let worker_summary = summaries
+            .iter()
+            .find(|n| n.node_id == "node-arch")
+            .expect("worker node in cluster summaries");
+        assert_eq!(worker_summary.role, "worker");
+        assert!(!worker_summary.is_sandbox());
+
+        // Worker controller never elects itself, flags voter_non_voting=true, and accepts heartbeats.
+        let worker = LeadershipController::new(
+            test_identity("node-arch", "archlinux"),
+            Some("http://127.0.0.1:4181".into()),
+            FailoverPolicy::Auto,
+            vec!["http://127.0.0.1:4180".into()],
+            vec!["codex".into()],
+            worker_plat,
+            store_worker,
+        );
+        assert!(worker.is_worker_only());
+        assert!(worker.is_non_voting());
+        assert!(!worker.is_sandbox());
+        assert!(!worker.is_leader());
+        assert!(!worker.election_timeout_elapsed(Duration::ZERO));
+        assert_eq!(worker.complete_election(1, 5, 5, 1), None);
+
+        let vote = worker.handle_vote_request(
+            PeerVoteRequest {
+                term: 5,
+                candidate_id: NodeId::new("node-a"),
+                candidate_label: "ubuntu-wsl".into(),
+                candidate_addr: "http://127.0.0.1:4180".into(),
+                last_cursor: EventCursor::new(0, 0),
+                priority: 0,
+            },
+            EventCursor::new(0, 0),
+        );
+        assert!(!vote.vote_granted);
+        assert!(vote.voter_non_voting);
+
+        let (hb, _) = worker.handle_heartbeat(
+            PeerHeartbeatRequest {
+                term: initial_term,
+                leader_id: NodeId::new("node-a"),
+                leader_label: "ubuntu-wsl".into(),
+                leader_addr: "http://127.0.0.1:4180".into(),
+                head_cursor: EventCursor::new(initial_term, 10),
+                known_peers: Vec::new(),
+                leader_harnesses: vec!["codex".into()],
+                mesh_provider: None,
+                leader_platform: NodePlatform::default(),
+                state_epoch: 0,
+                quorum_size: 1,
+                lease_duration_ms: 4000,
+                leader_build: None,
+                staged_releases: Vec::new(),
+                auto_update_enabled: None,
+            },
+            EventCursor::new(0, 0),
+            None,
+        );
+        assert!(hb.accepted);
+        assert!(hb.follower_platform.is_worker_only());
+        assert!(!hb.follower_platform.is_sandbox());
+        assert_eq!(worker.leader_addr().as_deref(), Some("http://127.0.0.1:4180"));
+        assert!(!worker.is_leader());
+    }
+
+    #[test]
+    fn persisted_pending_reconciliation_survives_restart_and_blocks_elections() {
+        let store = Arc::new(DaemonStore::open_in_memory().unwrap());
+        let follower = LeadershipController::new(
+            test_identity("node-b", "archlinux"),
+            Some("http://127.0.0.1:4181".into()),
+            FailoverPolicy::Auto,
+            vec!["http://127.0.0.1:4180".into()],
+            vec!["codex".into()],
+            NodePlatform::default(),
+            Arc::clone(&store),
+        );
+        let summary = anvil_protocol::ReconciliationSummaryDto {
+            detected_at: Utc::now(),
+            local_term: 2,
+            local_seq: 55,
+            leader_id: NodeId::new("node-a"),
+            leader_term: 3,
+            leader_seq: 50,
+            reason: "durable divergence detected".into(),
+            recovery_snapshot_id: None,
+        };
+        follower.set_pending_reconciliation(summary.clone());
+        assert_eq!(follower.cluster_health(), ClusterHealthState::Reconciling);
+        assert!(!follower.election_timeout_elapsed(Duration::ZERO));
+        assert_eq!(follower.complete_election(4, 2, 1, 4), None);
+        drop(follower);
+
+        // Restart against the same DaemonStore: reconciliation banner must persist and still block elections.
+        let restarted = LeadershipController::new(
+            test_identity("node-b", "archlinux"),
+            Some("http://127.0.0.1:4181".into()),
+            FailoverPolicy::Auto,
+            vec!["http://127.0.0.1:4180".into()],
+            vec!["codex".into()],
+            NodePlatform::default(),
+            Arc::clone(&store),
+        );
+        let loaded = restarted
+            .pending_reconciliation()
+            .expect("pending reconciliation must survive restart");
+        assert_eq!(loaded.local_seq, 55);
+        assert_eq!(restarted.cluster_health(), ClusterHealthState::Reconciling);
+        assert!(!restarted.election_timeout_elapsed(Duration::ZERO));
+        assert_eq!(restarted.complete_election(5, 2, 1, 5), None);
+
+        restarted.clear_pending_reconciliation();
+        assert!(restarted.pending_reconciliation().is_none());
+        assert_eq!(restarted.cluster_health(), ClusterHealthState::Healthy);
+        assert_eq!(store.load_pending_reconciliation().unwrap(), None);
     }
 }

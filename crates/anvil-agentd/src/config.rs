@@ -76,6 +76,7 @@ pub struct DaemonConfig {
     pub ops_code_policy: OpsCodePolicy,
     pub sandbox: bool,
     pub sandbox_root: Option<PathBuf>,
+    pub worker_only: bool,
     pub enable_live_llm: bool,
     pub disable_self_update: bool,
     pub update_overrides: Option<crate::peer_update::PeerUpdateOverrides>,
@@ -134,6 +135,14 @@ impl Default for DaemonConfig {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from),
+            worker_only: std::env::var("ANVIL_WORKER_ONLY")
+                .ok()
+                .is_some_and(|v| {
+                    matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on"
+                    )
+                }),
             enable_live_llm: true,
             disable_self_update: std::env::var("ANVIL_DISABLE_SELF_UPDATE")
                 .ok()
@@ -199,6 +208,7 @@ impl DaemonConfig {
             ops_code_policy: self.ops_code_policy.clone(),
             sandbox: self.sandbox || self.sandbox_root.is_some(),
             sandbox_root: self.sandbox_root.clone(),
+            worker_only: self.worker_only,
             enable_live_llm: self.enable_live_llm,
         }
     }

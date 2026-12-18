@@ -138,7 +138,7 @@ impl AnvilRuntime {
             cluster
                 .peers
                 .iter()
-                .filter(|peer| peer.online && !peer.platform.is_sandbox())
+                .filter(|peer| peer.online && !peer.platform.is_non_voting())
                 .map(|peer| {
             let ops = ops.as_deref();
             async move {
@@ -224,7 +224,7 @@ impl AnvilRuntime {
         let online_peers: Vec<_> = cluster
             .peers
             .iter()
-            .filter(|p| p.online && !p.platform.is_sandbox())
+            .filter(|p| p.online && !p.platform.is_non_voting())
             .collect();
         if online_peers.is_empty() {
             return check(
@@ -689,6 +689,13 @@ fn leadership_check(cluster: &ClusterStatus) -> DoctorCheckDto {
                 details.push(format!("{} (sandbox, online)", peer.label));
             } else {
                 details.push(format!("{} (sandbox, offline)", peer.label));
+            }
+        } else if peer.platform.is_worker_only() {
+            if peer.online {
+                details.push(format!("{} (worker, online)", peer.label));
+            } else {
+                severity = worst_severity(severity, Warn);
+                details.push(format!("{} (worker, offline)", peer.label));
             }
         } else if peer.online {
             let lag = cluster

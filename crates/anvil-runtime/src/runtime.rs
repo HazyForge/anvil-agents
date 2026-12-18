@@ -156,6 +156,12 @@ pub struct AnvilRuntimeConfig {
     /// Optional host root directory confining workspaces, path syncs, and ops commands when
     /// `sandbox == true` (defaults to `<data_dir>/sandbox-root`).
     pub sandbox_root: Option<PathBuf>,
+    /// When `true`, launches this daemon as a permanent non-voting worker peer (`--worker-only`):
+    /// executes builds/ops/CUA and forwards client RPCs to the Leader, never votes in elections,
+    /// never becomes Leader, and never replicates the Leader's control-plane SQLite DBs.
+    /// Unlike `sandbox`, worker-only nodes are persistent full citizens eligible for normal
+    /// automatic placement and are not path-jailed.
+    pub worker_only: bool,
     /// When `false`, skips auto-probing OpenAI/Codex credentials (useful for deterministic unit tests).
     pub enable_live_llm: bool,
 }
@@ -188,6 +194,7 @@ impl Default for AnvilRuntimeConfig {
             ops_code_policy: OpsCodePolicy::default(),
             sandbox: false,
             sandbox_root: None,
+            worker_only: false,
             enable_live_llm: true,
         }
     }
@@ -344,6 +351,7 @@ pub struct AnvilRuntime {
     extra_capabilities: Vec<String>,
     sandbox: bool,
     sandbox_root: Option<PathBuf>,
+    worker_only: bool,
     outbound_batch_config: OutboundBatchConfig,
     ai_components: ResolvedAiComponents,
     daemon_store: Arc<DaemonStore>,
@@ -484,6 +492,9 @@ impl AnvilRuntime {
             {
                 self_platform.capabilities.push("sandbox".to_string());
             }
+        }
+        if config.worker_only {
+            self_platform.worker_only = true;
         }
 
         let worker_runtime_dir = resolved_sandbox_root.clone().unwrap_or_else(|| {
@@ -700,6 +711,7 @@ impl AnvilRuntime {
             extra_capabilities: config.extra_capabilities,
             sandbox: sandbox_enabled,
             sandbox_root: resolved_sandbox_root,
+            worker_only: config.worker_only,
             outbound_batch_config: config.outbound_batch_config,
             ai_components: ai_components.clone(),
             daemon_store,
@@ -2444,6 +2456,7 @@ impl AnvilRuntime {
             .clear();
         self.pending_builder_questions.lock().await.clear();
         self.set_state_epoch(target_epoch);
+        self.leadership.clear_pending_reconciliation();
 
         self.spawn_background_loops(
             burst_rx,
@@ -2958,6 +2971,14 @@ impl AnvilRuntime {
 
     pub fn is_sandbox(&self) -> bool {
         self.sandbox
+    }
+
+    pub fn is_worker_only(&self) -> bool {
+        self.worker_only
+    }
+
+    pub fn is_non_voting(&self) -> bool {
+        self.sandbox || self.worker_only
     }
 
     pub fn sandbox_root(&self) -> Option<&std::path::Path> {
@@ -8472,6 +8493,9 @@ impl AnvilRuntime {
             {
                 probed.capabilities.push("sandbox".to_string());
             }
+        }
+        if self.worker_only {
+            probed.worker_only = true;
         }
         self.leadership.set_self_platform(probed.clone());
         self.workers()

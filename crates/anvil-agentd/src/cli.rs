@@ -221,6 +221,9 @@ COMMON DAEMON RUN/START OPTIONS:
                             never joins Raft quorum or steals leadership; or ANVIL_SANDBOX=1)
   --sandbox-root PATH       Host root directory confining workspaces, path syncs, and ops commands on
                             a Sandbox Node (implies --sandbox; default <data-dir>/sandbox-root)
+  --worker-only             Run as a persistent non-voting Worker Node (full citizen for automatic
+                            placement and `all` ops, no sandbox path jail, never votes/elects or
+                            replicates control-plane SQLite DBs; or ANVIL_WORKER_ONLY=1)
   --failover POLICY         Leader failover policy: auto | availability | quorum (default: auto)
   --cluster-token SECRET    Shared cluster secret for /v1/peer/* RPCs (or ANVIL_CLUSTER_TOKEN)
   --admin-token SECRET      Operator bearer token for remote admin RPCs (or ANVIL_ADMIN_TOKEN)
@@ -318,6 +321,9 @@ fn parse_daemon_config(args: &[String]) -> Result<DaemonConfig, String> {
                 let v = args.get(i).ok_or("--sandbox-root requires a value")?;
                 cfg.sandbox = true;
                 cfg.sandbox_root = Some(PathBuf::from(v));
+            }
+            "--worker-only" => {
+                cfg.worker_only = true;
             }
             "--failover" => {
                 i += 1;

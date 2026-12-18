@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Idempotent setup / upgrade / fresh-start script for the Arch Linux WSL peer (`archlinux`).
 # Run inside the `archlinux` WSL distro as root:
-#   bash setup-archlinux-peer.sh [--binary /path/to/anvil-agentd] [--leader http://127.0.0.1:4180] [--advertise http://127.0.0.1:4181] [--fresh-start]
+#   bash setup-archlinux-peer.sh [--binary /path/to/anvil-agentd] [--leader http://127.0.0.1:4180] [--advertise http://127.0.0.1:4181] [--worker-only|--voting] [--fresh-start]
 #
 # What it fixes & configures:
 # 1. Installs /etc/binfmt.d/WSLInterop.conf so Arch's systemd-binfmt never clears
@@ -12,7 +12,8 @@ set -euo pipefail
 # 3. Optionally resets stale runtime DBs/sessions (`--fresh-start`) while preserving node identity
 #    or cleanly recreating /var/lib/anvil-agentd.
 # 4. Installs, enables, and starts /etc/systemd/system/anvil-agentd.service so `archlinux`
-#    automatically joins the `ubuntu-wsl` Leader on port 4181.
+#    automatically joins the `ubuntu-wsl` Leader on port 4181 as a persistent non-voting
+#    `--worker-only` peer by default (pass `--voting` only if you explicitly want a voting follower).
 
 BINARY_SRC=""
 LEADER_URL="http://127.0.0.1:4180"
@@ -22,6 +23,7 @@ NODE_LABEL="archlinux"
 DATA_DIR="/var/lib/anvil-agentd"
 SOCKET_PATH="/run/anvil-agentd.sock"
 FRESH_START=0
+WORKER_ONLY=1
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -44,6 +46,14 @@ while [[ $# -gt 0 ]]; do
     --node-label)
       NODE_LABEL="${2:-}"
       shift 2
+      ;;
+    --worker-only)
+      WORKER_ONLY=1
+      shift
+      ;;
+    --voting)
+      WORKER_ONLY=0
+      shift
       ;;
     --fresh-start)
       FRESH_START=1
@@ -103,10 +113,18 @@ if [[ -f /mnt/wsl/anvil-stage/cluster-secrets.env ]]; then
   install -m 0600 /mnt/wsl/anvil-stage/cluster-secrets.env /etc/anvil-agentd-secrets.env
 fi
 
-echo "[5/5] Installing and starting /etc/systemd/system/anvil-agentd.service..."
+EXTRA_ROLE_ARGS=""
+ROLE_DESC="non-voting worker peer"
+if [[ "$WORKER_ONLY" -eq 1 ]]; then
+  EXTRA_ROLE_ARGS=" --worker-only"
+else
+  ROLE_DESC="voting follower peer"
+fi
+
+echo "[5/5] Installing and starting /etc/systemd/system/anvil-agentd.service (${ROLE_DESC})..."
 cat > /etc/systemd/system/anvil-agentd.service <<EOF
 [Unit]
-Description=Anvil Agents Peer Daemon (${NODE_LABEL})
+Description=Anvil Agents Peer Daemon (${NODE_LABEL} · ${ROLE_DESC})
 After=network-online.target
 Wants=network-online.target
 
@@ -115,7 +133,7 @@ Type=simple
 Environment=HOME=/root
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 EnvironmentFile=-/etc/anvil-agentd-secrets.env
-ExecStart=/usr/local/bin/anvil-agentd run --data-dir ${DATA_DIR} --socket ${SOCKET_PATH} --http-bind ${HTTP_BIND} --advertise ${ADVERTISE_URL} --node-label ${NODE_LABEL} --mesh static --failover auto --auth-mode paired --peer ${LEADER_URL}
+ExecStart=/usr/local/bin/anvil-agentd run --data-dir ${DATA_DIR} --socket ${SOCKET_PATH} --http-bind ${HTTP_BIND} --advertise ${ADVERTISE_URL} --node-label ${NODE_LABEL} --mesh static --failover auto --auth-mode paired${EXTRA_ROLE_ARGS} --peer ${LEADER_URL}
 Restart=always
 RestartSec=2
 
@@ -140,4 +158,4 @@ echo ""
 echo "--- leader /v1/cluster ---"
 curl -sS "${LEADER_URL}/v1/cluster" || true
 echo ""
-echo "Done! archlinux is now configured as a persistent systemd peer of ${LEADER_URL}."
+echo "Done! archlinux is now configured as a persistent systemd ${ROLE_DESC} of ${LEADER_URL}."

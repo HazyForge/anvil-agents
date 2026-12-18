@@ -1717,6 +1717,7 @@ async fn peer_announce(
             .mesh
             .resolve_effective_peer_addr(&peer_id, &peer_addr)
             .await;
+        state.mesh.clear_missed_heartbeats(&effective_addr).await;
         state
             .mesh
             .ensure_remote_peer_workers_registered(
@@ -1732,6 +1733,7 @@ async fn peer_announce(
         .mesh
         .runtime()
         .emit_event(anvil_protocol::DaemonEvent::PeerStatusChanged { peer: info });
+    state.mesh.runtime().refresh_workspace_host_statuses().await;
     (
         StatusCode::OK,
         Json(serde_json::to_value(resp).unwrap_or_else(|_| json!({}))),
