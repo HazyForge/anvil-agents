@@ -161,6 +161,19 @@ pub trait ProjectStore: Send + Sync {
         limit: usize,
     ) -> Result<(Vec<HarnessEventRecord>, u64)>;
 
+    /// Retain at most the newest `max_per_project` verbatim harness events per project so long-running
+    /// SQLite stores and snapshots stay bounded. Returns total rows deleted across all projects.
+    async fn prune_harness_events(&self, max_per_project: usize) -> Result<usize> {
+        let _ = max_per_project;
+        Ok(0)
+    }
+
+    /// Run a SQLite WAL checkpoint (`PASSIVE` or `TRUNCATE`) to prevent unbounded `-wal` file growth.
+    async fn checkpoint_wal(&self, truncate: bool) -> Result<()> {
+        let _ = truncate;
+        Ok(())
+    }
+
     /// Atomically allocate the next monotonic `wi-N` ID and enqueue a new `Queued` work item.
     async fn enqueue_work(
         &self,

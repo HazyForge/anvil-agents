@@ -1811,18 +1811,22 @@ async fn peer_events(
     State(state): State<Arc<HttpState>>,
     headers: HeaderMap,
     Query(q): Query<PeerEventsQuery>,
-) -> impl IntoResponse {
+) -> axum::response::Response {
     if let Err(code) = authorize_peer(&state, &headers) {
-        return (code, Json(json!({ "error": "unauthorized peer" })));
+        return (code, Json(json!({ "error": "unauthorized peer" }))).into_response();
     }
     let rt = state.mesh.runtime();
     let head_cursor = rt.head_cursor();
     let state_epoch = rt.state_epoch();
     let term_at_after_seq = rt.store().event_term_at_seq(q.after_seq).ok().flatten();
+    let min_retained_seq = rt.store().min_event_seq().ok().flatten().unwrap_or(0);
     let term_diverged = q.after_seq > 0
         && q.after_seq_term
             .is_some_and(|ft| term_at_after_seq.is_some_and(|lt| lt != ft));
+    let pruned_below_cursor =
+        q.after_seq > 0 && min_retained_seq > 1 && q.after_seq < min_retained_seq;
     let snapshot_required = q.after_seq > head_cursor.seq
+        || pruned_below_cursor
         || q.state_epoch.is_some_and(|e| e != state_epoch)
         || term_diverged;
     let chat_activities = rt.active_chat_activities();
@@ -1842,34 +1846,71 @@ async fn peer_events(
                 term_diverged,
                 has_more,
             };
-            (
-                StatusCode::OK,
-                Json(serde_json::to_value(body).unwrap_or_else(|_| json!({}))),
-            )
+            (StatusCode::OK, Json(body)).into_response()
         }
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": err.to_string() })),
-        ),
+        )
+            .into_response(),
     }
 }
 
 async fn peer_snapshot(
     State(state): State<Arc<HttpState>>,
     headers: HeaderMap,
-) -> impl IntoResponse {
+) -> axum::response::Response {
     if let Err(code) = authorize_peer(&state, &headers) {
-        return (code, Json(json!({ "error": "unauthorized peer" })));
+        return (code, Json(json!({ "error": "unauthorized peer" }))).into_response();
     }
+    let wants_gzip = headers
+        .get(axum::http::header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"));
     match state.mesh.runtime().export_snapshot().await {
-        Ok(snap) => (
-            StatusCode::OK,
-            Json(serde_json::to_value(snap).unwrap_or_else(|_| json!({}))),
-        ),
+        Ok(snap) if wants_gzip => {
+            let encoded = tokio::task::spawn_blocking(move || -> std::result::Result<Vec<u8>, String> {
+                use flate2::Compression;
+                use flate2::write::GzEncoder;
+                use std::io::Write;
+                let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+                serde_json::to_writer(&mut enc, &snap)
+                    .map_err(|e| format!("serialize snapshot: {e}"))?;
+                enc.flush().map_err(|e| format!("flush gzip snapshot: {e}"))?;
+                enc.finish().map_err(|e| format!("finish gzip snapshot: {e}"))
+            })
+            .await;
+            match encoded {
+                Ok(Ok(bytes)) => {
+                    let mut resp_headers = HeaderMap::new();
+                    resp_headers.insert(
+                        axum::http::header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    );
+                    resp_headers.insert(
+                        axum::http::header::CONTENT_ENCODING,
+                        HeaderValue::from_static("gzip"),
+                    );
+                    (StatusCode::OK, resp_headers, Body::from(bytes)).into_response()
+                }
+                Ok(Err(err)) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": err })),
+                )
+                    .into_response(),
+                Err(err) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": format!("snapshot compression task failed: {err}") })),
+                )
+                    .into_response(),
+            }
+        }
+        Ok(snap) => (StatusCode::OK, Json(snap)).into_response(),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": err.to_string() })),
-        ),
+        )
+            .into_response(),
     }
 }
 

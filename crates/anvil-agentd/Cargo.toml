@@ -20,6 +20,7 @@ anvil-workers = { path = "../anvil-workers" }
 async-trait.workspace = true
 axum = { version = "0.8", features = ["ws"] }
 chrono.workspace = true
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 futures-util = "0.3"
 reqwest.workspace = true
 serde.workspace = true

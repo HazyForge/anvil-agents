@@ -219,7 +219,7 @@ fn default_drain_timeout_secs() -> u64 {
 }
 
 fn default_health_verify_timeout_secs() -> u64 {
-    25
+    60
 }
 
 fn default_max_concurrent_peers() -> usize {

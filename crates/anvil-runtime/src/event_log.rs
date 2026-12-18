@@ -614,6 +614,72 @@ impl DaemonStore {
         })
     }
 
+    /// Return the lowest persisted `seq` in `daemon_events` (used by `/v1/peer/events` to set
+    /// `snapshot_required` whenever a long-offline peer's cursor fell behind the retained tail).
+    pub fn min_event_seq(&self) -> Result<Option<u64>> {
+        self.with_conn(|conn| {
+            let min_seq: Option<i64> = conn
+                .query_row("SELECT MIN(seq) FROM daemon_events", [], |r| r.get(0))
+                .map_err(sqlite_err)?;
+            Ok(min_seq.map(|s| s.max(0) as u64))
+        })
+    }
+
+    /// Retain at least the newest `max_keep` events in `daemon_events` while never pruning any
+    /// event at or above `min_protected_seq` (e.g. an online follower's `last_applied_seq`) or the
+    /// current head event. Returns the number of rows deleted.
+    pub fn prune_old_events(
+        &self,
+        max_keep: usize,
+        min_protected_seq: Option<u64>,
+    ) -> Result<usize> {
+        let keep = max_keep.max(1) as i64;
+        let offset = keep.saturating_sub(1);
+        self.with_conn(|conn| {
+            let cutoff: Option<i64> = conn
+                .query_row(
+                    "SELECT seq FROM daemon_events ORDER BY seq DESC LIMIT 1 OFFSET ?1",
+                    params![offset],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            let Some(cutoff_seq) = cutoff else {
+                return Ok(0);
+            };
+            let head_seq = Self::head_cursor_on_conn(conn)?.seq as i64;
+            let mut effective = cutoff_seq.min(head_seq);
+            if let Some(prot) = min_protected_seq
+                && prot > 0
+            {
+                effective = effective.min(prot as i64);
+            }
+            if effective <= 1 {
+                return Ok(0);
+            }
+            let deleted = conn
+                .execute(
+                    "DELETE FROM daemon_events WHERE seq < ?1",
+                    params![effective],
+                )
+                .map_err(sqlite_err)?;
+            Ok(deleted)
+        })
+    }
+
+    /// Run a SQLite WAL checkpoint (`PASSIVE` or `TRUNCATE`) to keep `daemon.db-wal` bounded.
+    pub fn checkpoint_wal(&self, truncate: bool) -> Result<()> {
+        let pragma = if truncate {
+            "PRAGMA wal_checkpoint(TRUNCATE);"
+        } else {
+            "PRAGMA wal_checkpoint(PASSIVE);"
+        };
+        self.with_conn(|conn| {
+            let _ = conn.execute_batch(pragma);
+            Ok(())
+        })
+    }
+
     /// Return the persisted election term of the event at exact `seq` (used for split-brain divergence detection).
     pub fn event_term_at_seq(&self, seq: u64) -> Result<Option<u64>> {
         if seq == 0 {
@@ -6071,5 +6137,33 @@ mod quota_burn_tests {
             .expect("rebuild must read envelope_json cleanly");
         assert_eq!(open.len(), 1);
         assert_eq!(open[0].conflict_id, "conf-2");
+    }
+
+    #[test]
+    fn prune_old_events_respects_protected_follower_seq_and_preserves_head() {
+        use super::{DaemonEvent, DaemonStore, NodeId};
+        let store = DaemonStore::open_in_memory().expect("in-memory daemon store");
+        let node = NodeId::new("node-a");
+        for _ in 1..=30 {
+            store
+                .append_event(1, &node, DaemonEvent::ProfilesCatalogChanged)
+                .unwrap();
+        }
+        assert_eq!(store.min_event_seq().unwrap(), Some(1));
+        assert_eq!(store.head_cursor().unwrap().seq, 30);
+
+        // Protect a lagging online follower at seq 15 even though max_keep=10 would prune up to 21.
+        let deleted = store.prune_old_events(10, Some(15)).unwrap();
+        assert_eq!(deleted, 14);
+        assert_eq!(store.min_event_seq().unwrap(), Some(15));
+        assert_eq!(store.head_cursor().unwrap().seq, 30);
+
+        // Once follower catches up to 30, pruning max_keep=10 trims cleanly to 21..=30.
+        let deleted2 = store.prune_old_events(10, Some(30)).unwrap();
+        assert_eq!(deleted2, 6);
+        assert_eq!(store.min_event_seq().unwrap(), Some(21));
+        assert_eq!(store.count_events().unwrap(), 10);
+        assert_eq!(store.head_cursor().unwrap().seq, 30);
+        store.checkpoint_wal(true).unwrap();
     }
 }

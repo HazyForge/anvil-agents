@@ -203,7 +203,20 @@ impl RunningDaemon {
     }
 
     /// Gracefully stop HTTP/WS, UDS, peer mesh loops, and the underlying `AnvilRuntime`.
+    ///
+    /// Order matters for multi-node consistency:
+    /// 1. Mark leadership as draining so no new client mutations or elections start.
+    /// 2. Stop local builders/specialists and runtime loops while HTTP + peer mesh are STILL UP,
+    ///    so any final teardown events commit cleanly.
+    /// 3. Give online voting followers a bounded window (up to 3s) to replicate those final events.
+    /// 4. Close HTTP/WS, abort server loops, close remote relays, and truncate SQLite WALs.
     pub async fn shutdown(mut self) {
+        self.runtime.leadership().set_draining_shutdown(true);
+        self.runtime.shutdown().await;
+        self.mesh
+            .flush_followers_before_shutdown(std::time::Duration::from_secs(3))
+            .await;
+
         if let Some(tx) = self.http_shutdown_tx.take() {
             let _ = tx.send(());
         }
@@ -219,7 +232,7 @@ impl RunningDaemon {
             h.abort();
         }
         self.mesh.shutdown_remote_relays().await;
-        self.runtime.shutdown().await;
+        self.runtime.checkpoint_wal_for_shutdown().await;
         if let Some(sock) = self.socket_path.take() {
             let _ = std::fs::remove_file(sock);
         }

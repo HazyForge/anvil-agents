@@ -17,6 +17,7 @@ anvil-workers = { path = "../anvil-workers" }
 async-trait.workspace = true
 base64.workspace = true
 chrono.workspace = true
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 futures-util = "0.3"
 harness = { workspace = true, features = ["memory", "openai", "mcp", "mcp-child-process", "mcp-http"] }
 reqwest.workspace = true

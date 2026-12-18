@@ -886,7 +886,8 @@ impl PeerUpdateManager {
 
     /// Automatic rolling background pass called periodically by `PeerMeshManager` on the Leader.
     pub async fn auto_rollout_tick(&self) {
-        if !self.runtime.leadership().is_leader() {
+        // Never auto-roll peers while this Leader is degraded, reconciling, or draining shutdown.
+        if !self.runtime.leadership().is_writable_leader() {
             return;
         }
         let policy = self.policy();
@@ -922,6 +923,18 @@ impl PeerUpdateManager {
         is_auto_tick: bool,
     ) -> Result<ClusterUpdateRolloutResponse, String> {
         let cluster = self.runtime.cluster_status().await;
+        if is_auto_tick && !req.force && cluster.cluster_health.is_degraded() {
+            let reason = format!(
+                "cluster health is '{}' (auto-rollout paused until healthy)",
+                cluster.cluster_health.as_str()
+            );
+            return Ok(ClusterUpdateRolloutResponse {
+                ok: true,
+                triggered_peers: Vec::new(),
+                skipped: vec![reason.clone()],
+                message: format!("no peers updated ({reason})"),
+            });
+        }
         let Some(leader_addr) = cluster
             .self_advertise_addr
             .as_deref()

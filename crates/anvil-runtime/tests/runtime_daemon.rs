@@ -3664,11 +3664,35 @@ async fn anv03_unbounded_snapshot_100005_messages_incremental_and_recoverable_re
         .capture_snapshot_with_options(Some("Corrupt Me".into()), None, vec![], false, None)
         .await
         .expect("capture snapshot to corrupt");
-    let snap_path = dir.join("snapshots").join(format!("{}.json", corrupt_snap.id));
-    let raw = std::fs::read_to_string(&snap_path).expect("read snapshot json");
-    let mut json_val: serde_json::Value = serde_json::from_str(&raw).expect("parse snapshot json");
-    json_val["meta"]["checksum_sha256"] = serde_json::json!("0000000000000000000000000000000000000000000000000000000000000000");
-    std::fs::write(&snap_path, serde_json::to_string(&json_val).unwrap()).unwrap();
+    let snap_gz_path = dir
+        .join("snapshots")
+        .join(format!("{}.json.gz", corrupt_snap.id));
+    let snap_plain_path = dir.join("snapshots").join(format!("{}.json", corrupt_snap.id));
+    if snap_gz_path.is_file() {
+        use flate2::Compression;
+        use flate2::read::GzDecoder;
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+        let file = std::fs::File::open(&snap_gz_path).expect("open gzip snapshot");
+        let mut json_val: serde_json::Value =
+            serde_json::from_reader(GzDecoder::new(file)).expect("parse gzip snapshot json");
+        json_val["meta"]["checksum_sha256"] = serde_json::json!(
+            "0000000000000000000000000000000000000000000000000000000000000000"
+        );
+        let out = std::fs::File::create(&snap_gz_path).expect("rewrite gzip snapshot");
+        let mut enc = GzEncoder::new(out, Compression::fast());
+        serde_json::to_writer(&mut enc, &json_val).unwrap();
+        enc.flush().unwrap();
+        enc.finish().unwrap();
+    } else {
+        let raw = std::fs::read_to_string(&snap_plain_path).expect("read snapshot json");
+        let mut json_val: serde_json::Value =
+            serde_json::from_str(&raw).expect("parse snapshot json");
+        json_val["meta"]["checksum_sha256"] = serde_json::json!(
+            "0000000000000000000000000000000000000000000000000000000000000000"
+        );
+        std::fs::write(&snap_plain_path, serde_json::to_string(&json_val).unwrap()).unwrap();
+    }
 
     let restore_err = rt.restore_snapshot(&corrupt_snap.id, false).await;
     assert!(
@@ -6139,4 +6163,118 @@ async fn quota_strategist_qa_pass_runs_human_trier_docks_at_pm_and_reconciles_wh
 
     rt.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn flag_partition_divergence_never_freezes_leader_and_deduplicates_follower_backups() {
+    use anvil_protocol::{ClusterHealthState, NodeId, ReconciliationStrategy};
+
+    // 1. Leader node: stale follower divergence check MUST NOT freeze the Leader or write backups.
+    let dir_leader = temp_dir("div-race-leader");
+    let leader_cfg = test_config(Some(dir_leader.clone()), "leader-wsl");
+    let leader = AnvilRuntime::start(leader_cfg).await.expect("start leader");
+    assert!(leader.leadership().is_leader());
+    assert!(leader.leadership().is_writable_leader());
+
+    let _ = leader
+        .flag_partition_divergence(
+            1,
+            10,
+            NodeId::new("old-leader"),
+            1,
+            5,
+            "stale follower check".into(),
+        )
+        .await;
+    assert!(
+        leader.leadership().pending_reconciliation().is_none(),
+        "stale divergence flag must never freeze an active Leader"
+    );
+    assert_eq!(
+        leader.leadership().cluster_health(),
+        ClusterHealthState::Healthy
+    );
+    assert!(leader.leadership().is_writable_leader());
+    assert!(
+        leader.list_profiles().await.unwrap().snapshots.is_empty(),
+        "ignored stale divergence check on Leader must not export a backup snapshot"
+    );
+    leader.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir_leader);
+
+    // 2. Follower node: concurrent + repeated divergence flags for the same (term, seq) create ONLY 1 backup!
+    let dir_follower = temp_dir("div-race-follower");
+    let mut follower_cfg = test_config(Some(dir_follower.clone()), "follower-arch");
+    follower_cfg.static_peers = vec!["http://127.0.0.1:19999".to_string()];
+    let follower = AnvilRuntime::start(follower_cfg)
+        .await
+        .expect("start follower");
+    assert!(!follower.leadership().is_leader());
+
+    let (s1, s2, s3) = tokio::join!(
+        follower.flag_partition_divergence(
+            2,
+            42,
+            NodeId::new("leader-node"),
+            3,
+            40,
+            "diverged at 42".into()
+        ),
+        follower.flag_partition_divergence(
+            2,
+            42,
+            NodeId::new("leader-node"),
+            3,
+            40,
+            "diverged at 42".into()
+        ),
+        follower.flag_partition_divergence(
+            2,
+            42,
+            NodeId::new("leader-node"),
+            3,
+            40,
+            "diverged at 42".into()
+        ),
+    );
+    assert!(follower.leadership().pending_reconciliation().is_some());
+    assert_eq!(s1.local_seq, 42);
+    assert_eq!(s2.local_seq, 42);
+    assert_eq!(s3.local_seq, 42);
+    let snaps_after_concurrent = follower.list_profiles().await.unwrap().snapshots;
+    assert_eq!(
+        snaps_after_concurrent.len(),
+        1,
+        "concurrent divergence flags must only create 1 backup snapshot, got {}",
+        snaps_after_concurrent.len()
+    );
+    let first_backup_id = snaps_after_concurrent[0].id.clone();
+
+    // Clear and re-flag the exact same (term=2, seq=42) -> must reuse existing backup without duplicating!
+    follower
+        .reconcile_cluster(ReconciliationStrategy::Acknowledge)
+        .await
+        .expect("ack");
+    let s4 = follower
+        .flag_partition_divergence(
+            2,
+            42,
+            NodeId::new("leader-node"),
+            3,
+            40,
+            "diverged at 42 again".into(),
+        )
+        .await;
+    assert_eq!(
+        s4.recovery_snapshot_id.as_deref(),
+        Some(first_backup_id.as_str()),
+        "re-flagging identical (term, seq) must reuse the existing auto-backup"
+    );
+    assert_eq!(
+        follower.list_profiles().await.unwrap().snapshots.len(),
+        1
+    );
+
+    follower.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir_follower);
 }

@@ -7144,3 +7144,111 @@ async fn uds_handles_malformed_json_live_socket_collision_cancel_safe_partial_fr
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn gzip_peer_snapshot_and_clean_leader_shutdown_flushes_to_follower() {
+    use anvil_protocol::{PeerRuntimeSnapshot, ReconciliationStrategy};
+
+    let dir_a = temp_dir("gzip-shutdown-a");
+    let dir_b = temp_dir("gzip-shutdown-b");
+    let port_a = free_local_port();
+    let port_b = free_local_port();
+    let addr_a = format!("http://127.0.0.1:{port_a}");
+    let addr_b = format!("http://127.0.0.1:{port_b}");
+
+    let mut cfg_a = fast_node_config(dir_a.clone(), "node-gzip-a", port_a, vec![], None);
+    cfg_a.node_label = Some("leader-a".into());
+    cfg_a.failover_policy = FailoverPolicy::Availability;
+
+    let mut cfg_b = fast_node_config(
+        dir_b.clone(),
+        "node-gzip-b",
+        port_b,
+        vec![addr_a.clone()],
+        None,
+    );
+    cfg_b.node_label = Some("follower-b".into());
+    cfg_b.failover_policy = FailoverPolicy::Availability;
+
+    let daemon_a = DaemonServer::start(cfg_a).await.expect("start daemon A");
+    let daemon_b = DaemonServer::start(cfg_b).await.expect("start daemon B");
+
+    // Register B as a peer on A so A actively heartbeats and tracks B's `last_applied_seq`.
+    let _ = daemon_a.runtime.connect_peer(&addr_b).await;
+
+    // Wait for A to become Leader and B to become online Follower.
+    let mut converged = false;
+    for _ in 0..80 {
+        if daemon_a.runtime.leadership().is_leader() && !daemon_b.runtime.leadership().is_leader() {
+            let st = daemon_a.runtime.cluster_status().await;
+            if st.peers.iter().any(|p| p.online) {
+                converged = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(converged, "cluster must elect Leader A with online Follower B");
+
+    // 1. Verify `/v1/peer/snapshot` serves valid gzip when requested with `Accept-Encoding: gzip`.
+    let client = reqwest::Client::new();
+    let resp = client
+        .get(format!("{addr_a}/v1/peer/snapshot"))
+        .header(reqwest::header::ACCEPT_ENCODING, "gzip")
+        .send()
+        .await
+        .expect("fetch gzip snapshot");
+    assert!(resp.status().is_success());
+    assert_eq!(
+        resp.headers()
+            .get(reqwest::header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok()),
+        Some("gzip"),
+        "/v1/peer/snapshot must return Content-Encoding: gzip when client requests gzip"
+    );
+    let raw = resp.bytes().await.unwrap();
+    assert!(raw.starts_with(&[0x1f, 0x8b]), "payload must be gzip-compressed");
+    let decoded: PeerRuntimeSnapshot =
+        serde_json::from_reader(flate2::read::GzDecoder::new(raw.as_ref()))
+            .expect("gzip snapshot must decode into valid PeerRuntimeSnapshot");
+    assert_eq!(decoded.origin_node, daemon_a.runtime.identity().node_id);
+
+    // 2. Verify ReconcileCluster(AdoptLeader) on the Leader itself never self-replicates or errors.
+    let leader_cli = DaemonClient::unix(daemon_a.socket_path.as_ref().unwrap());
+    leader_cli
+        .reconcile_cluster(ReconciliationStrategy::AdoptLeader)
+        .await
+        .expect("reconcile on leader must succeed without self-replicating");
+    assert!(daemon_a.runtime.leadership().is_leader());
+
+    // 3. Emit 5 durable events right before shutting down Leader A and verify graceful shutdown
+    //    flushes them to Follower B before closing HTTP!
+    let seq_before = daemon_a.runtime.head_cursor().seq;
+    for i in 1..=5 {
+        let _ = daemon_a.runtime.emit_event(anvil_protocol::DaemonEvent::KbDocWritten {
+            project_id: "shutdown-flush-proj".into(),
+            slug: format!("note-{i}"),
+            title: format!("Note {i}"),
+            content: format!("body {i}"),
+        });
+    }
+    let final_leader_seq = daemon_a.runtime.head_cursor().seq;
+    assert!(
+        final_leader_seq >= seq_before + 5,
+        "expected >= {} durable events on Leader, got {}",
+        seq_before + 5,
+        final_leader_seq
+    );
+
+    daemon_a.shutdown().await;
+
+    let follower_seq_after = daemon_b.runtime.head_cursor().seq;
+    assert!(
+        follower_seq_after >= final_leader_seq,
+        "graceful Leader shutdown must flush final events to online Follower (leader seq={final_leader_seq}, follower seq={follower_seq_after})"
+    );
+
+    daemon_b.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+}

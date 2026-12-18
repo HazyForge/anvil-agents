@@ -1555,6 +1555,55 @@ impl ProjectStore for SqliteProjectStore {
         .await
     }
 
+    async fn prune_harness_events(&self, max_per_project: usize) -> Result<usize> {
+        let keep = max_per_project.max(1) as i64;
+        let offset = keep.saturating_sub(1);
+        self.with_conn(move |conn| {
+            let mut pid_stmt = conn
+                .prepare("SELECT DISTINCT project_id FROM harness_events")
+                .map_err(sqlite_err)?;
+            let pids: Vec<String> = pid_stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(sqlite_err)?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(sqlite_err)?;
+            drop(pid_stmt);
+
+            let mut total_deleted = 0usize;
+            for pid in pids {
+                let deleted = conn
+                    .execute(
+                        "DELETE FROM harness_events
+                         WHERE project_id = ?1
+                           AND seq < (
+                             SELECT seq FROM harness_events
+                             WHERE project_id = ?1
+                             ORDER BY seq DESC
+                             LIMIT 1 OFFSET ?2
+                           )",
+                        params![&pid, offset],
+                    )
+                    .map_err(sqlite_err)?;
+                total_deleted += deleted;
+            }
+            Ok(total_deleted)
+        })
+        .await
+    }
+
+    async fn checkpoint_wal(&self, truncate: bool) -> Result<()> {
+        let pragma = if truncate {
+            "PRAGMA wal_checkpoint(TRUNCATE);"
+        } else {
+            "PRAGMA wal_checkpoint(PASSIVE);"
+        };
+        self.with_conn(move |conn| {
+            let _ = conn.execute_batch(pragma);
+            Ok(())
+        })
+        .await
+    }
+
     async fn enqueue_work(
         &self,
         project_id: &ProjectId,
@@ -2788,5 +2837,65 @@ mod tests {
         assert_eq!(tail.len(), 20);
         assert_eq!(tail.first().unwrap().seq, 241);
         assert_eq!(tail.last().unwrap().seq, 260);
+    }
+
+    #[tokio::test]
+    async fn prune_harness_events_retains_exact_newest_tail_per_project() {
+        let store = SqliteProjectStore::in_memory().unwrap();
+        let pid_a = ProjectId::new("proj-a");
+        let pid_b = ProjectId::new("proj-b");
+        store
+            .upsert_project(&Project::new(pid_a.clone(), "A"))
+            .await
+            .unwrap();
+        store
+            .upsert_project(&Project::new(pid_b.clone(), "B"))
+            .await
+            .unwrap();
+
+        for i in 1..=25u64 {
+            store
+                .append_harness_event(NewHarnessEvent {
+                    project_id: pid_a.clone(),
+                    thread_id: "t-a".into(),
+                    worker_id: WorkerId::local(),
+                    harness_kind: HarnessKind::Codex,
+                    lease_id: None,
+                    stack_revision: i,
+                    event_type: "tool".into(),
+                    summary: format!("a-{i}"),
+                    raw_json: "{}".into(),
+                })
+                .await
+                .unwrap();
+        }
+        for i in 1..=5u64 {
+            store
+                .append_harness_event(NewHarnessEvent {
+                    project_id: pid_b.clone(),
+                    thread_id: "t-b".into(),
+                    worker_id: WorkerId::local(),
+                    harness_kind: HarnessKind::Codex,
+                    lease_id: None,
+                    stack_revision: i,
+                    event_type: "tool".into(),
+                    summary: format!("b-{i}"),
+                    raw_json: "{}".into(),
+                })
+                .await
+                .unwrap();
+        }
+
+        let deleted = store.prune_harness_events(10).await.unwrap();
+        assert_eq!(deleted, 15, "only proj-a's 15 oldest rows should be pruned");
+        let (tail_a, total_a) = store.list_recent_harness_events(&pid_a, 50).await.unwrap();
+        assert_eq!(total_a, 10);
+        assert_eq!(tail_a.first().unwrap().seq, 16);
+        assert_eq!(tail_a.last().unwrap().seq, 25);
+
+        let (tail_b, total_b) = store.list_recent_harness_events(&pid_b, 50).await.unwrap();
+        assert_eq!(total_b, 5);
+        assert_eq!(tail_b.first().unwrap().seq, 1);
+        store.checkpoint_wal(true).await.unwrap();
     }
 }

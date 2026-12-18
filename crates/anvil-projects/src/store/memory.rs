@@ -211,6 +211,14 @@ impl ProjectStore for InMemoryProjectStore {
             .await
     }
 
+    async fn prune_harness_events(&self, max_per_project: usize) -> Result<usize> {
+        self.inner.prune_harness_events(max_per_project).await
+    }
+
+    async fn checkpoint_wal(&self, truncate: bool) -> Result<()> {
+        self.inner.checkpoint_wal(truncate).await
+    }
+
     async fn enqueue_work(
         &self,
         project_id: &ProjectId,

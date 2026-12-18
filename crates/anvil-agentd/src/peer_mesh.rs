@@ -281,11 +281,18 @@ impl PeerMeshManager {
             .await;
 
         if is_reconcile && matches!(&resp, DaemonWireFrame::Response { ok: true, .. }) {
-            // Operator explicitly approved adopting the authoritative leader state; force full snapshot replace (AA-006/AA-007).
-            self.force_full_snapshot_replace.store(true, Ordering::SeqCst);
-            self.snapshot_synced.store(false, Ordering::SeqCst);
-            if let Some(leader_addr) = self.runtime.leadership().leader_addr() {
-                let _ = self.replicate_once_from_leader(&leader_addr).await;
+            // Only Followers should adopt a remote Leader's snapshot; if this node IS the current
+            // Leader (e.g. clearing a stale reconciliation banner), never replicate from ourselves.
+            let is_self_leader = self.runtime.leadership().is_leader()
+                || self.runtime.leadership().leader_id().as_ref()
+                    == Some(&self.runtime.identity().node_id);
+            if !is_self_leader {
+                // Operator explicitly approved adopting the authoritative leader state; force full snapshot replace (AA-006/AA-007).
+                self.force_full_snapshot_replace.store(true, Ordering::SeqCst);
+                self.snapshot_synced.store(false, Ordering::SeqCst);
+                if let Some(leader_addr) = self.runtime.leadership().leader_addr() {
+                    let _ = self.replicate_once_from_leader(&leader_addr).await;
+                }
             }
             return resp;
         }
@@ -587,7 +594,7 @@ impl PeerMeshManager {
                             last_hb_sent = std::time::Instant::now();
                             mgr.broadcast_heartbeats(&peers).await;
                         }
-                    } else {
+                    } else if !mgr.runtime.leadership().is_draining_shutdown() {
                         let effective_timeout =
                             mgr.election_timeout + Duration::from_millis(current_jitter_ms);
                         if mgr
@@ -1074,9 +1081,69 @@ impl PeerMeshManager {
         }
     }
 
+    /// Before shutting down a Leader daemon, give online voting followers a bounded window
+    /// (up to `max_wait`) to replicate any final teardown events up to `head_cursor.seq` so
+    /// graceful restarts and rolling refreshes never strand un-replicated tail events.
+    pub async fn flush_followers_before_shutdown(&self, max_wait: Duration) {
+        if !self.runtime.leadership().is_leader() || max_wait.is_zero() {
+            return;
+        }
+        let target_seq = self.runtime.head_cursor().seq;
+        if target_seq == 0 {
+            return;
+        }
+        let all_peers = self.runtime.leadership().configured_peer_addrs();
+        if all_peers.is_empty() {
+            return;
+        }
+        if self
+            .runtime
+            .leadership()
+            .lagging_online_voting_peer_addrs(target_seq)
+            .is_empty()
+        {
+            return;
+        }
+
+        let deadline = std::time::Instant::now() + max_wait;
+        let mut last_hb = std::time::Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(std::time::Instant::now);
+
+        while std::time::Instant::now() < deadline {
+            let lagging = self
+                .runtime
+                .leadership()
+                .lagging_online_voting_peer_addrs(target_seq);
+            if lagging.is_empty() {
+                debug!(
+                    seq = target_seq,
+                    "all online followers caught up before leader shutdown"
+                );
+                return;
+            }
+            if last_hb.elapsed() >= Duration::from_millis(250) {
+                last_hb = std::time::Instant::now();
+                self.broadcast_heartbeats(&lagging).await;
+                if self
+                    .runtime
+                    .leadership()
+                    .lagging_online_voting_peer_addrs(target_seq)
+                    .is_empty()
+                {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     pub async fn replicate_once_from_leader(&self, leader_addr: &str) -> Result<usize, String> {
-        // ANV-07: Do NOT silently overwrite diverged local state while explicit reconciliation is pending.
-        if self.runtime.leadership().pending_reconciliation().is_some() {
+        // ANV-07: Never replicate from a remote leader if we are currently Leader ourselves, and
+        // do NOT silently overwrite diverged local state while explicit reconciliation is pending.
+        if self.runtime.leadership().is_leader()
+            || self.runtime.leadership().pending_reconciliation().is_some()
+        {
             return Ok(0);
         }
         let leader_id = self
@@ -1129,6 +1196,11 @@ impl PeerMeshManager {
                 if !has_diverged_durable_mutation && head.term < batch.term {
                     self.force_full_snapshot_replace.store(true, Ordering::SeqCst);
                 } else {
+                    if batch.leader_id == self.runtime.identity().node_id
+                        || self.runtime.leadership().is_leader()
+                    {
+                        return Ok(0);
+                    }
                     let reason = if batch.term_diverged {
                         format!(
                             "Log term diverged on reconnect at seq {} (local term {}, leader '{}' term {}); explicit reconciliation required",
@@ -1162,7 +1234,11 @@ impl PeerMeshManager {
         if !self.snapshot_synced.load(Ordering::SeqCst) || head.seq == 0 {
             let fetch_snap = |target_base: &str| {
                 let snap_url = format!("{target_base}/v1/peer/snapshot");
-                let mut req = self.http.get(&snap_url).timeout(Duration::from_secs(30));
+                let mut req = self
+                    .http
+                    .get(&snap_url)
+                    .header(reqwest::header::ACCEPT_ENCODING, "gzip")
+                    .timeout(Duration::from_secs(120));
                 if let Some(tok) = &self.cluster_token {
                     req = req.header(CLUSTER_TOKEN_HEADER, tok);
                 }
@@ -1184,7 +1260,27 @@ impl PeerMeshManager {
             };
             match snap_res {
                 Ok(r) if r.status().is_success() => {
-                    let snap: PeerRuntimeSnapshot = r.json().await.map_err(|e| e.to_string())?;
+                    let is_gzip = r
+                        .headers()
+                        .get(reqwest::header::CONTENT_ENCODING)
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"));
+                    let raw_bytes = r.bytes().await.map_err(|e| e.to_string())?;
+                    let snap: PeerRuntimeSnapshot = tokio::task::spawn_blocking(move || {
+                        if is_gzip && raw_bytes.starts_with(&[0x1f, 0x8b]) {
+                            let dec = flate2::read::GzDecoder::new(raw_bytes.as_ref());
+                            serde_json::from_reader(std::io::BufReader::with_capacity(
+                                128 * 1024,
+                                dec,
+                            ))
+                            .map_err(|e| format!("decode gzip snapshot: {e}"))
+                        } else {
+                            serde_json::from_slice(&raw_bytes)
+                                .map_err(|e| format!("decode snapshot: {e}"))
+                        }
+                    })
+                    .await
+                    .map_err(|e| format!("snapshot decode task failed: {e}"))??;
                     let count = snap.events.len();
                     let do_force = self
                         .force_full_snapshot_replace
@@ -1246,6 +1342,11 @@ impl PeerMeshManager {
                 && cur_head.seq > 0
                 && (batch.term_diverged || cur_head.seq > batch.head_cursor.seq);
             if diverged_same_epoch {
+                if batch.leader_id == self.runtime.identity().node_id
+                    || self.runtime.leadership().is_leader()
+                {
+                    return Ok(total_applied);
+                }
                 let reason = if batch.term_diverged {
                     format!(
                         "Log term diverged at seq {} (local term {}, leader '{}' term {}); explicit reconciliation required",

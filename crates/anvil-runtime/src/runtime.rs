@@ -351,6 +351,7 @@ pub struct AnvilRuntime {
     profiles: Arc<ProfileCatalogStore>,
     core: Arc<std::sync::RwLock<RuntimeCore>>,
     lifecycle_lock: Arc<Mutex<()>>,
+    divergence_flag_lock: Arc<Mutex<()>>,
     leadership: Arc<LeadershipController>,
     mesh: Arc<dyn MeshNetworkAdapter>,
     peer_ops: Arc<std::sync::RwLock<Option<Arc<dyn PeerOpsPort>>>>,
@@ -706,6 +707,7 @@ impl AnvilRuntime {
             profiles,
             core: Arc::new(std::sync::RwLock::new(core)),
             lifecycle_lock: Arc::new(Mutex::new(())),
+            divergence_flag_lock: Arc::new(Mutex::new(())),
             leadership,
             mesh,
             peer_ops: Arc::new(std::sync::RwLock::new(None)),
@@ -9351,6 +9353,12 @@ impl AnvilRuntime {
     }
 
     /// Capture a recovery snapshot of diverged local state and flag explicit reconciliation (`ANV-07`).
+    ///
+    /// Serialized and race-safe:
+    /// 1. Arms `pending_reconciliation` *before* exporting the backup snapshot (refusing to freeze
+    ///    the node if it has already become Leader or moved to a newer term).
+    /// 2. Reuses an existing auto-backup for the exact `(label, local_term, local_seq)` if already
+    ///    captured, preventing duplicate multi-hundred-MB exports on repeated reconnects.
     pub async fn flag_partition_divergence(
         &self,
         local_term: u64,
@@ -9360,16 +9368,54 @@ impl AnvilRuntime {
         leader_seq: u64,
         reason: String,
     ) -> ReconciliationSummaryDto {
+        let _flag_guard = self.divergence_flag_lock.lock().await;
+
+        if let Some(existing) = self.leadership.pending_reconciliation() {
+            return existing;
+        }
+
+        let backup_display_name = format!(
+            "Partition Diverged Backup ({}) · term {local_term} seq {local_seq}",
+            self.identity.label
+        );
+        let existing_backup_id = self
+            .profiles
+            .find_auto_backup_by_name(&backup_display_name)
+            .map(|m| m.id);
+
+        let initial_summary = ReconciliationSummaryDto {
+            detected_at: Utc::now(),
+            local_term,
+            local_seq,
+            leader_id: leader_id.clone(),
+            leader_term,
+            leader_seq,
+            reason: reason.clone(),
+            recovery_snapshot_id: existing_backup_id.clone(),
+        };
+
+        if !self
+            .leadership
+            .try_set_pending_reconciliation_if_follower(initial_summary.clone())
+        {
+            return self
+                .leadership
+                .pending_reconciliation()
+                .unwrap_or(initial_summary);
+        }
+        self.emit_cluster_quorum_changed();
+
+        if existing_backup_id.is_some() {
+            return initial_summary;
+        }
+
         let (active_id, active_name) = self.profiles.active_profile_info();
         let recovery_snapshot_id = match self.export_snapshot().await {
             Ok(snap) => self
                 .profiles
                 .save_snapshot(
-                    Some(format!(
-                        "Partition Diverged Backup ({}) · term {local_term} seq {local_seq}",
-                        self.identity.label
-                    )),
-                    Some(reason.clone()),
+                    Some(backup_display_name),
+                    Some(reason),
                     vec![
                         "auto-backup".to_string(),
                         "partition-diverged".to_string(),
@@ -9383,19 +9429,21 @@ impl AnvilRuntime {
                 .map(|m| m.id),
             Err(_) => None,
         };
-        let summary = ReconciliationSummaryDto {
-            detected_at: Utc::now(),
-            local_term,
-            local_seq,
-            leader_id,
-            leader_term,
-            leader_seq,
-            reason,
-            recovery_snapshot_id,
-        };
-        self.leadership.set_pending_reconciliation(summary.clone());
-        self.emit_cluster_quorum_changed();
-        summary
+
+        if let Some(snap_id) = recovery_snapshot_id
+            && self.leadership.attach_reconciliation_backup_snapshot(
+                local_term,
+                local_seq,
+                &leader_id,
+                snap_id,
+            )
+        {
+            self.emit_cluster_quorum_changed();
+        }
+
+        self.leadership
+            .pending_reconciliation()
+            .unwrap_or(initial_summary)
     }
 
     /// Explicitly reconcile diverged state after connectivity returns (`ANV-07`).
@@ -16728,6 +16776,48 @@ impl AnvilRuntime {
         }
     }
 
+    /// Truncate SQLite WAL files cleanly during daemon shutdown so `-wal` files don't grow across restarts.
+    pub async fn checkpoint_wal_for_shutdown(&self) {
+        let _ = self.daemon_store.checkpoint_wal(true);
+        let _ = self.registry().checkpoint_wal(true).await;
+    }
+
+    /// Periodic long-term storage hygiene pass:
+    /// - Caps automatic recovery snapshots (`auto-backup`) without touching manual snapshots.
+    /// - Caps per-project `harness_events` and global `daemon_events` tail (protecting any online
+    ///   follower's `last_applied_seq` so live peers never get forced to full-snapshot).
+    /// - Checkpoints SQLite WAL files (`daemon.db` and `projects.db`) so `-wal` stays small.
+    pub async fn run_storage_maintenance_pass(&self) {
+        const MAX_RETAINED_HARNESS_EVENTS_PER_PROJECT: usize = 5_000;
+        const MAX_RETAINED_DAEMON_EVENTS: usize = 25_000;
+
+        let pruned_backups = self
+            .profiles
+            .prune_auto_backups(crate::profiles::DEFAULT_MAX_AUTO_BACKUPS);
+        let pruned_harness = self
+            .registry()
+            .prune_harness_events(MAX_RETAINED_HARNESS_EVENTS_PER_PROJECT)
+            .await
+            .unwrap_or(0);
+        let protected_seq = self.leadership.min_online_voting_peer_seq();
+        let pruned_events = self
+            .daemon_store
+            .prune_old_events(MAX_RETAINED_DAEMON_EVENTS, protected_seq)
+            .unwrap_or(0);
+
+        let _ = self.daemon_store.checkpoint_wal(true);
+        let _ = self.registry().checkpoint_wal(true).await;
+
+        if pruned_backups > 0 || pruned_harness > 0 || pruned_events > 0 {
+            tracing::info!(
+                pruned_backups,
+                pruned_harness,
+                pruned_events,
+                "storage maintenance sweeper reclaimed old telemetry & auto-backups"
+            );
+        }
+    }
+
     async fn spawn_background_loops(
         &self,
         mut burst_rx: mpsc::UnboundedReceiver<anvil_messages::MessageBurst>,
@@ -16775,6 +16865,7 @@ impl AnvilRuntime {
                             );
                         }
                     }
+                    rt_purge.run_storage_maintenance_pass().await;
                     interval.tick().await;
                 }
             }));

@@ -10,9 +10,10 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::Write;
+use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::UNIX_EPOCH;
 
 use anvil_projects::{DEFAULT_BUILDER_MODEL, HarnessKind, Project};
 use anvil_protocol::{
@@ -22,16 +23,41 @@ use anvil_protocol::{
     RuntimeProfileDto, RuntimeSnapshotDto, SubscriptionTopic, WorkspaceHostStatus,
 };
 use chrono::{DateTime, Utc};
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::error::{Result, RuntimeError};
 
+const SNAPSHOT_INDEX_FILE: &str = "index.json";
+const SNAPSHOT_INDEX_VERSION: u32 = 1;
+
+/// Maximum automatic recovery/reconciliation snapshots kept per node before pruning older auto-backups.
+/// Manual / user-captured snapshots (without the `"auto-backup"` tag) are never pruned automatically.
+pub const DEFAULT_MAX_AUTO_BACKUPS: usize = 5;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ProfileIndexFile {
     active_profile_id: String,
     profiles: Vec<RuntimeProfileDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SnapshotIndexEntry {
+    meta: RuntimeSnapshotDto,
+    file_name: String,
+    file_size_bytes: u64,
+    modified_unix_secs: u64,
+    modified_subsec_nanos: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SnapshotIndexFile {
+    version: u32,
+    entries: BTreeMap<String, SnapshotIndexEntry>,
 }
 
 /// Compact incremental delta payload storing only new tail messages & events relative to a parent snapshot.
@@ -144,8 +170,11 @@ struct CatalogInner {
     profile_states: HashMap<String, PeerRuntimeSnapshot>,
     /// Lightweight snapshot metadata index kept resident in RAM.
     snapshot_metas: HashMap<String, RuntimeSnapshotDto>,
+    /// File-fingerprint cache persisted to `<snapshots_dir>/index.json` so daemon startup is O(N)
+    /// stat calls instead of streaming multi-GB snapshot JSON files from disk.
+    snapshot_index: BTreeMap<String, SnapshotIndexEntry>,
     /// Full snapshot payloads kept in RAM ONLY when `snapshots_dir` is `None` (in-memory tests);
-    /// disk-backed stores lazy-load snapshot payloads on demand from `<data_dir>/snapshots/<id>.json`.
+    /// disk-backed stores lazy-load snapshot payloads on demand from `<data_dir>/snapshots/<id>.json[.gz]`.
     in_memory_snapshots: HashMap<String, DiskRuntimeSnapshot>,
 }
 
@@ -167,6 +196,7 @@ impl ProfileCatalogStore {
         let mut active_profile_id = DEFAULT_PROFILE_ID.to_string();
         let mut profiles: Vec<RuntimeProfileDto> = Vec::new();
         let mut snapshot_metas: HashMap<String, RuntimeSnapshotDto> = HashMap::new();
+        let mut snapshot_index: BTreeMap<String, SnapshotIndexEntry> = BTreeMap::new();
 
         if let Some(ref pdir) = profiles_dir {
             fs::create_dir_all(pdir)?;
@@ -183,27 +213,97 @@ impl ProfileCatalogStore {
 
         if let Some(ref sdir) = snapshots_dir {
             fs::create_dir_all(sdir)?;
+            let index_path = sdir.join(SNAPSHOT_INDEX_FILE);
+            let cached_entries: BTreeMap<String, SnapshotIndexEntry> = if index_path.is_file() {
+                fs::File::open(&index_path)
+                    .ok()
+                    .and_then(|f| serde_json::from_reader::<_, SnapshotIndexFile>(BufReader::new(f)).ok())
+                    .filter(|idx| idx.version == SNAPSHOT_INDEX_VERSION)
+                    .map(|idx| idx.entries)
+                    .unwrap_or_default()
+            } else {
+                BTreeMap::new()
+            };
+
+            // Discover snapshot files on disk, preferring `.json.gz` if both `.json.gz` and `.json` exist.
+            let mut discovered: BTreeMap<String, (PathBuf, String, bool, u64, u64, u32)> =
+                BTreeMap::new();
             if let Ok(entries) = fs::read_dir(sdir) {
                 for entry in entries.flatten() {
                     let path = entry.path();
-                    if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                        continue;
-                    }
-                    let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                    let Ok(file) = fs::File::open(&path) else {
+                    let Some(file_name_str) = path.file_name().and_then(|n| n.to_str()) else {
                         continue;
                     };
-                    let reader = std::io::BufReader::new(file);
-                    let Ok(mut header) =
-                        serde_json::from_reader::<_, DiskRuntimeSnapshotHeader>(reader)
-                    else {
+                    let Some((snap_id_str, is_gzip)) = snapshot_file_id_and_gzip(file_name_str) else {
                         continue;
                     };
-                    if header.meta.size_bytes == 0 {
-                        header.meta.size_bytes = size_bytes;
+                    let snap_id = snap_id_str.to_string();
+                    let file_name = file_name_str.to_string();
+                    let Ok(meta) = entry.metadata() else {
+                        continue;
+                    };
+                    if !meta.is_file() {
+                        continue;
                     }
-                    snapshot_metas.insert(header.meta.id.clone(), header.meta);
+                    let (size_bytes, mod_secs, mod_nanos) = file_fingerprint(&meta);
+                    let replace = match discovered.get(&snap_id) {
+                        None => true,
+                        Some((_, _, prev_gz, _, _, _)) => is_gzip && !prev_gz,
+                    };
+                    if replace {
+                        discovered.insert(
+                            snap_id,
+                            (
+                                path,
+                                file_name,
+                                is_gzip,
+                                size_bytes,
+                                mod_secs,
+                                mod_nanos,
+                            ),
+                        );
+                    }
                 }
+            }
+
+            let mut index_dirty = cached_entries.len() != discovered.len() || !index_path.is_file();
+            for (snap_id, (path, file_name, is_gzip, size_bytes, mod_secs, mod_nanos)) in discovered
+            {
+                if let Some(cached) = cached_entries.get(&snap_id)
+                    && cached.file_name == file_name
+                    && cached.file_size_bytes == size_bytes
+                    && cached.modified_unix_secs == mod_secs
+                    && cached.modified_subsec_nanos == mod_nanos
+                {
+                    snapshot_metas.insert(cached.meta.id.clone(), cached.meta.clone());
+                    snapshot_index.insert(snap_id, cached.clone());
+                    continue;
+                }
+
+                index_dirty = true;
+                let Ok(mut header) = read_snapshot_header(&path, is_gzip) else {
+                    continue;
+                };
+                if header.meta.size_bytes == 0 || is_gzip {
+                    header.meta.size_bytes = size_bytes;
+                }
+                let idx_entry = SnapshotIndexEntry {
+                    meta: header.meta.clone(),
+                    file_name,
+                    file_size_bytes: size_bytes,
+                    modified_unix_secs: mod_secs,
+                    modified_subsec_nanos: mod_nanos,
+                };
+                snapshot_metas.insert(header.meta.id.clone(), header.meta);
+                snapshot_index.insert(snap_id, idx_entry);
+            }
+
+            if index_dirty {
+                let idx_file = SnapshotIndexFile {
+                    version: SNAPSHOT_INDEX_VERSION,
+                    entries: snapshot_index.clone(),
+                };
+                let _ = write_json_atomic(&index_path, &idx_file);
             }
         }
 
@@ -245,6 +345,7 @@ impl ProfileCatalogStore {
                 profiles,
                 profile_states: HashMap::new(),
                 snapshot_metas,
+                snapshot_index,
                 in_memory_snapshots: HashMap::new(),
             }),
         };
@@ -333,7 +434,11 @@ impl ProfileCatalogStore {
         let valid_id = validate_slug(profile_id)?;
         let summary = summarize_snapshot(snapshot);
         if let Some(ref dir) = self.profiles_dir {
-            write_json_atomic(&dir.join(format!("{valid_id}.json")), snapshot)?;
+            write_gzip_json_atomic(&dir.join(format!("{valid_id}.json.gz")), snapshot)?;
+            let legacy = dir.join(format!("{valid_id}.json"));
+            if legacy.exists() {
+                let _ = fs::remove_file(&legacy);
+            }
         }
         let mut g = self.inner.lock().expect("profile catalog lock");
         if self.profiles_dir.is_none() {
@@ -352,12 +457,10 @@ impl ProfileCatalogStore {
     pub fn load_profile_state(&self, profile_id: &str) -> Result<Option<PeerRuntimeSnapshot>> {
         let valid_id = validate_slug(profile_id)?;
         if let Some(ref dir) = self.profiles_dir {
-            let path = dir.join(format!("{valid_id}.json"));
-            if !path.is_file() {
+            let Some((path, is_gzip)) = resolve_snapshot_disk_path(dir, &valid_id) else {
                 return Ok(None);
-            }
-            let raw = fs::read_to_string(&path)?;
-            let parsed: PeerRuntimeSnapshot = serde_json::from_str(&raw).map_err(|e| {
+            };
+            let parsed: PeerRuntimeSnapshot = read_json_file(&path, is_gzip).map_err(|e| {
                 RuntimeError::Storage(format!("corrupt profile checkpoint '{valid_id}': {e}"))
             })?;
             return Ok(Some(parsed));
@@ -391,7 +494,7 @@ impl ProfileCatalogStore {
         let id = deduplicate_slug(&base_slug, &existing_ids);
 
         if let Some(ref dir) = self.profiles_dir {
-            write_json_atomic(&dir.join(format!("{id}.json")), &initial_state)?;
+            write_gzip_json_atomic(&dir.join(format!("{id}.json.gz")), &initial_state)?;
         } else {
             g.profile_states.insert(id.clone(), initial_state);
         }
@@ -538,9 +641,11 @@ impl ProfileCatalogStore {
         }
         g.profile_states.remove(&valid_id);
         if let Some(ref dir) = self.profiles_dir {
-            let path = dir.join(format!("{valid_id}.json"));
-            if path.exists() {
-                let _ = fs::remove_file(&path);
+            for ext in ["json.gz", "json"] {
+                let path = dir.join(format!("{valid_id}.{ext}"));
+                if path.exists() {
+                    let _ = fs::remove_file(&path);
+                }
             }
         }
         self.persist_index(&g)?;
@@ -651,18 +756,105 @@ impl ProfileCatalogStore {
             delta: disk_delta,
         };
 
-        let size_bytes = if let Some(ref dir) = self.snapshots_dir {
-            write_json_atomic(&dir.join(format!("{id}.json")), &stored)?
+        let (size_bytes, index_entry) = if let Some(ref dir) = self.snapshots_dir {
+            let file_name = format!("{id}.json.gz");
+            let path = dir.join(&file_name);
+            let size = write_gzip_json_atomic(&path, &stored)?;
+            stored.meta.size_bytes = size;
+            let entry = build_index_entry(&path, file_name, stored.meta.clone(), size);
+            (size, Some(entry))
         } else {
-            serde_json::to_vec(&stored).map(|b| b.len() as u64).unwrap_or(0)
+            let size = serialized_json_len(&stored);
+            stored.meta.size_bytes = size;
+            (size, None)
         };
         stored.meta.size_bytes = size_bytes;
         let meta = stored.meta.clone();
+        let is_auto_backup = is_auto_backup_meta(&meta);
         g.snapshot_metas.insert(id.clone(), meta.clone());
+        if let Some(entry) = index_entry {
+            g.snapshot_index.insert(id.clone(), entry);
+        }
         if self.snapshots_dir.is_none() {
             g.in_memory_snapshots.insert(id, stored);
         }
+        if is_auto_backup {
+            Self::prune_auto_backups_locked(
+                &mut g,
+                self.snapshots_dir.as_deref(),
+                DEFAULT_MAX_AUTO_BACKUPS,
+            );
+        }
+        self.persist_snapshot_index(&g)?;
         Ok(meta)
+    }
+
+    /// Return an existing `"auto-backup"` snapshot matching `display_name`'s canonical slug, if present.
+    ///
+    /// Used by partition-divergence recovery so repeated reconnects for the exact same `(node, term, seq)`
+    /// reuse the already-captured backup instead of re-exporting and writing duplicate copies.
+    pub fn find_auto_backup_by_name(&self, display_name: &str) -> Option<RuntimeSnapshotDto> {
+        let slug = sanitize_slug(display_name, "snap");
+        let g = self.inner.lock().expect("profile catalog lock");
+        g.snapshot_metas
+            .get(&slug)
+            .filter(|m| is_auto_backup_meta(m))
+            .cloned()
+    }
+
+    /// Enforce retention cap on `"auto-backup"` snapshots (keeping the newest `max_keep`, never
+    /// deleting manual/named snapshots or parents referenced by incremental snapshots).
+    /// Returns the number of expired auto-backup snapshots removed.
+    pub fn prune_auto_backups(&self, max_keep: usize) -> usize {
+        let mut g = self.inner.lock().expect("profile catalog lock");
+        let removed =
+            Self::prune_auto_backups_locked(&mut g, self.snapshots_dir.as_deref(), max_keep);
+        if removed > 0 {
+            let _ = self.persist_snapshot_index(&g);
+        }
+        removed
+    }
+
+    fn prune_auto_backups_locked(
+        g: &mut CatalogInner,
+        snapshots_dir: Option<&Path>,
+        max_keep: usize,
+    ) -> usize {
+        let protected_parents: HashSet<String> = g
+            .snapshot_metas
+            .values()
+            .filter_map(|m| m.parent_snapshot_id.clone())
+            .collect();
+
+        let mut candidates: Vec<(DateTime<Utc>, String)> = g
+            .snapshot_metas
+            .values()
+            .filter(|m| is_auto_backup_meta(m) && !protected_parents.contains(&m.id))
+            .map(|m| (m.captured_at, m.id.clone()))
+            .collect();
+
+        if candidates.len() <= max_keep {
+            return 0;
+        }
+        // Sort newest-first so we keep the latest `max_keep` auto-backups.
+        candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+        let mut removed = 0usize;
+        for (_, id) in candidates.into_iter().skip(max_keep) {
+            g.snapshot_metas.remove(&id);
+            g.snapshot_index.remove(&id);
+            g.in_memory_snapshots.remove(&id);
+            if let Some(dir) = snapshots_dir {
+                for ext in ["json.gz", "json"] {
+                    let path = dir.join(format!("{id}.{ext}"));
+                    if path.exists() {
+                        let _ = fs::remove_file(&path);
+                    }
+                }
+            }
+            removed += 1;
+        }
+        removed
     }
 
     /// Load, materialize (walking any incremental parent chain), and verify an immutable snapshot by ID.
@@ -673,18 +865,17 @@ impl ProfileCatalogStore {
 
     fn load_disk_snapshot(&self, snapshot_id: &str) -> Result<DiskRuntimeSnapshot> {
         let valid_id = validate_slug(snapshot_id)?;
-        if let Some(ref dir) = self.snapshots_dir {
-            let path = dir.join(format!("{valid_id}.json"));
-            if path.is_file() {
-                let raw = fs::read_to_string(&path)?;
-                let mut parsed: DiskRuntimeSnapshot = serde_json::from_str(&raw).map_err(|e| {
-                    RuntimeError::Storage(format!("corrupt snapshot '{valid_id}': {e}"))
-                })?;
-                if parsed.meta.size_bytes == 0 {
-                    parsed.meta.size_bytes = raw.len() as u64;
-                }
-                return Ok(parsed);
+        if let Some(ref dir) = self.snapshots_dir
+            && let Some((path, is_gzip)) = resolve_snapshot_disk_path(dir, &valid_id)
+        {
+            let file_size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            let mut parsed: DiskRuntimeSnapshot = read_json_file(&path, is_gzip).map_err(|e| {
+                RuntimeError::Storage(format!("corrupt snapshot '{valid_id}': {e}"))
+            })?;
+            if parsed.meta.size_bytes == 0 || is_gzip {
+                parsed.meta.size_bytes = file_size;
             }
+            return Ok(parsed);
         }
         let g = self.inner.lock().expect("profile catalog lock");
         g.in_memory_snapshots
@@ -762,16 +953,29 @@ impl ProfileCatalogStore {
         if let Some(t) = tags {
             stored.meta.tags = normalize_tags(t);
         }
-        if let Some(ref dir) = self.snapshots_dir {
-            let size = write_json_atomic(&dir.join(format!("{valid_id}.json")), &stored)?;
+        let index_entry = if let Some(ref dir) = self.snapshots_dir {
+            let file_name = format!("{valid_id}.json.gz");
+            let path = dir.join(&file_name);
+            let size = write_gzip_json_atomic(&path, &stored)?;
+            let legacy = dir.join(format!("{valid_id}.json"));
+            if legacy.exists() {
+                let _ = fs::remove_file(&legacy);
+            }
             stored.meta.size_bytes = size;
-        }
+            Some(build_index_entry(&path, file_name, stored.meta.clone(), size))
+        } else {
+            None
+        };
         let updated_meta = stored.meta.clone();
         let mut g = self.inner.lock().expect("profile catalog lock");
         g.snapshot_metas.insert(valid_id.clone(), updated_meta.clone());
+        if let Some(entry) = index_entry {
+            g.snapshot_index.insert(valid_id.clone(), entry);
+        }
         if self.snapshots_dir.is_none() {
             g.in_memory_snapshots.insert(valid_id, stored);
         }
+        self.persist_snapshot_index(&g)?;
         Ok(updated_meta)
     }
 
@@ -796,28 +1000,44 @@ impl ProfileCatalogStore {
             };
             promoted.meta.parent_snapshot_id = None;
             promoted.meta.incremental = false;
-            if let Some(ref dir) = self.snapshots_dir {
-                let size = write_json_atomic(&dir.join(format!("{child_id}.json")), &promoted)?;
+            let index_entry = if let Some(ref dir) = self.snapshots_dir {
+                let file_name = format!("{child_id}.json.gz");
+                let path = dir.join(&file_name);
+                let size = write_gzip_json_atomic(&path, &promoted)?;
+                let legacy = dir.join(format!("{child_id}.json"));
+                if legacy.exists() {
+                    let _ = fs::remove_file(&legacy);
+                }
                 promoted.meta.size_bytes = size;
-            }
+                Some(build_index_entry(&path, file_name, promoted.meta.clone(), size))
+            } else {
+                None
+            };
             let mut g = self.inner.lock().expect("profile catalog lock");
             g.snapshot_metas
                 .insert(child_id.clone(), promoted.meta.clone());
+            if let Some(entry) = index_entry {
+                g.snapshot_index.insert(child_id.clone(), entry);
+            }
             if self.snapshots_dir.is_none() {
                 g.in_memory_snapshots.insert(child_id, promoted);
             }
         }
 
         let mut g = self.inner.lock().expect("profile catalog lock");
-        let removed = g.snapshot_metas.remove(&valid_id).is_some();
+        let mut removed = g.snapshot_metas.remove(&valid_id).is_some();
+        g.snapshot_index.remove(&valid_id);
         g.in_memory_snapshots.remove(&valid_id);
         if let Some(ref dir) = self.snapshots_dir {
-            let path = dir.join(format!("{valid_id}.json"));
-            if path.exists() {
-                fs::remove_file(&path)?;
-                return Ok(true);
+            for ext in ["json.gz", "json"] {
+                let path = dir.join(format!("{valid_id}.{ext}"));
+                if path.exists() {
+                    fs::remove_file(&path)?;
+                    removed = true;
+                }
             }
         }
+        self.persist_snapshot_index(&g)?;
         Ok(removed)
     }
 
@@ -835,6 +1055,18 @@ impl ProfileCatalogStore {
             profiles: g.profiles.clone(),
         };
         let _ = write_json_atomic(&dir.join("index.json"), &index)?;
+        Ok(())
+    }
+
+    fn persist_snapshot_index(&self, g: &CatalogInner) -> Result<()> {
+        let Some(ref dir) = self.snapshots_dir else {
+            return Ok(());
+        };
+        let idx = SnapshotIndexFile {
+            version: SNAPSHOT_INDEX_VERSION,
+            entries: g.snapshot_index.clone(),
+        };
+        let _ = write_json_atomic(&dir.join(SNAPSHOT_INDEX_FILE), &idx)?;
         Ok(())
     }
 }
@@ -959,12 +1191,25 @@ pub fn verify_snapshot_completeness(snap: &PeerRuntimeSnapshot) -> Result<()> {
     Ok(())
 }
 
-/// Compute a deterministic SHA-256 hex digest over a [`PeerRuntimeSnapshot`].
+struct Sha256Writer<'a>(&'a mut Sha256);
+
+impl Write for Sha256Writer<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Compute a deterministic SHA-256 hex digest over a [`PeerRuntimeSnapshot`] using streaming
+/// serialization so large snapshots never allocate a full duplicate byte buffer in RAM.
 pub fn compute_snapshot_sha256(snap: &PeerRuntimeSnapshot) -> Result<String> {
-    let bytes = serde_json::to_vec(snap)
-        .map_err(|e| RuntimeError::Storage(format!("serialize snapshot for checksum: {e}")))?;
     let mut hasher = Sha256::new();
-    hasher.update(&bytes);
+    serde_json::to_writer(Sha256Writer(&mut hasher), snap)
+        .map_err(|e| RuntimeError::Storage(format!("serialize snapshot for checksum: {e}")))?;
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(digest.len() * 2);
     for b in digest {
@@ -1238,13 +1483,132 @@ fn normalize_tags(tags: Vec<String>) -> Vec<String> {
     out
 }
 
+struct CountingWriter<W> {
+    inner: W,
+    bytes: u64,
+}
+
+impl<W> CountingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self { inner, bytes: 0 }
+    }
+}
+
+impl<W: Write> Write for CountingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.bytes = self.bytes.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+struct SinkByteCounter(u64);
+
+impl Write for SinkByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len() as u64);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn serialized_json_len<T: Serialize>(value: &T) -> u64 {
+    let mut sink = SinkByteCounter(0);
+    let _ = serde_json::to_writer(&mut sink, value);
+    sink.0
+}
+
+fn is_auto_backup_meta(meta: &RuntimeSnapshotDto) -> bool {
+    meta.tags
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case("auto-backup"))
+}
+
+fn snapshot_file_id_and_gzip(file_name: &str) -> Option<(&str, bool)> {
+    if file_name == SNAPSHOT_INDEX_FILE || file_name.starts_with('.') {
+        return None;
+    }
+    if let Some(id) = file_name.strip_suffix(".json.gz") {
+        if !id.is_empty() {
+            return Some((id, true));
+        }
+    } else if let Some(id) = file_name.strip_suffix(".json")
+        && !id.is_empty()
+    {
+        return Some((id, false));
+    }
+    None
+}
+
+fn resolve_snapshot_disk_path(dir: &Path, id: &str) -> Option<(PathBuf, bool)> {
+    let gz = dir.join(format!("{id}.json.gz"));
+    if gz.is_file() {
+        return Some((gz, true));
+    }
+    let plain = dir.join(format!("{id}.json"));
+    if plain.is_file() {
+        return Some((plain, false));
+    }
+    None
+}
+
+fn file_fingerprint(meta: &fs::Metadata) -> (u64, u64, u32) {
+    let size = meta.len();
+    let (secs, nanos) = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs(), d.subsec_nanos()))
+        .unwrap_or((0, 0));
+    (size, secs, nanos)
+}
+
+fn build_index_entry(
+    path: &Path,
+    file_name: String,
+    meta: RuntimeSnapshotDto,
+    fallback_size: u64,
+) -> SnapshotIndexEntry {
+    let (file_size_bytes, modified_unix_secs, modified_subsec_nanos) = fs::metadata(path)
+        .map(|m| file_fingerprint(&m))
+        .unwrap_or((fallback_size, 0, 0));
+    SnapshotIndexEntry {
+        meta,
+        file_name,
+        file_size_bytes,
+        modified_unix_secs,
+        modified_subsec_nanos,
+    }
+}
+
+fn read_json_file<T: serde::de::DeserializeOwned>(path: &Path, is_gzip: bool) -> Result<T> {
+    let file = fs::File::open(path)?;
+    let buf = BufReader::with_capacity(128 * 1024, file);
+    if is_gzip {
+        let dec = BufReader::with_capacity(128 * 1024, GzDecoder::new(buf));
+        serde_json::from_reader(dec)
+            .map_err(|e| RuntimeError::Storage(format!("parse gzip {}: {e}", path.display())))
+    } else {
+        serde_json::from_reader(buf)
+            .map_err(|e| RuntimeError::Storage(format!("parse {}: {e}", path.display())))
+    }
+}
+
+fn read_snapshot_header(path: &Path, is_gzip: bool) -> Result<DiskRuntimeSnapshotHeader> {
+    read_json_file(path, is_gzip)
+}
+
 fn write_json_atomic<T: Serialize>(target: &Path, value: &T) -> Result<u64> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
-    let payload = serde_json::to_vec(value)
-        .map_err(|e| RuntimeError::Storage(format!("serialize {}: {e}", target.display())))?;
-    let size = payload.len() as u64;
     let file_name = target
         .file_name()
         .and_then(|n| n.to_str())
@@ -1253,11 +1617,179 @@ fn write_json_atomic<T: Serialize>(target: &Path, value: &T) -> Result<u64> {
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .join(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
-    {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(&payload)?;
-        f.sync_all()?;
-    }
+    let size = {
+        let f = fs::File::create(&tmp)?;
+        let mut writer = CountingWriter::new(BufWriter::with_capacity(128 * 1024, f));
+        serde_json::to_writer(&mut writer, value)
+            .map_err(|e| RuntimeError::Storage(format!("serialize {}: {e}", target.display())))?;
+        writer.flush()?;
+        let bytes = writer.bytes;
+        let inner = writer
+            .inner
+            .into_inner()
+            .map_err(|e| RuntimeError::Storage(format!("flush {}: {}", target.display(), e.error())))?;
+        inner.sync_all()?;
+        bytes
+    };
     fs::rename(&tmp, target)?;
     Ok(size)
+}
+
+fn write_gzip_json_atomic<T: Serialize>(target: &Path, value: &T) -> Result<u64> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("state");
+    let tmp = target
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
+    let size = {
+        let f = fs::File::create(&tmp)?;
+        let gz = GzEncoder::new(BufWriter::with_capacity(128 * 1024, f), Compression::fast());
+        let mut writer = BufWriter::with_capacity(128 * 1024, gz);
+        serde_json::to_writer(&mut writer, value)
+            .map_err(|e| RuntimeError::Storage(format!("serialize gzip {}: {e}", target.display())))?;
+        writer.flush()?;
+        let gz = writer
+            .into_inner()
+            .map_err(|e| RuntimeError::Storage(format!("flush gzip {}: {}", target.display(), e.error())))?;
+        let buf = gz.finish()?;
+        let file = buf
+            .into_inner()
+            .map_err(|e| RuntimeError::Storage(format!("sync gzip {}: {}", target.display(), e.error())))?;
+        file.sync_all()?;
+        file.metadata().map(|m| m.len()).unwrap_or(0)
+    };
+    fs::rename(&tmp, target)?;
+    Ok(size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_store_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("anvil-profiles-{tag}-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn snapshot_catalog_uses_index_gzip_legacy_json_and_prunes_auto_backups() {
+        let dir = temp_store_dir("index-and-prune");
+        let node = NodeId::new("node-test");
+        let store = ProfileCatalogStore::open(Some(&dir)).expect("open store");
+
+        // 1. Write a manual snapshot -> saved as `.json.gz`, readable, checksum-verified, indexed.
+        let snap1 = build_seeded_fixtures_snapshot(
+            &node,
+            1,
+            1,
+            Some("main".into()),
+            Some("Main".into()),
+            None,
+        );
+        let manual = store
+            .save_snapshot(
+                Some("Manual Keep".into()),
+                Some("Operator snapshot".into()),
+                vec!["release".into()],
+                "main".into(),
+                "Main".into(),
+                snap1.clone(),
+            )
+            .expect("save manual snapshot");
+        assert!(dir.join("snapshots").join(format!("{}.json.gz", manual.id)).is_file());
+        assert!(dir.join("snapshots").join(SNAPSHOT_INDEX_FILE).is_file());
+
+        // 2. Drop a legacy uncompressed `.json` snapshot on disk and verify reopening indexes both.
+        let legacy_snap = build_empty_snapshot(
+            &node,
+            2,
+            1,
+            Some("main".into()),
+            Some("Main".into()),
+            None,
+        );
+        let legacy_sha = compute_snapshot_sha256(&legacy_snap).unwrap();
+        let legacy_disk = DiskRuntimeSnapshot {
+            meta: RuntimeSnapshotDto {
+                id: "legacy-plain".into(),
+                name: "Legacy Plain".into(),
+                description: String::new(),
+                tags: vec!["legacy".into()],
+                source_profile_id: "main".into(),
+                source_profile_name: "Main".into(),
+                captured_at: Utc::now(),
+                size_bytes: 0,
+                summary: summarize_snapshot(&legacy_snap),
+                checksum_sha256: Some(legacy_sha),
+                parent_snapshot_id: None,
+                incremental: false,
+                verified: true,
+            },
+            state: Some(legacy_snap),
+            delta: None,
+        };
+        write_json_atomic(&dir.join("snapshots").join("legacy-plain.json"), &legacy_disk).unwrap();
+
+        let reopened = ProfileCatalogStore::open(Some(&dir)).expect("reopen with legacy + gz");
+        let loaded_manual = reopened.load_snapshot(&manual.id).expect("load gz snapshot");
+        assert_eq!(loaded_manual.state.projects_json.len(), 3);
+        let loaded_legacy = reopened.load_snapshot("legacy-plain").expect("load legacy plain json");
+        assert_eq!(loaded_legacy.meta.name, "Legacy Plain");
+
+        // 3. Save 8 auto-backups -> retention automatically caps auto-backups at DEFAULT_MAX_AUTO_BACKUPS
+        //    while keeping manual & legacy snapshots untouched, and find_auto_backup_by_name finds latest!
+        let mut last_auto_name = String::new();
+        for i in 1..=8u64 {
+            last_auto_name = format!("Partition Diverged Backup (ubuntu-wsl) · term {i} seq {i}");
+            let s = build_empty_snapshot(
+                &node,
+                i,
+                1,
+                Some("main".into()),
+                Some("Main".into()),
+                None,
+            );
+            reopened
+                .save_snapshot(
+                    Some(last_auto_name.clone()),
+                    None,
+                    vec!["auto-backup".into(), "partition-diverged".into()],
+                    "main".into(),
+                    "Main".into(),
+                    s,
+                )
+                .expect("save auto-backup");
+        }
+        assert!(
+            reopened.find_auto_backup_by_name(&last_auto_name).is_some(),
+            "existing auto-backup should be discoverable by canonical display name"
+        );
+        let catalog = reopened.list_catalog(1, None);
+        let auto_count = catalog
+            .snapshots
+            .iter()
+            .filter(|s| s.tags.iter().any(|t| t == "auto-backup"))
+            .count();
+        assert_eq!(
+            auto_count, DEFAULT_MAX_AUTO_BACKUPS,
+            "auto-backup snapshots must be capped at DEFAULT_MAX_AUTO_BACKUPS"
+        );
+        assert!(
+            catalog.snapshots.iter().any(|s| s.id == manual.id),
+            "manual snapshot must never be pruned by auto-backup retention"
+        );
+        assert!(
+            catalog.snapshots.iter().any(|s| s.id == "legacy-plain"),
+            "legacy manual snapshot must never be pruned by auto-backup retention"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -39,6 +39,9 @@ struct LeadershipState {
     pending_reconciliation: Option<ReconciliationSummaryDto>,
     /// True after winning an election until takeover lease/worker ownership reconciliation finishes (ANV-27).
     reconciling_takeover: bool,
+    /// True once graceful daemon shutdown begins so no new mutations/elections start while
+    /// teardown events finish committing and replicate to online followers.
+    draining_shutdown: bool,
     peers_by_id: HashMap<NodeId, PeerInfo>,
     peers_by_addr: HashMap<String, NodeId>,
     configured_peer_addrs: Vec<String>,
@@ -110,6 +113,7 @@ impl LeadershipController {
                 degraded_reason: None,
                 pending_reconciliation: None,
                 reconciling_takeover: false,
+                draining_shutdown: false,
                 peers_by_id: HashMap::new(),
                 peers_by_addr: HashMap::new(),
                 configured_peer_addrs,
@@ -227,7 +231,10 @@ impl LeadershipController {
         if !guard.role.is_leader() {
             return false;
         }
-        if guard.pending_reconciliation.is_some() || guard.reconciling_takeover {
+        if guard.pending_reconciliation.is_some()
+            || guard.reconciling_takeover
+            || guard.draining_shutdown
+        {
             return false;
         }
         if matches!(
@@ -266,6 +273,54 @@ impl LeadershipController {
             .read()
             .expect("leadership lock")
             .reconciling_takeover
+    }
+
+    /// Enter graceful shutdown drain mode: rejects new mutating RPCs and elections while keeping
+    /// existing leadership intact long enough for teardown events to replicate to online followers.
+    pub fn set_draining_shutdown(&self, draining: bool) {
+        let mut guard = self.state.write().expect("leadership lock");
+        guard.draining_shutdown = draining;
+    }
+
+    pub fn is_draining_shutdown(&self) -> bool {
+        self.state
+            .read()
+            .expect("leadership lock")
+            .draining_shutdown
+    }
+
+    /// Return advertise addresses of online non-sandbox peers whose `last_applied_seq < target_seq`.
+    pub fn lagging_online_voting_peer_addrs(&self, target_seq: u64) -> Vec<String> {
+        let guard = self.state.read().expect("leadership lock");
+        guard
+            .peers_by_id
+            .values()
+            .filter(|p| {
+                p.online
+                    && p.node_id != self.self_node.node_id
+                    && !p.platform.is_sandbox()
+                    && p.last_applied_seq < target_seq
+                    && !p.advertise_addr.trim().is_empty()
+            })
+            .map(|p| p.advertise_addr.clone())
+            .collect()
+    }
+
+    /// Lowest `last_applied_seq` among currently online non-sandbox peers (used to protect
+    /// unreplicated tail events from periodic event-log retention pruning).
+    pub fn min_online_voting_peer_seq(&self) -> Option<u64> {
+        let guard = self.state.read().expect("leadership lock");
+        guard
+            .peers_by_id
+            .values()
+            .filter(|p| {
+                p.online
+                    && p.node_id != self.self_node.node_id
+                    && !p.platform.is_sandbox()
+                    && p.last_applied_seq > 0
+            })
+            .map(|p| p.last_applied_seq)
+            .min()
     }
 
     /// Current cluster health state (`Healthy`, `DegradedNoQuorum`, `PartitionedSuspended`, `Reconciling`).
@@ -383,6 +438,49 @@ impl LeadershipController {
         guard.cluster_health = ClusterHealthState::Reconciling;
         guard.degraded_reason = Some(summary.reason.clone());
         guard.pending_reconciliation = Some(summary);
+    }
+
+    /// Atomically record pending split-brain divergence ONLY if this node is still a non-leader
+    /// whose term has not moved past `summary.leader_term` and no reconciliation is already pending.
+    /// Prevents slow follower divergence checks from racing with a newer Leader election and freezing
+    /// the newly elected Leader (`ANV-07`).
+    pub fn try_set_pending_reconciliation_if_follower(
+        &self,
+        summary: ReconciliationSummaryDto,
+    ) -> bool {
+        let mut guard = self.state.write().expect("leadership lock");
+        if guard.role.is_leader()
+            || guard.term > summary.leader_term
+            || guard.pending_reconciliation.is_some()
+        {
+            return false;
+        }
+        guard.cluster_health = ClusterHealthState::Reconciling;
+        guard.degraded_reason = Some(summary.reason.clone());
+        guard.pending_reconciliation = Some(summary);
+        true
+    }
+
+    /// Attach a captured recovery backup snapshot ID to an already-armed pending reconciliation
+    /// summary, verifying that the pending divergence still matches `(local_term, local_seq, leader_id)`.
+    pub fn attach_reconciliation_backup_snapshot(
+        &self,
+        local_term: u64,
+        local_seq: u64,
+        leader_id: &NodeId,
+        snapshot_id: String,
+    ) -> bool {
+        let mut guard = self.state.write().expect("leadership lock");
+        if let Some(ref mut pending) = guard.pending_reconciliation
+            && pending.local_term == local_term
+            && pending.local_seq == local_seq
+            && &pending.leader_id == leader_id
+            && pending.recovery_snapshot_id.is_none()
+        {
+            pending.recovery_snapshot_id = Some(snapshot_id);
+            return true;
+        }
+        false
     }
 
     pub fn pending_reconciliation(&self) -> Option<ReconciliationSummaryDto> {
@@ -656,7 +754,7 @@ impl LeadershipController {
         let requires_quorum = self.requires_quorum();
         let quorum = self.quorum_size();
         let mut guard = self.state.write().expect("leadership lock");
-        if guard.self_platform.is_sandbox() {
+        if guard.self_platform.is_sandbox() || guard.draining_shutdown {
             return None;
         }
 

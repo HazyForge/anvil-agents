@@ -1128,6 +1128,16 @@ impl ProjectRegistry {
             .await
     }
 
+    /// Prune older verbatim harness events beyond `max_per_project` per project.
+    pub async fn prune_harness_events(&self, max_per_project: usize) -> Result<usize> {
+        self.store.prune_harness_events(max_per_project).await
+    }
+
+    /// Checkpoint the underlying projects SQLite WAL file.
+    pub async fn checkpoint_wal(&self, truncate: bool) -> Result<()> {
+        self.store.checkpoint_wal(truncate).await
+    }
+
     /// Reconcile a work item's execution status from observed builder thread progress.
     ///
     /// Supports transitioning `Queued` -> `Active` (with live progress note), updating progress on
