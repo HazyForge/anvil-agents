@@ -1,8 +1,9 @@
-//! Shared persisted provider quota exhaustion & 429 cooldown latch.
+//! Shared persisted provider unavailability latch (quota exhaustion, 429 cooldowns, and auth/login errors).
 //!
 //! Used by BOTH control-plane providers (`anvil-categorizer`) AND local builder harnesses
-//! (`anvil-workers`) so hard quota exhaustion or multi-hour burst caps observed on any builder
-//! immediately inform fleet routing, failover tiers, and Quota Strategist evacuation.
+//! (`anvil-workers`) so hard quota exhaustion, multi-hour burst caps, or expired OAuth/login
+//! failures observed on any building or builder immediately inform fleet routing, same-turn
+//! failover tiers, telemetry cards, and Quota Strategist evacuation.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -15,8 +16,9 @@ use serde::{Deserialize, Serialize};
 const TRANSIENT_RATE_LIMIT_COOLDOWN_SECS: u64 = 120;
 const BURST_LIMIT_COOLDOWN_SECS: u64 = 15 * 60;
 const HARD_QUOTA_EXHAUSTION_COOLDOWN_SECS: u64 = 6 * 3600;
+const AUTH_ERROR_COOLDOWN_SECS: u64 = 6 * 3600;
 
-/// Severity of an observed provider quota/rate-limit failure.
+/// Severity of an observed provider quota, rate-limit, or authentication failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExhaustionSeverity {
@@ -28,6 +30,11 @@ pub enum ExhaustionSeverity {
     /// Hard weekly or monthly allowance exhaustion (e.g. Google AI Ultra external monthly cap;
     /// 6-hour cooldown unless cleared early by a successful call or probe).
     HardQuota,
+    /// Authentication / OAuth / login failure (e.g. HTTP 401/403, `OAuth refresh failed`,
+    /// `sign-in is no longer valid`, `Run /login`, revoked refresh token).
+    /// 6-hour cooldown, cleared immediately upon any successful call OR when the pool's local
+    /// credential file changes on disk.
+    AuthError,
 }
 
 impl ExhaustionSeverity {
@@ -36,11 +43,13 @@ impl ExhaustionSeverity {
             Self::TransientRateLimit => TRANSIENT_RATE_LIMIT_COOLDOWN_SECS,
             Self::BurstLimit => BURST_LIMIT_COOLDOWN_SECS,
             Self::HardQuota => HARD_QUOTA_EXHAUSTION_COOLDOWN_SECS,
+            Self::AuthError => AUTH_ERROR_COOLDOWN_SECS,
         }
     }
 }
 
-/// Persisted observation that a provider quota pool returned a rate-limit or allowance-exhausted error.
+/// Persisted observation that a provider quota pool returned a rate-limit, allowance-exhausted,
+/// or authentication/login error.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderExhaustionRecord {
     pub pool: String,
@@ -48,6 +57,11 @@ pub struct ProviderExhaustionRecord {
     pub reason: String,
     pub observed_at_epoch_secs: u64,
     pub cooldown_until_epoch_secs: u64,
+    /// Optional on-disk credential file stamp (`"<mtime_secs>:<mtime_nanos>:<len>"`) recorded when
+    /// an [`ExhaustionSeverity::AuthError`] latch is created so re-running CLI login clears the
+    /// latch immediately without waiting for cooldown expiry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_stamp: Option<String>,
 }
 
 impl ProviderExhaustionRecord {
@@ -67,7 +81,69 @@ pub fn now_epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Classify whether a provider error message indicates quota exhaustion or rate limiting.
+/// Classify whether a provider error message indicates an authentication, OAuth refresh,
+/// revoked/expired credential, or sign-in/login error.
+pub fn classify_provider_auth_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    const AUTH_PATTERNS: &[&str] = &[
+        "oauth refresh failed",
+        "sign-in is no longer valid",
+        "signin is no longer valid",
+        "sign in again",
+        "run /login",
+        "run `pi /login`",
+        "run pi /login",
+        "run `claude login`",
+        "run claude login",
+        "run `codex login`",
+        "run codex login",
+        "run `agy login`",
+        "run agy login",
+        "please log in",
+        "please sign in",
+        "not logged in",
+        "login required",
+        "re-authenticate",
+        "reauthenticate",
+        "refresh_token_reused",
+        "refresh token expired",
+        "refresh token invalid",
+        "invalid refresh token",
+        "token could not be refreshed",
+        "invalid_grant",
+        "oauth token has expired",
+        "token has expired",
+        "token_expired",
+        "expired token",
+        "credentials expired",
+        "session has ended",
+        "session expired",
+        "authentication_error",
+        "authentication failed",
+        "authentication required",
+        "invalid_api_key",
+        "incorrect api key",
+        "invalid x-api-key",
+        "invalid bearer token",
+        "http 401",
+        "status 401",
+        "code 401",
+        "error: 401",
+        ": 401",
+        "401 unauthorized",
+        "http 403",
+        "status 403",
+        "403 forbidden",
+        "unauthorized",
+        "unauthenticated",
+    ];
+    lower.starts_with("401 ")
+        || lower == "401"
+        || AUTH_PATTERNS.iter().any(|pat| lower.contains(pat))
+}
+
+/// Classify whether a provider error message indicates quota exhaustion, rate limiting, or an
+/// authentication/login failure.
 pub fn classify_quota_exhaustion_error(message: &str) -> Option<ExhaustionSeverity> {
     let lower = message.to_ascii_lowercase();
     const HARD_QUOTA_PATTERNS: &[&str] = &[
@@ -89,6 +165,9 @@ pub fn classify_quota_exhaustion_error(message: &str) -> Option<ExhaustionSeveri
     ];
     if HARD_QUOTA_PATTERNS.iter().any(|pat| lower.contains(pat)) {
         return Some(ExhaustionSeverity::HardQuota);
+    }
+    if classify_provider_auth_error(message) {
+        return Some(ExhaustionSeverity::AuthError);
     }
     const BURST_LIMIT_PATTERNS: &[&str] = &[
         "5-hour limit",
@@ -123,6 +202,58 @@ pub fn classify_quota_exhaustion_error(message: &str) -> Option<ExhaustionSeveri
         return Some(ExhaustionSeverity::TransientRateLimit);
     }
     None
+}
+
+/// Canonical on-disk credential file watched for automatic [`ExhaustionSeverity::AuthError`]
+/// recovery when the operator completes a CLI login or updates API keys.
+pub fn credential_watch_path_for_pool(pool: &str) -> Option<PathBuf> {
+    let home = std::env::var("HOME").ok().map(PathBuf::from);
+    match pool.trim().to_ascii_lowercase().as_str() {
+        "google-ai-ultra-external" => home.map(|h| h.join(".pi/agent/auth.json")),
+        "anthropic-claude" => home.map(|h| h.join(".claude/.credentials.json")),
+        "openai-codex" => crate::codex_oauth::resolve_codex_auth_path(None),
+        "google-gemini-api" | "anthropic-api" | "openai-api" => {
+            crate::secrets::default_secrets_env_path()
+        }
+        _ => None,
+    }
+}
+
+pub fn credential_stamp_for_path(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    let (secs, nanos) = meta
+        .modified()
+        .ok()
+        .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs(), d.subsec_nanos()))
+        .unwrap_or((0, 0));
+    Some(format!("{secs}:{nanos}:{}", meta.len()))
+}
+
+fn credential_stamp_for_pool(pool: &str) -> Option<String> {
+    let path = credential_watch_path_for_pool(pool)?;
+    credential_stamp_for_path(&path)
+}
+
+fn evict_credential_recovered_auth_latches<F>(
+    records: &mut BTreeMap<String, ProviderExhaustionRecord>,
+    stamp_for_pool: F,
+) -> bool
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut removed = false;
+    records.retain(|pool, rec| {
+        if rec.severity == ExhaustionSeverity::AuthError
+            && let Some(ref saved) = rec.credential_stamp
+            && stamp_for_pool(pool).as_deref() != Some(saved.as_str())
+        {
+            removed = true;
+            return false;
+        }
+        true
+    });
+    removed
 }
 
 pub fn default_provider_exhaustion_path() -> Option<PathBuf> {
@@ -195,14 +326,18 @@ fn sync_exhaustion_state_from_disk(state: &mut ExhaustionStoreState, target_path
     }
 }
 
-/// Record an observed quota exhaustion or rate limit for `pool` (persisted across restarts).
+/// Record an observed quota exhaustion, rate limit, or auth failure for `pool` (persisted across restarts).
 pub fn record_provider_quota_exhausted(pool: &str, reason: &str, severity: ExhaustionSeverity) {
-    record_provider_quota_exhausted_at(
+    let cred_stamp = (severity == ExhaustionSeverity::AuthError)
+        .then(|| credential_stamp_for_pool(pool))
+        .flatten();
+    record_provider_quota_exhausted_inner(
         default_provider_exhaustion_path().as_deref(),
         pool,
         reason,
         severity,
         now_epoch_secs(),
+        cred_stamp,
     );
 }
 
@@ -212,6 +347,17 @@ pub fn record_provider_quota_exhausted_at(
     reason: &str,
     severity: ExhaustionSeverity,
     now_secs: u64,
+) {
+    record_provider_quota_exhausted_inner(path, pool, reason, severity, now_secs, None);
+}
+
+fn record_provider_quota_exhausted_inner(
+    path: Option<&Path>,
+    pool: &str,
+    reason: &str,
+    severity: ExhaustionSeverity,
+    now_secs: u64,
+    credential_stamp: Option<String>,
 ) {
     let key = pool.trim().to_ascii_lowercase();
     if key.is_empty() {
@@ -230,6 +376,7 @@ pub fn record_provider_quota_exhausted_at(
         reason: clean_reason,
         observed_at_epoch_secs: now_secs,
         cooldown_until_epoch_secs: now_secs.saturating_add(severity.cooldown_secs()),
+        credential_stamp,
     };
     let mut guard = exhaustion_store().lock().unwrap_or_else(|e| e.into_inner());
     sync_exhaustion_state_from_disk(&mut guard, path.map(Path::to_path_buf));
@@ -241,8 +388,9 @@ pub fn record_provider_quota_exhausted_at(
     }
 }
 
-/// Latch a builder-observed quota/backoff signal into the shared fleet exhaustion store when
-/// the stderr/error line indicates a hard quota cap, burst limit, or final retry-exhausted 429.
+/// Latch a builder-observed quota/backoff/auth signal into the shared fleet exhaustion store when
+/// the stderr/error line indicates a hard quota cap, auth/login failure, burst limit, or final
+/// retry-exhausted 429.
 pub fn record_builder_quota_signal(
     harness: &str,
     model: Option<&str>,
@@ -254,7 +402,9 @@ pub fn record_builder_quota_signal(
     let sev = classify_quota_exhaustion_error(raw_line)?;
     let is_final_retry = matches!((attempt, max_attempts), (Some(a), Some(m)) if m > 0 && a >= m);
     let should_latch = match sev {
-        ExhaustionSeverity::HardQuota | ExhaustionSeverity::BurstLimit => true,
+        ExhaustionSeverity::HardQuota
+        | ExhaustionSeverity::BurstLimit
+        | ExhaustionSeverity::AuthError => true,
         ExhaustionSeverity::TransientRateLimit => is_final_retry,
     };
     if !should_latch {
@@ -284,13 +434,30 @@ pub fn clear_provider_quota_exhausted_at(path: Option<&Path>, pool: &str) {
     }
 }
 
-/// Look up an active (unexpired) exhaustion record for `pool`.
+/// Look up an active (unexpired) exhaustion or auth-error record for `pool`.
+///
+/// Automatically clears any [`ExhaustionSeverity::AuthError`] latch whose watched credential file
+/// has changed on disk since the failure was recorded (e.g. after running `pi /login`).
 pub fn get_provider_quota_exhausted(pool: &str) -> Option<ProviderExhaustionRecord> {
-    get_provider_quota_exhausted_at(
-        default_provider_exhaustion_path().as_deref(),
-        pool,
-        now_epoch_secs(),
-    )
+    let path = default_provider_exhaustion_path();
+    let key = pool.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return None;
+    }
+    let now_secs = now_epoch_secs();
+    let mut guard = exhaustion_store().lock().unwrap_or_else(|e| e.into_inner());
+    sync_exhaustion_state_from_disk(&mut guard, path);
+    if evict_credential_recovered_auth_latches(&mut guard.records, credential_stamp_for_pool)
+        && let Some(ref p) = guard.path
+    {
+        write_exhaustion_file(p, &guard.records);
+        guard.last_mtime = std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    }
+    guard
+        .records
+        .get(&key)
+        .filter(|r| r.is_active_at(now_secs))
+        .cloned()
 }
 
 pub fn get_provider_quota_exhausted_at(
@@ -311,12 +478,27 @@ pub fn get_provider_quota_exhausted_at(
         .cloned()
 }
 
-/// Return all currently active (unexpired) provider exhaustion records.
+/// Return all currently active (unexpired) provider exhaustion / auth-error records.
+///
+/// Automatically clears any [`ExhaustionSeverity::AuthError`] latch whose watched credential file
+/// changed on disk since the failure was observed.
 pub fn list_exhausted_provider_pools() -> Vec<ProviderExhaustionRecord> {
-    list_exhausted_provider_pools_at(
-        default_provider_exhaustion_path().as_deref(),
-        now_epoch_secs(),
-    )
+    let path = default_provider_exhaustion_path();
+    let now_secs = now_epoch_secs();
+    let mut guard = exhaustion_store().lock().unwrap_or_else(|e| e.into_inner());
+    sync_exhaustion_state_from_disk(&mut guard, path);
+    if evict_credential_recovered_auth_latches(&mut guard.records, credential_stamp_for_pool)
+        && let Some(ref p) = guard.path
+    {
+        write_exhaustion_file(p, &guard.records);
+        guard.last_mtime = std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    }
+    guard
+        .records
+        .values()
+        .filter(|r| r.is_active_at(now_secs))
+        .cloned()
+        .collect()
 }
 
 pub fn list_exhausted_provider_pools_at(
@@ -357,5 +539,77 @@ mod tests {
         clear_provider_quota_exhausted_at(Some(&tmp), "anthropic-claude");
         assert!(get_provider_quota_exhausted_at(Some(&tmp), "anthropic-claude", 1100).is_none());
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn classifies_pi_claude_codex_agy_auth_errors_distinct_from_quota() {
+        assert_eq!(
+            classify_quota_exhaustion_error(
+                "OAuth refresh failed for google-ai-ultra: Your Google AI Ultra plan sign-in is no longer valid. Run /login to sign in again."
+            ),
+            Some(ExhaustionSeverity::AuthError)
+        );
+        assert_eq!(
+            classify_quota_exhaustion_error(
+                "Anthropic OAuth usage endpoint returned HTTP 401 Unauthorized"
+            ),
+            Some(ExhaustionSeverity::AuthError)
+        );
+        assert_eq!(
+            classify_quota_exhaustion_error("refresh_token_reused: please sign in again"),
+            Some(ExhaustionSeverity::AuthError)
+        );
+        assert_eq!(
+            classify_quota_exhaustion_error("agy CLI: user is not logged in (run agy login)"),
+            Some(ExhaustionSeverity::AuthError)
+        );
+        // Explicit quota exhaustion remains HardQuota even if wrapped in a 403/429.
+        assert_eq!(
+            classify_quota_exhaustion_error("HTTP 403: insufficient_quota on monthly allowance"),
+            Some(ExhaustionSeverity::HardQuota)
+        );
+        assert_eq!(
+            classify_quota_exhaustion_error("model returned invalid JSON"),
+            None
+        );
+    }
+
+    #[test]
+    fn credential_file_change_auto_clears_auth_error_but_preserves_hard_quota() {
+        let mut records = BTreeMap::new();
+        records.insert(
+            "google-ai-ultra-external".to_string(),
+            ProviderExhaustionRecord {
+                pool: "google-ai-ultra-external".to_string(),
+                severity: ExhaustionSeverity::AuthError,
+                reason: "OAuth refresh failed".to_string(),
+                observed_at_epoch_secs: 1000,
+                cooldown_until_epoch_secs: 1000 + ExhaustionSeverity::AuthError.cooldown_secs(),
+                credential_stamp: Some("100:0:512".to_string()),
+            },
+        );
+        records.insert(
+            "openai-codex".to_string(),
+            ProviderExhaustionRecord {
+                pool: "openai-codex".to_string(),
+                severity: ExhaustionSeverity::HardQuota,
+                reason: "weekly limit reached".to_string(),
+                observed_at_epoch_secs: 1000,
+                cooldown_until_epoch_secs: 1000 + ExhaustionSeverity::HardQuota.cooldown_secs(),
+                credential_stamp: None,
+            },
+        );
+        // Unchanged stamp keeps AuthError active.
+        assert!(!evict_credential_recovered_auth_latches(&mut records, |pool| {
+            (pool == "google-ai-ultra-external").then(|| "100:0:512".to_string())
+        }));
+        assert!(records.contains_key("google-ai-ultra-external"));
+
+        // Updated auth file stamp clears AuthError immediately while keeping HardQuota intact.
+        assert!(evict_credential_recovered_auth_latches(&mut records, |pool| {
+            (pool == "google-ai-ultra-external").then(|| "205:0:580".to_string())
+        }));
+        assert!(!records.contains_key("google-ai-ultra-external"));
+        assert!(records.contains_key("openai-codex"));
     }
 }

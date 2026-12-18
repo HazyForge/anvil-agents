@@ -430,6 +430,13 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
             } else {
                 truncate_line(&stderr, 240)
             };
+            let _ = anvil_cli_runtime::record_builder_quota_signal(
+                "pi",
+                Some(&desired_model),
+                &detail,
+                None,
+                None,
+            );
             return Err(WorkerError::Process(format!(
                 "read-only side consultation failed ({}): {}",
                 output.status, detail
@@ -639,6 +646,13 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
         }
 
         if let Some(err) = assistant_err {
+            let _ = anvil_cli_runtime::record_builder_quota_signal(
+                "pi",
+                Some(&normalized_model),
+                &err,
+                None,
+                None,
+            );
             return Err(WorkerError::Process(format!(
                 "pi ephemeral specialist failed: {}",
                 truncate_line(&err, 240)
@@ -651,6 +665,13 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
             } else {
                 truncate_line(&stderr, 240)
             };
+            let _ = anvil_cli_runtime::record_builder_quota_signal(
+                "pi",
+                Some(&normalized_model),
+                &detail,
+                None,
+                None,
+            );
             return Err(WorkerError::Process(format!(
                 "pi ephemeral specialist failed ({}): {}",
                 output.status, detail
@@ -2047,6 +2068,13 @@ fn spawn_pi_stdout_reader(
                         st.updated_at = Utc::now();
                     }
                     CanonicalThreadEvent::ProviderBackoff { backoff, .. } => {
+                        let _ = anvil_cli_runtime::record_builder_quota_signal(
+                            "pi",
+                            Some(&st.model),
+                            &backoff.reason,
+                            backoff.attempt,
+                            backoff.max_attempts,
+                        );
                         st.is_busy = true;
                         st.provider_backoff = Some(backoff.clone());
                         st.updated_at = Utc::now();
@@ -2072,6 +2100,13 @@ fn spawn_pi_stdout_reader(
                         });
                     }
                     CanonicalThreadEvent::Error { message, .. } => {
+                        let _ = anvil_cli_runtime::record_builder_quota_signal(
+                            "pi",
+                            Some(&st.model),
+                            message,
+                            None,
+                            None,
+                        );
                         st.is_busy = false;
                         st.provider_backoff = None;
                         st.active_tool = None;

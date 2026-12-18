@@ -340,6 +340,13 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
                 .result_error_text
                 .as_deref()
                 .unwrap_or("claude returned an error result");
+            let _ = anvil_cli_runtime::record_builder_quota_signal(
+                "claude",
+                None,
+                detail,
+                None,
+                None,
+            );
             return Err(WorkerError::Process(format!(
                 "claude side consultation failed ({subtype}): {}",
                 truncate_line(detail, 240)
@@ -352,6 +359,13 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
             } else {
                 truncate_line(&stderr, 240)
             };
+            let _ = anvil_cli_runtime::record_builder_quota_signal(
+                "claude",
+                None,
+                &detail,
+                None,
+                None,
+            );
             return Err(WorkerError::Process(format!(
                 "claude side consultation failed ({}): {}",
                 output.status, detail
@@ -479,6 +493,13 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
             let err_detail = outcome
                 .result_error_text
                 .unwrap_or_else(|| format!("claude returned {subtype}"));
+            let _ = anvil_cli_runtime::record_builder_quota_signal(
+                "claude",
+                Some(&resolved_model),
+                &err_detail,
+                None,
+                None,
+            );
             return Err(WorkerError::Process(format!(
                 "claude ephemeral specialist failed ({subtype}): {}",
                 truncate_line(&err_detail, 320)

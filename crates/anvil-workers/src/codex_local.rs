@@ -530,6 +530,13 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
             } else {
                 truncate_line(&stderr, 240)
             };
+            let _ = anvil_cli_runtime::record_builder_quota_signal(
+                "codex",
+                None,
+                &detail,
+                None,
+                None,
+            );
             return Err(WorkerError::Process(format!(
                 "codex side consultation failed ({}): {}",
                 output.status, detail
@@ -651,6 +658,13 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
             None => codex_base_model,
         };
         if let Some(err_msg) = turn_error {
+            let _ = anvil_cli_runtime::record_builder_quota_signal(
+                "codex",
+                Some(&resolved_model),
+                &err_msg,
+                None,
+                None,
+            );
             return Err(WorkerError::Process(format!(
                 "codex ephemeral specialist failed: {}",
                 truncate_line(&err_msg, 240)
@@ -663,6 +677,13 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
             } else {
                 truncate_line(&stderr, 240)
             };
+            let _ = anvil_cli_runtime::record_builder_quota_signal(
+                "codex",
+                Some(&resolved_model),
+                &detail,
+                None,
+                None,
+            );
             return Err(WorkerError::Process(format!(
                 "codex ephemeral specialist failed ({}): {}",
                 output.status, detail

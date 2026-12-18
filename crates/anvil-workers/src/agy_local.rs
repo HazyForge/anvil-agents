@@ -501,6 +501,13 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
         drop(_pgid_guard);
 
         if let Some(err_msg) = result_err {
+            let _ = anvil_cli_runtime::record_builder_quota_signal(
+                "agy",
+                Some(model),
+                &err_msg,
+                None,
+                None,
+            );
             return Err(WorkerError::Process(format!(
                 "agy side consultation error: {}",
                 truncate_line(&err_msg, 240)
@@ -531,6 +538,13 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
             } else {
                 truncate_line(&stderr, 240)
             };
+            let _ = anvil_cli_runtime::record_builder_quota_signal(
+                "agy",
+                Some(model),
+                &detail,
+                None,
+                None,
+            );
             return Err(WorkerError::Process(format!(
                 "agy side consultation failed: {detail}"
             )));
@@ -768,6 +782,13 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
             } else {
                 truncate_line(&stderr, 240)
             };
+            let _ = anvil_cli_runtime::record_builder_quota_signal(
+                "agy",
+                Some(&resolved_model),
+                &detail,
+                None,
+                None,
+            );
             return Err(WorkerError::Process(format!(
                 "agy ephemeral specialist failed: {detail}"
             )));

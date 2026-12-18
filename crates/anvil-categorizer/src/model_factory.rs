@@ -802,7 +802,10 @@ fn build_pi_cli_tier(spec: &str) -> (FallbackTier, String, String, String) {
         let inner = PiCliModel::new(&spec_c)?;
         Ok(Arc::new(inner) as Arc<dyn Model>)
     }));
-    let tier = FallbackTier::new("pi-cli", reloadable);
+    let mut tier = FallbackTier::new("pi-cli", reloadable);
+    if let Some(watch_path) = crate::providers::credential_watch_path_for_pool("google-ai-ultra-external") {
+        tier = tier.with_watch_path(watch_path);
+    }
     (
         tier,
         "google-ai-ultra-external".to_string(),
@@ -845,7 +848,10 @@ fn build_claude_cli_tier(spec: &str) -> (FallbackTier, String, String, String) {
         let inner = ClaudeCliModel::new(&spec_c)?;
         Ok(Arc::new(inner) as Arc<dyn Model>)
     }));
-    let tier = FallbackTier::new("claude-cli", reloadable);
+    let mut tier = FallbackTier::new("claude-cli", reloadable);
+    if let Some(watch_path) = crate::providers::credential_watch_path_for_pool("anthropic-claude") {
+        tier = tier.with_watch_path(watch_path);
+    }
     (
         tier,
         "anthropic-claude".to_string(),

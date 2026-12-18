@@ -599,8 +599,10 @@ async fn try_route_burst_with_decisions_at_endpoint(
             snippet
         );
         if manage_latch {
-            let severity = classify_quota_exhaustion_error(&msg).or_else(|| {
-                (status.as_u16() == 429).then_some(ExhaustionSeverity::TransientRateLimit)
+            let severity = classify_quota_exhaustion_error(&msg).or_else(|| match status.as_u16() {
+                429 => Some(ExhaustionSeverity::TransientRateLimit),
+                401 | 403 => Some(ExhaustionSeverity::AuthError),
+                _ => None,
             });
             if let Some(sev) = severity {
                 record_provider_quota_exhausted(backend.quota_pool(), &msg, sev);

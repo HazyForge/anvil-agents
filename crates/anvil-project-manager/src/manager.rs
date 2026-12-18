@@ -3745,19 +3745,6 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 "type": "string",
                                 "description": "Self-contained ops request describing what System Ops should inspect, fix, or verify on the target node before you proceed."
                             },
-                            "profile_id": {
-                                "type": ["string", "null"],
-                                "description": "Optional Agent Hall Human Trier persona profile ID (inherits its persona instructions, default URL/launch hint, and model/harness)."
-                            },
-                            "harness_override": {
-                                "type": ["string", "null"],
-                                "enum": ["native", "codex", "claude", "agy", "pi", "master", null],
-                                "description": "Optional harness override so you can test as a user with ANY model family ('claude', 'agy', 'pi', 'codex', 'native')."
-                            },
-                            "model_override": {
-                                "type": ["string", "null"],
-                                "description": "Optional model override for this Human Trier pass — works with big or small, smart or dumb models (e.g. 'gpt-6-luna', 'claude-haiku-5-5', 'gemini-3.5-flash-lite', 'gemini-4-neon-high', 'gpt-6.3-astra', 'local/<model>')."
-                            },
                             "delivery_mode": {
                                 "type": ["string", "null"],
                                 "enum": ["sync", "async_packet", "packet", null],

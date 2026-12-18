@@ -4058,6 +4058,10 @@ impl AnvilRuntime {
             {
                 let mut cached = snap.clone();
                 cached.cached = true;
+                crate::telemetry::apply_local_exhaustion_latches_to_subscriptions(
+                    &mut cached.subscriptions,
+                    Utc::now(),
+                );
                 return (cached, per_node.clone());
             }
         }
@@ -4073,6 +4077,10 @@ impl AnvilRuntime {
             {
                 let mut cached = snap.clone();
                 cached.cached = true;
+                crate::telemetry::apply_local_exhaustion_latches_to_subscriptions(
+                    &mut cached.subscriptions,
+                    Utc::now(),
+                );
                 return (cached, per_node.clone());
             }
         }
@@ -4126,7 +4134,11 @@ impl AnvilRuntime {
             }
         }
 
-        let merged = crate::telemetry::merge_cluster_subscription_quotas(all_subs);
+        let mut merged = crate::telemetry::merge_cluster_subscription_quotas(all_subs);
+        // Re-overlay active local AuthError / HardQuota latches after cluster merge so a stale
+        // file-existence `"ok"` card from a peer never masks a live OAuth or 429 failure observed
+        // on the Leader where control-plane buildings execute.
+        crate::telemetry::apply_local_exhaustion_latches_to_subscriptions(&mut merged, Utc::now());
         let snap = SubscriptionQuotasSnapshot {
             fetched_at: Utc::now().to_rfc3339(),
             cached: false,
@@ -4145,7 +4157,7 @@ impl AnvilRuntime {
     /// `<1ms` and spawns at most one background refresh when stale.
     pub async fn inspect_subscription_quotas_nonblocking(&self) -> SubscriptionQuotasSnapshot {
         const QUOTA_CACHE_TTL: Duration = Duration::from_secs(25);
-        let (cached_snap, needs_bg_refresh) = {
+        let (mut cached_snap, needs_bg_refresh) = {
             let guard = self.quota_cache.read().await;
             match guard.as_ref() {
                 Some((at, snap)) if at.elapsed() < QUOTA_CACHE_TTL => {
@@ -4168,6 +4180,10 @@ impl AnvilRuntime {
                 ),
             }
         };
+        crate::telemetry::apply_local_exhaustion_latches_to_subscriptions(
+            &mut cached_snap.subscriptions,
+            Utc::now(),
+        );
         if needs_bg_refresh && self.enable_live_llm && self.quota_refresh_lock.try_lock().is_ok() {
             let rt_bg = self.clone();
             tokio::spawn(async move {
@@ -4198,7 +4214,11 @@ impl AnvilRuntime {
                 _ => None,
             }
         };
-        if let Some((snap, per_node, stale)) = cached {
+        if let Some((mut snap, per_node, stale)) = cached {
+            crate::telemetry::apply_local_exhaustion_latches_to_subscriptions(
+                &mut snap.subscriptions,
+                Utc::now(),
+            );
             if stale && self.enable_live_llm && self.quota_refresh_lock.try_lock().is_ok() {
                 let rt_bg = self.clone();
                 tokio::spawn(async move {
@@ -4257,6 +4277,10 @@ impl AnvilRuntime {
             {
                 let mut cached = snap.clone();
                 cached.cached = true;
+                crate::telemetry::apply_local_exhaustion_latches_to_subscriptions(
+                    &mut cached.subscriptions,
+                    Utc::now(),
+                );
                 return cached;
             }
         }
@@ -19681,6 +19705,25 @@ impl AnvilRuntime {
                     ticker.tick().await;
                     if !rt.leadership.is_writable_leader() {
                         continue;
+                    }
+                    // Continuous zero-LLM Quota Strategist emergency fleet rescue: even when
+                    // goal-burn autopilot is paused, no Global Goals are active, or the next full
+                    // sweep isn't due yet, immediately evacuate any building (including
+                    // `system_ops` and `quota_strategist`), enabled Agent Hall profile, or idle
+                    // unlocked builder off an `auth_error` / `unconfigured` / `exhausted` /
+                    // `burst_limited` pool so work never stalls on expired logins or empty quota!
+                    if let Ok(_rescue_guard) = rt.goal_sweep_lock.try_lock() {
+                        let rescue = crate::quota_strategist::reconcile_fleet_quota_rotation_for_runtime(
+                            &rt,
+                            crate::quota_strategist::FleetRescueMode::EmergencyOnly,
+                        )
+                        .await;
+                        if !rescue.actions_taken.is_empty() {
+                            tracing::info!(
+                                actions = ?rescue.actions_taken,
+                                "Quota Strategist emergency fleet rescue evacuated stranded slots"
+                            );
+                        }
                     }
                     let cfg = rt.goal_director_config();
                     if !cfg.enabled {

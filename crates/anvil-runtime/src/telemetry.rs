@@ -132,15 +132,53 @@ pub async fn probe_local_subscription_quotas(source_node: &str) -> Vec<Subscript
     out.push(codex);
     out.push(claude);
     let now = Utc::now();
-    for sub in &mut out {
-        if sub.status == "ok"
-            && let Some(rec) = anvil_categorizer::get_provider_quota_exhausted(&sub.provider)
-            && rec.severity == anvil_categorizer::ExhaustionSeverity::HardQuota
-        {
-            apply_observed_exhaustion_to_subscription(sub, &rec, now);
+    apply_local_exhaustion_latches_to_subscriptions(&mut out, now);
+    out
+}
+
+/// Overlay active local `HardQuota` and `AuthError` latches onto a subscription quota snapshot so
+/// telemetry, Studio UI, and Quota Strategist immediately reflect live 429 exhaustion and OAuth /
+/// login failures (even when cached or merged with a peer whose file-only probe still says `"ok"`).
+pub(crate) fn apply_local_exhaustion_latches_to_subscriptions(
+    subs: &mut [SubscriptionQuotaDto],
+    now: DateTime<Utc>,
+) {
+    for sub in subs {
+        let Some(rec) = anvil_categorizer::get_provider_quota_exhausted(&sub.provider) else {
+            continue;
+        };
+        match rec.severity {
+            anvil_categorizer::ExhaustionSeverity::HardQuota if sub.status == "ok" => {
+                apply_observed_exhaustion_to_subscription(sub, &rec, now);
+            }
+            anvil_categorizer::ExhaustionSeverity::AuthError if sub.status != "unconfigured" => {
+                apply_observed_auth_error_to_subscription(sub, &rec, now);
+            }
+            _ => {}
         }
     }
-    out
+}
+
+/// Overlay an observed authentication/OAuth/login failure onto a subscription quota card so
+/// telemetry, Studio UI, dispatch gates, and Quota Strategist immediately treat the pool as
+/// unavailable and evacuate stranded slots until re-login succeeds.
+pub(crate) fn apply_observed_auth_error_to_subscription(
+    sub: &mut SubscriptionQuotaDto,
+    rec: &anvil_categorizer::ProviderExhaustionRecord,
+    now: DateTime<Utc>,
+) {
+    let now_secs = now.timestamp().max(0) as u64;
+    let cooldown_mins = (rec.remaining_cooldown_secs_at(now_secs) / 60).max(1);
+    let note = format!(
+        "AUTH ERROR (re-login required; auto-clears on login or after ~{cooldown_mins}m): {}",
+        rec.reason
+    );
+    sub.status = "error".to_string();
+    for available in sub.model_availability.values_mut() {
+        *available = false;
+    }
+    sub.error = Some(format!("Authentication required: {}", rec.reason));
+    sub.pool_note = Some(note);
 }
 
 /// Overlay a hard-quota 429 observation (e.g. Google AI Ultra external monthly allowance cap) onto
@@ -2259,6 +2297,7 @@ mod tests {
             reason: "429 You've reached your monthly Google AI Ultra allowance in third-party apps.".into(),
             observed_at_epoch_secs: now.timestamp().max(0) as u64,
             cooldown_until_epoch_secs: (now.timestamp().max(0) as u64) + 3600,
+            credential_stamp: None,
         };
         apply_observed_exhaustion_to_subscription(&mut ext_exhausted, &rec, now);
         assert_eq!(ext_exhausted.status, "ok");
@@ -2267,6 +2306,32 @@ mod tests {
         assert_eq!(ext_exhausted.windows[0].used_percent, 100.0);
         assert_eq!(
             ext_exhausted
+                .model_availability
+                .get("google-ai-ultra/gemini-4-neon"),
+            Some(&false)
+        );
+
+        // Observed AuthError MUST turn file-only `ok` into `error` and mark models unavailable.
+        let mut ext_auth_broken = ext.clone();
+        let auth_rec = anvil_categorizer::ProviderExhaustionRecord {
+            pool: "google-ai-ultra-external".into(),
+            severity: anvil_categorizer::ExhaustionSeverity::AuthError,
+            reason: "OAuth refresh failed for google-ai-ultra: Your Google AI Ultra plan sign-in is no longer valid. Run /login to sign in again.".into(),
+            observed_at_epoch_secs: now.timestamp().max(0) as u64,
+            cooldown_until_epoch_secs: (now.timestamp().max(0) as u64) + 3600,
+            credential_stamp: Some("100:0:512".into()),
+        };
+        apply_observed_auth_error_to_subscription(&mut ext_auth_broken, &auth_rec, now);
+        assert_eq!(ext_auth_broken.status, "error");
+        assert!(
+            ext_auth_broken
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("OAuth refresh failed")
+        );
+        assert_eq!(
+            ext_auth_broken
                 .model_availability
                 .get("google-ai-ultra/gemini-4-neon"),
             Some(&false)

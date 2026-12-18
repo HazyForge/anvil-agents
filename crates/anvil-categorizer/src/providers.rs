@@ -28,8 +28,9 @@ use anvil_cli_runtime::{
     ProcessGroupKillGuard, configure_process_group, read_secret_or_env,
 };
 pub use anvil_cli_runtime::{
-    ExhaustionSeverity, ProviderExhaustionRecord, classify_quota_exhaustion_error,
-    clear_provider_quota_exhausted, clear_provider_quota_exhausted_at,
+    ExhaustionSeverity, ProviderExhaustionRecord, classify_provider_auth_error,
+    classify_quota_exhaustion_error, clear_provider_quota_exhausted,
+    clear_provider_quota_exhausted_at, credential_watch_path_for_pool,
     get_provider_quota_exhausted, get_provider_quota_exhausted_at, list_exhausted_provider_pools,
     list_exhausted_provider_pools_at, record_provider_quota_exhausted,
     record_provider_quota_exhausted_at, resolve_cli_binary,
@@ -76,8 +77,28 @@ const MAX_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 // 0. Harness Failover Normalization (backed by `anvil_cli_runtime::exhaustion`)
 // ============================================================================
 
+/// Normalize a provider error message for `harness_core::fallback::FallbackModel` so BOTH
+/// quota/429 errors AND OAuth/login/auth errors reliably trigger same-turn failover.
+pub fn normalize_provider_failover_error(
+    severity: ExhaustionSeverity,
+    context: &str,
+    detail: &str,
+) -> HarnessError {
+    match severity {
+        ExhaustionSeverity::AuthError => {
+            HarnessError::Model(format!("HTTP 401 unauthorized ({context}): {detail}"))
+        }
+        ExhaustionSeverity::HardQuota
+        | ExhaustionSeverity::BurstLimit
+        | ExhaustionSeverity::TransientRateLimit => {
+            HarnessError::Model(format!("HTTP 429 quota exceeded ({context}): {detail}"))
+        }
+    }
+}
+
 /// Normalize a provider error so `harness_core::fallback::FallbackModel` ALWAYS triggers failover
-/// on HTTP 429 / quota / allowance errors, and latch the affected quota pool immediately.
+/// on HTTP 429 / quota / allowance errors AND OAuth/login/auth errors, and latch the affected pool
+/// immediately for fleet evacuation.
 pub fn format_and_record_provider_error(
     pool: &str,
     context: &str,
@@ -85,7 +106,7 @@ pub fn format_and_record_provider_error(
 ) -> HarnessError {
     if let Some(sev) = classify_quota_exhaustion_error(detail) {
         record_provider_quota_exhausted(pool, detail, sev);
-        return HarnessError::Model(format!("HTTP 429 quota exceeded ({context}): {detail}"));
+        return normalize_provider_failover_error(sev, context, detail);
     }
     HarnessError::Model(format!("{context}: {detail}"))
 }
@@ -100,6 +121,12 @@ fn check_provider_not_exhausted(
     }
     if let Some(rec) = get_provider_quota_exhausted(pool) {
         let left_secs = rec.remaining_cooldown_secs_at(anvil_cli_runtime::exhaustion::now_epoch_secs());
+        if rec.severity == ExhaustionSeverity::AuthError {
+            return Err(HarnessError::Model(format!(
+                "HTTP 401 unauthorized (cached {pool} auth cooldown, {left_secs}s left; {context}): {}",
+                rec.reason
+            )));
+        }
         return Err(HarnessError::Model(format!(
             "HTTP 429 quota exceeded (cached {pool} cooldown, {left_secs}s left; {context}): {}",
             rec.reason
@@ -831,16 +858,21 @@ impl Model for CachingOpenAiResponsesModel {
         if !status.is_success() {
             let snippet = sanitize_error_snippet(&bytes);
             let combined = format!("HTTP {}: {snippet}", status.as_u16());
-            if status == StatusCode::TOO_MANY_REQUESTS
-                || classify_quota_exhaustion_error(&combined).is_some()
-            {
-                let sev = classify_quota_exhaustion_error(&combined)
-                    .unwrap_or(ExhaustionSeverity::TransientRateLimit);
+            if let Some(sev) = classify_quota_exhaustion_error(&combined).or_else(|| {
+                if status == StatusCode::TOO_MANY_REQUESTS {
+                    Some(ExhaustionSeverity::TransientRateLimit)
+                } else if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+                    Some(ExhaustionSeverity::AuthError)
+                } else {
+                    None
+                }
+            }) {
                 record_provider_quota_exhausted(self.pool, &combined, sev);
-                return Err(HarnessError::Model(format!(
-                    "HTTP 429 quota exceeded (OpenAI {}): {combined}",
-                    self.display_model
-                )));
+                return Err(normalize_provider_failover_error(
+                    sev,
+                    &format!("OpenAI {}", self.display_model),
+                    &combined,
+                ));
             }
             return Err(HarnessError::Model(format!(
                 "OpenAI returned {combined}"
@@ -1244,7 +1276,9 @@ fn cli_conversation_prefix_fingerprint(request: &ModelRequest) -> u64 {
 
 fn is_quota_or_rate_limit_error(err: &HarnessError) -> bool {
     let s = err.to_string();
-    s.contains("HTTP 429") || classify_quota_exhaustion_error(&s).is_some()
+    s.contains("HTTP 429")
+        || s.contains("HTTP 401")
+        || classify_quota_exhaustion_error(&s).is_some()
 }
 
 fn truncate_head_tail_with_notice(text: &str, max_chars: usize, label: &str) -> String {
@@ -3609,6 +3643,73 @@ mod tests {
             .await
             .expect("FallbackModel MUST fail over immediately from normalized 429 error");
         assert_eq!(out.final_message.content, "rescued by agy");
+    }
+
+    #[tokio::test]
+    async fn fallback_model_fails_over_on_normalized_cli_oauth_login_error() {
+        use harness::prelude::{FallbackModel, FallbackTier};
+
+        let raw_pi_oauth_err = "OAuth refresh failed for google-ai-ultra: Your Google AI Ultra plan sign-in is no longer valid. Run /login to sign in again.";
+        let sev = classify_quota_exhaustion_error(raw_pi_oauth_err)
+            .expect("must classify Pi OAuth refresh failure");
+        assert_eq!(sev, ExhaustionSeverity::AuthError);
+        let normalized_err = normalize_provider_failover_error(
+            sev,
+            "pi CLI (google-ai-ultra/gemini-4-neon:xhigh) error",
+            raw_pi_oauth_err,
+        );
+
+        struct AuthBrokenPiMock {
+            err_msg: String,
+        }
+        #[async_trait]
+        impl Model for AuthBrokenPiMock {
+            fn name(&self) -> &str {
+                "pi/google-ai-ultra/gemini-4-neon:xhigh"
+            }
+            async fn complete(
+                &self,
+                _request: ModelRequest,
+                _ctx: &RunContext,
+            ) -> HarnessResult<ModelResponse> {
+                Err(HarnessError::Model(self.err_msg.clone()))
+            }
+        }
+
+        struct HealthyAgyMock;
+        #[async_trait]
+        impl Model for HealthyAgyMock {
+            fn name(&self) -> &str {
+                "agy/gemini-4-neon-xhigh"
+            }
+            async fn complete(
+                &self,
+                _request: ModelRequest,
+                _ctx: &RunContext,
+            ) -> HarnessResult<ModelResponse> {
+                Ok(ModelResponse::text("rescued system_ops by agy"))
+            }
+        }
+
+        let fb = FallbackModel::new(vec![
+            FallbackTier::new(
+                "pi-cli",
+                Arc::new(AuthBrokenPiMock {
+                    err_msg: normalized_err.to_string(),
+                }),
+            ),
+            FallbackTier::new("agy-cli", Arc::new(HealthyAgyMock)),
+        ])
+        .unwrap();
+        let harness = harness::prelude::Harness::builder(fb)
+            .max_turns(1)
+            .build()
+            .unwrap();
+        let out = harness
+            .run("ping")
+            .await
+            .expect("FallbackModel MUST fail over immediately on normalized Pi OAuth login error");
+        assert_eq!(out.final_message.content, "rescued system_ops by agy");
     }
 
     #[test]
