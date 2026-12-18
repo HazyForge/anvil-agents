@@ -9,6 +9,7 @@ import {
 import type {
   ExecutionInboxDto,
   InboxActionDto,
+  InboxAttentionLevel,
   InboxCategory,
   InboxEntryDto,
   ReconciliationStrategy,
@@ -67,6 +68,17 @@ function fmtTime(iso: string): string {
   }
 }
 
+function attentionBadgeMeta(level: InboxAttentionLevel): { dot: string; label: string } {
+  switch (level) {
+    case "decision_required":
+      return { dot: "🔴", label: "Decision required" };
+    case "review_recommended":
+      return { dot: "🟠", label: "Review recommended" };
+    default:
+      return { dot: "🟢", label: "Informational" };
+  }
+}
+
 export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
   inbox,
   loading,
@@ -101,6 +113,7 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
   const [curatedDrawerOpen, setCuratedDrawerOpen] = useState(false);
   const [restoringId, setRestoringId] = useState<string | null>(null);
   const [expandedBundles, setExpandedBundles] = useState<Record<string, boolean>>({});
+  const [expandedTechDetails, setExpandedTechDetails] = useState<Record<string, boolean>>({});
 
   const runStewardCuration = async () => {
     if (curating) return;
@@ -352,7 +365,7 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
           target.projectId,
           target.workItemId,
           true,
-          "Batch approved from Execution Inbox"
+          "Batch acknowledged from Execution Inbox"
         );
         okCount += 1;
         okByEntry.set(target.entryId, (okByEntry.get(target.entryId) ?? 0) + 1);
@@ -368,12 +381,12 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
           return next;
         });
         setAddressedCount((c) => c + okCount);
-        onNotify(`Approved ${okCount} completed work item${okCount === 1 ? "" : "s"}.`);
+        onNotify(`Acknowledged ${okCount} completed work item${okCount === 1 ? "" : "s"}.`);
         onRefresh();
       }
     } catch (err) {
       onNotify(
-        `Batch approve failed after ${okCount} item(s): ${err instanceof Error ? err.message : String(err)}`,
+        `Batch acknowledge failed after ${okCount} item(s): ${err instanceof Error ? err.message : String(err)}`,
         true
       );
       if (okCount > 0) onRefresh();
@@ -612,8 +625,8 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
         case "approve_work": {
           const projId = String(p.project_id ?? entry.project_id ?? "");
           const wid = String(p.work_item_id ?? entry.work_item_id ?? "");
-          await bridgeApi.acknowledgeWorkReview(projId, wid, true, "Approved from Execution Inbox");
-          onNotify(`Approved ${wid}.`);
+          await bridgeApi.acknowledgeWorkReview(projId, wid, true, "Acknowledged from Execution Inbox");
+          onNotify(`Acknowledged ${wid}.`);
           break;
         }
         case "approve_bundle": {
@@ -627,11 +640,11 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
               String(item.project_id),
               String(item.work_item_id),
               true,
-              "Bundle approved from Execution Inbox"
+              "Bundle acknowledged from Execution Inbox"
             );
             approved += 1;
           }
-          onNotify(`Approved ${approved} bundled work item${approved === 1 ? "" : "s"}.`);
+          onNotify(`Acknowledged ${approved} bundled work item${approved === 1 ? "" : "s"}.`);
           break;
         }
         case "dismiss_bundle": {
@@ -745,17 +758,35 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
         >)
       : [];
     const bundleExpanded = Boolean(expandedBundles[entry.id]);
+    const techExpanded = Boolean(expandedTechDetails[entry.id]);
+    const brief = entry.operator_brief ?? null;
+    const attnMeta = brief ? attentionBadgeMeta(brief.attention_level) : null;
+    const technicalText = brief?.technical_details || entry.detail || null;
+    const projectLabel =
+      typeof entry.metadata?.project_name === "string" && entry.metadata.project_name.trim()
+        ? entry.metadata.project_name.trim()
+        : entry.project_id;
 
     return (
       <article
         key={entry.id}
-        className={`wb-inbox-card sev-${entry.severity} ${focused ? "is-triage-focused" : ""}`}
+        className={`wb-inbox-card sev-${entry.severity} ${brief ? `attn-${brief.attention_level}` : ""} ${focused ? "is-triage-focused" : ""}`}
       >
         <div className="wb-inbox-card-head">
           <div className="wb-chip-wrap">
-            <span className={`wb-sev-badge sev-${entry.severity}`}>{entry.severity}</span>
-            <span className="wb-pill-muted">{entry.category.replace(/_/g, " ")}</span>
-            {entry.project_id && <span className="wb-pill-blue">{entry.project_id}</span>}
+            {brief && attnMeta ? (
+              <span className={`wb-attn-badge attn-${brief.attention_level}`}>
+                {attnMeta.dot} {attnMeta.label}
+              </span>
+            ) : (
+              <span className={`wb-sev-badge sev-${entry.severity}`}>{entry.severity}</span>
+            )}
+            <span className="wb-pill-muted">
+              {entry.category === "completed_awaiting_inspection"
+                ? "Completed"
+                : entry.category.replace(/_/g, " ")}
+            </span>
+            {projectLabel && <span className="wb-pill-blue">{projectLabel}</span>}
             {bundledIds.length > 0 && (
               <span className="wb-pill-steward">Bundle · {bundledIds.length} items</span>
             )}
@@ -768,8 +799,65 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
           <span className="wb-meta-xs">{fmtTime(entry.created_at)}</span>
         </div>
 
-        <h3 className="wb-inbox-title">{entry.title}</h3>
-        <p className="wb-inbox-summary">{entry.summary}</p>
+        <h3 className="wb-inbox-title">{brief?.headline || entry.title}</h3>
+        {brief && !isQuestion ? (
+          <div className="wb-op-brief">
+            {brief.what_was_done && (
+              <div className="wb-op-brief-section">
+                <div className="wb-op-brief-label">What was done?</div>
+                <p className="wb-op-brief-text">{brief.what_was_done}</p>
+              </div>
+            )}
+            {brief.why_it_matters && (
+              <div className="wb-op-brief-section">
+                <div className="wb-op-brief-label">Why does it matter?</div>
+                <p className="wb-op-brief-text">{brief.why_it_matters}</p>
+              </div>
+            )}
+            {(brief.results?.length ?? 0) > 0 && (
+              <div className="wb-op-brief-section">
+                <div className="wb-op-brief-label">Results</div>
+                <ul className="wb-op-brief-list">
+                  {brief.results!.map((item, idx) => (
+                    <li key={idx}>
+                      <span>✅</span>
+                      <span>{item}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {(brief.risks?.length ?? 0) > 0 && (
+              <div className="wb-op-brief-section">
+                <div className="wb-op-brief-label">Risks &amp; caveats</div>
+                <ul className="wb-op-brief-list is-risk">
+                  {brief.risks!.map((risk, idx) => (
+                    <li key={idx}>
+                      <span>⚠️</span>
+                      <span>{risk}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {brief.attention_reason && attnMeta && (
+              <div className="wb-op-brief-section">
+                <div className="wb-op-brief-label">Requires your attention?</div>
+                <div className={`wb-op-brief-attn attn-${brief.attention_level}`}>
+                  {attnMeta.dot} {brief.attention_reason}
+                </div>
+              </div>
+            )}
+            {brief.whats_next && (
+              <div className="wb-op-brief-section">
+                <div className="wb-op-brief-label">What&apos;s next?</div>
+                <p className="wb-op-brief-text">{brief.whats_next}</p>
+              </div>
+            )}
+          </div>
+        ) : (
+          <p className="wb-inbox-summary">{entry.summary}</p>
+        )}
         {entry.curation_note && (
           <div className="wb-steward-note">
             <span>✦ Steward:</span> {unwrapStewardText(entry.curation_note)}
@@ -807,7 +895,7 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
                               className="btn-ghost-xs"
                               onClick={() => onOpenWorkItem(mProj, mWid)}
                             >
-                              Inspect
+                              Technical details
                             </button>
                           )}
                         </li>
@@ -822,17 +910,30 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
             )}
           </div>
         )}
-        {entry.detail && (
-          <div className="wb-meta-xs" style={{ overflowWrap: "anywhere" }}>
-            {entry.detail.replace(/https?:\/\/\S+/g, (raw) => {
-              try {
-                const u = new URL(raw);
-                const clean = `${u.origin}${u.pathname}`;
-                return clean.length > 96 ? `${clean.slice(0, 93)}…` : clean;
-              } catch {
-                return raw.length > 96 ? `${raw.slice(0, 93)}…` : raw;
+        {technicalText && (
+          <div className="wb-tech-disclosure">
+            <button
+              type="button"
+              className="wb-bundle-toggle"
+              onClick={() =>
+                setExpandedTechDetails((prev) => ({ ...prev, [entry.id]: !prev[entry.id] }))
               }
-            })}
+            >
+              {techExpanded ? "▾ Hide technical details" : "▸ Technical details"}
+            </button>
+            {techExpanded && (
+              <div className="wb-tech-disclosure-body" style={{ overflowWrap: "anywhere" }}>
+                {technicalText.replace(/https?:\/\/\S+/g, (raw) => {
+                  try {
+                    const u = new URL(raw);
+                    const clean = `${u.origin}${u.pathname}`;
+                    return clean.length > 96 ? `${clean.slice(0, 93)}…` : clean;
+                  } catch {
+                    return raw.length > 96 ? `${raw.slice(0, 93)}…` : raw;
+                  }
+                })}
+              </div>
+            )}
           </div>
         )}
 
@@ -1020,7 +1121,7 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
                   : act.kind.startsWith("dismiss_")
                     ? "Dismissing…"
                     : act.kind.startsWith("approve_")
-                      ? "Approving…"
+                      ? "Acknowledging…"
                       : act.kind === "resolve_conflict" || act.kind === "resolve_pending_reply"
                         ? "Resolving…"
                         : "Working…"
@@ -1087,11 +1188,11 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
               onClick={() => void approveAllReviewed()}
               title={
                 reviewableInFilter.hasBundledTargets
-                  ? `Approve all ${reviewableInFilter.targets.length} completed work items across ${reviewableInFilter.coveredEntryIds.length} inspection card(s) in this view`
-                  : "Approve all completed work items awaiting inspection in this view"
+                  ? `Acknowledge all ${reviewableInFilter.targets.length} completed work items across ${reviewableInFilter.coveredEntryIds.length} card(s) in this view`
+                  : "Acknowledge all completed work items in this view"
               }
             >
-              {batchBusy ? "Approving…" : `✓ Approve All (${reviewableInFilter.targets.length})`}
+              {batchBusy ? "Acknowledging…" : `✓ Acknowledge All (${reviewableInFilter.targets.length})`}
             </button>
           )}
           <span className="wb-pill-muted">{liveCounts.total} total</span>

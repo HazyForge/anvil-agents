@@ -798,6 +798,30 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
     .reel-proj { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; color: #ffad7a; font-weight: 700; }
     .reel-title { font-size: 18px; font-weight: 800; line-height: 1.25; }
     .reel-summary { font-size: 14px; color: rgba(238,242,248,0.9); line-height: 1.45; white-space: pre-wrap; }
+    .reel-attn {
+      display: inline-flex; align-items: center; gap: 5px;
+      font-size: 10.5px; font-weight: 800; padding: 2px 9px; border-radius: 999px;
+    }
+    .reel-attn.informational { background: rgba(34,197,94,0.2); color: #86efac; }
+    .reel-attn.review_recommended { background: rgba(245,158,11,0.22); color: #fcd34d; }
+    .reel-attn.decision_required { background: rgba(239,68,68,0.22); color: #fca5a5; }
+    .reel-brief { display: flex; flex-direction: column; gap: 10px; }
+    .reel-brief-section { display: flex; flex-direction: column; gap: 3px; }
+    .reel-brief-label {
+      font-size: 11px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.04em;
+      color: var(--muted);
+    }
+    .reel-brief-text { font-size: 14px; color: rgba(238,242,248,0.94); line-height: 1.45; }
+    .reel-brief-list { margin: 2px 0 0 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 4px; }
+    .reel-brief-list li { font-size: 13px; color: rgba(238,242,248,0.9); display: flex; gap: 6px; align-items: flex-start; }
+    .reel-brief-list.risks li { color: #fcd34d; }
+    .reel-brief-attn-box {
+      padding: 8px 10px; border-radius: 10px; font-size: 13px; line-height: 1.4;
+      background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.09);
+    }
+    .reel-brief-attn-box.informational { background: rgba(34,197,94,0.1); border-color: rgba(34,197,94,0.25); color: #bbf7d0; }
+    .reel-brief-attn-box.review_recommended { background: rgba(245,158,11,0.12); border-color: rgba(245,158,11,0.3); color: #fde68a; }
+    .reel-brief-attn-box.decision_required { background: rgba(239,68,68,0.12); border-color: rgba(239,68,68,0.3); color: #fecaca; }
     .reel-note {
       font-size: 12px; color: #e9d5ff; background: rgba(192,132,252,0.12);
       border-radius: 10px; padding: 7px 10px;
@@ -3439,9 +3463,9 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
             project_id: p.project_id || entry.project_id,
             work_item_id: p.work_item_id || entry.work_item_id,
             accepted: true,
-            note: note || "Approved from Mobile Reels",
+            note: note || "Acknowledged from Mobile Reels",
           });
-          msg = `Approved ${p.work_item_id || entry.work_item_id}.`;
+          msg = `Acknowledged ${p.work_item_id || entry.work_item_id}.`;
           break;
         case "approve_bundle": {
           const items = Array.isArray(p.items) ? p.items : [];
@@ -3452,11 +3476,11 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
               project_id: it.project_id,
               work_item_id: it.work_item_id,
               accepted: true,
-              note: "Bundle approved from Mobile Reels",
+              note: "Bundle acknowledged from Mobile Reels",
             });
             n += 1;
           }
-          msg = `Approved ${n} bundled item${n === 1 ? "" : "s"}.`;
+          msg = `Acknowledged ${n} bundled item${n === 1 ? "" : "s"}.`;
           break;
         }
         case "reopen_work":
@@ -3685,10 +3709,14 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
       card.className = "reel-card";
 
       // Badges
+      const brief = entry.operator_brief || null;
+      const attnLevel = brief?.attention_level || "";
+      const attnDot = attnLevel === "informational" ? "🟢" : attnLevel === "review_recommended" ? "🟠" : attnLevel === "decision_required" ? "🔴" : "";
+      const attnText = attnLevel === "informational" ? "Informational" : attnLevel === "review_recommended" ? "Review recommended" : attnLevel === "decision_required" ? "Decision required" : "";
       const badges = document.createElement("div");
       badges.className = "reel-badges";
       badges.innerHTML = `
-        <span class="reel-sev ${escapeHtml(entry.severity || "normal")}">${escapeHtml(entry.severity || "normal")}</span>
+        ${brief ? `<span class="reel-attn ${escapeHtml(attnLevel)}">${attnDot} ${escapeHtml(attnText)}</span>` : `<span class="reel-sev ${escapeHtml(entry.severity || "normal")}">${escapeHtml(entry.severity || "normal")}</span>`}
         <span class="reel-cat">${escapeHtml(catShortLabel(entry.category))}</span>
         ${(entry.bundled_entry_ids || []).length > 0 ? `<span class="reel-steward">Bundle · ${entry.bundled_entry_ids.length}</span>` : ""}
         ${(entry.superseded_entry_ids || []).length > 0 ? `<span class="reel-steward">Merged +${entry.superseded_entry_ids.length}</span>` : ""}
@@ -3699,19 +3727,70 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
       if (entry.project_id) {
         const proj = document.createElement("div");
         proj.className = "reel-proj";
-        proj.textContent = entry.work_item_id ? `${entry.project_id} · ${entry.work_item_id}` : entry.project_id;
+        const projDisplay = (entry.metadata && entry.metadata.project_name) || entry.project_id;
+        proj.textContent = entry.category === "completed_awaiting_inspection"
+          ? `${projDisplay} · Completed`
+          : (entry.work_item_id ? `${projDisplay} · ${entry.work_item_id}` : projDisplay);
         card.appendChild(proj);
       }
 
       const title = document.createElement("div");
       title.className = "reel-title";
-      title.textContent = entry.title || entry.id;
+      title.textContent = (brief && brief.headline) || entry.title || entry.id;
       card.appendChild(title);
 
       const prompt = synthesizePromptFromInboxEntry(entry);
       const isPendingReply = !prompt && String(entry.id || "").startsWith("pending_reply:");
 
-      if (!prompt && entry.summary) {
+      if (!prompt && brief) {
+        const bWrap = document.createElement("div");
+        bWrap.className = "reel-brief";
+        const addSec = (label, text) => {
+          if (!text) return;
+          const sec = document.createElement("div");
+          sec.className = "reel-brief-section";
+          sec.innerHTML = `<div class="reel-brief-label">${escapeHtml(label)}</div><div class="reel-brief-text">${escapeHtml(text)}</div>`;
+          bWrap.appendChild(sec);
+        };
+        addSec("What was done?", brief.what_was_done);
+        addSec("Why does it matter?", brief.why_it_matters);
+        if (Array.isArray(brief.results) && brief.results.length) {
+          const sec = document.createElement("div");
+          sec.className = "reel-brief-section";
+          sec.innerHTML = `<div class="reel-brief-label">Results</div>`;
+          const ul = document.createElement("ul");
+          ul.className = "reel-brief-list";
+          brief.results.forEach((r) => {
+            const li = document.createElement("li");
+            li.innerHTML = `<span>✅</span><span>${escapeHtml(r)}</span>`;
+            ul.appendChild(li);
+          });
+          sec.appendChild(ul);
+          bWrap.appendChild(sec);
+        }
+        if (Array.isArray(brief.risks) && brief.risks.length) {
+          const sec = document.createElement("div");
+          sec.className = "reel-brief-section";
+          sec.innerHTML = `<div class="reel-brief-label">Risks &amp; Caveats</div>`;
+          const ul = document.createElement("ul");
+          ul.className = "reel-brief-list risks";
+          brief.risks.forEach((r) => {
+            const li = document.createElement("li");
+            li.innerHTML = `<span>⚠️</span><span>${escapeHtml(r)}</span>`;
+            ul.appendChild(li);
+          });
+          sec.appendChild(ul);
+          bWrap.appendChild(sec);
+        }
+        if (brief.attention_reason) {
+          const attSec = document.createElement("div");
+          attSec.className = "reel-brief-section";
+          attSec.innerHTML = `<div class="reel-brief-label">Requires your attention?</div><div class="reel-brief-attn-box ${escapeHtml(attnLevel)}">${attnDot} ${escapeHtml(brief.attention_reason)}</div>`;
+          bWrap.appendChild(attSec);
+        }
+        addSec("What's next?", brief.whats_next);
+        card.appendChild(bWrap);
+      } else if (!prompt && entry.summary) {
         const sum = document.createElement("div");
         sum.className = "reel-summary";
         sum.textContent = entry.summary;
@@ -3723,15 +3802,17 @@ const MOBILE_CHAT_HTML: &str = r##"<!doctype html>
         note.textContent = `✦ ${entry.curation_note}`;
         card.appendChild(note);
       }
-      if (!prompt && entry.detail) {
+      const techBody = (brief && brief.technical_details) || entry.detail || "";
+      if (!prompt && techBody) {
         const det = document.createElement("details");
         const sm = document.createElement("summary");
         sm.style.cssText = "font-size:12px;color:var(--muted);cursor:pointer;font-weight:700;";
-        sm.textContent = "More details";
+        sm.textContent = "Technical details";
         const body = document.createElement("div");
         body.className = "reel-detail-box";
         body.style.marginTop = "6px";
-        body.textContent = entry.detail;
+        body.style.fontFamily = "ui-monospace, SFMono-Regular, Menlo, monospace";
+        body.textContent = techBody;
         det.appendChild(sm);
         det.appendChild(body);
         card.appendChild(det);

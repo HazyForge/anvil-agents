@@ -18,14 +18,17 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anvil_categorizer::{
-    CachedTokensHook, ClauseIntent, DynamicModel, FactoryToolCapabilityHook, ProjectFloorTrigger,
-    ProjectOrganizeRequest, SLOT_INBOX_STEWARD, ToolExecutionObservation,
+    CachedTokensHook, ClauseIntent, DynamicModel, FactoryToolCapabilityHook, InboxPreTriageInput,
+    InboxPreTriageJudgment, InboxPreTriageOutcome, ProjectFloorTrigger, ProjectOrganizeRequest,
+    SLOT_INBOX_STEWARD, ToolExecutionObservation, resolve_auto_inbox_pre_triage_backend,
+    triage_inbox_entry_with_decisions,
 };
-use anvil_projects::ProjectId;
+use anvil_projects::{ProjectId, WorkItem, WorkItemStatus};
 use anvil_protocol::{
-    DaemonEvent, ExecutionSpanDto, ExecutionToolCallDto, InboxActionDto, InboxCategory,
-    InboxCurationDecisionKind, InboxCurationRecordDto, InboxEntryDto, InboxSeverity,
-    InboxStewardConfigDto, InboxStewardStatusDto, QuestionPromptDto, QuestionPromptStatus,
+    DaemonEvent, ExecutionSpanDto, ExecutionToolCallDto, InboxActionDto, InboxAttentionLevel,
+    InboxCategory, InboxCurationDecisionKind, InboxCurationRecordDto, InboxEntryDto,
+    InboxOperatorBriefDto, InboxSeverity, InboxStewardConfigDto, InboxStewardStatusDto,
+    QuestionPromptDto, QuestionPromptStatus,
 };
 use anvil_tools::{
     CompositionRole, HarnessFactoryId, InboxStewardTool, compose_contexts_for_target,
@@ -40,31 +43,43 @@ use crate::error::{Result, RuntimeError};
 use crate::inbox_ingress::{compute_inbox_state_fingerprint, format_prompt_answer_summary};
 use crate::runtime::AnvilRuntime;
 
-const INBOX_STEWARD_MAX_TURNS: usize = 8;
+const INBOX_STEWARD_MAX_TURNS: usize = 12;
 
-pub(crate) const INBOX_STEWARD_SYSTEM_PROMPT: &str = r#"You are Anvil Agents' Inbox Steward AI (`inbox_steward`), the intelligent curator guarding the operator's Execution Inbox.
+pub(crate) const INBOX_STEWARD_SYSTEM_PROMPT: &str = r#"You are Anvil Agents' Inbox Steward AI (`inbox_steward`), the operator's chief-of-staff guarding the Execution Inbox so it reads like a calm management dashboard instead of a raw developer terminal.
 
-Your mission is to keep the Execution Inbox razor-sharp, duplicate-free, well-grouped, and aligned with the operator's standing Inbox Laws—never letting redundant prompts, stale questions, or noisy review dumps drown out real decisions.
+Your mission:
+- Keep the operator focused strictly on real **product decisions, direction, flavor/UX choices, external authorizations, and live incidents**.
+- Never let outdated failures, already-superseded crashes, duplicate prompts, or raw tool logs waste the operator's time.
+- Make every remaining card immediately understandable in plain English—even without deep technical domain knowledge—while keeping all original technical evidence intact under expandable technical details.
 
-Core Rules:
-1. ALWAYS call `inspect_open_inbox` first to inspect the live open entries, recent 24h operator answers/dismissals, active curations, and active Inbox Laws.
-2. COLLAPSE SEMANTIC DUPLICATES (`supersede_entries`):
-   - Whenever 2+ open entries ask essentially the same question or surface the same issue for the same project (even with different phrasing, e.g. "HazyTrade worktree cleanup" vs. "Preserve detached HazyTrade worktrees?"), keep the newest/most complete entry (`keep_id`) and supersede the older duplicate(s) (`drop_ids`).
-   - Never collapse entries belonging to different projects unless both are truly identical global alerts.
-3. ANSWER-TRIGGERED SIBLING CLEANUP (`resolve_from_answer`):
-   - Check `recent_resolved_prompts` (last 24h). If an open question/pending-reply is clearly a duplicate or already settled by an answer the operator just gave, resolve it cleanly referencing that prompt ID and explain why in `reason`.
-4. BUNDLE REPETITIVE NOISE (`bundle_entries`):
-   - When 2+ `completed_awaiting_inspection` work items accumulate for the same project, bundle them per project into ONE clean card (e.g. `group_key="review_batch:<project_id>"`) with a crisp title and bullet-free summary so the operator can review or batch-approve them in one click.
-   - When 2+ repeated `failed_task` entries represent the same recurring subsystem/goal failure, bundle them cleanly.
+Core Workflow:
+1. ALWAYS call `inspect_open_inbox` first to inspect open entries, any System One pre-triage hints (`likely_stale_prob`, `attention_level`), recent operator answers, active curations, and active Inbox Laws.
+2. VERIFY & CLEAR STALE ISSUES FIRST (`verify_entry_live_state` -> `dismiss_stale_entry`):
+   - Whenever an open `failed_task`, `thread_error`, `goal_failed`, or older `question` looks potentially outdated (or System One flagged `likely_stale_prob >= 0.55`), call `verify_entry_live_state` to check live project work items, recent git commits, and recent operator answers.
+   - If live evidence confirms the failure/crash/question was already superseded by newer completed work or answered by the operator, call `dismiss_stale_entry` citing concrete evidence (e.g., newer completed work item IDs, commit SHA, or operator message).
+   - NEVER dismiss a genuinely active problem (e.g., live low disk space, live branch-protection blocker, unanswered active product question, paused queue awaiting direction).
+3. COLLAPSE SEMANTIC DUPLICATES (`supersede_entries`) & SETTLED SIBLINGS (`resolve_from_answer`):
+   - Collapse 2+ entries asking the same question or reporting the same issue for the same project (`keep_id` = newest/most complete).
+   - Resolve open duplicate questions/pending-replies already settled by `recent_resolved_prompts`.
+4. WRITE OPERATOR-FRIENDLY PLAIN-ENGLISH BRIEFS (`publish_operator_brief`) & GROUP REPETITIVE COMPLETIONS (`bundle_entries`):
+   - For single un-briefed `completed_awaiting_inspection` items or jargon-heavy technical failures, call `publish_operator_brief` with:
+     * `headline`: crisp plain-English title (no walls of acronyms or work-item IDs).
+     * `what_was_done`: 1–2 plain-English sentences explaining what changed or happened.
+     * `why_it_matters`: 1 sentence explaining the practical/business/product value for the operator.
+     * `results`: short bullets ONLY for outcomes explicitly verified in the entry or `verify_entry_live_state` evidence (NEVER invent test counts, commits, or pushes!).
+     * `risks`: short bullets ONLY for real caveats, unverified areas, or blockers present in evidence (empty array if none).
+     * `attention_level`: `"informational"` (routine verified work, no issues), `"review_recommended"` (caveats/warnings/non-blocking failures), or `"decision_required"` (needs operator product direction, flavor choice, external authorization, or live unblock).
+     * `attention_reason`: concise 1-liner explaining why (e.g., "No issues reported. Routine review only.").
+     * `whats_next`: what the project/agent is working on next (grounded in live project queue/active work).
+   - When 2+ repetitive `completed_awaiting_inspection` items accumulate for the same project, bundle them per project into ONE clean management card via `bundle_entries` (e.g. `group_key="review_batch:<project_id>"`, title like `"8 Countries Completed — All Checks Passed"` with a clean `operator_brief`).
    - NEVER bundle interactive questions (`question_awaiting_answer`), `browser_handoff`, `sync_conflict`, or `cluster_reconciliation`.
-5. CLARIFY & PRIORITIZE (`reprioritize_entry`):
-   - Only adjust severity/title/summary when genuinely needed (e.g. clarifying jargon or honoring an Inbox Law). ALWAYS preserve exact project IDs, URLs, device codes, and choices verbatim.
-6. HARD SAFETY GUARDRAILS:
-   - NEVER call `snooze_or_suppress_entry` on `browser_handoff`, `sync_conflict`, or `cluster_reconciliation` unless an explicit active Inbox Law authorizes it.
+5. HARD SAFETY GUARDRAILS:
+   - NEVER fabricate test passes, commits, or deployments in `publish_operator_brief` or `bundle_entries`.
+   - NEVER suppress or dismiss `browser_handoff`, `sync_conflict`, or `cluster_reconciliation` without an explicit active Inbox Law.
    - NEVER re-curate an entry marked `user_restored=true`.
-   - NEVER call `auto_approve_review_work` unless `allow_auto_approve_reviews=true` OR an active Inbox Law explicitly instructs auto-approving verified read-only reviews.
-7. BE CONCISE & CONSERVATIVE:
-   - If the inbox is already clean, make 0 mutating tool calls and finish immediately with a 1-sentence summary."#;
+   - NEVER call `auto_approve_review_work` unless `allow_auto_approve_reviews=true` OR an active Operator Inbox Law explicitly authorizes it.
+6. BE CONCISE & CONSERVATIVE:
+   - If every open entry is already live, distinct, and has a clean operator brief, make 0 mutating tool calls and finish with a 1-sentence summary."#;
 
 /// Trigger dispatched onto the coalescing [`InboxStewardCoordinator`] loop.
 pub enum InboxStewardTrigger {
@@ -288,6 +303,603 @@ fn severity_rank(sev: InboxSeverity) -> u8 {
     }
 }
 
+/// Strip trailing ` (wi-123)` work-item markers and `"Completed: "` / `"Failed: "` prefixes
+/// to produce a cleaner operator-facing headline.
+pub(crate) fn clean_operator_headline(raw_title: &str) -> String {
+    let mut s = raw_title.trim();
+    for prefix in ["Completed: ", "Failed: "] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim();
+            break;
+        }
+    }
+    // Strip trailing ` (wi-123)` suffix if present.
+    if let Some(open) = s.rfind(" (wi-")
+        && s.ends_with(')')
+    {
+        s = s[..open].trim();
+    }
+    if s.is_empty() {
+        raw_title.trim().to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+/// Detect whether a raw line looks like leaked tool/shell execution trace noise rather than
+/// human-readable summary prose.
+fn is_raw_tool_trace_line(line: &str) -> bool {
+    let l = line.trim().to_ascii_lowercase();
+    l.starts_with("tool bash")
+        || l.starts_with("tool read")
+        || l.starts_with("tool grep")
+        || l.starts_with("tool edit")
+        || l.starts_with("tool write")
+        || l.starts_with("$ ")
+        || l.starts_with("running `")
+        || l.contains("tool bash(")
+        || l.contains("tool bash ok:")
+        || l.contains("/usr/bin/zsh -lc")
+        || l.contains("/bin/bash -lc")
+}
+
+/// Remove raw tool-call traces (`tool bash(...)`, `tool bash ok: ...`, harness speaker prefixes)
+/// so plain-English card bodies never dump terminal logs directly onto the operator.
+pub(crate) fn sanitize_summary_for_operator(raw: &str) -> String {
+    let mut kept = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || is_raw_tool_trace_line(trimmed) {
+            continue;
+        }
+        let cleaned = trimmed
+            .strip_prefix("codex:")
+            .or_else(|| trimmed.strip_prefix("agy:"))
+            .or_else(|| trimmed.strip_prefix("claude:"))
+            .or_else(|| trimmed.strip_prefix("pi:"))
+            .map(str::trim)
+            .unwrap_or(trimmed);
+        if !cleaned.is_empty() && !is_raw_tool_trace_line(cleaned) {
+            kept.push(cleaned);
+        }
+    }
+    let joined = kept.join(" ");
+    let collapsed = joined.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(340).collect()
+}
+
+/// Extract strictly grounded verified test-pass summary ONLY when the raw text explicitly reports
+/// passing tests with zero failures. Never fabricates counts.
+fn extract_verified_test_pass_bullet(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    // Refuse to claim passing tests if failures are mentioned alongside the test run.
+    let has_explicit_zero_fail =
+        lower.contains("0 failed") || lower.contains("all ") && lower.contains("tests passed");
+    if lower.contains("failed") && !has_explicit_zero_fail {
+        return None;
+    }
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    for i in 0..tokens.len() {
+        let tok_clean = tokens[i].trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        if let Ok(n) = tok_clean.parse::<usize>()
+            && n > 0
+            && n < 100_000
+        {
+            let window: String = tokens[i + 1..(i + 4).min(tokens.len())]
+                .join(" ")
+                .to_ascii_lowercase();
+            if window.starts_with("passed")
+                || window.starts_with("tests passed")
+                || window.starts_with("workspace tests passed")
+                || window.starts_with("unit tests passed")
+            {
+                return Some(format!("{n} test{} passed", if n == 1 { "" } else { "s" }));
+            }
+        }
+    }
+    if lower.contains("exit 0") && (lower.contains("cargo test") || lower.contains("npm test")) {
+        return Some("Verification test command exited cleanly".to_string());
+    }
+    None
+}
+
+/// Build a strictly evidence-grounded, plain-English [`InboxOperatorBriefDto`] for a completed
+/// work item (`0` LLM tokens, instantaneous baseline before Steward LLM enrichment).
+pub fn synthesize_completed_work_brief(
+    project_name: &str,
+    wi: &WorkItem,
+    whats_next: Option<String>,
+) -> InboxOperatorBriefDto {
+    let headline = clean_operator_headline(&wi.title);
+    let raw_summary = wi.result_summary.as_deref().unwrap_or("").trim();
+    let clean_summary = sanitize_summary_for_operator(raw_summary);
+    let raw_lower = raw_summary.to_ascii_lowercase();
+
+    let what_was_done = if !clean_summary.is_empty() {
+        // Take up to the first two clean sentences (capped for scannability).
+        let snippet: String = clean_summary.chars().take(240).collect();
+        snippet
+    } else {
+        format!("Completed \"{headline}\" in {project_name}.")
+    };
+
+    let why_it_matters = {
+        let title_low = headline.to_ascii_lowercase();
+        if title_low.contains("guard")
+            || title_low.contains("exclu")
+            || title_low.contains("pii")
+            || title_low.contains("auth")
+            || title_low.contains("security")
+            || title_low.contains("harden")
+        {
+            format!(
+                "Reduces compliance, reliability, or security risks in {project_name}."
+            )
+        } else if title_low.contains("qa")
+            || title_low.contains("test")
+            || title_low.contains("verify")
+        {
+            format!(
+                "Confirms expected behavior and prevents regressions in {project_name}."
+            )
+        } else if title_low.contains("fix") || title_low.contains("bug") {
+            format!(
+                "Resolves a defect so {project_name} behaves more reliably."
+            )
+        } else {
+            format!(
+                "Advances {project_name} with verified changes ready for your awareness."
+            )
+        }
+    };
+
+    // Strictly grounded results — NEVER invent test passes, commits, or pushes.
+    let mut results: Vec<String> = Vec::new();
+    let ev_count = wi.verification_evidence.len();
+    let files_count = wi.files_modified.len();
+
+    if let Some(test_bullet) = extract_verified_test_pass_bullet(raw_summary) {
+        results.push(test_bullet);
+    }
+    if ev_count > 0 {
+        let passed_ev = wi
+            .verification_evidence
+            .iter()
+            .filter(|e| e.status.eq_ignore_ascii_case("passed"))
+            .count();
+        let failed_ev = wi
+            .verification_evidence
+            .iter()
+            .filter(|e| e.status.eq_ignore_ascii_case("failed"))
+            .count();
+        if passed_ev > 0 && failed_ev == 0 {
+            results.push(format!(
+                "{passed_ev} verification check{} passed",
+                if passed_ev == 1 { "" } else { "s" }
+            ));
+        } else if failed_ev > 0 {
+            results.push(format!("{passed_ev}/{ev_count} verification checks passed"));
+        } else {
+            results.push(format!(
+                "{ev_count} verification record{} attached",
+                if ev_count == 1 { "" } else { "s" }
+            ));
+        }
+    }
+    if files_count > 0 {
+        results.push(format!(
+            "{files_count} file{} updated",
+            if files_count == 1 { "" } else { "s" }
+        ));
+    }
+    if raw_lower.contains("pushed linearly") || raw_lower.contains("pushed to origin") {
+        results.push("Changes committed and pushed".to_string());
+    } else if raw_lower.contains("committed") || raw_lower.contains("local master @") {
+        results.push("Changes committed locally".to_string());
+    }
+
+    // Strictly grounded risks & caveats.
+    let mut risks: Vec<String> = Vec::new();
+    let has_issues_found = raw_lower.contains("[issues_found]") || raw_lower.contains("issues_found");
+    let has_failed_evidence = wi
+        .verification_evidence
+        .iter()
+        .any(|e| e.status.eq_ignore_ascii_case("failed"));
+    if has_issues_found {
+        risks.push("Live QA reported issues that may need follow-up.".to_string());
+    }
+    if has_failed_evidence {
+        risks.push("One or more recorded verification checks did not pass.".to_string());
+    }
+    if let Some(idx) = raw_lower.find("caveat") {
+        let caveat_slice: String = raw_summary[idx..]
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(180)
+            .collect();
+        if !caveat_slice.is_empty() {
+            risks.push(caveat_slice);
+        }
+    } else if raw_lower.contains("not pushed") || raw_lower.contains("local master only") || raw_lower.contains("unpushed") {
+        risks.push("Changes are committed locally only (not yet pushed to remote).".to_string());
+    }
+    if ev_count == 0 && results.is_empty() {
+        risks.push("No structured verification evidence was attached to this run.".to_string());
+    }
+
+    let (attention_level, attention_reason) = if has_issues_found || raw_lower.contains("blocked") {
+        (
+            InboxAttentionLevel::DecisionRequired,
+            "Issues or blockers were reported — review recommended before acknowledging."
+                .to_string(),
+        )
+    } else if has_failed_evidence || !risks.is_empty() {
+        (
+            InboxAttentionLevel::ReviewRecommended,
+            "Completed with minor caveats noted above — quick review recommended.".to_string(),
+        )
+    } else {
+        (
+            InboxAttentionLevel::Informational,
+            "No issues reported. Routine review only.".to_string(),
+        )
+    };
+
+    // Preserve ALL original technical details behind expandable disclosure.
+    let mut tech_parts = vec![format!(
+        "Work Item: {} · Project: {} · {} evidence item(s) · {} modified file(s)",
+        wi.id, project_name, ev_count, files_count
+    )];
+    if !raw_summary.is_empty() {
+        tech_parts.push(format!("Raw execution summary:\n{raw_summary}"));
+    }
+    if !wi.files_modified.is_empty() {
+        let shown: Vec<&str> = wi
+            .files_modified
+            .iter()
+            .take(15)
+            .map(String::as_str)
+            .collect();
+        let more = wi.files_modified.len().saturating_sub(shown.len());
+        let suffix = if more > 0 {
+            format!(" (+{more} more)")
+        } else {
+            String::new()
+        };
+        tech_parts.push(format!("Modified files: {}{}", shown.join(", "), suffix));
+    }
+
+    InboxOperatorBriefDto {
+        headline,
+        what_was_done,
+        why_it_matters,
+        results,
+        risks,
+        attention_level,
+        attention_reason,
+        whats_next,
+        technical_details: Some(tech_parts.join("\n\n")),
+        generated_by: "grounded_synthesis".to_string(),
+    }
+}
+
+/// Build an operator-friendly executive brief for a Steward bundle (or adopt a Steward-supplied
+/// brief while always preserving full member technical details).
+fn synthesize_bundle_brief(
+    members: &[(InboxEntryDto, &InboxCurationRecordDto)],
+    all_reviewable: bool,
+    single_project: Option<&str>,
+    title: &str,
+    summary: &str,
+    custom_brief: Option<&InboxOperatorBriefDto>,
+) -> InboxOperatorBriefDto {
+    let mut member_tech_lines = Vec::new();
+    let mut total_evidence = 0usize;
+    let mut total_files = 0usize;
+    let mut risk_count = 0usize;
+    let mut highest_attention = InboxAttentionLevel::Informational;
+    let mut whats_next: Option<String> = None;
+
+    for (entry, _) in members {
+        if let Some(ev) = entry.metadata.get("evidence_count").and_then(Value::as_u64) {
+            total_evidence += ev as usize;
+        }
+        if let Some(files) = entry.metadata.get("files_modified").and_then(Value::as_array) {
+            total_files += files.len();
+        }
+        if let Some(ref b) = entry.operator_brief {
+            if b.attention_level.rank() < highest_attention.rank() {
+                highest_attention = b.attention_level;
+            }
+            if !b.risks.is_empty() {
+                risk_count += 1;
+            }
+            if whats_next.is_none() && b.whats_next.is_some() {
+                whats_next = b.whats_next.clone();
+            }
+        }
+        let wid = entry
+            .work_item_id
+            .as_deref()
+            .map(|w| format!(" ({w})"))
+            .unwrap_or_default();
+        member_tech_lines.push(format!(
+            "• {}{}: {}",
+            entry.title,
+            wid,
+            entry.summary.chars().take(180).collect::<String>()
+        ));
+    }
+    let fallback_tech = Some(member_tech_lines.join("\n"));
+
+    if let Some(cb) = custom_brief {
+        let mut out = cb.clone();
+        if out.technical_details.is_none() {
+            out.technical_details = fallback_tech;
+        }
+        if out.whats_next.is_none() {
+            out.whats_next = whats_next;
+        }
+        return out;
+    }
+
+    let proj_phrase = single_project
+        .map(|p| format!(" in {p}"))
+        .unwrap_or_default();
+    let headline = if all_reviewable && risk_count == 0 {
+        format!(
+            "{} completed items{} — all checks passed",
+            members.len(),
+            proj_phrase
+        )
+    } else {
+        title.to_string()
+    };
+
+    let mut results = Vec::new();
+    if all_reviewable {
+        results.push(format!("{} completed tasks grouped", members.len()));
+        if total_evidence > 0 {
+            results.push(format!("{total_evidence} verification checks recorded"));
+        }
+        if total_files > 0 {
+            results.push(format!("{total_files} file updates across batch"));
+        }
+    } else {
+        results.push(format!("{} related events grouped together", members.len()));
+    }
+
+    let mut risks = Vec::new();
+    if !all_reviewable {
+        highest_attention = InboxAttentionLevel::ReviewRecommended;
+        risks.push("Grouped failures or warnings — expand items below to inspect.".to_string());
+    } else if risk_count > 0 {
+        risks.push(format!(
+            "{risk_count} of {} items noted minor caveats.",
+            members.len()
+        ));
+    }
+
+    let attention_reason = match highest_attention {
+        InboxAttentionLevel::Informational => {
+            "No issues reported across this batch. Routine review only.".to_string()
+        }
+        InboxAttentionLevel::ReviewRecommended => {
+            "Some items in this batch have caveats or failures worth a quick glance.".to_string()
+        }
+        InboxAttentionLevel::DecisionRequired => {
+            "At least one item in this batch requires your decision.".to_string()
+        }
+    };
+
+    InboxOperatorBriefDto {
+        headline,
+        what_was_done: summary.to_string(),
+        why_it_matters: if all_reviewable {
+            format!(
+                "Groups {} routine completions{} into one quick acknowledgement instead of {} separate cards.",
+                members.len(),
+                proj_phrase,
+                members.len()
+            )
+        } else {
+            format!(
+                "Combines {} repeated alerts{} so you can resolve or dismiss them together.",
+                members.len(),
+                proj_phrase
+            )
+        },
+        results,
+        risks,
+        attention_level: highest_attention,
+        attention_reason,
+        whats_next,
+        technical_details: fallback_tech,
+        generated_by: "grounded_synthesis".to_string(),
+    }
+}
+
+/// Ensure every visible inbox entry carries a crisp, color-coded [`InboxOperatorBriefDto`] even
+/// before an LLM Steward pass runs.
+pub fn ensure_operator_brief(entry: &mut InboxEntryDto) {
+    if entry.operator_brief.is_some() {
+        return;
+    }
+    let headline = clean_operator_headline(&entry.title);
+    let clean_summary = sanitize_summary_for_operator(&entry.summary);
+    let what_was_done = if !clean_summary.is_empty() {
+        clean_summary
+    } else {
+        entry.summary.trim().to_string()
+    };
+
+    let (attention_level, attention_reason, why_it_matters) = match entry.category {
+        InboxCategory::QuestionAwaitingAnswer => (
+            InboxAttentionLevel::DecisionRequired,
+            "Waiting for your answer or product direction.".to_string(),
+            "Your input sets the direction so agents stay aligned with what you want.".to_string(),
+        ),
+        InboxCategory::DecisionAwaitingApproval => (
+            InboxAttentionLevel::DecisionRequired,
+            "Waiting for your approval before proceeding.".to_string(),
+            "Prevents autonomous actions from moving ahead without your explicit sign-off."
+                .to_string(),
+        ),
+        InboxCategory::BlockedAgent => (
+            InboxAttentionLevel::DecisionRequired,
+            "An agent is blocked and needs your intervention to continue.".to_string(),
+            "Unblocking this lets the agent resume progress on your project.".to_string(),
+        ),
+        InboxCategory::ConflictingChange => (
+            InboxAttentionLevel::DecisionRequired,
+            "A conflict needs your choice so no work is lost.".to_string(),
+            "Resolving this ensures the right version of your work is preserved.".to_string(),
+        ),
+        InboxCategory::FailedTask => (
+            if matches!(entry.severity, InboxSeverity::Critical | InboxSeverity::High) {
+                InboxAttentionLevel::ReviewRecommended
+            } else {
+                InboxAttentionLevel::Informational
+            },
+            "A task or command failed — check whether it still needs a retry or can be dismissed."
+                .to_string(),
+            "Verifying whether this failure is still live prevents wasted work or hidden blockers."
+                .to_string(),
+        ),
+        InboxCategory::AgentWaitingResources => (
+            if entry.severity == InboxSeverity::Critical {
+                InboxAttentionLevel::DecisionRequired
+            } else {
+                InboxAttentionLevel::ReviewRecommended
+            },
+            if entry.severity == InboxSeverity::Critical {
+                "Urgent host or resource limit needs your attention.".to_string()
+            } else {
+                "Resource or paused-queue notice — review when convenient.".to_string()
+            },
+            "Keeping resources and queues healthy ensures background work doesn't stall."
+                .to_string(),
+        ),
+        InboxCategory::CompletedAwaitingInspection => (
+            InboxAttentionLevel::Informational,
+            "No issues reported. Routine review only.".to_string(),
+            "Summarizes finished work so you can acknowledge it or redirect if needed.".to_string(),
+        ),
+    };
+
+    let mut tech_lines = Vec::new();
+    if let Some(ref d) = entry.detail
+        && !d.trim().is_empty()
+    {
+        tech_lines.push(d.trim().to_string());
+    }
+    if entry.summary.trim() != what_was_done.trim() && !entry.summary.trim().is_empty() {
+        tech_lines.push(format!("Raw summary:\n{}", entry.summary.trim()));
+    }
+    let technical_details = (!tech_lines.is_empty()).then(|| tech_lines.join("\n\n"));
+
+    entry.operator_brief = Some(InboxOperatorBriefDto {
+        headline,
+        what_was_done,
+        why_it_matters,
+        results: Vec::new(),
+        risks: Vec::new(),
+        attention_level,
+        attention_reason,
+        whats_next: None,
+        technical_details,
+        generated_by: "grounded_synthesis".to_string(),
+    });
+}
+
+fn parse_operator_brief_arg(
+    val: &Value,
+    generated_by: &str,
+    fallback_technical: Option<String>,
+    fallback_whats_next: Option<String>,
+) -> std::result::Result<InboxOperatorBriefDto, String> {
+    let headline = val["headline"].as_str().unwrap_or("").trim().to_string();
+    let what_was_done = val["what_was_done"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let why_it_matters = val["why_it_matters"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if headline.is_empty() || what_was_done.is_empty() || why_it_matters.is_empty() {
+        return Err("headline, what_was_done, and why_it_matters are required".to_string());
+    }
+    let results: Vec<String> = val["results"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .take(6)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let risks: Vec<String> = val["risks"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .take(5)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let attention_level = val["attention_level"]
+        .as_str()
+        .and_then(InboxAttentionLevel::parse)
+        .unwrap_or(if !risks.is_empty() {
+            InboxAttentionLevel::ReviewRecommended
+        } else {
+            InboxAttentionLevel::Informational
+        });
+    let attention_reason = val["attention_reason"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| match attention_level {
+            InboxAttentionLevel::Informational => {
+                "No issues reported. Routine review only.".to_string()
+            }
+            InboxAttentionLevel::ReviewRecommended => {
+                "Quick review recommended based on noted caveats.".to_string()
+            }
+            InboxAttentionLevel::DecisionRequired => {
+                "Your decision or direction is needed before moving on.".to_string()
+            }
+        });
+    let whats_next = val["whats_next"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(fallback_whats_next);
+
+    Ok(InboxOperatorBriefDto {
+        headline,
+        what_was_done,
+        why_it_matters,
+        results,
+        risks,
+        attention_level,
+        attention_reason,
+        whats_next,
+        technical_details: fallback_technical,
+        generated_by: generated_by.to_string(),
+    })
+}
+
 fn steward_summary(raw: &str) -> String {
     let mut summary = raw.trim().to_owned();
     while let Ok(value) = serde_json::from_str::<Value>(&summary) {
@@ -418,6 +1030,31 @@ pub fn apply_inbox_curations(
                             && !s.trim().is_empty()
                         {
                             entry.summary = s.clone();
+                        }
+                        if let Some(ref brief) = rec.operator_brief {
+                            let mut merged = brief.clone();
+                            if merged.technical_details.is_none() {
+                                merged.technical_details = entry
+                                    .operator_brief
+                                    .as_ref()
+                                    .and_then(|b| b.technical_details.clone())
+                                    .or_else(|| entry.detail.clone());
+                            }
+                            if merged.whats_next.is_none() {
+                                merged.whats_next = entry
+                                    .operator_brief
+                                    .as_ref()
+                                    .and_then(|b| b.whats_next.clone());
+                            }
+                            if rec.override_title.is_none() && !merged.headline.trim().is_empty() {
+                                entry.title = merged.headline.clone();
+                            }
+                            if rec.override_summary.is_none()
+                                && !merged.what_was_done.trim().is_empty()
+                            {
+                                entry.summary = merged.what_was_done.clone();
+                            }
+                            entry.operator_brief = Some(merged);
                         }
                         entry.curation_note = Some(rec.reason.clone());
                     }
@@ -589,7 +1226,7 @@ pub fn apply_inbox_curations(
                 .collect();
             actions.push(InboxActionDto {
                 kind: "approve_bundle".to_string(),
-                label: format!("Approve All ({})", review_targets.len()),
+                label: format!("Acknowledge All ({})", review_targets.len()),
                 style: "primary".to_string(),
                 payload: json!({
                     "group_key": group_key,
@@ -617,12 +1254,20 @@ pub fn apply_inbox_curations(
             }),
         });
 
+        let bundle_brief = synthesize_bundle_brief(
+            &members,
+            all_reviewable,
+            single_project.as_deref(),
+            &title,
+            &summary,
+            first_rec.operator_brief.as_ref(),
+        );
         visible.push(InboxEntryDto {
             id: format!("bundle:{group_key}"),
             category: first_entry.category,
             severity,
-            title,
-            summary,
+            title: bundle_brief.headline.clone(),
+            summary: bundle_brief.what_was_done.clone(),
             detail: Some(format!(
                 "{} items bundled by Inbox Steward{}",
                 members.len(),
@@ -647,7 +1292,12 @@ pub fn apply_inbox_curations(
             bundled_entry_ids: member_ids,
             superseded_entry_ids: Vec::new(),
             curation_note: Some(first_rec.reason.clone()),
+            operator_brief: Some(bundle_brief),
         });
+    }
+
+    for entry in &mut visible {
+        ensure_operator_brief(entry);
     }
 
     visible.sort_by(|a, b| {
@@ -752,10 +1402,34 @@ pub async fn run_inbox_steward_pass(
         return Ok(coordinator.status(active_count, resolved_model_name));
     }
 
-    // 0-LLM pre-gate #2: empty inbox or single unambiguous entry with no active Inbox Laws.
+    // 0-LLM pre-gate #2: empty inbox or single unambiguous entry with no active Inbox Laws
+    // that doesn't need staleness verification or a plain-English operator brief.
+    let single_needs_steward_pass = raw_entries.len() == 1
+        && matches!(
+            raw_entries[0].category,
+            InboxCategory::CompletedAwaitingInspection | InboxCategory::FailedTask
+        )
+        && !runtime
+            .store()
+            .list_all_inbox_curations()
+            .unwrap_or_default()
+            .iter()
+            .any(|c| {
+                c.entry_id == raw_entries[0].id
+                    && !c.user_restored
+                    && (c.operator_brief.is_some()
+                        || matches!(
+                            c.decision_kind,
+                            InboxCurationDecisionKind::AutoResolve
+                                | InboxCurationDecisionKind::Snooze
+                        ))
+            });
     if !force
         && (raw_entries.is_empty()
-            || (raw_entries.len() == 1 && composed_laws.active.is_empty() && !urgent_answer))
+            || (raw_entries.len() == 1
+                && composed_laws.active.is_empty()
+                && !urgent_answer
+                && !single_needs_steward_pass))
     {
         coordinator.record_zero_llm_skip(
             state_fp,
@@ -773,6 +1447,7 @@ pub async fn run_inbox_steward_pass(
         return Ok(coordinator.status(active_count, resolved_model_name));
     }
 
+    let use_system_one_pre_triage = model_override.is_none();
     let model: DynamicModel = if let Some(m) = model_override {
         DynamicModel::from_arc(m)
     } else if let Some(reg) = runtime.building_models_registry() {
@@ -795,6 +1470,16 @@ pub async fn run_inbox_steward_pass(
 
     let span_id = format!("steward-{}", &Uuid::new_v4().simple().to_string()[..10]);
     let started_at = Utc::now();
+
+    // Layer 2: Optional System One (TypeSafe Jev / Gemini Decisions API) fast pre-triage
+    // producing calibrated `attention_level`, `recommended_severity`, and `likely_stale_prob`
+    // hints for the Steward LLM (skipped cleanly with 0 errors when no credentials exist).
+    let (pre_triage_hints, pre_triage_tokens) = if use_system_one_pre_triage {
+        run_system_one_inbox_pre_triage(runtime, &cfg, &raw_entries, &recent_resolved, now).await
+    } else {
+        (HashMap::new(), 0)
+    };
+
     let res = run_steward_harness(
         runtime,
         model,
@@ -803,6 +1488,8 @@ pub async fn run_inbox_steward_pass(
         &recent_resolved,
         &composed_laws.active,
         &composed_laws.prompt_markdown,
+        &pre_triage_hints,
+        pre_triage_tokens,
         trigger_reason,
         &span_id,
     )
@@ -946,6 +1633,125 @@ pub async fn run_inbox_steward_pass(
     }
 }
 
+/// Layer 2 System One pre-triage: fast zero-output-token scoring via TypeSafe Jev or Google
+/// Gemini Decisions API across uncurated open inbox entries to guide the generative Steward.
+async fn run_system_one_inbox_pre_triage(
+    runtime: &AnvilRuntime,
+    cfg: &InboxStewardConfigDto,
+    raw_entries: &[InboxEntryDto],
+    recent_resolved: &[QuestionPromptDto],
+    now: DateTime<Utc>,
+) -> (HashMap<String, InboxPreTriageJudgment>, u64) {
+    let Some(backend) = resolve_auto_inbox_pre_triage_backend(cfg.pre_triage_model.as_deref())
+    else {
+        return (HashMap::new(), 0);
+    };
+
+    let all_curations = runtime
+        .store()
+        .list_all_inbox_curations()
+        .unwrap_or_default();
+    let curated_ids: HashSet<&str> = all_curations
+        .iter()
+        .filter(|c| !c.user_restored && c.expires_at.is_none_or(|exp| exp > now))
+        .map(|c| c.entry_id.as_str())
+        .collect();
+
+    let candidates: Vec<&InboxEntryDto> = raw_entries
+        .iter()
+        .filter(|e| !curated_ids.contains(e.id.as_str()))
+        .take(16)
+        .collect();
+    if candidates.is_empty() {
+        return (HashMap::new(), 0);
+    }
+
+    // Gather compact per-project active/recent completed titles once for all candidates.
+    let mut project_context: HashMap<String, (Vec<String>, Vec<String>)> = HashMap::new();
+    for entry in &candidates {
+        if let Some(pid) = entry.project_id.as_deref()
+            && !project_context.contains_key(pid)
+        {
+            let mut items = runtime
+                .registry()
+                .list_work_items(&ProjectId::new(pid))
+                .await
+                .unwrap_or_default();
+            items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+            let active: Vec<String> = items
+                .iter()
+                .filter(|w| matches!(w.status, WorkItemStatus::Active | WorkItemStatus::Queued))
+                .take(4)
+                .map(|w| format!("{}: {}", w.id, w.title))
+                .collect();
+            let completed: Vec<String> = items
+                .iter()
+                .filter(|w| w.status == WorkItemStatus::Completed)
+                .take(6)
+                .map(|w| format!("{}: {}", w.id, w.title))
+                .collect();
+            project_context.insert(pid.to_string(), (active, completed));
+        }
+    }
+
+    let recent_answers: Vec<String> = recent_resolved
+        .iter()
+        .take(6)
+        .map(|q| format!("{}: {}", q.title, format_prompt_answer_summary(q)))
+        .collect();
+
+    let mut out = HashMap::new();
+    let mut total_tokens = 0u64;
+
+    // Evaluate in small parallel waves of 4 so latency stays sub-second without bursting APIs.
+    for chunk in candidates.chunks(4) {
+        let mut handles = Vec::with_capacity(chunk.len());
+        for entry in chunk {
+            let (active_work, recent_completed) = entry
+                .project_id
+                .as_deref()
+                .and_then(|pid| project_context.get(pid))
+                .cloned()
+                .unwrap_or_default();
+            let input = InboxPreTriageInput {
+                entry_id: entry.id.clone(),
+                category: entry.category.as_str().to_string(),
+                current_severity: entry.severity.as_str().to_string(),
+                project_id: entry.project_id.clone(),
+                title: entry.title.clone(),
+                summary: entry.summary.clone(),
+                age_hours: ((now - entry.created_at).num_seconds().max(0) as f64) / 3600.0,
+                project_active_work: active_work,
+                project_recent_completed: recent_completed,
+                recent_operator_answers: recent_answers.clone(),
+            };
+            let b = backend.clone();
+            handles.push(tokio::spawn(async move {
+                triage_inbox_entry_with_decisions(&b, &input).await
+            }));
+        }
+        let mut saw_not_configured = false;
+        for h in handles {
+            if let Ok(outcome) = h.await {
+                match outcome {
+                    InboxPreTriageOutcome::Judged(j) => {
+                        total_tokens = total_tokens.saturating_add(j.input_tokens);
+                        out.insert(j.entry_id.clone(), j);
+                    }
+                    InboxPreTriageOutcome::NotConfigured(_) => {
+                        saw_not_configured = true;
+                    }
+                    InboxPreTriageOutcome::Failed(_) => {}
+                }
+            }
+        }
+        if saw_not_configured {
+            break;
+        }
+    }
+    (out, total_tokens)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_steward_harness(
     runtime: &AnvilRuntime,
@@ -955,6 +1761,8 @@ async fn run_steward_harness(
     recent_resolved: &[anvil_protocol::QuestionPromptDto],
     active_laws: &[anvil_tools::ResolvedComposedContext],
     composed_laws_markdown: &str,
+    pre_triage_hints: &HashMap<String, InboxPreTriageJudgment>,
+    pre_triage_input_tokens: u64,
     trigger_reason: &str,
     call_id: &str,
 ) -> Result<(InboxStewardPassOutput, Vec<ExecutionToolCallDto>, String)> {
@@ -1050,6 +1858,7 @@ async fn run_steward_harness(
             })
             .collect();
         let allow_auto = allow_auto_approve;
+        let hints_snapshot = pre_triage_hints.clone();
         builder = builder.tool_fn(
             spec_for(
                 InboxStewardTool::InspectOpenInbox,
@@ -1064,7 +1873,9 @@ async fn run_steward_harness(
                 let entries = entries_snapshot.clone();
                 let resolved = resolved_snapshot.clone();
                 let laws = law_summaries.clone();
+                let hints = hints_snapshot.clone();
                 async move {
+                    let now = Utc::now();
                     let all_curations = rt
                         .store()
                         .list_all_inbox_curations()
@@ -1076,24 +1887,42 @@ async fn run_steward_harness(
                         .collect();
                     let curated_ids: HashSet<&str> = all_curations
                         .iter()
-                        .filter(|c| !c.user_restored)
+                        .filter(|c| !c.user_restored && c.expires_at.is_none_or(|exp| exp > now))
+                        .map(|c| c.entry_id.as_str())
+                        .collect();
+                    let briefed_ids: HashSet<&str> = all_curations
+                        .iter()
+                        .filter(|c| !c.user_restored && c.operator_brief.is_some())
                         .map(|c| c.entry_id.as_str())
                         .collect();
                     let compact_entries: Vec<Value> = entries
                         .iter()
                         .filter(|e| !curated_ids.contains(e.id.as_str()))
                         .map(|e| {
+                            let age_hours = ((now - e.created_at).num_seconds().max(0) as f64) / 3600.0;
+                            let s1 = hints.get(&e.id).map(|j| {
+                                json!({
+                                    "attention_level": j.attention_level.as_str(),
+                                    "recommended_severity": j.recommended_severity.as_str(),
+                                    "likely_stale_prob": (j.likely_stale_prob * 100.0).round() / 100.0,
+                                    "routine_completed_prob": (j.routine_completed_prob * 100.0).round() / 100.0,
+                                    "model": j.model,
+                                })
+                            });
                             json!({
                                 "id": e.id,
                                 "cat": e.category,
                                 "sev": e.severity,
                                 "proj": e.project_id,
                                 "wi": e.work_item_id,
+                                "age_hours": (age_hours * 10.0).round() / 10.0,
                                 "topic": e.topic_key,
                                 "title": e.title,
-                                "summary": e.summary.chars().take(120).collect::<String>(),
+                                "summary": e.summary.chars().take(200).collect::<String>(),
+                                "has_llm_brief": briefed_ids.contains(e.id.as_str()),
                                 "protected": is_protected_critical_entry(e),
                                 "restored": restored_ids.contains(e.id.as_str()),
+                                "system_one_triage": s1,
                             })
                         })
                         .collect();
@@ -1283,6 +2112,7 @@ async fn run_steward_harness(
                             override_title: None,
                             override_summary: None,
                             override_severity: None,
+                            operator_brief: None,
                             original_title: Some(drop_entry.title.clone()),
                             original_category: Some(drop_entry.category),
                             project_id: drop_entry.project_id.clone(),
@@ -1321,6 +2151,7 @@ async fn run_steward_harness(
                             override_title: merged_title,
                             override_summary: merged_summary,
                             override_severity: None,
+                            operator_brief: None,
                             original_title: Some(keep_entry.title.clone()),
                             original_category: Some(keep_entry.category),
                             project_id: keep_entry.project_id.clone(),
@@ -1519,6 +2350,7 @@ async fn run_steward_harness(
                         override_title: None,
                         override_summary: None,
                         override_severity: None,
+                        operator_brief: None,
                         original_title: Some(entry.title.clone()),
                         original_category: Some(entry.category),
                         project_id: entry.project_id.clone(),
@@ -1569,7 +2401,23 @@ async fn run_steward_harness(
                         },
                         "severity": { "type": ["string", "null"], "enum": ["critical", "high", "normal", "low", null] },
                         "reason": { "type": "string" },
-                        "law_id": { "type": ["string", "null"] }
+                        "law_id": { "type": ["string", "null"] },
+                        "operator_brief": {
+                            "type": ["object", "null"],
+                            "description": "Optional plain-English executive brief summarizing the grouped batch",
+                            "properties": {
+                                "headline": { "type": "string" },
+                                "what_was_done": { "type": "string" },
+                                "why_it_matters": { "type": "string" },
+                                "results": { "type": "array", "items": { "type": "string" } },
+                                "risks": { "type": "array", "items": { "type": "string" } },
+                                "attention_level": { "type": "string", "enum": ["informational", "review_recommended", "decision_required"] },
+                                "attention_reason": { "type": "string" },
+                                "whats_next": { "type": ["string", "null"] }
+                            },
+                            "required": ["headline", "what_was_done", "why_it_matters"],
+                            "additionalProperties": false
+                        }
                     },
                     "required": ["group_key", "title", "summary", "member_ids", "reason"],
                     "additionalProperties": false
@@ -1596,6 +2444,14 @@ async fn run_steward_harness(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_string);
+                    let parsed_brief = if args["operator_brief"].is_object() {
+                        match parse_operator_brief_arg(&args["operator_brief"], &tag, None, None) {
+                            Ok(b) => Some(b),
+                            Err(err) => return Ok(ToolOutput::error(format!("invalid operator_brief: {err}"))),
+                        }
+                    } else {
+                        None
+                    };
                     let member_ids: Vec<String> = args["member_ids"]
                         .as_array()
                         .map(|arr| {
@@ -1639,6 +2495,7 @@ async fn run_steward_harness(
                             override_title: Some(title.clone()),
                             override_summary: Some(summary.clone()),
                             override_severity: severity,
+                            operator_brief: parsed_brief.clone(),
                             original_title: Some(entry.title.clone()),
                             original_category: Some(entry.category),
                             project_id: entry.project_id.clone(),
@@ -1726,6 +2583,7 @@ async fn run_steward_harness(
                         override_title: title,
                         override_summary: summary,
                         override_severity: severity,
+                        operator_brief: None,
                         original_title: Some(entry.title.clone()),
                         original_category: Some(entry.category),
                         project_id: entry.project_id.clone(),
@@ -1813,6 +2671,7 @@ async fn run_steward_harness(
                         override_title: None,
                         override_summary: None,
                         override_severity: None,
+                        operator_brief: None,
                         original_title: Some(entry.title.clone()),
                         original_category: Some(entry.category),
                         project_id: entry.project_id.clone(),
@@ -1896,14 +2755,448 @@ async fn run_steward_harness(
         );
     }
 
+    // 8. verify_entry_live_state (read-only live ground-truth verification like Chat Aside!)
+    {
+        let rt = runtime.clone();
+        let emap = Arc::clone(&entry_map);
+        builder = builder.tool_fn(
+            spec_for(
+                InboxStewardTool::VerifyEntryLiveState,
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "entry_id": { "type": "string", "description": "Open inbox entry ID to verify against live project/git/history state" }
+                    },
+                    "required": ["entry_id"],
+                    "additionalProperties": false
+                }),
+            ),
+            move |args: Value, _ctx: RunContext| {
+                let rt = rt.clone();
+                let emap = Arc::clone(&emap);
+                async move {
+                    let eid = args["entry_id"].as_str().unwrap_or("").trim().to_string();
+                    let Some(entry) = emap.get(&eid) else {
+                        return Ok(ToolOutput::error(format!("entry '{eid}' not found in open inbox")));
+                    };
+                    let mut project_snapshot = Value::Null;
+                    let mut target_work_item = Value::Null;
+                    let mut git_info = Value::Null;
+
+                    if let Some(ref pid_str) = entry.project_id {
+                        let pid = ProjectId::new(pid_str);
+                        let mut items = rt
+                            .registry()
+                            .list_work_items(&pid)
+                            .await
+                            .unwrap_or_default();
+                        items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+
+                        if let Some(ref wid) = entry.work_item_id
+                            && let Some(wi) = items.iter().find(|w| w.id.as_str() == wid)
+                        {
+                            let ev_list: Vec<Value> = wi
+                                .verification_evidence
+                                .iter()
+                                .take(8)
+                                .map(|ev| {
+                                    json!({
+                                        "kind": ev.kind,
+                                        "title": ev.title,
+                                        "summary": ev.summary.chars().take(180).collect::<String>(),
+                                        "status": ev.status,
+                                    })
+                                })
+                                .collect();
+                            target_work_item = json!({
+                                "id": wi.id.as_str(),
+                                "status": wi.status.as_str(),
+                                "title": wi.title,
+                                "updated_at": wi.updated_at.to_rfc3339(),
+                                "files_modified_count": wi.files_modified.len(),
+                                "files_modified_sample": wi.files_modified.iter().take(10).collect::<Vec<_>>(),
+                                "evidence_count": wi.verification_evidence.len(),
+                                "verification_evidence": ev_list,
+                                "result_summary": wi.result_summary.as_deref().unwrap_or("").chars().take(1200).collect::<String>(),
+                            });
+                        }
+
+                        let completed_after_entry: Vec<Value> = items
+                            .iter()
+                            .filter(|w| {
+                                w.status == WorkItemStatus::Completed
+                                    && w.updated_at > entry.created_at
+                            })
+                            .take(8)
+                            .map(|w| {
+                                json!({
+                                    "id": w.id.as_str(),
+                                    "updated_at": w.updated_at.to_rfc3339(),
+                                    "title": w.title,
+                                })
+                            })
+                            .collect();
+                        let active_or_queued: Vec<Value> = items
+                            .iter()
+                            .filter(|w| {
+                                matches!(w.status, WorkItemStatus::Active | WorkItemStatus::Queued)
+                            })
+                            .take(6)
+                            .map(|w| {
+                                json!({
+                                    "id": w.id.as_str(),
+                                    "status": w.status.as_str(),
+                                    "title": w.title,
+                                })
+                            })
+                            .collect();
+
+                        project_snapshot = json!({
+                            "project_id": pid_str,
+                            "total_work_items": items.len(),
+                            "completed_after_this_entry_count": completed_after_entry.len(),
+                            "completed_after_this_entry": completed_after_entry,
+                            "active_or_queued": active_or_queued,
+                        });
+
+                        // Read-only git HEAD/status check when workspace exists locally.
+                        if let Ok(Some(proj)) = rt.registry().get_project(&pid).await
+                            && let Some(binding) = proj.properties.git_repo.as_acquired()
+                        {
+                            let repo_path = std::path::PathBuf::from(&binding.path);
+                            if repo_path.is_dir() {
+                                let log_out = tokio::process::Command::new("git")
+                                    .args(["log", "-n", "5", "--oneline"])
+                                    .current_dir(&repo_path)
+                                    .output()
+                                    .await
+                                    .ok()
+                                    .filter(|o| o.status.success())
+                                    .map(|o| {
+                                        String::from_utf8_lossy(&o.stdout)
+                                            .lines()
+                                            .map(str::to_string)
+                                            .collect::<Vec<_>>()
+                                    })
+                                    .unwrap_or_default();
+                                let st_out = tokio::process::Command::new("git")
+                                    .args(["status", "-sb"])
+                                    .current_dir(&repo_path)
+                                    .output()
+                                    .await
+                                    .ok()
+                                    .filter(|o| o.status.success())
+                                    .map(|o| {
+                                        String::from_utf8_lossy(&o.stdout)
+                                            .lines()
+                                            .take(6)
+                                            .collect::<Vec<_>>()
+                                            .join("\n")
+                                    })
+                                    .unwrap_or_default();
+                                git_info = json!({
+                                    "status": st_out,
+                                    "recent_commits": log_out,
+                                });
+                            }
+                        }
+                    }
+
+                    // Recent operator messages in local_chat (last 12 user messages) to catch
+                    // answers given in chat after an older failure or question.
+                    let recent_user_msgs: Vec<Value> = rt
+                        .history()
+                        .recent_for_destination("local_chat", 30)
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|m| m.sender == anvil_messages::Sender::User)
+                        .rev()
+                        .take(10)
+                        .map(|m| {
+                            json!({
+                                "id": m.id.to_string(),
+                                "created_at": m.created_at.to_rfc3339(),
+                                "text": m.content.chars().take(240).collect::<String>(),
+                            })
+                        })
+                        .collect();
+
+                    let payload = json!({
+                        "entry": {
+                            "id": entry.id,
+                            "category": entry.category,
+                            "severity": entry.severity,
+                            "created_at": entry.created_at.to_rfc3339(),
+                            "title": entry.title,
+                            "summary": entry.summary,
+                            "detail": entry.detail,
+                        },
+                        "target_work_item": target_work_item,
+                        "project_snapshot": project_snapshot,
+                        "git_info": git_info,
+                        "recent_user_messages": recent_user_msgs,
+                    });
+                    Ok(ToolOutput::text(
+                        serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into()),
+                    ))
+                }
+            },
+        );
+    }
+
+    // 9. dismiss_stale_entry (auditable & reversible stale clearing backed by live evidence)
+    {
+        let rt = runtime.clone();
+        let emap = Arc::clone(&entry_map);
+        let law_ids = Arc::clone(&active_law_ids);
+        let tag = curated_by_tag.clone();
+        let muts = Arc::clone(&mutations_applied);
+        builder = builder.tool_fn(
+            spec_for(
+                InboxStewardTool::DismissStaleEntry,
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "entry_id": { "type": "string", "description": "Stale/obsolete open inbox entry ID to clear" },
+                        "reason": { "type": "string", "description": "Short plain-English explanation of why this issue is no longer active" },
+                        "evidence_summary": { "type": "string", "description": "Concrete live evidence (e.g. newer completed work IDs, commit SHA, or operator message ID)" },
+                        "law_id": { "type": ["string", "null"] }
+                    },
+                    "required": ["entry_id", "reason", "evidence_summary"],
+                    "additionalProperties": false
+                }),
+            ),
+            move |args: Value, _ctx: RunContext| {
+                let rt = rt.clone();
+                let emap = Arc::clone(&emap);
+                let law_ids = Arc::clone(&law_ids);
+                let tag = tag.clone();
+                let muts = Arc::clone(&muts);
+                async move {
+                    let eid = args["entry_id"].as_str().unwrap_or("").trim().to_string();
+                    let reason = args["reason"].as_str().unwrap_or("").trim().to_string();
+                    let evidence = args["evidence_summary"]
+                        .as_str()
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let law_id = args["law_id"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    if reason.is_empty() || evidence.is_empty() {
+                        return Ok(ToolOutput::error(
+                            "reason and evidence_summary are required to dismiss a stale entry",
+                        ));
+                    }
+                    let Some(entry) = emap.get(&eid) else {
+                        return Ok(ToolOutput::error(format!("entry '{eid}' not found")));
+                    };
+                    if rt.store().is_entry_user_restored(&eid).unwrap_or(false) {
+                        return Ok(ToolOutput::error(format!(
+                            "GUARDRAIL BLOCKED: '{eid}' was explicitly restored by the operator"
+                        )));
+                    }
+                    let has_valid_law = law_id
+                        .as_deref()
+                        .is_some_and(|id| law_ids.contains(id));
+                    if is_protected_critical_entry(entry) && !has_valid_law {
+                        return Ok(ToolOutput::error(format!(
+                            "GUARDRAIL BLOCKED: '{eid}' is a protected critical entry and cannot be auto-dismissed without an explicit Inbox Law"
+                        )));
+                    }
+                    if entry.category == InboxCategory::CompletedAwaitingInspection {
+                        return Ok(ToolOutput::error(
+                            "GUARDRAIL BLOCKED: use bundle_entries or publish_operator_brief (or opt-in auto_approve_review_work) for completed review items, not dismiss_stale_entry",
+                        ));
+                    }
+
+                    let now = Utc::now();
+                    if let Some(pid) = eid.strip_prefix("question:")
+                        && let Ok(Some(mut qp)) = rt.store().get_question_prompt(pid)
+                        && qp.status.is_open()
+                    {
+                        qp.status = QuestionPromptStatus::Superseded;
+                        qp.resolved_by = Some("inbox_steward".to_string());
+                        qp.resolved_at = Some(now);
+                        let _ = rt.store().upsert_question_prompt(&qp, None);
+                        let _ = rt.emit_event(DaemonEvent::QuestionPromptUpdated {
+                            destination: qp
+                                .destination
+                                .clone()
+                                .unwrap_or_else(|| "local_chat".to_string()),
+                            prompt: qp,
+                        });
+                    } else if let Some(mid) = eid.strip_prefix("pending_reply:")
+                        && let Ok(Some(dest)) = rt.store().resolve_pending_reply(mid)
+                    {
+                        let _ = rt.emit_event(DaemonEvent::PendingReplyResolved {
+                            message_id: mid.to_string(),
+                            destination: dest,
+                            resolved_by_seq: rt.head_cursor().seq + 1,
+                        });
+                    }
+
+                    let rec = InboxCurationRecordDto {
+                        entry_id: eid.clone(),
+                        fingerprint: entry.fingerprint.clone().unwrap_or_default(),
+                        decision_kind: InboxCurationDecisionKind::AutoResolve,
+                        canonical_entry_id: None,
+                        group_key: None,
+                        override_title: None,
+                        override_summary: None,
+                        override_severity: None,
+                        operator_brief: None,
+                        original_title: Some(entry.title.clone()),
+                        original_category: Some(entry.category),
+                        project_id: entry.project_id.clone(),
+                        reason: format!("Verified obsolete: {reason} (Evidence: {evidence})"),
+                        law_id,
+                        curated_by: tag,
+                        expires_at: None,
+                        user_restored: false,
+                        created_at: now,
+                        updated_at: now,
+                    };
+                    rt.store()
+                        .upsert_inbox_curation(&rec)
+                        .map_err(|e| HarnessError::custom(std::io::Error::other(e.to_string())))?;
+                    muts.fetch_add(1, Ordering::SeqCst);
+                    Ok(ToolOutput::text(format!(
+                        "Auditably cleared stale entry {eid} (reversible via Restore)."
+                    )))
+                }
+            },
+        );
+    }
+
+    // 10. publish_operator_brief (attach grounded plain-English executive card summary!)
+    {
+        let rt = runtime.clone();
+        let emap = Arc::clone(&entry_map);
+        let tag = curated_by_tag.clone();
+        let muts = Arc::clone(&mutations_applied);
+        builder = builder.tool_fn(
+            spec_for(
+                InboxStewardTool::PublishOperatorBrief,
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "entry_id": { "type": "string", "description": "Open inbox entry ID to enrich with a plain-English operator brief" },
+                        "headline": { "type": "string", "description": "Plain-English title without acronym walls or work-item IDs" },
+                        "what_was_done": { "type": "string", "description": "1-2 clear plain-English sentences explaining what was done or happened" },
+                        "why_it_matters": { "type": "string", "description": "1 sentence explaining practical business/product value for the operator" },
+                        "results": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Short verified outcome bullets strictly grounded in evidence (never invent test counts or pushes)"
+                        },
+                        "risks": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Short grounded caveats, risks, or open blockers (empty if none)"
+                        },
+                        "attention_level": {
+                            "type": "string",
+                            "enum": ["informational", "review_recommended", "decision_required"]
+                        },
+                        "attention_reason": { "type": "string", "description": "Concise 1-liner explaining whether/why operator input is required" },
+                        "whats_next": { "type": ["string", "null"], "description": "What the agent/project is doing next" },
+                        "severity": { "type": ["string", "null"], "enum": ["critical", "high", "normal", "low", null] },
+                        "reason": { "type": ["string", "null"] }
+                    },
+                    "required": ["entry_id", "headline", "what_was_done", "why_it_matters", "attention_level", "attention_reason"],
+                    "additionalProperties": false
+                }),
+            ),
+            move |args: Value, _ctx: RunContext| {
+                let rt = rt.clone();
+                let emap = Arc::clone(&emap);
+                let tag = tag.clone();
+                let muts = Arc::clone(&muts);
+                async move {
+                    let eid = args["entry_id"].as_str().unwrap_or("").trim().to_string();
+                    let Some(entry) = emap.get(&eid) else {
+                        return Ok(ToolOutput::error(format!("entry '{eid}' not found")));
+                    };
+                    let fallback_tech = entry
+                        .operator_brief
+                        .as_ref()
+                        .and_then(|b| b.technical_details.clone())
+                        .or_else(|| {
+                            let mut parts = Vec::new();
+                            if let Some(ref d) = entry.detail
+                                && !d.trim().is_empty()
+                            {
+                                parts.push(d.trim().to_string());
+                            }
+                            if !entry.summary.trim().is_empty() {
+                                parts.push(format!("Raw summary:\n{}", entry.summary.trim()));
+                            }
+                            (!parts.is_empty()).then(|| parts.join("\n\n"))
+                        });
+                    let fallback_next = entry
+                        .operator_brief
+                        .as_ref()
+                        .and_then(|b| b.whats_next.clone());
+                    let brief = match parse_operator_brief_arg(&args, &tag, fallback_tech, fallback_next) {
+                        Ok(b) => b,
+                        Err(err) => return Ok(ToolOutput::error(err)),
+                    };
+                    let severity = args["severity"]
+                        .as_str()
+                        .and_then(|s| serde_json::from_value::<InboxSeverity>(Value::String(s.to_string())).ok());
+                    let reason = args["reason"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Generated plain-English operator brief grounded in verified evidence")
+                        .to_string();
+                    let now = Utc::now();
+                    let rec = InboxCurationRecordDto {
+                        entry_id: eid.clone(),
+                        fingerprint: entry.fingerprint.clone().unwrap_or_default(),
+                        decision_kind: InboxCurationDecisionKind::Reprioritize,
+                        canonical_entry_id: None,
+                        group_key: None,
+                        override_title: Some(brief.headline.clone()),
+                        override_summary: Some(brief.what_was_done.clone()),
+                        override_severity: severity,
+                        operator_brief: Some(brief),
+                        original_title: Some(entry.title.clone()),
+                        original_category: Some(entry.category),
+                        project_id: entry.project_id.clone(),
+                        reason,
+                        law_id: None,
+                        curated_by: tag,
+                        expires_at: None,
+                        user_restored: false,
+                        created_at: now,
+                        updated_at: now,
+                    };
+                    rt.store()
+                        .upsert_inbox_curation(&rec)
+                        .map_err(|e| HarnessError::custom(std::io::Error::other(e.to_string())))?;
+                    muts.fetch_add(1, Ordering::SeqCst);
+                    Ok(ToolOutput::text(format!(
+                        "Published plain-English operator brief for {eid}."
+                    )))
+                }
+            },
+        );
+    }
+
     let user_prompt = format!(
         "## Inbox Curation Sweep\n\
          Trigger: `{trigger_reason}`\n\
-         Raw open entries: {} · Recent resolved prompts (24h): {} · Active Inbox Laws: {}\n\n\
-         Call `inspect_open_inbox` first, then apply only high-confidence deduplication, sibling answer cleanup, bundling, or Inbox Law actions. Finish with a brief 1–2 sentence summary.",
+         Raw open entries: {} · Recent resolved prompts (24h): {} · Active Inbox Laws: {} · System One pre-triaged: {}\n\n\
+         Call `inspect_open_inbox` first. Verify and clear any obsolete failures/crashes via `verify_entry_live_state` + `dismiss_stale_entry`, bundle repetitive completions per project, and publish concise grounded plain-English operator briefs (`publish_operator_brief`) for un-briefed completed/technical items. Finish with a brief 1–2 sentence summary.",
         raw_entries.len(),
         recent_resolved.len(),
         active_laws.len(),
+        pre_triage_hints.len(),
     );
     let prompt_preview = user_prompt.clone();
 
@@ -1922,7 +3215,7 @@ async fn run_steward_harness(
     let pass_out = InboxStewardPassOutput {
         summary: steward_summary(&out.final_message.content),
         model: model_name,
-        input_tokens: out.usage.input_tokens,
+        input_tokens: out.usage.input_tokens.saturating_add(pre_triage_input_tokens),
         output_tokens: out.usage.output_tokens,
         cached_input_tokens: cached_counter
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -2170,5 +3463,94 @@ mod tests {
             &dismissed,
             answered_at + ChronoDuration::minutes(5),
         ));
+    }
+
+    fn make_test_work_item(id: &str, title: &str, prompt: &str) -> WorkItem {
+        let now = Utc::now().to_rfc3339();
+        serde_json::from_value(json!({
+            "id": id,
+            "project_id": "world-economy",
+            "title": title,
+            "prompt": prompt,
+            "status": "completed",
+            "priority": 0,
+            "agent_name": "codex",
+            "created_at": now,
+            "updated_at": now,
+        }))
+        .expect("valid test WorkItem")
+    }
+
+    #[test]
+    fn synthesize_completed_work_brief_hides_tool_logs_and_grounds_results() {
+        use anvil_projects::WorkVerificationEvidence;
+
+        let mut wi = make_test_work_item(
+            "wi-76",
+            "Completed: Guard Mexico INEGI DENUE conditional hold (wi-76)",
+            "Add Mexico data safeguards",
+        );
+        wi.files_modified = (0..19).map(|i| format!("crates/src/f{i}.rs")).collect();
+        let ev = WorkVerificationEvidence::new(
+            "test_output",
+            "cargo test --workspace",
+            "227 passed, 0 failed",
+            "passed",
+        );
+        wi.verification_evidence = vec![ev];
+        wi.result_summary = Some(
+            "tool bash(/usr/bin/zsh -lc \"cargo test\")\n\
+             tool bash ok: test result: ok. 227 passed; 0 failed\n\
+             codex: All 227 workspace tests passed and changes committed locally at 5ac8310."
+                .to_string(),
+        );
+
+        let brief = synthesize_completed_work_brief(
+            "World Economy",
+            &wi,
+            Some("Currently working on: Guard Italy registries".to_string()),
+        );
+        assert_eq!(brief.headline, "Guard Mexico INEGI DENUE conditional hold");
+        assert!(
+            !brief.what_was_done.contains("tool bash"),
+            "raw tool bash trace must never leak into executive summary: {}",
+            brief.what_was_done
+        );
+        assert!(brief.results.iter().any(|r| r.contains("227 tests passed")));
+        assert!(brief.results.iter().any(|r| r.contains("19 files updated")));
+        assert!(
+            brief
+                .results
+                .iter()
+                .any(|r| r.contains("Changes committed locally"))
+        );
+        assert_eq!(brief.attention_level, InboxAttentionLevel::Informational);
+        assert!(brief.risks.is_empty());
+        assert_eq!(
+            brief.whats_next.as_deref(),
+            Some("Currently working on: Guard Italy registries")
+        );
+        assert!(
+            brief
+                .technical_details
+                .as_deref()
+                .is_some_and(|td| td.contains("tool bash(") && td.contains("wi-76"))
+        );
+    }
+
+    #[test]
+    fn synthesize_completed_work_brief_never_invents_passing_tests_on_failure_or_missing_evidence() {
+        let mut wi = make_test_work_item("wi-99", "Verify checkout flow", "Run live checkout QA");
+        wi.result_summary =
+            Some("[issues_found] 12 passed; 2 failed. Caveat: cart total misaligned.".to_string());
+
+        let brief = synthesize_completed_work_brief("Wishlist", &wi, None);
+        assert_eq!(brief.attention_level, InboxAttentionLevel::DecisionRequired);
+        assert!(
+            !brief.results.iter().any(|r| r.contains("12 tests passed")),
+            "must not report passing test bullet when tests failed: {:?}",
+            brief.results
+        );
+        assert!(!brief.risks.is_empty());
     }
 }

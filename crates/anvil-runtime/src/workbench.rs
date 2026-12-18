@@ -4072,6 +4072,7 @@ impl AnvilRuntime {
                 bundled_entry_ids: Vec::new(),
                 superseded_entry_ids: Vec::new(),
                 curation_note: None,
+                operator_brief: None,
             });
         }
 
@@ -4171,6 +4172,7 @@ impl AnvilRuntime {
                 bundled_entry_ids: Vec::new(),
                 superseded_entry_ids: Vec::new(),
                 curation_note: None,
+                operator_brief: None,
             });
         }
 
@@ -4224,6 +4226,7 @@ impl AnvilRuntime {
                     bundled_entry_ids: Vec::new(),
                     superseded_entry_ids: Vec::new(),
                     curation_note: None,
+                    operator_brief: None,
                 });
             }
         }
@@ -4294,6 +4297,7 @@ impl AnvilRuntime {
                 bundled_entry_ids: Vec::new(),
                 superseded_entry_ids: Vec::new(),
                 curation_note: None,
+                operator_brief: None,
             });
         }
 
@@ -4332,6 +4336,7 @@ impl AnvilRuntime {
                 bundled_entry_ids: Vec::new(),
                 superseded_entry_ids: Vec::new(),
                 curation_note: None,
+                operator_brief: None,
             });
         }
 
@@ -4385,6 +4390,7 @@ impl AnvilRuntime {
                         bundled_entry_ids: Vec::new(),
                         superseded_entry_ids: Vec::new(),
                         curation_note: None,
+                        operator_brief: None,
                     });
                 }
                 GoalDispatchStatus::Failed => {
@@ -4448,6 +4454,7 @@ impl AnvilRuntime {
                     bundled_entry_ids: Vec::new(),
                     superseded_entry_ids: Vec::new(),
                     curation_note: None,
+                    operator_brief: None,
                 });
             } else if group.len() >= 2 {
                 let group_entry_id = format!("goal_failed_group:{goal_id}");
@@ -4532,6 +4539,7 @@ impl AnvilRuntime {
                         "Folded {} repeated failures for the same goal (Layer 1 deterministic)",
                         group.len()
                     )),
+                    operator_brief: None,
                 });
             }
         }
@@ -4608,6 +4616,7 @@ impl AnvilRuntime {
                 bundled_entry_ids: Vec::new(),
                 superseded_entry_ids: Vec::new(),
                 curation_note: None,
+                operator_brief: None,
             });
         }
 
@@ -4674,6 +4683,7 @@ impl AnvilRuntime {
                         bundled_entry_ids: Vec::new(),
                         superseded_entry_ids: Vec::new(),
                         curation_note: None,
+                        operator_brief: None,
                     });
                 }
             }
@@ -4720,12 +4730,62 @@ impl AnvilRuntime {
                         bundled_entry_ids: Vec::new(),
                         superseded_entry_ids: Vec::new(),
                         curation_note: None,
+                        operator_brief: None,
                     });
                 }
             }
 
+            // Pre-load project work items so thread_error staleness checks and completed-work
+            // "What's next?" briefs reflect live stack state without redundant DB queries.
+            let all_items = self.registry().list_work_items(pid).await.unwrap_or_default();
+            let newest_completed_at = all_items
+                .iter()
+                .filter(|w| w.status == WorkItemStatus::Completed)
+                .map(|w| w.updated_at)
+                .max();
+            let active_or_failed_work_ids: std::collections::HashSet<&str> = all_items
+                .iter()
+                .filter(|w| matches!(w.status, WorkItemStatus::Active | WorkItemStatus::Failed))
+                .map(|w| w.id.as_str())
+                .collect();
+            let project_whats_next: Option<String> = {
+                if let Some(active_wi) = all_items.iter().find(|w| w.status == WorkItemStatus::Active)
+                {
+                    Some(format!(
+                        "Currently working on: {}",
+                        crate::inbox_steward::clean_operator_headline(&active_wi.title)
+                    ))
+                } else {
+                    let queued: Vec<&anvil_projects::WorkItem> = all_items
+                        .iter()
+                        .filter(|w| w.status == WorkItemStatus::Queued)
+                        .collect();
+                    if let Some(first_q) = queued.first() {
+                        let extra = queued.len().saturating_sub(1);
+                        if extra > 0 {
+                            Some(format!(
+                                "Up next: {} (+{extra} more queued)",
+                                crate::inbox_steward::clean_operator_headline(&first_q.title)
+                            ))
+                        } else {
+                            Some(format!(
+                                "Up next: {}",
+                                crate::inbox_steward::clean_operator_headline(&first_q.title)
+                            ))
+                        }
+                    } else {
+                        Some("No follow-up work currently queued.".to_string())
+                    }
+                }
+            };
+
             // Threads in Error/Waiting state -> FailedTask / AgentWaitingResources
             let threads = self.registry().list_threads(pid).await.unwrap_or_default();
+            let newest_clean_thread_at = threads
+                .iter()
+                .filter(|t| t.status != ThreadStatus::Error)
+                .map(|t| t.updated_at)
+                .max();
             for t in &threads {
                 if matches!(t.status, ThreadStatus::Busy | ThreadStatus::Waiting) {
                     active_builder_harnesses.insert(t.harness_kind.to_string().to_ascii_lowercase());
@@ -4734,6 +4794,19 @@ impl AnvilRuntime {
                     let entry_id = format!("thread_error:{pid_str}:{}", t.thread_id);
                     let fp = t.updated_at.to_rfc3339();
                     if is_dismissed(&entry_id, &fp) {
+                        continue;
+                    }
+                    // Deterministic Layer 1 stale-crash retirement: if the project subsequently
+                    // completed newer work or ran a newer non-error thread and none of this
+                    // thread's linked work items remain active/failed, retire the historical crash.
+                    let linked_still_live = t
+                        .active_work_ids
+                        .iter()
+                        .any(|wid| active_or_failed_work_ids.contains(wid.as_str()));
+                    let superseded_by_progress = newest_completed_at
+                        .is_some_and(|ts| ts > t.updated_at)
+                        || newest_clean_thread_at.is_some_and(|ts| ts > t.updated_at);
+                    if !linked_still_live && superseded_by_progress {
                         continue;
                     }
                     let latest_cp = checkpoints
@@ -4780,6 +4853,7 @@ impl AnvilRuntime {
                         bundled_entry_ids: Vec::new(),
                         superseded_entry_ids: Vec::new(),
                         curation_note: None,
+                        operator_brief: None,
                     });
                 } else if t.status == ThreadStatus::Waiting {
                     let entry_id = format!("thread_backoff:{pid_str}:{}", t.thread_id);
@@ -4850,12 +4924,12 @@ impl AnvilRuntime {
                         bundled_entry_ids: Vec::new(),
                         superseded_entry_ids: Vec::new(),
                         curation_note: None,
+                        operator_brief: None,
                     });
                 }
             }
 
             // Paused project with queued work -> AgentWaitingResources
-            let all_items = self.registry().list_work_items(pid).await.unwrap_or_default();
             let queued_count = all_items
                 .iter()
                 .filter(|w| w.status == WorkItemStatus::Queued)
@@ -4895,6 +4969,7 @@ impl AnvilRuntime {
                         bundled_entry_ids: Vec::new(),
                         superseded_entry_ids: Vec::new(),
                         curation_note: None,
+                        operator_brief: None,
                     });
                 }
             }
@@ -4952,6 +5027,7 @@ impl AnvilRuntime {
                             bundled_entry_ids: Vec::new(),
                             superseded_entry_ids: Vec::new(),
                             curation_note: None,
+                            operator_brief: None,
                         });
                     }
                 }
@@ -5017,23 +5093,34 @@ impl AnvilRuntime {
                         bundled_entry_ids: Vec::new(),
                         superseded_entry_ids: Vec::new(),
                         curation_note: None,
+                        operator_brief: None,
                     });
                 } else if wi.status == WorkItemStatus::Completed
                     && wi.review_status == WorkReviewStatus::PendingReview
                 {
                     let ev_count = wi.verification_evidence.len();
+                    let brief = crate::inbox_steward::synthesize_completed_work_brief(
+                        &snap.project.name,
+                        &wi,
+                        project_whats_next.clone(),
+                    );
+                    let card_severity = match brief.attention_level {
+                        anvil_protocol::InboxAttentionLevel::DecisionRequired => InboxSeverity::High,
+                        anvil_protocol::InboxAttentionLevel::ReviewRecommended => {
+                            InboxSeverity::Normal
+                        }
+                        anvil_protocol::InboxAttentionLevel::Informational => InboxSeverity::Normal,
+                    };
                     entries.push(InboxEntryDto {
                         id: format!("review_work:{pid_str}:{}", wi.id),
                         category: InboxCategory::CompletedAwaitingInspection,
-                        severity: InboxSeverity::Normal,
-                        title: format!("Completed: {} ({})", wi.title, wi.id),
-                        summary: wi
-                            .result_summary
-                            .clone()
-                            .unwrap_or_else(|| "Work item completed; ready for inspection".to_string()),
+                        severity: card_severity,
+                        title: brief.headline.clone(),
+                        summary: brief.what_was_done.clone(),
                         detail: Some(format!(
-                            "Project: {} · {} evidence item(s) · {} modified file(s)",
+                            "Project: {} · {} · {} evidence item(s) · {} modified file(s)",
                             snap.project.name,
+                            wi.id,
                             ev_count,
                             wi.files_modified.len()
                         )),
@@ -5044,24 +5131,26 @@ impl AnvilRuntime {
                         metadata: json!({
                             "evidence_count": ev_count,
                             "files_modified": wi.files_modified,
+                            "work_item_id": wi.id.to_string(),
+                            "project_name": snap.project.name,
                         }),
                         actions: vec![
                             InboxActionDto {
-                                kind: "inspect_work".to_string(),
-                                label: "Inspect Evidence".to_string(),
-                                style: "primary".to_string(),
-                                payload: json!({ "project_id": pid_str, "work_item_id": wi.id.to_string() }),
-                            },
-                            InboxActionDto {
                                 kind: "approve_work".to_string(),
-                                label: "Approve".to_string(),
-                                style: "secondary".to_string(),
+                                label: "Acknowledge".to_string(),
+                                style: "primary".to_string(),
                                 payload: json!({ "project_id": pid_str, "work_item_id": wi.id.to_string() }),
                             },
                             InboxActionDto {
                                 kind: "reopen_work".to_string(),
                                 label: "Reopen".to_string(),
-                                style: "danger".to_string(),
+                                style: "secondary".to_string(),
+                                payload: json!({ "project_id": pid_str, "work_item_id": wi.id.to_string() }),
+                            },
+                            InboxActionDto {
+                                kind: "inspect_work".to_string(),
+                                label: "Technical Details".to_string(),
+                                style: "secondary".to_string(),
                                 payload: json!({ "project_id": pid_str, "work_item_id": wi.id.to_string() }),
                             },
                         ],
@@ -5070,6 +5159,7 @@ impl AnvilRuntime {
                         bundled_entry_ids: Vec::new(),
                         superseded_entry_ids: Vec::new(),
                         curation_note: None,
+                        operator_brief: Some(brief),
                     });
                 }
             }
@@ -5150,6 +5240,7 @@ impl AnvilRuntime {
                             bundled_entry_ids: Vec::new(),
                             superseded_entry_ids: Vec::new(),
                             curation_note: None,
+                            operator_brief: None,
                         });
                     }
                 }
@@ -5289,6 +5380,7 @@ impl AnvilRuntime {
                     bundled_entry_ids: Vec::new(),
                     superseded_entry_ids: Vec::new(),
                     curation_note: None,
+                    operator_brief: None,
                 });
             }
         }
@@ -5388,6 +5480,7 @@ impl AnvilRuntime {
                             bundled_entry_ids: Vec::new(),
                             superseded_entry_ids: Vec::new(),
                             curation_note: None,
+                            operator_brief: None,
                         });
                     }
                 }
@@ -5445,6 +5538,7 @@ impl AnvilRuntime {
                             bundled_entry_ids: Vec::new(),
                             superseded_entry_ids: Vec::new(),
                             curation_note: None,
+                            operator_brief: None,
                         });
                     }
                 }
@@ -5497,6 +5591,7 @@ impl AnvilRuntime {
                             bundled_entry_ids: Vec::new(),
                             superseded_entry_ids: Vec::new(),
                             curation_note: None,
+                            operator_brief: None,
                         });
                     }
                 }

@@ -2281,6 +2281,7 @@ public struct MobileInboxEntry: Equatable, Hashable {
     public var workItemId: String?
     public var createdAtEpochMs: Int64
     public var curationNote: String?
+    public var operatorBrief: MobileInboxOperatorBrief?
     public var bundledCount: UInt32
     public var supersededCount: UInt32
     public var bundleMembers: [MobileInboxBundleMember]
@@ -2295,7 +2296,7 @@ public struct MobileInboxEntry: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: String, category: String, categoryLabel: String, severity: String, title: String, summary: String, detail: String?, projectId: String?, workItemId: String?, createdAtEpochMs: Int64, curationNote: String?, bundledCount: UInt32, supersededCount: UInt32, bundleMembers: [MobileInboxBundleMember], actions: [MobileInboxAction], questionPrompt: MobileQuestionPrompt?, pendingReply: MobilePendingReply?, discussTargetEntityId: String, discussTargetLabel: String, supportsDirectDiscuss: Bool, canReopenWork: Bool, fingerprint: String?) {
+    public init(id: String, category: String, categoryLabel: String, severity: String, title: String, summary: String, detail: String?, projectId: String?, workItemId: String?, createdAtEpochMs: Int64, curationNote: String?, operatorBrief: MobileInboxOperatorBrief?, bundledCount: UInt32, supersededCount: UInt32, bundleMembers: [MobileInboxBundleMember], actions: [MobileInboxAction], questionPrompt: MobileQuestionPrompt?, pendingReply: MobilePendingReply?, discussTargetEntityId: String, discussTargetLabel: String, supportsDirectDiscuss: Bool, canReopenWork: Bool, fingerprint: String?) {
         self.id = id
         self.category = category
         self.categoryLabel = categoryLabel
@@ -2307,6 +2308,7 @@ public struct MobileInboxEntry: Equatable, Hashable {
         self.workItemId = workItemId
         self.createdAtEpochMs = createdAtEpochMs
         self.curationNote = curationNote
+        self.operatorBrief = operatorBrief
         self.bundledCount = bundledCount
         self.supersededCount = supersededCount
         self.bundleMembers = bundleMembers
@@ -2347,6 +2349,7 @@ public struct FfiConverterTypeMobileInboxEntry: FfiConverterRustBuffer {
                 workItemId: FfiConverterOptionString.read(from: &buf), 
                 createdAtEpochMs: FfiConverterInt64.read(from: &buf), 
                 curationNote: FfiConverterOptionString.read(from: &buf), 
+                operatorBrief: FfiConverterOptionTypeMobileInboxOperatorBrief.read(from: &buf), 
                 bundledCount: FfiConverterUInt32.read(from: &buf), 
                 supersededCount: FfiConverterUInt32.read(from: &buf), 
                 bundleMembers: FfiConverterSequenceTypeMobileInboxBundleMember.read(from: &buf), 
@@ -2373,6 +2376,7 @@ public struct FfiConverterTypeMobileInboxEntry: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.workItemId, into: &buf)
         FfiConverterInt64.write(value.createdAtEpochMs, into: &buf)
         FfiConverterOptionString.write(value.curationNote, into: &buf)
+        FfiConverterOptionTypeMobileInboxOperatorBrief.write(value.operatorBrief, into: &buf)
         FfiConverterUInt32.write(value.bundledCount, into: &buf)
         FfiConverterUInt32.write(value.supersededCount, into: &buf)
         FfiConverterSequenceTypeMobileInboxBundleMember.write(value.bundleMembers, into: &buf)
@@ -2400,6 +2404,105 @@ public func FfiConverterTypeMobileInboxEntry_lift(_ buf: RustBuffer) throws -> M
 #endif
 @Sendable public func FfiConverterTypeMobileInboxEntry_lower(_ value: MobileInboxEntry) -> RustBuffer {
     return FfiConverterTypeMobileInboxEntry.lower(value)
+}
+
+
+/**
+ * Operator-friendly plain-English brief attached to a mobile Reels inbox card.
+ */
+public struct MobileInboxOperatorBrief: Equatable, Hashable {
+    public var headline: String
+    public var whatWasDone: String
+    public var whyItMatters: String
+    public var results: [String]
+    public var risks: [String]
+    /**
+     * `"informational"`, `"review_recommended"`, or `"decision_required"`.
+     */
+    public var attentionLevel: String
+    public var attentionLabel: String
+    public var attentionReason: String
+    public var whatsNext: String?
+    public var technicalDetails: String?
+    public var generatedBy: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(headline: String, whatWasDone: String, whyItMatters: String, results: [String], risks: [String], 
+        /**
+         * `"informational"`, `"review_recommended"`, or `"decision_required"`.
+         */attentionLevel: String, attentionLabel: String, attentionReason: String, whatsNext: String?, technicalDetails: String?, generatedBy: String) {
+        self.headline = headline
+        self.whatWasDone = whatWasDone
+        self.whyItMatters = whyItMatters
+        self.results = results
+        self.risks = risks
+        self.attentionLevel = attentionLevel
+        self.attentionLabel = attentionLabel
+        self.attentionReason = attentionReason
+        self.whatsNext = whatsNext
+        self.technicalDetails = technicalDetails
+        self.generatedBy = generatedBy
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileInboxOperatorBrief: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileInboxOperatorBrief: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileInboxOperatorBrief {
+        return
+            try MobileInboxOperatorBrief(
+                headline: FfiConverterString.read(from: &buf), 
+                whatWasDone: FfiConverterString.read(from: &buf), 
+                whyItMatters: FfiConverterString.read(from: &buf), 
+                results: FfiConverterSequenceString.read(from: &buf), 
+                risks: FfiConverterSequenceString.read(from: &buf), 
+                attentionLevel: FfiConverterString.read(from: &buf), 
+                attentionLabel: FfiConverterString.read(from: &buf), 
+                attentionReason: FfiConverterString.read(from: &buf), 
+                whatsNext: FfiConverterOptionString.read(from: &buf), 
+                technicalDetails: FfiConverterOptionString.read(from: &buf), 
+                generatedBy: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileInboxOperatorBrief, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.headline, into: &buf)
+        FfiConverterString.write(value.whatWasDone, into: &buf)
+        FfiConverterString.write(value.whyItMatters, into: &buf)
+        FfiConverterSequenceString.write(value.results, into: &buf)
+        FfiConverterSequenceString.write(value.risks, into: &buf)
+        FfiConverterString.write(value.attentionLevel, into: &buf)
+        FfiConverterString.write(value.attentionLabel, into: &buf)
+        FfiConverterString.write(value.attentionReason, into: &buf)
+        FfiConverterOptionString.write(value.whatsNext, into: &buf)
+        FfiConverterOptionString.write(value.technicalDetails, into: &buf)
+        FfiConverterString.write(value.generatedBy, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileInboxOperatorBrief_lift(_ buf: RustBuffer) throws -> MobileInboxOperatorBrief {
+    return try FfiConverterTypeMobileInboxOperatorBrief.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileInboxOperatorBrief_lower(_ value: MobileInboxOperatorBrief) -> RustBuffer {
+    return FfiConverterTypeMobileInboxOperatorBrief.lower(value)
 }
 
 
@@ -4058,6 +4161,30 @@ fileprivate struct FfiConverterOptionTypeMobileExecutionInbox: FfiConverterRustB
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeMobileExecutionInbox.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeMobileInboxOperatorBrief: FfiConverterRustBuffer {
+    typealias SwiftType = MobileInboxOperatorBrief?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeMobileInboxOperatorBrief.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeMobileInboxOperatorBrief.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }

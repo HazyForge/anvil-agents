@@ -2694,6 +2694,24 @@ export interface InboxActionDto {
   payload: Record<string, unknown>;
 }
 
+export type InboxAttentionLevel =
+  | "informational"
+  | "review_recommended"
+  | "decision_required";
+
+export interface InboxOperatorBriefDto {
+  headline: string;
+  what_was_done: string;
+  why_it_matters: string;
+  results?: string[];
+  risks?: string[];
+  attention_level: InboxAttentionLevel;
+  attention_reason: string;
+  whats_next?: string | null;
+  technical_details?: string | null;
+  generated_by?: string;
+}
+
 export interface InboxEntryDto {
   id: string;
   category: InboxCategory;
@@ -2712,6 +2730,7 @@ export interface InboxEntryDto {
   bundled_entry_ids?: string[];
   superseded_entry_ids?: string[];
   curation_note?: string | null;
+  operator_brief?: InboxOperatorBriefDto | null;
 }
 
 export type InboxCurationDecisionKind =
@@ -2730,6 +2749,7 @@ export interface InboxCurationRecordDto {
   override_title?: string | null;
   override_summary?: string | null;
   override_severity?: InboxSeverity | null;
+  operator_brief?: InboxOperatorBriefDto | null;
   original_title?: string | null;
   original_category?: InboxCategory | null;
   project_id?: string | null;

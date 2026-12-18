@@ -612,6 +612,92 @@ fn default_action_style() -> String {
     "secondary".to_string()
 }
 
+/// Color-coded attention level shown on operator-friendly Execution Inbox cards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxAttentionLevel {
+    /// Routine update or completed work with no issues reported (`🟢 Informational`).
+    Informational,
+    /// Caveat, warning, or non-blocking anomaly worth a quick glance (`🟠 Review recommended`).
+    ReviewRecommended,
+    /// Product decision, direction/flavor choice, external authorization, or live blocker (`🔴 Decision required`).
+    DecisionRequired,
+}
+
+impl InboxAttentionLevel {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Informational => "informational",
+            Self::ReviewRecommended => "review_recommended",
+            Self::DecisionRequired => "decision_required",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Informational => "Informational",
+            Self::ReviewRecommended => "Review recommended",
+            Self::DecisionRequired => "Decision required",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "informational" | "info" | "routine" | "green" => Some(Self::Informational),
+            "review_recommended" | "review" | "caution" | "amber" | "orange" => {
+                Some(Self::ReviewRecommended)
+            }
+            "decision_required" | "decision" | "action_required" | "critical" | "red" => {
+                Some(Self::DecisionRequired)
+            }
+            _ => None,
+        }
+    }
+
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::DecisionRequired => 0,
+            Self::ReviewRecommended => 1,
+            Self::Informational => 2,
+        }
+    }
+}
+
+/// Operator-friendly executive brief attached to an [`InboxEntryDto`].
+///
+/// Surfaces plain-English value, grounded results, risks, attention posture, and next-step
+/// visibility while tucking raw tool output and technical implementation logs behind an
+/// expandable `technical_details` section.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxOperatorBriefDto {
+    /// Crisp plain-English headline without acronym walls or raw IDs.
+    pub headline: String,
+    /// Plain-English explanation of what was done or what happened.
+    pub what_was_done: String,
+    /// Plain-English explanation of why this matters to the operator's goals or product.
+    pub why_it_matters: String,
+    /// Strictly evidence-grounded verified outcomes (never invented).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub results: Vec<String>,
+    /// Strictly evidence-grounded caveats, risks, or unresolved gaps.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub risks: Vec<String>,
+    /// Color-coded attention level (`informational`, `review_recommended`, `decision_required`).
+    pub attention_level: InboxAttentionLevel,
+    /// Plain-English explanation of whether and why operator input is needed.
+    pub attention_reason: String,
+    /// What the agent or project is doing next (e.g. active/queued follow-up work).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whats_next: Option<String>,
+    /// Raw execution output, file/evidence counts, and technical implementation details
+    /// tucked behind expandable "Technical details" UI controls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub technical_details: Option<String>,
+    /// Provenance tag (e.g. `"grounded_synthesis"` or `"inbox_steward:<model>"`).
+    #[serde(default)]
+    pub generated_by: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InboxEntryDto {
     pub id: String,
@@ -647,6 +733,9 @@ pub struct InboxEntryDto {
     /// Concise human-readable curation note explaining how the Inbox Steward shaped this entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub curation_note: Option<String>,
+    /// Operator-friendly plain-English brief (grounded deterministic baseline or Steward LLM enrichment).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator_brief: Option<InboxOperatorBriefDto>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -698,6 +787,9 @@ pub struct InboxCurationRecordDto {
     pub override_summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub override_severity: Option<InboxSeverity>,
+    /// Optional structured plain-English operator brief persisted by Inbox Steward for this card or bundle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator_brief: Option<InboxOperatorBriefDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original_title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -729,7 +821,7 @@ fn default_steward_coalesce_ms() -> u64 {
 }
 
 fn default_steward_max_entries() -> usize {
-    35
+    60
 }
 
 fn default_topic_reask_cooldown_hours() -> u64 {
@@ -753,6 +845,11 @@ pub struct InboxStewardConfigDto {
     /// Hours during which an identical answered/dismissed `(project_id, topic_key, fingerprint)` is suppressed from re-asking.
     #[serde(default = "default_topic_reask_cooldown_hours")]
     pub topic_reask_cooldown_hours: u64,
+    /// Optional System One / Decisions API pre-triage model (`jev/jev-latest` or
+    /// `decisions/gemini-decision-2`). When `None`, auto-uses Jev or Gemini Decisions API if
+    /// credentials are configured, otherwise proceeds directly to the generative Steward pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_triage_model: Option<String>,
 }
 
 impl Default for InboxStewardConfigDto {
@@ -764,6 +861,7 @@ impl Default for InboxStewardConfigDto {
             max_entries_per_pass: default_steward_max_entries(),
             allow_auto_approve_reviews: false,
             topic_reask_cooldown_hours: default_topic_reask_cooldown_hours(),
+            pre_triage_model: None,
         }
     }
 }
@@ -772,8 +870,12 @@ impl InboxStewardConfigDto {
     pub fn clamped(mut self) -> Self {
         self.min_sweep_interval_secs = self.min_sweep_interval_secs.clamp(5, 3600);
         self.coalesce_window_ms = self.coalesce_window_ms.clamp(250, 15_000);
-        self.max_entries_per_pass = self.max_entries_per_pass.clamp(10, 120);
+        self.max_entries_per_pass = self.max_entries_per_pass.clamp(10, 200);
         self.topic_reask_cooldown_hours = self.topic_reask_cooldown_hours.clamp(1, 168);
+        self.pre_triage_model = self
+            .pre_triage_model
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         self
     }
 }

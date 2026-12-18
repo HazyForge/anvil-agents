@@ -1503,6 +1503,41 @@ pub enum InboxStewardTool {
         desc = "Opt-in only (requires `allow_auto_approve_reviews` or explicit matching Inbox Law + non-empty verification evidence): approve a low-risk verified completed work item."
     )]
     AutoApproveReviewWork,
+    #[tool(
+        name = "verify_entry_live_state",
+        label = "verfy",
+        group = Inspect,
+        target = ExecutionInbox,
+        row = 1,
+        col = 3,
+        mutates_stack = false,
+        desc = "Verify an inbox entry against live project work stacks, verification evidence, recent git commits, and recent operator chat/answers to determine if an issue is obsolete or still active."
+    )]
+    VerifyEntryLiveState,
+
+    // Row 2 — Live Stale Cleanup & Plain-English Operator Briefs
+    #[tool(
+        name = "dismiss_stale_entry",
+        label = "stale",
+        group = Inbox,
+        target = ExecutionInbox,
+        row = 2,
+        col = 0,
+        mutates_stack = true,
+        desc = "Auditably clear an entry verified to be obsolete or superseded (e.g. old failure or crash after newer completed work, or already-settled issue) with concrete live evidence. Reversible via Restore."
+    )]
+    DismissStaleEntry,
+    #[tool(
+        name = "publish_operator_brief",
+        label = "brief",
+        group = Inbox,
+        target = ExecutionInbox,
+        row = 2,
+        col = 1,
+        mutates_stack = true,
+        desc = "Attach a grounded plain-English executive brief (headline, what was done, why it matters, verified results, risks, attention level, what's next) to an inbox entry while keeping technical details expandable."
+    )]
+    PublishOperatorBrief,
 }
 
 /// Canonical capability catalog for the dedicated **Efficiency Architect AI** (`efficiency_architect`,
@@ -1853,7 +1888,7 @@ mod tests {
             HarnessFactoryId::parse("quota_strategist"),
             Some(HarnessFactoryId::QuotaStrategist)
         );
-        assert_eq!(HarnessFactoryId::QuotaStrategist.catalog().len(), 15);
+        assert_eq!(HarnessFactoryId::QuotaStrategist.catalog().len(), 16);
         for tool in QuotaStrategistTool::ALL {
             assert_eq!(tool.kind(), CapabilityKind::Tool);
             assert_eq!(QuotaStrategistTool::from_name(tool.name()), Some(*tool));
@@ -1894,23 +1929,26 @@ mod tests {
     }
 
     #[test]
-    fn inbox_steward_catalog_has_seven_real_tools_and_valid_slots() {
+    fn inbox_steward_catalog_has_ten_real_tools_and_valid_slots() {
         assert_eq!(InboxStewardTool::ALL.len(), InboxStewardTool::CATALOG.len());
-        assert_eq!(InboxStewardTool::ALL.len(), 7);
+        assert_eq!(InboxStewardTool::ALL.len(), 10);
         assert_catalog_well_formed(InboxStewardTool::CATALOG);
         assert_eq!(
             HarnessFactoryId::parse("inbox_steward"),
             Some(HarnessFactoryId::InboxSteward)
         );
-        assert_eq!(HarnessFactoryId::InboxSteward.catalog().len(), 7);
+        assert_eq!(HarnessFactoryId::InboxSteward.catalog().len(), 10);
         for tool in InboxStewardTool::ALL {
             assert_eq!(tool.kind(), CapabilityKind::Tool);
             assert_eq!(InboxStewardTool::from_name(tool.name()), Some(*tool));
         }
         assert!(!InboxStewardTool::InspectOpenInbox.mutates_stack());
+        assert!(!InboxStewardTool::VerifyEntryLiveState.mutates_stack());
         assert!(InboxStewardTool::SupersedeEntries.mutates_stack());
         assert!(InboxStewardTool::ResolveFromAnswer.mutates_stack());
         assert!(InboxStewardTool::BundleEntries.mutates_stack());
         assert!(InboxStewardTool::AutoApproveReviewWork.mutates_stack());
+        assert!(InboxStewardTool::DismissStaleEntry.mutates_stack());
+        assert!(InboxStewardTool::PublishOperatorBrief.mutates_stack());
     }
 }

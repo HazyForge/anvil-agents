@@ -1211,6 +1211,7 @@ mod tests {
             bundled_entry_ids: Vec::new(),
             superseded_entry_ids: Vec::new(),
             curation_note: None,
+            operator_brief: None,
         }
     }
 

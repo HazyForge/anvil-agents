@@ -485,6 +485,7 @@ const ALL_TABLES: &[TableSpec] = &[
             "override_title",
             "override_summary",
             "override_severity",
+            "operator_brief_json",
             "original_title",
             "original_category",
             "project_id",

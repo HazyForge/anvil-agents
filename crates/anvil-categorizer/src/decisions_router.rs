@@ -22,7 +22,7 @@ use std::time::Duration;
 use anvil_cli_runtime::read_secret_or_env;
 use anvil_messages::{MessageBurst, StoredMessage};
 use anvil_projects::GlobalProjectContext;
-use anvil_protocol::quota_pool_for_model_spec;
+use anvil_protocol::{InboxAttentionLevel, InboxSeverity, quota_pool_for_model_spec};
 use reqwest::{Client, redirect};
 use serde_json::{Map, Value, json};
 
@@ -851,6 +851,377 @@ fn interpret_decisions_response_with_map(
     }
 }
 
+// ============================================================================
+// System One / Decisions API — Execution Inbox Pre-Triage Gate (Jev & Gemini)
+// ============================================================================
+
+/// Compact input sent to a System One model (`jev/jev-latest` or `decisions/gemini-decision-2`)
+/// to fast-score an open Execution Inbox entry before the generative Inbox Steward runs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InboxPreTriageInput {
+    pub entry_id: String,
+    pub category: String,
+    pub current_severity: String,
+    pub project_id: Option<String>,
+    pub title: String,
+    pub summary: String,
+    pub age_hours: f64,
+    pub project_active_work: Vec<String>,
+    pub project_recent_completed: Vec<String>,
+    pub recent_operator_answers: Vec<String>,
+}
+
+/// Calibrated typed System One judgment for a single open Execution Inbox item.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InboxPreTriageJudgment {
+    pub entry_id: String,
+    pub attention_level: InboxAttentionLevel,
+    pub attention_confidence: f64,
+    pub recommended_severity: InboxSeverity,
+    pub severity_confidence: f64,
+    pub likely_stale_prob: f64,
+    pub routine_completed_prob: f64,
+    pub model: String,
+    pub input_tokens: u64,
+}
+
+#[derive(Debug)]
+pub enum InboxPreTriageOutcome {
+    Judged(InboxPreTriageJudgment),
+    NotConfigured(String),
+    Failed(String),
+}
+
+/// Resolve the System One backend to use for Inbox Steward pre-triage.
+///
+/// Honors an explicit `configured` model spec (`jev/...` or `decisions/...`); when `None`,
+/// auto-selects TypeSafe Jev (`jev/jev-latest`) if `TYPESAFE_API_KEY` is configured or Google
+/// Gemini Decisions API (`decisions/gemini-decision-2`) if `GEMINI_API_KEY`/`GOOGLE_API_KEY` is
+/// configured. Returns `None` cleanly when no System One credentials are present.
+pub fn resolve_auto_inbox_pre_triage_backend(configured: Option<&str>) -> Option<DecisionsBackend> {
+    if let Some(spec) = configured.map(str::trim).filter(|s| !s.is_empty()) {
+        return parse_decisions_backend(spec);
+    }
+    if read_secret("TYPESAFE_API_KEY").is_some() {
+        return Some(DecisionsBackend::TypeSafeJev {
+            model: "jev-latest".to_string(),
+        });
+    }
+    if read_secret("GEMINI_API_KEY").is_some() || read_secret("GOOGLE_API_KEY").is_some() {
+        return Some(DecisionsBackend::GeminiDecisions {
+            model: "gemini-decision-2".to_string(),
+        });
+    }
+    None
+}
+
+/// Build the System One request payload for pre-triaging a single Execution Inbox entry.
+pub fn build_inbox_pre_triage_request_body(
+    backend: &DecisionsBackend,
+    input: &InboxPreTriageInput,
+) -> Value {
+    let mut questions = Map::new();
+
+    questions.insert(
+        "attention_level".to_string(),
+        json!({
+            "type": "choice",
+            "instructions": "Classify how much human operator attention `entry` genuinely requires right now, considering `project_state`.",
+            "criteria": {
+                "informational": "Routine completed engineering work, tests, or low-risk hygiene update with no unresolved defects or product choices.",
+                "review_recommended": "Completed work with caveats/warnings, non-critical failure worth glancing at, or paused resource queue.",
+                "decision_required": "Needs the human operator's product direction, taste/flavor choice, external authorization, credential/host intervention, or active blocker resolution."
+            }
+        }),
+    );
+
+    questions.insert(
+        "recommended_severity".to_string(),
+        json!({
+            "type": "choice",
+            "instructions": "Select the appropriate operator-facing severity for `entry` based on real current urgency.",
+            "criteria": {
+                "critical": "Live urgent blocker, active unanswered product decision blocking work, or critical host outage (e.g. disk full).",
+                "high": "Important active failure, conflict, or external blocker that needs operator input soon.",
+                "normal": "Standard non-urgent review, paused queue, or informational update.",
+                "low": "Minor routine completion or historical/low-impact noise."
+            }
+        }),
+    );
+
+    questions.insert(
+        "likely_stale".to_string(),
+        json!({
+            "type": "noul",
+            "instructions": "Does `project_state` indicate that `entry` (e.g. an older failure, crash, or question) is likely already obsolete, superseded by newer completed work, or settled by recent operator answers?",
+            "criteria": noul_criteria(
+                backend,
+                "Entry is likely outdated, already superseded by newer completed work items, or settled by a recent operator answer.",
+                "Entry still represents a current live issue, active decision, or unaddressed completion."
+            )
+        }),
+    );
+
+    questions.insert(
+        "routine_completed_work".to_string(),
+        json!({
+            "type": "noul",
+            "instructions": "Is `entry` a routine completed engineering task with verified results and no unresolved product/direction choice for the operator?",
+            "criteria": noul_criteria(
+                backend,
+                "Routine completed work item with no open product decision or live defect.",
+                "Not a routine completed work item, OR contains unresolved caveats/decisions requiring operator judgment."
+            )
+        }),
+    );
+
+    let state_val = json!({
+        "entry": {
+            "id": input.entry_id,
+            "category": input.category,
+            "current_severity": input.current_severity,
+            "project_id": input.project_id,
+            "title": input.title,
+            "summary": input.summary.chars().take(480).collect::<String>(),
+            "age_hours": (input.age_hours * 10.0).round() / 10.0,
+        },
+        "project_state": {
+            "active_work": input.project_active_work,
+            "recent_completed": input.project_recent_completed,
+            "recent_operator_answers": input.recent_operator_answers,
+        }
+    });
+
+    match backend {
+        DecisionsBackend::GeminiDecisions { model } => {
+            let input_str = serde_json::to_string(&state_val).unwrap_or_else(|_| "{}".to_string());
+            json!({
+                "model": model,
+                "input": input_str,
+                "questions": Value::Object(questions),
+            })
+        }
+        DecisionsBackend::TypeSafeJev { model } => {
+            json!({
+                "model": model,
+                "state": state_val,
+                "questions": Value::Object(questions),
+            })
+        }
+    }
+}
+
+/// Pure interpreter turning a System One inbox pre-triage JSON response into [`InboxPreTriageJudgment`].
+pub fn interpret_inbox_pre_triage_response(
+    backend: &DecisionsBackend,
+    entry_id: &str,
+    parsed: &Value,
+) -> InboxPreTriageOutcome {
+    let input_tokens = parsed
+        .pointer("/usage/total_input_tokens")
+        .or_else(|| parsed.pointer("/usage/input_tokens"))
+        .or_else(|| parsed.pointer("/usageMetadata/totalInputTokens"))
+        .or_else(|| parsed.pointer("/usageMetadata/promptTokenCount"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+
+    let Some(answers) = parsed.get("answers").and_then(Value::as_object) else {
+        return InboxPreTriageOutcome::Failed("System One inbox response missing `answers`".into());
+    };
+
+    let att_obj = answers.get("attention_level");
+    let att_str = att_obj
+        .and_then(|v| v.get("choice").or_else(|| v.get("selectedOption")))
+        .and_then(Value::as_str)
+        .unwrap_or("review_recommended");
+    let attention_level =
+        InboxAttentionLevel::parse(att_str).unwrap_or(InboxAttentionLevel::ReviewRecommended);
+    let attention_confidence = att_obj
+        .and_then(|v| v.get("confidence"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+
+    let sev_obj = answers.get("recommended_severity");
+    let sev_str = sev_obj
+        .and_then(|v| v.get("choice").or_else(|| v.get("selectedOption")))
+        .and_then(Value::as_str)
+        .unwrap_or("normal");
+    let recommended_severity =
+        InboxSeverity::parse_loose(sev_str).unwrap_or(InboxSeverity::Normal);
+    let severity_confidence = sev_obj
+        .and_then(|v| v.get("confidence"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+
+    let likely_stale_prob = answers
+        .get("likely_stale")
+        .and_then(|v| v.get("noul").or_else(|| v.get("probability")))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0);
+
+    let routine_completed_prob = answers
+        .get("routine_completed_work")
+        .and_then(|v| v.get("noul").or_else(|| v.get("probability")))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0);
+
+    let model_used = parsed
+        .get("model")
+        .and_then(Value::as_str)
+        .map(|m| {
+            format!(
+                "{}/{}",
+                match backend {
+                    DecisionsBackend::GeminiDecisions { .. } => "decisions",
+                    DecisionsBackend::TypeSafeJev { .. } => "jev",
+                },
+                m
+            )
+        })
+        .unwrap_or_else(|| backend.display_name());
+
+    InboxPreTriageOutcome::Judged(InboxPreTriageJudgment {
+        entry_id: entry_id.to_string(),
+        attention_level,
+        attention_confidence,
+        recommended_severity,
+        severity_confidence,
+        likely_stale_prob,
+        routine_completed_prob,
+        model: model_used,
+        input_tokens,
+    })
+}
+
+/// Execute a single System One pre-triage call (respecting provider cooldown latches).
+pub async fn triage_inbox_entry_with_decisions(
+    backend: &DecisionsBackend,
+    input: &InboxPreTriageInput,
+) -> InboxPreTriageOutcome {
+    if let Some(rec) = get_provider_quota_exhausted(backend.quota_pool()) {
+        return InboxPreTriageOutcome::Failed(format!(
+            "{} pool `{}` in cooldown ({:?}): {}",
+            backend.kind_label(),
+            rec.pool,
+            rec.severity,
+            rec.reason
+        ));
+    }
+
+    let (url, api_key) = match backend {
+        DecisionsBackend::GeminiDecisions { .. } => {
+            let Some(api_key) =
+                read_secret("GEMINI_API_KEY").or_else(|| read_secret("GOOGLE_API_KEY"))
+            else {
+                return InboxPreTriageOutcome::NotConfigured(
+                    "GEMINI_API_KEY not set in ~/.config/anvil-agents/secrets.env or env".into(),
+                );
+            };
+            let url = read_secret("GEMINI_DECISIONS_URL")
+                .unwrap_or_else(|| DEFAULT_GEMINI_DECISIONS_URL.to_string());
+            (url, api_key)
+        }
+        DecisionsBackend::TypeSafeJev { .. } => {
+            let Some(api_key) = read_secret("TYPESAFE_API_KEY") else {
+                return InboxPreTriageOutcome::NotConfigured(
+                    "TYPESAFE_API_KEY not set in ~/.config/anvil-agents/secrets.env or env".into(),
+                );
+            };
+            let url = read_secret("TYPESAFE_SYSTEMONE_URL")
+                .unwrap_or_else(|| DEFAULT_TYPESAFE_SYSTEMONE_URL.to_string());
+            (url, api_key)
+        }
+    };
+
+    triage_inbox_entry_with_decisions_at_endpoint(backend, input, &url, &api_key, true).await
+}
+
+async fn triage_inbox_entry_with_decisions_at_endpoint(
+    backend: &DecisionsBackend,
+    input: &InboxPreTriageInput,
+    url: &str,
+    api_key: &str,
+    manage_latch: bool,
+) -> InboxPreTriageOutcome {
+    let body = build_inbox_pre_triage_request_body(backend, input);
+    let client = match Client::builder()
+        .redirect(redirect::Policy::none())
+        .timeout(Duration::from_secs(15))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => return InboxPreTriageOutcome::Failed(format!("HTTP client init failed: {e}")),
+    };
+
+    let req = match backend {
+        DecisionsBackend::GeminiDecisions { .. } => client
+            .post(url)
+            .header("x-goog-api-key", api_key)
+            .json(&body),
+        DecisionsBackend::TypeSafeJev { .. } => client.post(url).bearer_auth(api_key).json(&body),
+    };
+
+    let (status, bytes) = match req.send().await {
+        Ok(resp) => {
+            let st = resp.status();
+            match resp.bytes().await {
+                Ok(b) => (st, b.to_vec()),
+                Err(e) => {
+                    return InboxPreTriageOutcome::Failed(format!(
+                        "{} response read failed: {e}",
+                        backend.kind_label()
+                    ));
+                }
+            }
+        }
+        Err(e) => {
+            return InboxPreTriageOutcome::Failed(format!(
+                "{} request failed: {e}",
+                backend.kind_label()
+            ));
+        }
+    };
+
+    if !status.is_success() {
+        let snippet = extract_http_error_summary(&bytes);
+        let msg = format!(
+            "{} returned HTTP {}: {}",
+            backend.kind_label(),
+            status.as_u16(),
+            snippet
+        );
+        if manage_latch {
+            let severity = classify_quota_exhaustion_error(&msg).or_else(|| match status.as_u16() {
+                429 => Some(ExhaustionSeverity::TransientRateLimit),
+                401 | 403 => Some(ExhaustionSeverity::AuthError),
+                _ => None,
+            });
+            if let Some(sev) = severity {
+                record_provider_quota_exhausted(backend.quota_pool(), &msg, sev);
+            }
+        }
+        return InboxPreTriageOutcome::Failed(msg);
+    }
+
+    let parsed: Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            return InboxPreTriageOutcome::Failed(format!(
+                "{} returned invalid JSON: {e}",
+                backend.kind_label()
+            ));
+        }
+    };
+
+    if manage_latch {
+        clear_provider_quota_exhausted(backend.quota_pool());
+    }
+
+    interpret_inbox_pre_triage_response(backend, &input.entry_id, &parsed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1325,6 +1696,70 @@ mod tests {
             )
             .await;
             assert!(matches!(multi, DecisionsRouteOutcome::Escalate { .. }));
+        }
+    }
+
+    #[tokio::test]
+    async fn inbox_pre_triage_supports_jev_and_gemini_decisions_wire_formats() {
+        let input = InboxPreTriageInput {
+            entry_id: "failed_work:hazy-trade:wi-49".into(),
+            category: "failed_task".into(),
+            current_severity: "high".into(),
+            project_id: Some("hazy-trade".into()),
+            title: "Failed: Audit hazy-trade execution (wi-49)".into(),
+            summary: "Interrupted on ubuntu-wsl while compiling tests.".into(),
+            age_hours: 42.0,
+            project_active_work: vec![],
+            project_recent_completed: vec![
+                "wi-66: Fix remaining integration tests".into(),
+                "wi-65: Fix active integration test targets".into(),
+            ],
+            recent_operator_answers: vec![],
+        };
+
+        let jev = DecisionsBackend::TypeSafeJev {
+            model: "jev-latest".into(),
+        };
+        let jev_body = build_inbox_pre_triage_request_body(&jev, &input);
+        assert!(jev_body.get("state").is_some());
+        assert!(jev_body.pointer("/questions/likely_stale/criteria/true").is_some());
+
+        let gemini = DecisionsBackend::GeminiDecisions {
+            model: "gemini-decision-2".into(),
+        };
+        let gem_body = build_inbox_pre_triage_request_body(&gemini, &input);
+        assert!(gem_body.get("input").and_then(Value::as_str).is_some());
+        assert!(
+            gem_body
+                .pointer("/questions/likely_stale/criteria/true_description")
+                .is_some()
+        );
+
+        let mock_resp = json!({
+            "model": "jev-latest",
+            "usage": { "input_tokens": 185, "output_tokens": 0 },
+            "answers": {
+                "attention_level": { "choice": "informational", "confidence": 0.91 },
+                "recommended_severity": { "choice": "low", "confidence": 0.88 },
+                "likely_stale": { "noul": 0.94 },
+                "routine_completed_work": { "noul": 0.08 }
+            }
+        });
+        let (url, server) = spawn_mock_http_server("200 OK", mock_resp.to_string()).await;
+        let outcome =
+            triage_inbox_entry_with_decisions_at_endpoint(&jev, &input, &url, "ts-test-key", false)
+                .await;
+        let _raw_req = server.await.unwrap();
+        match outcome {
+            InboxPreTriageOutcome::Judged(j) => {
+                assert_eq!(j.entry_id, "failed_work:hazy-trade:wi-49");
+                assert_eq!(j.attention_level, InboxAttentionLevel::Informational);
+                assert_eq!(j.recommended_severity, InboxSeverity::Low);
+                assert!(j.likely_stale_prob > 0.9);
+                assert!(j.routine_completed_prob < 0.2);
+                assert_eq!(j.input_tokens, 185);
+            }
+            other => panic!("expected Judged outcome, got {other:?}"),
         }
     }
 }

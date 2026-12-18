@@ -27,8 +27,11 @@ pub use capability_hook::{
     ToolExecutionObservation, emit_capability_step,
 };
 pub use decisions_router::{
-    DECISIONS_ROUTER_PROMPT_SPEC, DecisionsBackend, DecisionsRouteOutcome,
-    build_decisions_request_body, interpret_decisions_response, parse_decisions_backend,
+    DECISIONS_ROUTER_PROMPT_SPEC, DecisionsBackend, DecisionsRouteOutcome, InboxPreTriageInput,
+    InboxPreTriageJudgment, InboxPreTriageOutcome, build_decisions_request_body,
+    build_inbox_pre_triage_request_body, interpret_decisions_response,
+    interpret_inbox_pre_triage_response, parse_decisions_backend,
+    resolve_auto_inbox_pre_triage_backend, triage_inbox_entry_with_decisions,
     try_route_burst_with_decisions, try_route_burst_with_decisions_direct,
 };
 pub use providers::{

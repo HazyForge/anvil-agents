@@ -6,6 +6,7 @@ import type {
   ChatAsideAnchorDto,
   DesktopSnapshot,
   InboxActionDto,
+  InboxAttentionLevel,
   InboxCategory,
   InboxEntryDto,
   PendingReplyItem,
@@ -49,6 +50,17 @@ const CATEGORIES: Array<{ id: "all" | InboxCategory; label: string; short: strin
 
 function categoryLabel(cat: InboxCategory): string {
   return CATEGORIES.find((c) => c.id === cat)?.short ?? cat.replace(/_/g, " ");
+}
+
+function desktopAttentionBadge(level: InboxAttentionLevel): { dot: string; label: string } {
+  switch (level) {
+    case "decision_required":
+      return { dot: "🔴", label: "Decision required" };
+    case "review_recommended":
+      return { dot: "🟠", label: "Review recommended" };
+    default:
+      return { dot: "🟢", label: "Informational" };
+  }
 }
 
 function fmtTime(iso: string): string {
@@ -245,16 +257,34 @@ export const ExecutionInboxPane: React.FC<ExecutionInboxPaneProps> = ({
     return entries.filter((e) => e.category === filter);
   }, [entries, filter]);
 
-  const reviewableInFilter = useMemo(
-    () =>
-      filteredEntries.filter(
-        (e) =>
-          e.category === "completed_awaiting_inspection" &&
-          Boolean(e.project_id) &&
-          Boolean(e.work_item_id)
-      ),
-    [filteredEntries]
-  );
+  const reviewableInFilter = useMemo(() => {
+    const targets: Array<{ projectId: string; workItemId: string }> = [];
+    const seen = new Set<string>();
+    for (const e of filteredEntries) {
+      if (e.category !== "completed_awaiting_inspection") continue;
+      if (e.project_id && e.work_item_id) {
+        const key = `${e.project_id}:${e.work_item_id}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          targets.push({ projectId: e.project_id, workItemId: e.work_item_id });
+        }
+        continue;
+      }
+      const bundleAct = e.actions.find((a) => a.kind === "approve_bundle");
+      const items = Array.isArray(bundleAct?.payload?.items)
+        ? (bundleAct!.payload!.items as Array<{ project_id?: string; work_item_id?: string }>)
+        : [];
+      for (const it of items) {
+        if (!it?.project_id || !it?.work_item_id) continue;
+        const key = `${it.project_id}:${it.work_item_id}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          targets.push({ projectId: String(it.project_id), workItemId: String(it.work_item_id) });
+        }
+      }
+    }
+    return targets;
+  }, [filteredEntries]);
 
   const clampedIndex =
     filteredEntries.length === 0 ? 0 : Math.min(triageIndex, filteredEntries.length - 1);
@@ -344,24 +374,23 @@ export const ExecutionInboxPane: React.FC<ExecutionInboxPaneProps> = ({
     let okCount = 0;
     try {
       let lastSnap: DesktopSnapshot | null = null;
-      for (const entry of reviewableInFilter) {
-        if (!entry.project_id || !entry.work_item_id) continue;
+      for (const target of reviewableInFilter) {
         lastSnap = await desktopApi.acknowledgeWorkReview(
-          entry.project_id,
-          entry.work_item_id,
+          target.projectId,
+          target.workItemId,
           true,
-          "Batch approved from Desktop Inbox"
+          "Batch acknowledged from Desktop Inbox"
         );
         okCount += 1;
       }
       if (lastSnap) onSnapshot(lastSnap);
       if (okCount > 0) {
         setAddressedCount((c) => c + okCount);
-        setNotice({ text: `Approved ${okCount} completed item${okCount === 1 ? "" : "s"}.` });
+        setNotice({ text: `Acknowledged ${okCount} completed item${okCount === 1 ? "" : "s"}.` });
       }
     } catch (err) {
       setNotice({
-        text: `Batch approve failed after ${okCount}: ${err instanceof Error ? err.message : String(err)}`,
+        text: `Batch acknowledge failed after ${okCount}: ${err instanceof Error ? err.message : String(err)}`,
         isError: true,
       });
       await refreshInbox();
@@ -459,9 +488,9 @@ export const ExecutionInboxPane: React.FC<ExecutionInboxPaneProps> = ({
             pid,
             wid,
             true,
-            "Approved from Desktop Inbox"
+            "Acknowledged from Desktop Inbox"
           );
-          setNotice({ text: `Approved ${wid}.` });
+          setNotice({ text: `Acknowledged ${wid}.` });
           break;
         }
         case "approve_bundle": {
@@ -475,12 +504,12 @@ export const ExecutionInboxPane: React.FC<ExecutionInboxPaneProps> = ({
               String(item.project_id),
               String(item.work_item_id),
               true,
-              "Bundle approved from Desktop Inbox"
+              "Bundle acknowledged from Desktop Inbox"
             );
             approved += 1;
           }
           setNotice({
-            text: `Approved ${approved} bundled work item${approved === 1 ? "" : "s"}.`,
+            text: `Acknowledged ${approved} bundled work item${approved === 1 ? "" : "s"}.`,
           });
           break;
         }
@@ -895,18 +924,37 @@ export const ExecutionInboxPane: React.FC<ExecutionInboxPaneProps> = ({
         >)
       : [];
     const isBundleOpen = Boolean(expandedBundles[entry.id]);
+    const isTechOpen = Boolean(expandedDetails[entry.id]);
+    const brief = entry.operator_brief ?? null;
+    const attn = brief ? desktopAttentionBadge(brief.attention_level) : null;
+    const techBody = brief?.technical_details || entry.detail || null;
+    const projectDisplay =
+      projectObj?.name ||
+      (typeof entry.metadata?.project_name === "string" && entry.metadata.project_name.trim()
+        ? entry.metadata.project_name.trim()
+        : entry.project_id);
 
     return (
       <article
         key={entry.id}
-        className={`inbox-card sev-${entry.severity} ${focused ? "inbox-triage-focus" : ""}`}
+        className={`inbox-card sev-${entry.severity} ${brief ? `attn-${brief.attention_level}` : ""} ${focused ? "inbox-triage-focus" : ""}`}
       >
         <div className="inbox-card-head">
           <div className="inbox-card-title-group">
-            <span className={`inbox-sev-pill sev-${entry.severity}`}>
-              {entry.severity}
+            {brief && attn ? (
+              <span className={`inbox-attn-pill attn-${brief.attention_level}`}>
+                {attn.dot} {attn.label}
+              </span>
+            ) : (
+              <span className={`inbox-sev-pill sev-${entry.severity}`}>
+                {entry.severity}
+              </span>
+            )}
+            <span className="inbox-cat-pill">
+              {entry.category === "completed_awaiting_inspection"
+                ? "Completed"
+                : categoryLabel(entry.category)}
             </span>
-            <span className="inbox-cat-pill">{categoryLabel(entry.category)}</span>
             {bundledIds.length > 0 && (
               <span className="inbox-steward-pill">Bundle · {bundledIds.length}</span>
             )}
@@ -922,15 +970,72 @@ export const ExecutionInboxPane: React.FC<ExecutionInboxPaneProps> = ({
                   if (mode === "modal") onCloseModal?.();
                 }}
               >
-                {entry.project_id}
+                {projectDisplay}
               </button>
             )}
           </div>
           <span className="inbox-card-time">{fmtTime(entry.created_at)}</span>
         </div>
 
-        <div className="inbox-card-title">{entry.title}</div>
-        <p className="inbox-card-body">{entry.summary}</p>
+        <div className="inbox-card-title">{brief?.headline || entry.title}</div>
+        {brief ? (
+          <div className="inbox-op-brief">
+            {brief.what_was_done && (
+              <div className="inbox-op-brief-sec">
+                <div className="inbox-op-brief-label">What was done?</div>
+                <p className="inbox-card-body">{brief.what_was_done}</p>
+              </div>
+            )}
+            {brief.why_it_matters && (
+              <div className="inbox-op-brief-sec">
+                <div className="inbox-op-brief-label">Why does it matter?</div>
+                <p className="inbox-card-body">{brief.why_it_matters}</p>
+              </div>
+            )}
+            {(brief.results?.length ?? 0) > 0 && (
+              <div className="inbox-op-brief-sec">
+                <div className="inbox-op-brief-label">Results</div>
+                <ul className="inbox-op-brief-list">
+                  {brief.results!.map((r, i) => (
+                    <li key={i}>
+                      <span>✅</span>
+                      <span>{r}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {(brief.risks?.length ?? 0) > 0 && (
+              <div className="inbox-op-brief-sec">
+                <div className="inbox-op-brief-label">Risks &amp; caveats</div>
+                <ul className="inbox-op-brief-list is-risk">
+                  {brief.risks!.map((r, i) => (
+                    <li key={i}>
+                      <span>⚠️</span>
+                      <span>{r}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {brief.attention_reason && attn && (
+              <div className="inbox-op-brief-sec">
+                <div className="inbox-op-brief-label">Requires your attention?</div>
+                <div className={`inbox-op-brief-attn attn-${brief.attention_level}`}>
+                  {attn.dot} {brief.attention_reason}
+                </div>
+              </div>
+            )}
+            {brief.whats_next && (
+              <div className="inbox-op-brief-sec">
+                <div className="inbox-op-brief-label">What&apos;s next?</div>
+                <p className="inbox-card-body">{brief.whats_next}</p>
+              </div>
+            )}
+          </div>
+        ) : (
+          <p className="inbox-card-body">{entry.summary}</p>
+        )}
         {entry.curation_note && (
           <div className="inbox-steward-note">✦ {entry.curation_note}</div>
         )}
@@ -968,8 +1073,21 @@ export const ExecutionInboxPane: React.FC<ExecutionInboxPaneProps> = ({
             )}
           </div>
         )}
-        {entry.detail && (
-          <p className="inbox-card-detail">{entry.detail}</p>
+        {techBody && (
+          <div className="inbox-tech-disclosure">
+            <button
+              type="button"
+              className="inbox-bundle-toggle"
+              onClick={() =>
+                setExpandedDetails((prev) => ({ ...prev, [entry.id]: !prev[entry.id] }))
+              }
+            >
+              {isTechOpen ? "▾ Hide technical details" : "▸ Technical details"}
+            </button>
+            {isTechOpen && (
+              <pre className="inbox-tech-body">{techBody}</pre>
+            )}
+          </div>
         )}
 
         {reopenOpenId === entry.id && (
@@ -1091,9 +1209,9 @@ export const ExecutionInboxPane: React.FC<ExecutionInboxPaneProps> = ({
               className="btn-amber-sm"
               disabled={batchBusy}
               onClick={() => void approveAllReviewed()}
-              title="Approve all completed items waiting for inspection in this view"
+              title="Acknowledge all completed items in this view"
             >
-              {batchBusy ? "Approving…" : `✓ Approve All (${reviewableInFilter.length})`}
+              {batchBusy ? "Acknowledging…" : `✓ Acknowledge All (${reviewableInFilter.length})`}
             </button>
           )}
           <button

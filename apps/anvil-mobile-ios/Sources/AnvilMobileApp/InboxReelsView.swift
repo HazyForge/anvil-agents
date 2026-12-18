@@ -429,6 +429,25 @@ private struct InboxReelCardPage: View {
         }
     }
 
+    private var attentionColor: Color {
+        guard let level = entry.operatorBrief?.attentionLevel.lowercased() else {
+            return severityColor
+        }
+        switch level {
+        case "decision_required": return .red
+        case "review_recommended": return .orange
+        case "informational": return .green
+        default: return severityColor
+        }
+    }
+
+    private var accentBorderColor: Color {
+        if entry.category == "completed_awaiting_inspection", entry.operatorBrief != nil {
+            return attentionColor
+        }
+        return severityColor
+    }
+
     private var visibleActions: [MobileInboxAction] {
         entry.actions.filter { act in
             // Question cards & pending replies have dedicated inline controls; dismiss/snooze
@@ -442,6 +461,10 @@ private struct InboxReelCardPage: View {
             if act.kind == "dismiss_inbox_entry" && act.style != "primary" {
                 return false
             }
+            // Technical Details are already rendered inline in the expandable DisclosureGroup.
+            if act.kind == "inspect_work" && entry.operatorBrief?.technicalDetails != nil {
+                return false
+            }
             return act.kind != "focus_iso_node"
         }
     }
@@ -450,7 +473,7 @@ private struct InboxReelCardPage: View {
         ZStack {
             LinearGradient(
                 colors: [
-                    severityColor.opacity(0.18),
+                    accentBorderColor.opacity(0.18),
                     Color(red: 0.04, green: 0.055, blue: 0.085),
                     Color(red: 0.03, green: 0.04, blue: 0.065),
                 ],
@@ -463,12 +486,14 @@ private struct InboxReelCardPage: View {
                     VStack(alignment: .leading, spacing: 12) {
                         headerMetaRow
 
-                        Text(entry.title)
+                        Text(entry.operatorBrief?.headline ?? entry.title)
                             .font(.title3.weight(.bold))
                             .foregroundStyle(.primary)
                             .fixedSize(horizontal: false, vertical: true)
 
-                        if !entry.summary.isEmpty && entry.questionPrompt == nil {
+                        if let brief = entry.operatorBrief, entry.questionPrompt == nil {
+                            OperatorBriefSectionView(brief: brief)
+                        } else if !entry.summary.isEmpty && entry.questionPrompt == nil {
                             Text(entry.summary)
                                 .font(.subheadline)
                                 .foregroundStyle(.primary.opacity(0.88))
@@ -494,13 +519,13 @@ private struct InboxReelCardPage: View {
                             bundleMembersSection
                         }
 
-                        if let detail = entry.detail, !detail.isEmpty, entry.questionPrompt == nil {
+                        if let techText = technicalDetailsText, entry.questionPrompt == nil {
                             DisclosureGroup(
-                                showFullDetail ? "Hide details" : "More details",
+                                showFullDetail ? "Hide technical details" : "Technical details",
                                 isExpanded: $showFullDetail
                             ) {
-                                Text(detail)
-                                    .font(.caption)
+                                Text(techText)
+                                    .font(.caption.monospaced())
                                     .foregroundStyle(.secondary)
                                     .textSelection(.enabled)
                                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -522,7 +547,7 @@ private struct InboxReelCardPage: View {
                     )
                     .overlay(
                         RoundedRectangle(cornerRadius: 20)
-                            .stroke(severityColor.opacity(0.35), lineWidth: 1.2)
+                            .stroke(accentBorderColor.opacity(0.35), lineWidth: 1.2)
                     )
                 }
                 .scrollIndicators(.hidden)
@@ -551,15 +576,40 @@ private struct InboxReelCardPage: View {
         }
     }
 
+    private var technicalDetailsText: String? {
+        if let td = entry.operatorBrief?.technicalDetails?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !td.isEmpty {
+            return td
+        }
+        if let d = entry.detail?.trimmingCharacters(in: .whitespacesAndNewlines), !d.isEmpty {
+            return d
+        }
+        return nil
+    }
+
     private var headerMetaRow: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                Text(entry.severity.uppercased())
-                    .font(.caption2.weight(.heavy))
+                if let brief = entry.operatorBrief {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(attentionColor)
+                            .frame(width: 6, height: 6)
+                        Text(brief.attentionLabel)
+                            .font(.caption2.weight(.heavy))
+                    }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
-                    .background(severityColor.opacity(0.24), in: Capsule())
-                    .foregroundStyle(severityColor)
+                    .background(attentionColor.opacity(0.22), in: Capsule())
+                    .foregroundStyle(attentionColor)
+                } else {
+                    Text(entry.severity.uppercased())
+                        .font(.caption2.weight(.heavy))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(severityColor.opacity(0.24), in: Capsule())
+                        .foregroundStyle(severityColor)
+                }
 
                 Text(entry.categoryLabel)
                     .font(.caption2.weight(.bold))
@@ -1015,5 +1065,121 @@ private struct StewardCuratedSheetView: View {
             }
         }
         .presentationDetents([.medium, .large])
+    }
+}
+
+/// Executive plain-English summary section for operator-friendly Inbox Reels cards.
+/// Extracted as its own invalidation boundary per SwiftUI composition best practices.
+private struct OperatorBriefSectionView: View {
+    let brief: MobileInboxOperatorBrief
+
+    private var attentionTint: Color {
+        switch brief.attentionLevel.lowercased() {
+        case "decision_required": return .red
+        case "review_recommended": return .orange
+        default: return .green
+        }
+    }
+
+    private var attentionIcon: String {
+        switch brief.attentionLevel.lowercased() {
+        case "decision_required": return "exclamationmark.octagon.fill"
+        case "review_recommended": return "exclamationmark.triangle.fill"
+        default: return "checkmark.seal.fill"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if !brief.whatWasDone.isEmpty {
+                briefTextSection(title: "What was done?", body: brief.whatWasDone)
+            }
+
+            if !brief.whyItMatters.isEmpty {
+                briefTextSection(title: "Why does it matter?", body: brief.whyItMatters)
+            }
+
+            if !brief.results.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("RESULTS")
+                        .font(.caption2.weight(.heavy))
+                        .foregroundStyle(.secondary)
+                    ForEach(brief.results, id: \.self) { item in
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.green)
+                                .padding(.top, 2)
+                            Text(item)
+                                .font(.footnote)
+                                .foregroundStyle(.primary.opacity(0.92))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+            }
+
+            if !brief.risks.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("RISKS & CAVEATS")
+                        .font(.caption2.weight(.heavy))
+                        .foregroundStyle(.orange)
+                    ForEach(brief.risks, id: \.self) { risk in
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                                .padding(.top, 2)
+                            Text(risk)
+                                .font(.footnote)
+                                .foregroundStyle(.orange.opacity(0.95))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+            }
+
+            if !brief.attentionReason.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("REQUIRES YOUR ATTENTION?")
+                        .font(.caption2.weight(.heavy))
+                        .foregroundStyle(.secondary)
+                    HStack(alignment: .top, spacing: 7) {
+                        Image(systemName: attentionIcon)
+                            .font(.footnote)
+                            .foregroundStyle(attentionTint)
+                            .padding(.top, 1)
+                        Text(brief.attentionReason)
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(.primary.opacity(0.94))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(attentionTint.opacity(0.13), in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10)
+                            .stroke(attentionTint.opacity(0.32), lineWidth: 1)
+                    )
+                }
+            }
+
+            if let next = brief.whatsNext, !next.isEmpty {
+                briefTextSection(title: "What's next?", body: next)
+            }
+        }
+    }
+
+    private func briefTextSection(title: String, body: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title.uppercased())
+                .font(.caption2.weight(.heavy))
+                .foregroundStyle(.secondary)
+            Text(body)
+                .font(.subheadline)
+                .foregroundStyle(.primary.opacity(0.92))
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 }

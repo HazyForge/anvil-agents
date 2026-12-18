@@ -342,6 +342,24 @@ pub struct MobileInboxBundleMember {
     pub summary: String,
 }
 
+/// Operator-friendly plain-English brief attached to a mobile Reels inbox card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "native", derive(uniffi::Record))]
+pub struct MobileInboxOperatorBrief {
+    pub headline: String,
+    pub what_was_done: String,
+    pub why_it_matters: String,
+    pub results: Vec<String>,
+    pub risks: Vec<String>,
+    /// `"informational"`, `"review_recommended"`, or `"decision_required"`.
+    pub attention_level: String,
+    pub attention_label: String,
+    pub attention_reason: String,
+    pub whats_next: Option<String>,
+    pub technical_details: Option<String>,
+    pub generated_by: String,
+}
+
 /// One actionable Execution Inbox entry pre-shaped for mobile Reels swipe triage.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "native", derive(uniffi::Record))]
@@ -357,6 +375,7 @@ pub struct MobileInboxEntry {
     pub work_item_id: Option<String>,
     pub created_at_epoch_ms: i64,
     pub curation_note: Option<String>,
+    pub operator_brief: Option<MobileInboxOperatorBrief>,
     pub bundled_count: u32,
     pub superseded_count: u32,
     pub bundle_members: Vec<MobileInboxBundleMember>,

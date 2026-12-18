@@ -14,7 +14,8 @@ use uuid::Uuid;
 use crate::types::{
     MobileChatActivity, MobileChatMessage, MobileChatSnapshot, MobileClusterSummary,
     MobileConnectionPhase, MobileDeliveryState, MobileExecutionInbox, MobileInboxAction,
-    MobileInboxBundleMember, MobileInboxCuratedEntry, MobileInboxEntry, MobileInboxStewardStatus,
+    MobileInboxBundleMember, MobileInboxCuratedEntry, MobileInboxEntry, MobileInboxOperatorBrief,
+    MobileInboxStewardStatus,
     MobilePendingReply, MobilePushPreferences, MobilePushStatus, MobileQuestionAnswer,
     MobileQuestionOption, MobileQuestionPrompt, MobileQueueReceipt, MobileReceiptItem,
     MobileSenderKind, MobileStructuredQuestion, MobileSyncProgress, MobileWorkerHost,
@@ -1301,6 +1302,20 @@ fn map_inbox_entry(
         })
         .collect();
 
+    let operator_brief = entry.operator_brief.map(|b| MobileInboxOperatorBrief {
+        headline: b.headline,
+        what_was_done: b.what_was_done,
+        why_it_matters: b.why_it_matters,
+        results: b.results,
+        risks: b.risks,
+        attention_level: b.attention_level.as_str().to_string(),
+        attention_label: b.attention_level.label().to_string(),
+        attention_reason: b.attention_reason,
+        whats_next: b.whats_next,
+        technical_details: b.technical_details,
+        generated_by: b.generated_by,
+    });
+
     MobileInboxEntry {
         id: entry.id,
         category: entry.category.as_str().to_string(),
@@ -1313,6 +1328,7 @@ fn map_inbox_entry(
         work_item_id: entry.work_item_id,
         created_at_epoch_ms: entry.created_at.timestamp_millis(),
         curation_note: entry.curation_note,
+        operator_brief,
         bundled_count: entry.bundled_entry_ids.len() as u32,
         superseded_count: entry.superseded_entry_ids.len() as u32,
         bundle_members,

@@ -340,11 +340,11 @@ test(
         .textContent();
       assert.ok(awaitingPillText?.includes("3"), `expected Awaiting Inspection count 3, got: ${awaitingPillText}`);
 
-      const approveAllBtn = page.locator('button:has-text("Approve All (4)")');
+      const approveAllBtn = page.locator('button:has-text("Acknowledge All (4)")');
       assert.equal(
         await approveAllBtn.count(),
         1,
-        "Approve All must include both individual and bundled review targets (4 total, not 2)"
+        "Acknowledge All must include both individual and bundled review targets (4 total, not 2)"
       );
 
       // Clicking Approve All approves all 4 work items (including the 2 bundled items)

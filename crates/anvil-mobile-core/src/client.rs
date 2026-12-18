@@ -874,14 +874,14 @@ impl AnvilMobileClient {
                                 accepted: true,
                                 note: Some(
                                     note.filter(|s| !s.trim().is_empty())
-                                        .unwrap_or_else(|| "Approved from iOS Reels".to_string()),
+                                        .unwrap_or_else(|| "Acknowledged from iOS Reels".to_string()),
                                 ),
                             },
                             None,
                         )
                         .await?,
                     )?;
-                    format!("Approved {wid}.")
+                    format!("Acknowledged {wid}.")
                 }
                 "approve_bundle" => {
                     let items = payload
@@ -905,7 +905,7 @@ impl AnvilMobileClient {
                                     project_id: pid.to_string(),
                                     work_item_id: wid.to_string(),
                                     accepted: true,
-                                    note: Some("Bundle approved from iOS Reels".to_string()),
+                                    note: Some("Bundle acknowledged from iOS Reels".to_string()),
                                 },
                                 None,
                             )
@@ -913,7 +913,7 @@ impl AnvilMobileClient {
                         )?;
                         count += 1;
                     }
-                    format!("Approved {count} bundled item{}.", if count == 1 { "" } else { "s" })
+                    format!("Acknowledged {count} bundled item{}.", if count == 1 { "" } else { "s" })
                 }
                 "reopen_work" => {
                     let pid = str_field("project_id");

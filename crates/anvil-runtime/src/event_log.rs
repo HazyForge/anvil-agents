@@ -479,6 +479,7 @@ CREATE TABLE IF NOT EXISTS inbox_curation_decisions (
     override_title TEXT,
     override_summary TEXT,
     override_severity TEXT,
+    operator_brief_json TEXT,
     original_title TEXT,
     original_category TEXT,
     project_id TEXT,
@@ -492,6 +493,7 @@ CREATE TABLE IF NOT EXISTS inbox_curation_decisions (
 );
 CREATE INDEX IF NOT EXISTS idx_inbox_curation_kind
     ON inbox_curation_decisions(decision_kind, user_restored);
+ALTER TABLE inbox_curation_decisions ADD COLUMN IF NOT EXISTS operator_brief_json TEXT;
 
 CREATE TABLE IF NOT EXISTS specialist_report_handoffs (
     delivery_id TEXT PRIMARY KEY,
@@ -870,6 +872,7 @@ impl DaemonStore {
                 override_title TEXT,
                 override_summary TEXT,
                 override_severity TEXT,
+                operator_brief_json TEXT,
                 original_title TEXT,
                 original_category TEXT,
                 project_id TEXT,
@@ -939,6 +942,10 @@ impl DaemonStore {
         );
         let _ = conn.execute("ALTER TABLE question_prompts ADD COLUMN topic_key TEXT", []);
         let _ = conn.execute("ALTER TABLE question_prompts ADD COLUMN fingerprint TEXT", []);
+        let _ = conn.execute(
+            "ALTER TABLE inbox_curation_decisions ADD COLUMN operator_brief_json TEXT",
+            [],
+        );
         let _ = conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_question_prompts_topic
              ON question_prompts(project_id, topic_key, status)",
@@ -5121,14 +5128,18 @@ impl DaemonStore {
             .and_then(|c| serde_json::to_value(c).ok())
             .and_then(|v| v.as_str().map(str::to_string));
         let exp_s = record.expires_at.map(|ts| format_ts(&ts));
+        let brief_json = record
+            .operator_brief
+            .as_ref()
+            .and_then(|b| serde_json::to_string(b).ok());
         self.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO inbox_curation_decisions (
                     entry_id, fingerprint, decision_kind, canonical_entry_id, group_key,
-                    override_title, override_summary, override_severity,
+                    override_title, override_summary, override_severity, operator_brief_json,
                     original_title, original_category, project_id,
                     reason, law_id, curated_by, expires_at, user_restored, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
                  ON CONFLICT(entry_id) DO UPDATE SET
                     fingerprint = excluded.fingerprint,
                     decision_kind = excluded.decision_kind,
@@ -5137,6 +5148,7 @@ impl DaemonStore {
                     override_title = excluded.override_title,
                     override_summary = excluded.override_summary,
                     override_severity = excluded.override_severity,
+                    operator_brief_json = COALESCE(excluded.operator_brief_json, inbox_curation_decisions.operator_brief_json),
                     original_title = COALESCE(excluded.original_title, inbox_curation_decisions.original_title),
                     original_category = COALESCE(excluded.original_category, inbox_curation_decisions.original_category),
                     project_id = COALESCE(excluded.project_id, inbox_curation_decisions.project_id),
@@ -5155,6 +5167,7 @@ impl DaemonStore {
                     record.override_title.as_deref(),
                     record.override_summary.as_deref(),
                     sev_s.as_deref(),
+                    brief_json.as_deref(),
                     record.original_title.as_deref(),
                     cat_s.as_deref(),
                     record.project_id.as_deref(),
@@ -5192,7 +5205,7 @@ impl DaemonStore {
             let mut stmt = conn
                 .prepare(
                     "SELECT entry_id, fingerprint, decision_kind, canonical_entry_id, group_key,
-                            override_title, override_summary, override_severity,
+                            override_title, override_summary, override_severity, operator_brief_json,
                             original_title, original_category, project_id,
                             reason, law_id, curated_by, expires_at, user_restored,
                             created_at, updated_at
@@ -5204,11 +5217,12 @@ impl DaemonStore {
                 .query_map([], |r| {
                     let kind_raw: String = r.get(2)?;
                     let sev_raw: Option<String> = r.get(7)?;
-                    let cat_raw: Option<String> = r.get(9)?;
-                    let exp_raw: Option<String> = r.get(14)?;
-                    let restored_i: i64 = r.get(15)?;
-                    let created_raw: String = r.get(16)?;
-                    let updated_raw: String = r.get(17)?;
+                    let brief_raw: Option<String> = r.get(8)?;
+                    let cat_raw: Option<String> = r.get(10)?;
+                    let exp_raw: Option<String> = r.get(15)?;
+                    let restored_i: i64 = r.get(16)?;
+                    let created_raw: String = r.get(17)?;
+                    let updated_raw: String = r.get(18)?;
                     Ok(InboxCurationRecordDto {
                         entry_id: r.get(0)?,
                         fingerprint: r.get(1)?,
@@ -5221,14 +5235,17 @@ impl DaemonStore {
                         override_severity: sev_raw.and_then(|s| {
                             serde_json::from_value::<InboxSeverity>(serde_json::Value::String(s)).ok()
                         }),
-                        original_title: r.get(8)?,
+                        operator_brief: brief_raw.and_then(|raw| {
+                            serde_json::from_str::<anvil_protocol::InboxOperatorBriefDto>(&raw).ok()
+                        }),
+                        original_title: r.get(9)?,
                         original_category: cat_raw.and_then(|s| {
                             serde_json::from_value::<InboxCategory>(serde_json::Value::String(s)).ok()
                         }),
-                        project_id: r.get(10)?,
-                        reason: r.get(11)?,
-                        law_id: r.get(12)?,
-                        curated_by: r.get(13)?,
+                        project_id: r.get(11)?,
+                        reason: r.get(12)?,
+                        law_id: r.get(13)?,
+                        curated_by: r.get(14)?,
                         expires_at: exp_raw.map(|s| parse_ts(&s)),
                         user_restored: restored_i != 0,
                         created_at: parse_ts(&created_raw),

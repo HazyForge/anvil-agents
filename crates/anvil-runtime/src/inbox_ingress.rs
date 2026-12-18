@@ -735,6 +735,7 @@ mod tests {
             bundled_entry_ids: Vec::new(),
             superseded_entry_ids: Vec::new(),
             curation_note: None,
+            operator_brief: None,
         };
         let fp1 = compute_inbox_state_fingerprint(&[make_quota_entry("14.3")], &[], &[]);
         let fp2 = compute_inbox_state_fingerprint(&[make_quota_entry("14.2")], &[], &[]);
