@@ -351,21 +351,18 @@ private struct AsideTurnBubble: View {
                 Spacer(minLength: 0)
             }
 
-            if let attributed = try? AttributedString(
-                markdown: turn.content,
-                options: AttributedString.MarkdownParsingOptions(
-                    interpretedSyntax: .inlineOnlyPreservingWhitespace
-                )
-            ) {
-                Text(attributed)
-                    .font(.subheadline)
-                    .foregroundStyle(.primary)
-                    .textSelection(.enabled)
-            } else {
+            if isUser {
                 Text(turn.content)
                     .font(.subheadline)
                     .foregroundStyle(.primary)
                     .textSelection(.enabled)
+            } else {
+                MarkdownContentView(
+                    content: turn.content,
+                    baseFont: .subheadline,
+                    accentColor: .cyan,
+                    compactSpacing: true
+                )
             }
 
             if !isUser && !turn.inspectedSources.isEmpty {

@@ -374,21 +374,18 @@ private struct DiscussTurnCard: View {
                 .font(.caption2.weight(.bold))
                 .foregroundStyle(isUser ? Color.blue : accent)
 
-            if let attributed = try? AttributedString(
-                markdown: content,
-                options: AttributedString.MarkdownParsingOptions(
-                    interpretedSyntax: .inlineOnlyPreservingWhitespace
-                )
-            ) {
-                Text(attributed)
-                    .font(.subheadline)
-                    .foregroundStyle(.primary)
-                    .textSelection(.enabled)
-            } else {
+            if isUser {
                 Text(content)
                     .font(.subheadline)
                     .foregroundStyle(.primary)
                     .textSelection(.enabled)
+            } else {
+                MarkdownContentView(
+                    content: content,
+                    baseFont: .subheadline,
+                    accentColor: accent,
+                    compactSpacing: true
+                )
             }
 
             if !isUser && !inspectedSources.isEmpty {

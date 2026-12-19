@@ -569,7 +569,7 @@ private struct MessageBubbleRow: View {
                             .foregroundStyle(.white)
                             .textSelection(.enabled)
                     } else {
-                        MarkdownTextView(content: message.content)
+                        MarkdownContentView(content: message.content)
                     }
 
                     ForEach(message.receipts, id: \.receiptKey) { receipt in
@@ -609,29 +609,6 @@ private struct MessageBubbleRow: View {
         isUser
             ? Color(red: 0.145, green: 0.388, blue: 0.922)
             : Color(red: 0.09, green: 0.11, blue: 0.165)
-    }
-}
-
-private struct MarkdownTextView: View {
-    let content: String
-
-    var body: some View {
-        if let attributed = try? AttributedString(
-            markdown: content,
-            options: AttributedString.MarkdownParsingOptions(
-                interpretedSyntax: .inlineOnlyPreservingWhitespace
-            )
-        ) {
-            Text(attributed)
-                .font(.body)
-                .foregroundStyle(.primary)
-                .textSelection(.enabled)
-        } else {
-            Text(content)
-                .font(.body)
-                .foregroundStyle(.primary)
-                .textSelection(.enabled)
-        }
     }
 }
 

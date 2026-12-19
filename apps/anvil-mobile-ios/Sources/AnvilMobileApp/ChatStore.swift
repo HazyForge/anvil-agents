@@ -4,6 +4,7 @@ import Observation
 enum MobileAppTab: String, Hashable, Sendable {
     case chat
     case inbox
+    case guidelines
     case liveIso
 }
 
@@ -123,6 +124,7 @@ final class ChatStore {
     var asideError: String? = nil
     var showAsideSheet: Bool = false
 
+    @ObservationIgnored let guidelines: GuidelinesStore
     @ObservationIgnored private let core: AnvilMobileClient
     @ObservationIgnored private var observerBridge: ObserverBridge?
     @ObservationIgnored private var stateEpoch: UInt64 = 0
@@ -132,6 +134,7 @@ final class ChatStore {
 
     init(core: AnvilMobileClient = AnvilMobileClient(destination: nil), autoRestoreCredentials: Bool = true) {
         self.core = core
+        self.guidelines = GuidelinesStore(core: core)
         let bridge = ObserverBridge { [weak self] snapshot in
             Task { @MainActor [weak self] in
                 self?.apply(snapshot)
@@ -785,9 +788,13 @@ final class ChatStore {
                 savedEndpoints: savedEndpoints
             )
             KeychainStore.save(updated)
+            let urlChanged = !serverURL.isEmpty && serverURL != updated.baseURL
             serverURL = updated.baseURL
             savedEndpoints = updated.savedEndpoints
             pairingError = nil
+            if urlChanged {
+                guidelines.onEndpointChanged(isTabActive: selectedTab == .guidelines)
+            }
             return true
         } catch {
             endpointError = Self.describe(error)
@@ -849,8 +856,12 @@ final class ChatStore {
         KeychainStore.save(updated)
         savedEndpoints = updated.savedEndpoints
         if connectImmediately {
+            let urlChanged = !serverURL.isEmpty && serverURL != updated.baseURL
             serverURL = updated.baseURL
             pairingError = nil
+            if urlChanged {
+                guidelines.onEndpointChanged(isTabActive: selectedTab == .guidelines)
+            }
         }
         return true
     }
@@ -905,8 +916,12 @@ final class ChatStore {
         KeychainStore.save(updated)
         savedEndpoints = updated.savedEndpoints
         if wasActive {
+            let urlChanged = !serverURL.isEmpty && serverURL != updated.baseURL
             serverURL = updated.baseURL
             pairingError = nil
+            if urlChanged {
+                guidelines.onEndpointChanged(isTabActive: selectedTab == .guidelines)
+            }
         }
         return true
     }
@@ -941,7 +956,11 @@ final class ChatStore {
         KeychainStore.save(updated)
         savedEndpoints = updated.savedEndpoints
         if removingActive {
+            let urlChanged = !serverURL.isEmpty && serverURL != updated.baseURL
             serverURL = updated.baseURL
+            if urlChanged {
+                guidelines.onEndpointChanged(isTabActive: selectedTab == .guidelines)
+            }
         }
     }
 
@@ -1169,6 +1188,7 @@ final class ChatStore {
         asideError = nil
         showAsideSheet = false
         showPushSettingsSheet = false
+        guidelines.reset()
         selectedTab = .chat
         isPaired = false
         pairingError = nil
@@ -1186,9 +1206,14 @@ final class ChatStore {
         if connectionPhase != snapshot.connectionPhase {
             connectionPhase = snapshot.connectionPhase
         }
+        let endpointSwitched = !serverURL.isEmpty && !snapshot.serverUrl.isEmpty && serverURL != snapshot.serverUrl
+        if endpointSwitched {
+            guidelines.onEndpointChanged(isTabActive: selectedTab == .guidelines)
+        }
         if becameConnected {
             refreshAsideThreads()
             syncCurrentDevicePushTokenIfReady()
+            guidelines.onConnected(isTabActive: selectedTab == .guidelines)
         }
         if activeProfileId != snapshot.activeProfileId {
             activeProfileId = snapshot.activeProfileId

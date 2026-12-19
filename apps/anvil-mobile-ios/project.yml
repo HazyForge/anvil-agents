@@ -37,12 +37,32 @@ targets:
         ENABLE_USER_SCRIPT_SANDBOXING: false
         EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64
 
+  AnvilMobileTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: Tests/AnvilMobileTests
+    dependencies:
+      - target: AnvilMobile
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: true
+        PRODUCT_BUNDLE_IDENTIFIER: io.hazyforge.anvilchat.tests
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/AnvilAgents.app/AnvilAgents"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+        EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64
+
 schemes:
   AnvilMobile:
     build:
       targets:
         AnvilMobile: all
+        AnvilMobileTests: [testing]
     run:
       config: Debug
+    test:
+      config: Debug
+      targets:
+        - AnvilMobileTests
     archive:
       config: Release

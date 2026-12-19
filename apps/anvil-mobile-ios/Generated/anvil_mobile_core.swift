@@ -493,6 +493,22 @@ private let UNIFFI_CALLBACK_UNEXPECTED_ERROR: Int32 = 2
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterUInt8: FfiConverterPrimitive {
+    typealias FfiType = UInt8
+    typealias SwiftType = UInt8
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> UInt8 {
+        return try lift(readInt(&buf))
+    }
+
+    public static func write(_ value: UInt8, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterUInt32: FfiConverterPrimitive {
     typealias FfiType = UInt32
     typealias SwiftType = UInt32
@@ -502,6 +518,22 @@ fileprivate struct FfiConverterUInt32: FfiConverterPrimitive {
     }
 
     public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterInt32: FfiConverterPrimitive {
+    typealias FfiType = Int32
+    typealias SwiftType = Int32
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Int32 {
+        return try lift(readInt(&buf))
+    }
+
+    public static func write(_ value: Int32, into buf: inout [UInt8]) {
         writeInt(&buf, lower(value))
     }
 }
@@ -535,6 +567,22 @@ fileprivate struct FfiConverterInt64: FfiConverterPrimitive {
 
     public static func write(_ value: Int64, into buf: inout [UInt8]) {
         writeInt(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterDouble: FfiConverterPrimitive {
+    typealias FfiType = Double
+    typealias SwiftType = Double
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Double {
+        return try lift(readDouble(&buf))
+    }
+
+    public static func write(_ value: Double, into buf: inout [UInt8]) {
+        writeDouble(&buf, lower(value))
     }
 }
 
@@ -679,9 +727,44 @@ public protocol AnvilMobileClientProtocol: AnyObject, Sendable {
     func executeInboxAction(entryId: String, actionKind: String, payloadJson: String, note: String?) throws  -> String
     
     /**
+     * Fetch the read-only consolidated snapshot of active Leader ops, cluster, runtime, and
+     * per-project policies via `/v1/rpc`.
+     */
+    func getRuntimePolicies(projectId: String?) throws  -> MobileRuntimePolicies
+    
+    /**
+     * Safely fetch the full `SKILL.md` body for one catalog skill from the Leader via `/v1/rpc`.
+     */
+    func getSkillContent(skillName: String, projectId: String?, source: String?) throws  -> MobileSkillContent
+    
+    /**
+     * Inspect transparent pre-execution context composition (included buckets, exclusions,
+     * token breakdown, and composed prompt preview) for a role/project/harness via `/v1/rpc`.
+     */
+    func inspectContextComposition(projectId: String?, targetRole: String, harness: String?) throws  -> MobileContextCompositionReport
+    
+    /**
+     * List available skills discovered on the Leader filesystem (optionally scoped with one
+     * project's workspace skill roots) via `/v1/rpc`.
+     */
+    func listAvailableSkills(projectId: String?) throws  -> [MobileAvailableSkill]
+    
+    /**
      * List persisted in-chat Aside threads for the currently active mobile chat destination.
      */
     func listChatAsides(limit: UInt32) throws  -> [MobileChatAsideThread]
+    
+    /**
+     * List all Composable Contexts (Laws, Guardrails, Guidance), built-in Process Contexts,
+     * starter templates, and model-driving playbooks from the Leader via `/v1/rpc`.
+     */
+    func listContexts() throws  -> MobileContextsCatalog
+    
+    /**
+     * List the complete verbatim catalog of all Anvil system prompts (including live override
+     * metadata) from the Leader via `/v1/rpc`.
+     */
+    func listSystemPrompts() throws  -> MobileSystemPromptCatalog
     
     /**
      * Paginate older durable chat history strictly before the oldest loaded `seq`.
@@ -694,6 +777,12 @@ public protocol AnvilMobileClientProtocol: AnyObject, Sendable {
      * Runs on Rust's owned Tokio runtime; call from a background task / `Task.detached` in Swift.
      */
     func pairWithCode(baseUrl: String, code: String, deviceLabel: String) throws  -> MobileCredentials
+    
+    /**
+     * Preview effective composed contexts, skipped contexts, composed skills, and isolation
+     * summary for interactive target/project/harness/model/profile selection via `/v1/rpc`.
+     */
+    func previewComposedContexts(projectId: String?, target: String, harness: String?, model: String?, profileId: String?) throws  -> MobileComposedContextsPreview
     
     /**
      * Refresh the curated Execution Inbox snapshot asynchronously.
@@ -1000,6 +1089,65 @@ open func executeInboxAction(entryId: String, actionKind: String, payloadJson: S
 }
     
     /**
+     * Fetch the read-only consolidated snapshot of active Leader ops, cluster, runtime, and
+     * per-project policies via `/v1/rpc`.
+     */
+open func getRuntimePolicies(projectId: String?)throws  -> MobileRuntimePolicies  {
+    return try  FfiConverterTypeMobileRuntimePolicies_lift(try rustCallWithError(FfiConverterTypeMobileClientError_lift) {
+        uniffiCallStatus in
+    uniffi_anvil_mobile_core_fn_method_anvilmobileclient_get_runtime_policies(
+            self.uniffiCloneHandle(),
+        FfiConverterOptionString.lower(projectId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Safely fetch the full `SKILL.md` body for one catalog skill from the Leader via `/v1/rpc`.
+     */
+open func getSkillContent(skillName: String, projectId: String?, source: String?)throws  -> MobileSkillContent  {
+    return try  FfiConverterTypeMobileSkillContent_lift(try rustCallWithError(FfiConverterTypeMobileClientError_lift) {
+        uniffiCallStatus in
+    uniffi_anvil_mobile_core_fn_method_anvilmobileclient_get_skill_content(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(skillName),
+        FfiConverterOptionString.lower(projectId),
+        FfiConverterOptionString.lower(source),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Inspect transparent pre-execution context composition (included buckets, exclusions,
+     * token breakdown, and composed prompt preview) for a role/project/harness via `/v1/rpc`.
+     */
+open func inspectContextComposition(projectId: String?, targetRole: String, harness: String?)throws  -> MobileContextCompositionReport  {
+    return try  FfiConverterTypeMobileContextCompositionReport_lift(try rustCallWithError(FfiConverterTypeMobileClientError_lift) {
+        uniffiCallStatus in
+    uniffi_anvil_mobile_core_fn_method_anvilmobileclient_inspect_context_composition(
+            self.uniffiCloneHandle(),
+        FfiConverterOptionString.lower(projectId),
+        FfiConverterString.lower(targetRole),
+        FfiConverterOptionString.lower(harness),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * List available skills discovered on the Leader filesystem (optionally scoped with one
+     * project's workspace skill roots) via `/v1/rpc`.
+     */
+open func listAvailableSkills(projectId: String?)throws  -> [MobileAvailableSkill]  {
+    return try  FfiConverterSequenceTypeMobileAvailableSkill.lift(try rustCallWithError(FfiConverterTypeMobileClientError_lift) {
+        uniffiCallStatus in
+    uniffi_anvil_mobile_core_fn_method_anvilmobileclient_list_available_skills(
+            self.uniffiCloneHandle(),
+        FfiConverterOptionString.lower(projectId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
      * List persisted in-chat Aside threads for the currently active mobile chat destination.
      */
 open func listChatAsides(limit: UInt32)throws  -> [MobileChatAsideThread]  {
@@ -1008,6 +1156,32 @@ open func listChatAsides(limit: UInt32)throws  -> [MobileChatAsideThread]  {
     uniffi_anvil_mobile_core_fn_method_anvilmobileclient_list_chat_asides(
             self.uniffiCloneHandle(),
         FfiConverterUInt32.lower(limit),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * List all Composable Contexts (Laws, Guardrails, Guidance), built-in Process Contexts,
+     * starter templates, and model-driving playbooks from the Leader via `/v1/rpc`.
+     */
+open func listContexts()throws  -> MobileContextsCatalog  {
+    return try  FfiConverterTypeMobileContextsCatalog_lift(try rustCallWithError(FfiConverterTypeMobileClientError_lift) {
+        uniffiCallStatus in
+    uniffi_anvil_mobile_core_fn_method_anvilmobileclient_list_contexts(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * List the complete verbatim catalog of all Anvil system prompts (including live override
+     * metadata) from the Leader via `/v1/rpc`.
+     */
+open func listSystemPrompts()throws  -> MobileSystemPromptCatalog  {
+    return try  FfiConverterTypeMobileSystemPromptCatalog_lift(try rustCallWithError(FfiConverterTypeMobileClientError_lift) {
+        uniffiCallStatus in
+    uniffi_anvil_mobile_core_fn_method_anvilmobileclient_list_system_prompts(
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
 }
@@ -1036,6 +1210,24 @@ open func pairWithCode(baseUrl: String, code: String, deviceLabel: String)throws
         FfiConverterString.lower(baseUrl),
         FfiConverterString.lower(code),
         FfiConverterString.lower(deviceLabel),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Preview effective composed contexts, skipped contexts, composed skills, and isolation
+     * summary for interactive target/project/harness/model/profile selection via `/v1/rpc`.
+     */
+open func previewComposedContexts(projectId: String?, target: String, harness: String?, model: String?, profileId: String?)throws  -> MobileComposedContextsPreview  {
+    return try  FfiConverterTypeMobileComposedContextsPreview_lift(try rustCallWithError(FfiConverterTypeMobileClientError_lift) {
+        uniffiCallStatus in
+    uniffi_anvil_mobile_core_fn_method_anvilmobileclient_preview_composed_contexts(
+            self.uniffiCloneHandle(),
+        FfiConverterOptionString.lower(projectId),
+        FfiConverterString.lower(target),
+        FfiConverterOptionString.lower(harness),
+        FfiConverterOptionString.lower(model),
+        FfiConverterOptionString.lower(profileId),uniffiCallStatus
     )
 })
 }
@@ -1276,6 +1468,136 @@ public func FfiConverterTypeAnvilMobileClient_lift(_ handle: UInt64) throws -> A
 }
 
 
+
+
+/**
+ * Read-only skill catalog entry returned by `ListAvailableSkills`.
+ */
+public struct MobileAvailableSkill: Equatable, Hashable {
+    public var name: String
+    public var description: String
+    public var source: String
+    public var path: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(name: String, description: String, source: String, path: String) {
+        self.name = name
+        self.description = description
+        self.source = source
+        self.path = path
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileAvailableSkill: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileAvailableSkill: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileAvailableSkill {
+        return
+            try MobileAvailableSkill(
+                name: FfiConverterString.read(from: &buf), 
+                description: FfiConverterString.read(from: &buf), 
+                source: FfiConverterString.read(from: &buf), 
+                path: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileAvailableSkill, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterString.write(value.description, into: &buf)
+        FfiConverterString.write(value.source, into: &buf)
+        FfiConverterString.write(value.path, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileAvailableSkill_lift(_ buf: RustBuffer) throws -> MobileAvailableSkill {
+    return try FfiConverterTypeMobileAvailableSkill.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileAvailableSkill_lower(_ value: MobileAvailableSkill) -> RustBuffer {
+    return FfiConverterTypeMobileAvailableSkill.lower(value)
+}
+
+
+/**
+ * Message burst coalescing & checkpoint cadence policy.
+ */
+public struct MobileBurstPolicySummary: Equatable, Hashable {
+    public var quietWindowMs: UInt64
+    public var maxWindowMs: UInt64
+    public var maxMessages: UInt32
+    public var checkpointIntervalSecs: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(quietWindowMs: UInt64, maxWindowMs: UInt64, maxMessages: UInt32, checkpointIntervalSecs: UInt64) {
+        self.quietWindowMs = quietWindowMs
+        self.maxWindowMs = maxWindowMs
+        self.maxMessages = maxMessages
+        self.checkpointIntervalSecs = checkpointIntervalSecs
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileBurstPolicySummary: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileBurstPolicySummary: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileBurstPolicySummary {
+        return
+            try MobileBurstPolicySummary(
+                quietWindowMs: FfiConverterUInt64.read(from: &buf), 
+                maxWindowMs: FfiConverterUInt64.read(from: &buf), 
+                maxMessages: FfiConverterUInt32.read(from: &buf), 
+                checkpointIntervalSecs: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileBurstPolicySummary, into buf: inout [UInt8]) {
+        FfiConverterUInt64.write(value.quietWindowMs, into: &buf)
+        FfiConverterUInt64.write(value.maxWindowMs, into: &buf)
+        FfiConverterUInt32.write(value.maxMessages, into: &buf)
+        FfiConverterUInt64.write(value.checkpointIntervalSecs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileBurstPolicySummary_lift(_ buf: RustBuffer) throws -> MobileBurstPolicySummary {
+    return try FfiConverterTypeMobileBurstPolicySummary.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileBurstPolicySummary_lower(_ value: MobileBurstPolicySummary) -> RustBuffer {
+    return FfiConverterTypeMobileBurstPolicySummary.lower(value)
+}
 
 
 /**
@@ -1862,6 +2184,827 @@ public func FfiConverterTypeMobileClusterSummary_lift(_ buf: RustBuffer) throws 
 
 
 /**
+ * Automatic drain-safe peer rollout policy summary.
+ */
+public struct MobileClusterUpdatePolicySummary: Equatable, Hashable {
+    public var autoUpdateEnabled: Bool
+    public var drainTimeoutSecs: UInt64
+    public var healthVerifyTimeoutSecs: UInt64
+    public var maxConcurrentPeers: UInt32
+    public var cooldownAfterFailureSecs: UInt64
+    public var allowDowngrade: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(autoUpdateEnabled: Bool, drainTimeoutSecs: UInt64, healthVerifyTimeoutSecs: UInt64, maxConcurrentPeers: UInt32, cooldownAfterFailureSecs: UInt64, allowDowngrade: Bool) {
+        self.autoUpdateEnabled = autoUpdateEnabled
+        self.drainTimeoutSecs = drainTimeoutSecs
+        self.healthVerifyTimeoutSecs = healthVerifyTimeoutSecs
+        self.maxConcurrentPeers = maxConcurrentPeers
+        self.cooldownAfterFailureSecs = cooldownAfterFailureSecs
+        self.allowDowngrade = allowDowngrade
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileClusterUpdatePolicySummary: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileClusterUpdatePolicySummary: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileClusterUpdatePolicySummary {
+        return
+            try MobileClusterUpdatePolicySummary(
+                autoUpdateEnabled: FfiConverterBool.read(from: &buf), 
+                drainTimeoutSecs: FfiConverterUInt64.read(from: &buf), 
+                healthVerifyTimeoutSecs: FfiConverterUInt64.read(from: &buf), 
+                maxConcurrentPeers: FfiConverterUInt32.read(from: &buf), 
+                cooldownAfterFailureSecs: FfiConverterUInt64.read(from: &buf), 
+                allowDowngrade: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileClusterUpdatePolicySummary, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.autoUpdateEnabled, into: &buf)
+        FfiConverterUInt64.write(value.drainTimeoutSecs, into: &buf)
+        FfiConverterUInt64.write(value.healthVerifyTimeoutSecs, into: &buf)
+        FfiConverterUInt32.write(value.maxConcurrentPeers, into: &buf)
+        FfiConverterUInt64.write(value.cooldownAfterFailureSecs, into: &buf)
+        FfiConverterBool.write(value.allowDowngrade, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileClusterUpdatePolicySummary_lift(_ buf: RustBuffer) throws -> MobileClusterUpdatePolicySummary {
+    return try FfiConverterTypeMobileClusterUpdatePolicySummary.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileClusterUpdatePolicySummary_lower(_ value: MobileClusterUpdatePolicySummary) -> RustBuffer {
+    return FfiConverterTypeMobileClusterUpdatePolicySummary.lower(value)
+}
+
+
+/**
+ * Application-level named Composable Context (Law, Guardrail, Guidance, or Capability).
+ */
+public struct MobileComposableContext: Equatable, Hashable {
+    public var id: String
+    public var name: String
+    public var shortLabel: String
+    public var description: String
+    public var kind: String
+    public var responsibility: String
+    public var scope: String
+    public var targets: [String]
+    public var targetModels: [String]
+    public var targetProfiles: [String]
+    public var priority: Int32
+    public var directive: String
+    public var skills: [String]
+    public var boundProjects: [String]
+    public var excludedProjects: [String]
+    public var enabled: Bool
+    public var builtin: Bool
+    public var origin: String
+    public var autoTools: [String]
+    public var injectsLiveContext: Bool
+    public var updatedAt: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(id: String, name: String, shortLabel: String, description: String, kind: String, responsibility: String, scope: String, targets: [String], targetModels: [String], targetProfiles: [String], priority: Int32, directive: String, skills: [String], boundProjects: [String], excludedProjects: [String], enabled: Bool, builtin: Bool, origin: String, autoTools: [String], injectsLiveContext: Bool, updatedAt: String) {
+        self.id = id
+        self.name = name
+        self.shortLabel = shortLabel
+        self.description = description
+        self.kind = kind
+        self.responsibility = responsibility
+        self.scope = scope
+        self.targets = targets
+        self.targetModels = targetModels
+        self.targetProfiles = targetProfiles
+        self.priority = priority
+        self.directive = directive
+        self.skills = skills
+        self.boundProjects = boundProjects
+        self.excludedProjects = excludedProjects
+        self.enabled = enabled
+        self.builtin = builtin
+        self.origin = origin
+        self.autoTools = autoTools
+        self.injectsLiveContext = injectsLiveContext
+        self.updatedAt = updatedAt
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileComposableContext: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileComposableContext: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileComposableContext {
+        return
+            try MobileComposableContext(
+                id: FfiConverterString.read(from: &buf), 
+                name: FfiConverterString.read(from: &buf), 
+                shortLabel: FfiConverterString.read(from: &buf), 
+                description: FfiConverterString.read(from: &buf), 
+                kind: FfiConverterString.read(from: &buf), 
+                responsibility: FfiConverterString.read(from: &buf), 
+                scope: FfiConverterString.read(from: &buf), 
+                targets: FfiConverterSequenceString.read(from: &buf), 
+                targetModels: FfiConverterSequenceString.read(from: &buf), 
+                targetProfiles: FfiConverterSequenceString.read(from: &buf), 
+                priority: FfiConverterInt32.read(from: &buf), 
+                directive: FfiConverterString.read(from: &buf), 
+                skills: FfiConverterSequenceString.read(from: &buf), 
+                boundProjects: FfiConverterSequenceString.read(from: &buf), 
+                excludedProjects: FfiConverterSequenceString.read(from: &buf), 
+                enabled: FfiConverterBool.read(from: &buf), 
+                builtin: FfiConverterBool.read(from: &buf), 
+                origin: FfiConverterString.read(from: &buf), 
+                autoTools: FfiConverterSequenceString.read(from: &buf), 
+                injectsLiveContext: FfiConverterBool.read(from: &buf), 
+                updatedAt: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileComposableContext, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterString.write(value.shortLabel, into: &buf)
+        FfiConverterString.write(value.description, into: &buf)
+        FfiConverterString.write(value.kind, into: &buf)
+        FfiConverterString.write(value.responsibility, into: &buf)
+        FfiConverterString.write(value.scope, into: &buf)
+        FfiConverterSequenceString.write(value.targets, into: &buf)
+        FfiConverterSequenceString.write(value.targetModels, into: &buf)
+        FfiConverterSequenceString.write(value.targetProfiles, into: &buf)
+        FfiConverterInt32.write(value.priority, into: &buf)
+        FfiConverterString.write(value.directive, into: &buf)
+        FfiConverterSequenceString.write(value.skills, into: &buf)
+        FfiConverterSequenceString.write(value.boundProjects, into: &buf)
+        FfiConverterSequenceString.write(value.excludedProjects, into: &buf)
+        FfiConverterBool.write(value.enabled, into: &buf)
+        FfiConverterBool.write(value.builtin, into: &buf)
+        FfiConverterString.write(value.origin, into: &buf)
+        FfiConverterSequenceString.write(value.autoTools, into: &buf)
+        FfiConverterBool.write(value.injectsLiveContext, into: &buf)
+        FfiConverterString.write(value.updatedAt, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileComposableContext_lift(_ buf: RustBuffer) throws -> MobileComposableContext {
+    return try FfiConverterTypeMobileComposableContext.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileComposableContext_lower(_ value: MobileComposableContext) -> RustBuffer {
+    return FfiConverterTypeMobileComposableContext.lower(value)
+}
+
+
+/**
+ * Effective composed context preview returned by `PreviewComposedContexts`.
+ */
+public struct MobileComposedContextsPreview: Equatable, Hashable {
+    public var targetRole: String
+    public var targetHarness: String?
+    public var targetModel: String?
+    public var targetProfile: String?
+    public var projectId: String?
+    public var active: [MobileResolvedComposedContext]
+    public var skipped: [MobileSkippedComposedContext]
+    public var composedSkills: [MobileComposedSkillRef]
+    public var hasGuardrails: Bool
+    public var hasLaws: Bool
+    public var promptMarkdown: String
+    public var contextPolicy: String
+    public var isolationSummary: String?
+    public var repoRootInstructionsPresent: Bool
+    public var repoRootInstructionsPreview: String?
+    public var projectPreviewUrl: String?
+    public var projectLaunchHint: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(targetRole: String, targetHarness: String?, targetModel: String?, targetProfile: String?, projectId: String?, active: [MobileResolvedComposedContext], skipped: [MobileSkippedComposedContext], composedSkills: [MobileComposedSkillRef], hasGuardrails: Bool, hasLaws: Bool, promptMarkdown: String, contextPolicy: String, isolationSummary: String?, repoRootInstructionsPresent: Bool, repoRootInstructionsPreview: String?, projectPreviewUrl: String?, projectLaunchHint: String?) {
+        self.targetRole = targetRole
+        self.targetHarness = targetHarness
+        self.targetModel = targetModel
+        self.targetProfile = targetProfile
+        self.projectId = projectId
+        self.active = active
+        self.skipped = skipped
+        self.composedSkills = composedSkills
+        self.hasGuardrails = hasGuardrails
+        self.hasLaws = hasLaws
+        self.promptMarkdown = promptMarkdown
+        self.contextPolicy = contextPolicy
+        self.isolationSummary = isolationSummary
+        self.repoRootInstructionsPresent = repoRootInstructionsPresent
+        self.repoRootInstructionsPreview = repoRootInstructionsPreview
+        self.projectPreviewUrl = projectPreviewUrl
+        self.projectLaunchHint = projectLaunchHint
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileComposedContextsPreview: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileComposedContextsPreview: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileComposedContextsPreview {
+        return
+            try MobileComposedContextsPreview(
+                targetRole: FfiConverterString.read(from: &buf), 
+                targetHarness: FfiConverterOptionString.read(from: &buf), 
+                targetModel: FfiConverterOptionString.read(from: &buf), 
+                targetProfile: FfiConverterOptionString.read(from: &buf), 
+                projectId: FfiConverterOptionString.read(from: &buf), 
+                active: FfiConverterSequenceTypeMobileResolvedComposedContext.read(from: &buf), 
+                skipped: FfiConverterSequenceTypeMobileSkippedComposedContext.read(from: &buf), 
+                composedSkills: FfiConverterSequenceTypeMobileComposedSkillRef.read(from: &buf), 
+                hasGuardrails: FfiConverterBool.read(from: &buf), 
+                hasLaws: FfiConverterBool.read(from: &buf), 
+                promptMarkdown: FfiConverterString.read(from: &buf), 
+                contextPolicy: FfiConverterString.read(from: &buf), 
+                isolationSummary: FfiConverterOptionString.read(from: &buf), 
+                repoRootInstructionsPresent: FfiConverterBool.read(from: &buf), 
+                repoRootInstructionsPreview: FfiConverterOptionString.read(from: &buf), 
+                projectPreviewUrl: FfiConverterOptionString.read(from: &buf), 
+                projectLaunchHint: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileComposedContextsPreview, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.targetRole, into: &buf)
+        FfiConverterOptionString.write(value.targetHarness, into: &buf)
+        FfiConverterOptionString.write(value.targetModel, into: &buf)
+        FfiConverterOptionString.write(value.targetProfile, into: &buf)
+        FfiConverterOptionString.write(value.projectId, into: &buf)
+        FfiConverterSequenceTypeMobileResolvedComposedContext.write(value.active, into: &buf)
+        FfiConverterSequenceTypeMobileSkippedComposedContext.write(value.skipped, into: &buf)
+        FfiConverterSequenceTypeMobileComposedSkillRef.write(value.composedSkills, into: &buf)
+        FfiConverterBool.write(value.hasGuardrails, into: &buf)
+        FfiConverterBool.write(value.hasLaws, into: &buf)
+        FfiConverterString.write(value.promptMarkdown, into: &buf)
+        FfiConverterString.write(value.contextPolicy, into: &buf)
+        FfiConverterOptionString.write(value.isolationSummary, into: &buf)
+        FfiConverterBool.write(value.repoRootInstructionsPresent, into: &buf)
+        FfiConverterOptionString.write(value.repoRootInstructionsPreview, into: &buf)
+        FfiConverterOptionString.write(value.projectPreviewUrl, into: &buf)
+        FfiConverterOptionString.write(value.projectLaunchHint, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileComposedContextsPreview_lift(_ buf: RustBuffer) throws -> MobileComposedContextsPreview {
+    return try FfiConverterTypeMobileComposedContextsPreview.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileComposedContextsPreview_lower(_ value: MobileComposedContextsPreview) -> RustBuffer {
+    return FfiConverterTypeMobileComposedContextsPreview.lower(value)
+}
+
+
+/**
+ * One composed skill reference and the layer(s) that activated it.
+ */
+public struct MobileComposedSkillRef: Equatable, Hashable {
+    public var skill: String
+    public var sources: [String]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(skill: String, sources: [String]) {
+        self.skill = skill
+        self.sources = sources
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileComposedSkillRef: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileComposedSkillRef: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileComposedSkillRef {
+        return
+            try MobileComposedSkillRef(
+                skill: FfiConverterString.read(from: &buf), 
+                sources: FfiConverterSequenceString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileComposedSkillRef, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.skill, into: &buf)
+        FfiConverterSequenceString.write(value.sources, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileComposedSkillRef_lift(_ buf: RustBuffer) throws -> MobileComposedSkillRef {
+    return try FfiConverterTypeMobileComposedSkillRef.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileComposedSkillRef_lower(_ value: MobileComposedSkillRef) -> RustBuffer {
+    return FfiConverterTypeMobileComposedSkillRef.lower(value)
+}
+
+
+/**
+ * Transparent pre-execution context composition report returned by `InspectContextComposition`.
+ */
+public struct MobileContextCompositionReport: Equatable, Hashable {
+    public var targetRole: String
+    public var projectId: String?
+    public var harness: String?
+    public var contextPolicy: String
+    public var includedKbDocs: [MobileContextSelectionItem]
+    public var projectHistory: [MobileContextSelectionItem]
+    public var selectedSkills: [MobileContextSelectionItem]
+    public var activeInstructions: [MobileContextSelectionItem]
+    public var relevantConversations: [MobileContextSelectionItem]
+    public var excludedContext: [MobileContextExclusionItem]
+    public var tokenBreakdown: MobileContextTokenBreakdown
+    public var composedPromptPreview: String
+    public var repeatedUnchangedBlocks: [String]
+    public var repeatedUnchangedEstimatedTokens: UInt64
+    public var stablePrefixEstimatedTokens: UInt64
+    public var toolSchemaEstimatedTokens: UInt64
+    public var generatedAtEpochMs: Int64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(targetRole: String, projectId: String?, harness: String?, contextPolicy: String, includedKbDocs: [MobileContextSelectionItem], projectHistory: [MobileContextSelectionItem], selectedSkills: [MobileContextSelectionItem], activeInstructions: [MobileContextSelectionItem], relevantConversations: [MobileContextSelectionItem], excludedContext: [MobileContextExclusionItem], tokenBreakdown: MobileContextTokenBreakdown, composedPromptPreview: String, repeatedUnchangedBlocks: [String], repeatedUnchangedEstimatedTokens: UInt64, stablePrefixEstimatedTokens: UInt64, toolSchemaEstimatedTokens: UInt64, generatedAtEpochMs: Int64) {
+        self.targetRole = targetRole
+        self.projectId = projectId
+        self.harness = harness
+        self.contextPolicy = contextPolicy
+        self.includedKbDocs = includedKbDocs
+        self.projectHistory = projectHistory
+        self.selectedSkills = selectedSkills
+        self.activeInstructions = activeInstructions
+        self.relevantConversations = relevantConversations
+        self.excludedContext = excludedContext
+        self.tokenBreakdown = tokenBreakdown
+        self.composedPromptPreview = composedPromptPreview
+        self.repeatedUnchangedBlocks = repeatedUnchangedBlocks
+        self.repeatedUnchangedEstimatedTokens = repeatedUnchangedEstimatedTokens
+        self.stablePrefixEstimatedTokens = stablePrefixEstimatedTokens
+        self.toolSchemaEstimatedTokens = toolSchemaEstimatedTokens
+        self.generatedAtEpochMs = generatedAtEpochMs
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileContextCompositionReport: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileContextCompositionReport: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileContextCompositionReport {
+        return
+            try MobileContextCompositionReport(
+                targetRole: FfiConverterString.read(from: &buf), 
+                projectId: FfiConverterOptionString.read(from: &buf), 
+                harness: FfiConverterOptionString.read(from: &buf), 
+                contextPolicy: FfiConverterString.read(from: &buf), 
+                includedKbDocs: FfiConverterSequenceTypeMobileContextSelectionItem.read(from: &buf), 
+                projectHistory: FfiConverterSequenceTypeMobileContextSelectionItem.read(from: &buf), 
+                selectedSkills: FfiConverterSequenceTypeMobileContextSelectionItem.read(from: &buf), 
+                activeInstructions: FfiConverterSequenceTypeMobileContextSelectionItem.read(from: &buf), 
+                relevantConversations: FfiConverterSequenceTypeMobileContextSelectionItem.read(from: &buf), 
+                excludedContext: FfiConverterSequenceTypeMobileContextExclusionItem.read(from: &buf), 
+                tokenBreakdown: FfiConverterTypeMobileContextTokenBreakdown.read(from: &buf), 
+                composedPromptPreview: FfiConverterString.read(from: &buf), 
+                repeatedUnchangedBlocks: FfiConverterSequenceString.read(from: &buf), 
+                repeatedUnchangedEstimatedTokens: FfiConverterUInt64.read(from: &buf), 
+                stablePrefixEstimatedTokens: FfiConverterUInt64.read(from: &buf), 
+                toolSchemaEstimatedTokens: FfiConverterUInt64.read(from: &buf), 
+                generatedAtEpochMs: FfiConverterInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileContextCompositionReport, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.targetRole, into: &buf)
+        FfiConverterOptionString.write(value.projectId, into: &buf)
+        FfiConverterOptionString.write(value.harness, into: &buf)
+        FfiConverterString.write(value.contextPolicy, into: &buf)
+        FfiConverterSequenceTypeMobileContextSelectionItem.write(value.includedKbDocs, into: &buf)
+        FfiConverterSequenceTypeMobileContextSelectionItem.write(value.projectHistory, into: &buf)
+        FfiConverterSequenceTypeMobileContextSelectionItem.write(value.selectedSkills, into: &buf)
+        FfiConverterSequenceTypeMobileContextSelectionItem.write(value.activeInstructions, into: &buf)
+        FfiConverterSequenceTypeMobileContextSelectionItem.write(value.relevantConversations, into: &buf)
+        FfiConverterSequenceTypeMobileContextExclusionItem.write(value.excludedContext, into: &buf)
+        FfiConverterTypeMobileContextTokenBreakdown.write(value.tokenBreakdown, into: &buf)
+        FfiConverterString.write(value.composedPromptPreview, into: &buf)
+        FfiConverterSequenceString.write(value.repeatedUnchangedBlocks, into: &buf)
+        FfiConverterUInt64.write(value.repeatedUnchangedEstimatedTokens, into: &buf)
+        FfiConverterUInt64.write(value.stablePrefixEstimatedTokens, into: &buf)
+        FfiConverterUInt64.write(value.toolSchemaEstimatedTokens, into: &buf)
+        FfiConverterInt64.write(value.generatedAtEpochMs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileContextCompositionReport_lift(_ buf: RustBuffer) throws -> MobileContextCompositionReport {
+    return try FfiConverterTypeMobileContextCompositionReport.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileContextCompositionReport_lower(_ value: MobileContextCompositionReport) -> RustBuffer {
+    return FfiConverterTypeMobileContextCompositionReport.lower(value)
+}
+
+
+/**
+ * One excluded candidate context item with its exclusion reason.
+ */
+public struct MobileContextExclusionItem: Equatable, Hashable {
+    public var id: String
+    public var category: String
+    public var title: String
+    public var source: String
+    public var chars: UInt64
+    public var estimatedTokens: UInt64
+    public var exclusionReason: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(id: String, category: String, title: String, source: String, chars: UInt64, estimatedTokens: UInt64, exclusionReason: String) {
+        self.id = id
+        self.category = category
+        self.title = title
+        self.source = source
+        self.chars = chars
+        self.estimatedTokens = estimatedTokens
+        self.exclusionReason = exclusionReason
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileContextExclusionItem: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileContextExclusionItem: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileContextExclusionItem {
+        return
+            try MobileContextExclusionItem(
+                id: FfiConverterString.read(from: &buf), 
+                category: FfiConverterString.read(from: &buf), 
+                title: FfiConverterString.read(from: &buf), 
+                source: FfiConverterString.read(from: &buf), 
+                chars: FfiConverterUInt64.read(from: &buf), 
+                estimatedTokens: FfiConverterUInt64.read(from: &buf), 
+                exclusionReason: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileContextExclusionItem, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterString.write(value.category, into: &buf)
+        FfiConverterString.write(value.title, into: &buf)
+        FfiConverterString.write(value.source, into: &buf)
+        FfiConverterUInt64.write(value.chars, into: &buf)
+        FfiConverterUInt64.write(value.estimatedTokens, into: &buf)
+        FfiConverterString.write(value.exclusionReason, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileContextExclusionItem_lift(_ buf: RustBuffer) throws -> MobileContextExclusionItem {
+    return try FfiConverterTypeMobileContextExclusionItem.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileContextExclusionItem_lower(_ value: MobileContextExclusionItem) -> RustBuffer {
+    return FfiConverterTypeMobileContextExclusionItem.lower(value)
+}
+
+
+/**
+ * One included piece of context in a pre-execution composition report.
+ */
+public struct MobileContextSelectionItem: Equatable, Hashable {
+    public var id: String
+    public var category: String
+    public var title: String
+    public var source: String
+    public var chars: UInt64
+    public var estimatedTokens: UInt64
+    public var selectionReason: String
+    public var preview: String?
+    public var fullContent: String?
+    public var originKind: String?
+    public var originLabel: String?
+    public var originLocation: String?
+    public var injectionChannel: String?
+    public var sourceNodeId: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(id: String, category: String, title: String, source: String, chars: UInt64, estimatedTokens: UInt64, selectionReason: String, preview: String?, fullContent: String?, originKind: String?, originLabel: String?, originLocation: String?, injectionChannel: String?, sourceNodeId: String?) {
+        self.id = id
+        self.category = category
+        self.title = title
+        self.source = source
+        self.chars = chars
+        self.estimatedTokens = estimatedTokens
+        self.selectionReason = selectionReason
+        self.preview = preview
+        self.fullContent = fullContent
+        self.originKind = originKind
+        self.originLabel = originLabel
+        self.originLocation = originLocation
+        self.injectionChannel = injectionChannel
+        self.sourceNodeId = sourceNodeId
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileContextSelectionItem: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileContextSelectionItem: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileContextSelectionItem {
+        return
+            try MobileContextSelectionItem(
+                id: FfiConverterString.read(from: &buf), 
+                category: FfiConverterString.read(from: &buf), 
+                title: FfiConverterString.read(from: &buf), 
+                source: FfiConverterString.read(from: &buf), 
+                chars: FfiConverterUInt64.read(from: &buf), 
+                estimatedTokens: FfiConverterUInt64.read(from: &buf), 
+                selectionReason: FfiConverterString.read(from: &buf), 
+                preview: FfiConverterOptionString.read(from: &buf), 
+                fullContent: FfiConverterOptionString.read(from: &buf), 
+                originKind: FfiConverterOptionString.read(from: &buf), 
+                originLabel: FfiConverterOptionString.read(from: &buf), 
+                originLocation: FfiConverterOptionString.read(from: &buf), 
+                injectionChannel: FfiConverterOptionString.read(from: &buf), 
+                sourceNodeId: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileContextSelectionItem, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterString.write(value.category, into: &buf)
+        FfiConverterString.write(value.title, into: &buf)
+        FfiConverterString.write(value.source, into: &buf)
+        FfiConverterUInt64.write(value.chars, into: &buf)
+        FfiConverterUInt64.write(value.estimatedTokens, into: &buf)
+        FfiConverterString.write(value.selectionReason, into: &buf)
+        FfiConverterOptionString.write(value.preview, into: &buf)
+        FfiConverterOptionString.write(value.fullContent, into: &buf)
+        FfiConverterOptionString.write(value.originKind, into: &buf)
+        FfiConverterOptionString.write(value.originLabel, into: &buf)
+        FfiConverterOptionString.write(value.originLocation, into: &buf)
+        FfiConverterOptionString.write(value.injectionChannel, into: &buf)
+        FfiConverterOptionString.write(value.sourceNodeId, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileContextSelectionItem_lift(_ buf: RustBuffer) throws -> MobileContextSelectionItem {
+    return try FfiConverterTypeMobileContextSelectionItem.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileContextSelectionItem_lower(_ value: MobileContextSelectionItem) -> RustBuffer {
+    return FfiConverterTypeMobileContextSelectionItem.lower(value)
+}
+
+
+/**
+ * Token estimation breakdown across context composition buckets.
+ */
+public struct MobileContextTokenBreakdown: Equatable, Hashable {
+    public var kbTokens: UInt64
+    public var projectHistoryTokens: UInt64
+    public var skillsTokens: UInt64
+    public var instructionsTokens: UInt64
+    public var conversationsTokens: UInt64
+    public var totalEstimatedTokens: UInt64
+    public var excludedEstimatedTokens: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(kbTokens: UInt64, projectHistoryTokens: UInt64, skillsTokens: UInt64, instructionsTokens: UInt64, conversationsTokens: UInt64, totalEstimatedTokens: UInt64, excludedEstimatedTokens: UInt64) {
+        self.kbTokens = kbTokens
+        self.projectHistoryTokens = projectHistoryTokens
+        self.skillsTokens = skillsTokens
+        self.instructionsTokens = instructionsTokens
+        self.conversationsTokens = conversationsTokens
+        self.totalEstimatedTokens = totalEstimatedTokens
+        self.excludedEstimatedTokens = excludedEstimatedTokens
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileContextTokenBreakdown: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileContextTokenBreakdown: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileContextTokenBreakdown {
+        return
+            try MobileContextTokenBreakdown(
+                kbTokens: FfiConverterUInt64.read(from: &buf), 
+                projectHistoryTokens: FfiConverterUInt64.read(from: &buf), 
+                skillsTokens: FfiConverterUInt64.read(from: &buf), 
+                instructionsTokens: FfiConverterUInt64.read(from: &buf), 
+                conversationsTokens: FfiConverterUInt64.read(from: &buf), 
+                totalEstimatedTokens: FfiConverterUInt64.read(from: &buf), 
+                excludedEstimatedTokens: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileContextTokenBreakdown, into buf: inout [UInt8]) {
+        FfiConverterUInt64.write(value.kbTokens, into: &buf)
+        FfiConverterUInt64.write(value.projectHistoryTokens, into: &buf)
+        FfiConverterUInt64.write(value.skillsTokens, into: &buf)
+        FfiConverterUInt64.write(value.instructionsTokens, into: &buf)
+        FfiConverterUInt64.write(value.conversationsTokens, into: &buf)
+        FfiConverterUInt64.write(value.totalEstimatedTokens, into: &buf)
+        FfiConverterUInt64.write(value.excludedEstimatedTokens, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileContextTokenBreakdown_lift(_ buf: RustBuffer) throws -> MobileContextTokenBreakdown {
+    return try FfiConverterTypeMobileContextTokenBreakdown.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileContextTokenBreakdown_lower(_ value: MobileContextTokenBreakdown) -> RustBuffer {
+    return FfiConverterTypeMobileContextTokenBreakdown.lower(value)
+}
+
+
+/**
+ * Complete catalog returned by `ClientRequest::ListComposableContexts`.
+ */
+public struct MobileContextsCatalog: Equatable, Hashable {
+    public var contexts: [MobileComposableContext]
+    public var processContexts: [MobileProcessContextSpec]
+    public var templates: [MobileComposableContext]
+    public var drivingPlaybooks: [MobileComposableContext]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(contexts: [MobileComposableContext], processContexts: [MobileProcessContextSpec], templates: [MobileComposableContext], drivingPlaybooks: [MobileComposableContext]) {
+        self.contexts = contexts
+        self.processContexts = processContexts
+        self.templates = templates
+        self.drivingPlaybooks = drivingPlaybooks
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileContextsCatalog: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileContextsCatalog: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileContextsCatalog {
+        return
+            try MobileContextsCatalog(
+                contexts: FfiConverterSequenceTypeMobileComposableContext.read(from: &buf), 
+                processContexts: FfiConverterSequenceTypeMobileProcessContextSpec.read(from: &buf), 
+                templates: FfiConverterSequenceTypeMobileComposableContext.read(from: &buf), 
+                drivingPlaybooks: FfiConverterSequenceTypeMobileComposableContext.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileContextsCatalog, into buf: inout [UInt8]) {
+        FfiConverterSequenceTypeMobileComposableContext.write(value.contexts, into: &buf)
+        FfiConverterSequenceTypeMobileProcessContextSpec.write(value.processContexts, into: &buf)
+        FfiConverterSequenceTypeMobileComposableContext.write(value.templates, into: &buf)
+        FfiConverterSequenceTypeMobileComposableContext.write(value.drivingPlaybooks, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileContextsCatalog_lift(_ buf: RustBuffer) throws -> MobileContextsCatalog {
+    return try FfiConverterTypeMobileContextsCatalog.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileContextsCatalog_lower(_ value: MobileContextsCatalog) -> RustBuffer {
+    return FfiConverterTypeMobileContextsCatalog.lower(value)
+}
+
+
+/**
  * Paired device credentials returned once after claiming a pairing code.
  * The thin SwiftUI shell persists these in iOS Keychain and passes them back to `connect()`.
  */
@@ -2062,6 +3205,111 @@ public func FfiConverterTypeMobileExecutionInbox_lift(_ buf: RustBuffer) throws 
 #endif
 @Sendable public func FfiConverterTypeMobileExecutionInbox_lower(_ value: MobileExecutionInbox) -> RustBuffer {
     return FfiConverterTypeMobileExecutionInbox.lower(value)
+}
+
+
+/**
+ * Goal Director & Quota Strategist pacing policy summary.
+ */
+public struct MobileGoalDirectorPolicySummary: Equatable, Hashable {
+    public var enabled: Bool
+    public var vetoWindowSecs: UInt64
+    public var evaluationIntervalSecs: UInt64
+    public var idleGraceSecs: UInt64
+    public var reserveFloorPercent: Double
+    public var finalReserveFloorPercent: Double
+    public var maxConcurrentGoalRuns: UInt32
+    public var allowBusyProjects: Bool
+    public var pacingMode: String
+    public var cramWindowHours: UInt64
+    public var rampSpeedMultiplier: Double
+    public var targetLandingBufferHours: UInt64
+    public var entropyCeiling: String
+    public var lastDecisionSummary: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(enabled: Bool, vetoWindowSecs: UInt64, evaluationIntervalSecs: UInt64, idleGraceSecs: UInt64, reserveFloorPercent: Double, finalReserveFloorPercent: Double, maxConcurrentGoalRuns: UInt32, allowBusyProjects: Bool, pacingMode: String, cramWindowHours: UInt64, rampSpeedMultiplier: Double, targetLandingBufferHours: UInt64, entropyCeiling: String, lastDecisionSummary: String?) {
+        self.enabled = enabled
+        self.vetoWindowSecs = vetoWindowSecs
+        self.evaluationIntervalSecs = evaluationIntervalSecs
+        self.idleGraceSecs = idleGraceSecs
+        self.reserveFloorPercent = reserveFloorPercent
+        self.finalReserveFloorPercent = finalReserveFloorPercent
+        self.maxConcurrentGoalRuns = maxConcurrentGoalRuns
+        self.allowBusyProjects = allowBusyProjects
+        self.pacingMode = pacingMode
+        self.cramWindowHours = cramWindowHours
+        self.rampSpeedMultiplier = rampSpeedMultiplier
+        self.targetLandingBufferHours = targetLandingBufferHours
+        self.entropyCeiling = entropyCeiling
+        self.lastDecisionSummary = lastDecisionSummary
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileGoalDirectorPolicySummary: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileGoalDirectorPolicySummary: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileGoalDirectorPolicySummary {
+        return
+            try MobileGoalDirectorPolicySummary(
+                enabled: FfiConverterBool.read(from: &buf), 
+                vetoWindowSecs: FfiConverterUInt64.read(from: &buf), 
+                evaluationIntervalSecs: FfiConverterUInt64.read(from: &buf), 
+                idleGraceSecs: FfiConverterUInt64.read(from: &buf), 
+                reserveFloorPercent: FfiConverterDouble.read(from: &buf), 
+                finalReserveFloorPercent: FfiConverterDouble.read(from: &buf), 
+                maxConcurrentGoalRuns: FfiConverterUInt32.read(from: &buf), 
+                allowBusyProjects: FfiConverterBool.read(from: &buf), 
+                pacingMode: FfiConverterString.read(from: &buf), 
+                cramWindowHours: FfiConverterUInt64.read(from: &buf), 
+                rampSpeedMultiplier: FfiConverterDouble.read(from: &buf), 
+                targetLandingBufferHours: FfiConverterUInt64.read(from: &buf), 
+                entropyCeiling: FfiConverterString.read(from: &buf), 
+                lastDecisionSummary: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileGoalDirectorPolicySummary, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.enabled, into: &buf)
+        FfiConverterUInt64.write(value.vetoWindowSecs, into: &buf)
+        FfiConverterUInt64.write(value.evaluationIntervalSecs, into: &buf)
+        FfiConverterUInt64.write(value.idleGraceSecs, into: &buf)
+        FfiConverterDouble.write(value.reserveFloorPercent, into: &buf)
+        FfiConverterDouble.write(value.finalReserveFloorPercent, into: &buf)
+        FfiConverterUInt32.write(value.maxConcurrentGoalRuns, into: &buf)
+        FfiConverterBool.write(value.allowBusyProjects, into: &buf)
+        FfiConverterString.write(value.pacingMode, into: &buf)
+        FfiConverterUInt64.write(value.cramWindowHours, into: &buf)
+        FfiConverterDouble.write(value.rampSpeedMultiplier, into: &buf)
+        FfiConverterUInt64.write(value.targetLandingBufferHours, into: &buf)
+        FfiConverterString.write(value.entropyCeiling, into: &buf)
+        FfiConverterOptionString.write(value.lastDecisionSummary, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileGoalDirectorPolicySummary_lift(_ buf: RustBuffer) throws -> MobileGoalDirectorPolicySummary {
+    return try FfiConverterTypeMobileGoalDirectorPolicySummary.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileGoalDirectorPolicySummary_lower(_ value: MobileGoalDirectorPolicySummary) -> RustBuffer {
+    return FfiConverterTypeMobileGoalDirectorPolicySummary.lower(value)
 }
 
 
@@ -2507,6 +3755,83 @@ public func FfiConverterTypeMobileInboxOperatorBrief_lift(_ buf: RustBuffer) thr
 
 
 /**
+ * Inbox Steward curation policy summary.
+ */
+public struct MobileInboxStewardPolicySummary: Equatable, Hashable {
+    public var enabled: Bool
+    public var minSweepIntervalSecs: UInt64
+    public var coalesceWindowMs: UInt64
+    public var maxEntriesPerPass: UInt32
+    public var allowAutoApproveReviews: Bool
+    public var topicReaskCooldownHours: UInt64
+    public var preTriageModel: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(enabled: Bool, minSweepIntervalSecs: UInt64, coalesceWindowMs: UInt64, maxEntriesPerPass: UInt32, allowAutoApproveReviews: Bool, topicReaskCooldownHours: UInt64, preTriageModel: String?) {
+        self.enabled = enabled
+        self.minSweepIntervalSecs = minSweepIntervalSecs
+        self.coalesceWindowMs = coalesceWindowMs
+        self.maxEntriesPerPass = maxEntriesPerPass
+        self.allowAutoApproveReviews = allowAutoApproveReviews
+        self.topicReaskCooldownHours = topicReaskCooldownHours
+        self.preTriageModel = preTriageModel
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileInboxStewardPolicySummary: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileInboxStewardPolicySummary: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileInboxStewardPolicySummary {
+        return
+            try MobileInboxStewardPolicySummary(
+                enabled: FfiConverterBool.read(from: &buf), 
+                minSweepIntervalSecs: FfiConverterUInt64.read(from: &buf), 
+                coalesceWindowMs: FfiConverterUInt64.read(from: &buf), 
+                maxEntriesPerPass: FfiConverterUInt32.read(from: &buf), 
+                allowAutoApproveReviews: FfiConverterBool.read(from: &buf), 
+                topicReaskCooldownHours: FfiConverterUInt64.read(from: &buf), 
+                preTriageModel: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileInboxStewardPolicySummary, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.enabled, into: &buf)
+        FfiConverterUInt64.write(value.minSweepIntervalSecs, into: &buf)
+        FfiConverterUInt64.write(value.coalesceWindowMs, into: &buf)
+        FfiConverterUInt32.write(value.maxEntriesPerPass, into: &buf)
+        FfiConverterBool.write(value.allowAutoApproveReviews, into: &buf)
+        FfiConverterUInt64.write(value.topicReaskCooldownHours, into: &buf)
+        FfiConverterOptionString.write(value.preTriageModel, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileInboxStewardPolicySummary_lift(_ buf: RustBuffer) throws -> MobileInboxStewardPolicySummary {
+    return try FfiConverterTypeMobileInboxStewardPolicySummary.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileInboxStewardPolicySummary_lower(_ value: MobileInboxStewardPolicySummary) -> RustBuffer {
+    return FfiConverterTypeMobileInboxStewardPolicySummary.lower(value)
+}
+
+
+/**
  * Concise status summary for the LLM Inbox Steward shown inside mobile Reels Inbox.
  */
 public struct MobileInboxStewardStatus: Equatable, Hashable {
@@ -2572,6 +3897,91 @@ public func FfiConverterTypeMobileInboxStewardStatus_lift(_ buf: RustBuffer) thr
 #endif
 @Sendable public func FfiConverterTypeMobileInboxStewardStatus_lower(_ value: MobileInboxStewardStatus) -> RustBuffer {
     return FfiConverterTypeMobileInboxStewardStatus.lower(value)
+}
+
+
+/**
+ * Leader ops code execution policy summary.
+ */
+public struct MobileOpsPolicySummary: Equatable, Hashable {
+    public var mode: String
+    public var requireClusterTokenForRemote: Bool
+    public var maxTimeoutSecs: UInt64
+    public var defaultTimeoutSecs: UInt64
+    public var maxOutputBytes: UInt64
+    public var maxConcurrent: UInt32
+    public var allowedLanguages: [String]
+    public var availableInterpreters: [String]
+    public var customAuthorizerAttached: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(mode: String, requireClusterTokenForRemote: Bool, maxTimeoutSecs: UInt64, defaultTimeoutSecs: UInt64, maxOutputBytes: UInt64, maxConcurrent: UInt32, allowedLanguages: [String], availableInterpreters: [String], customAuthorizerAttached: Bool) {
+        self.mode = mode
+        self.requireClusterTokenForRemote = requireClusterTokenForRemote
+        self.maxTimeoutSecs = maxTimeoutSecs
+        self.defaultTimeoutSecs = defaultTimeoutSecs
+        self.maxOutputBytes = maxOutputBytes
+        self.maxConcurrent = maxConcurrent
+        self.allowedLanguages = allowedLanguages
+        self.availableInterpreters = availableInterpreters
+        self.customAuthorizerAttached = customAuthorizerAttached
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileOpsPolicySummary: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileOpsPolicySummary: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileOpsPolicySummary {
+        return
+            try MobileOpsPolicySummary(
+                mode: FfiConverterString.read(from: &buf), 
+                requireClusterTokenForRemote: FfiConverterBool.read(from: &buf), 
+                maxTimeoutSecs: FfiConverterUInt64.read(from: &buf), 
+                defaultTimeoutSecs: FfiConverterUInt64.read(from: &buf), 
+                maxOutputBytes: FfiConverterUInt64.read(from: &buf), 
+                maxConcurrent: FfiConverterUInt32.read(from: &buf), 
+                allowedLanguages: FfiConverterSequenceString.read(from: &buf), 
+                availableInterpreters: FfiConverterSequenceString.read(from: &buf), 
+                customAuthorizerAttached: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileOpsPolicySummary, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.mode, into: &buf)
+        FfiConverterBool.write(value.requireClusterTokenForRemote, into: &buf)
+        FfiConverterUInt64.write(value.maxTimeoutSecs, into: &buf)
+        FfiConverterUInt64.write(value.defaultTimeoutSecs, into: &buf)
+        FfiConverterUInt64.write(value.maxOutputBytes, into: &buf)
+        FfiConverterUInt32.write(value.maxConcurrent, into: &buf)
+        FfiConverterSequenceString.write(value.allowedLanguages, into: &buf)
+        FfiConverterSequenceString.write(value.availableInterpreters, into: &buf)
+        FfiConverterBool.write(value.customAuthorizerAttached, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileOpsPolicySummary_lift(_ buf: RustBuffer) throws -> MobileOpsPolicySummary {
+    return try FfiConverterTypeMobileOpsPolicySummary.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileOpsPolicySummary_lower(_ value: MobileOpsPolicySummary) -> RustBuffer {
+    return FfiConverterTypeMobileOpsPolicySummary.lower(value)
 }
 
 
@@ -2661,6 +4071,196 @@ public func FfiConverterTypeMobilePendingReply_lift(_ buf: RustBuffer) throws ->
 #endif
 @Sendable public func FfiConverterTypeMobilePendingReply_lower(_ value: MobilePendingReply) -> RustBuffer {
     return FfiConverterTypeMobilePendingReply.lower(value)
+}
+
+
+/**
+ * Built-in runtime Process Context capability specification.
+ */
+public struct MobileProcessContextSpec: Equatable, Hashable {
+    public var id: String
+    public var name: String
+    public var shortLabel: String
+    public var description: String
+    public var directive: String
+    public var autoTools: [String]
+    public var injectsLiveContext: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(id: String, name: String, shortLabel: String, description: String, directive: String, autoTools: [String], injectsLiveContext: Bool) {
+        self.id = id
+        self.name = name
+        self.shortLabel = shortLabel
+        self.description = description
+        self.directive = directive
+        self.autoTools = autoTools
+        self.injectsLiveContext = injectsLiveContext
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileProcessContextSpec: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileProcessContextSpec: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileProcessContextSpec {
+        return
+            try MobileProcessContextSpec(
+                id: FfiConverterString.read(from: &buf), 
+                name: FfiConverterString.read(from: &buf), 
+                shortLabel: FfiConverterString.read(from: &buf), 
+                description: FfiConverterString.read(from: &buf), 
+                directive: FfiConverterString.read(from: &buf), 
+                autoTools: FfiConverterSequenceString.read(from: &buf), 
+                injectsLiveContext: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileProcessContextSpec, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterString.write(value.shortLabel, into: &buf)
+        FfiConverterString.write(value.description, into: &buf)
+        FfiConverterString.write(value.directive, into: &buf)
+        FfiConverterSequenceString.write(value.autoTools, into: &buf)
+        FfiConverterBool.write(value.injectsLiveContext, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileProcessContextSpec_lift(_ buf: RustBuffer) throws -> MobileProcessContextSpec {
+    return try FfiConverterTypeMobileProcessContextSpec.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileProcessContextSpec_lower(_ value: MobileProcessContextSpec) -> RustBuffer {
+    return FfiConverterTypeMobileProcessContextSpec.lower(value)
+}
+
+
+/**
+ * Per-project isolation, model lock, machine lock, and worktree policy summary.
+ */
+public struct MobileProjectPolicySummary: Equatable, Hashable {
+    public var projectId: String
+    public var projectName: String
+    public var contextPolicy: String
+    public var isolationSummary: String
+    public var preferredHarness: String
+    public var preferredModel: String
+    public var strictModelLock: Bool
+    public var codingMinTier: String?
+    public var nonCodingFlexible: Bool
+    public var machineLocked: Bool
+    public var builderPaused: Bool
+    public var desiredWorktreeLimit: UInt8
+    public var attachedContexts: [String]
+    public var disabledContexts: [String]
+    public var defaultSkills: [String]
+    public var focusRank: UInt32?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(projectId: String, projectName: String, contextPolicy: String, isolationSummary: String, preferredHarness: String, preferredModel: String, strictModelLock: Bool, codingMinTier: String?, nonCodingFlexible: Bool, machineLocked: Bool, builderPaused: Bool, desiredWorktreeLimit: UInt8, attachedContexts: [String], disabledContexts: [String], defaultSkills: [String], focusRank: UInt32?) {
+        self.projectId = projectId
+        self.projectName = projectName
+        self.contextPolicy = contextPolicy
+        self.isolationSummary = isolationSummary
+        self.preferredHarness = preferredHarness
+        self.preferredModel = preferredModel
+        self.strictModelLock = strictModelLock
+        self.codingMinTier = codingMinTier
+        self.nonCodingFlexible = nonCodingFlexible
+        self.machineLocked = machineLocked
+        self.builderPaused = builderPaused
+        self.desiredWorktreeLimit = desiredWorktreeLimit
+        self.attachedContexts = attachedContexts
+        self.disabledContexts = disabledContexts
+        self.defaultSkills = defaultSkills
+        self.focusRank = focusRank
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileProjectPolicySummary: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileProjectPolicySummary: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileProjectPolicySummary {
+        return
+            try MobileProjectPolicySummary(
+                projectId: FfiConverterString.read(from: &buf), 
+                projectName: FfiConverterString.read(from: &buf), 
+                contextPolicy: FfiConverterString.read(from: &buf), 
+                isolationSummary: FfiConverterString.read(from: &buf), 
+                preferredHarness: FfiConverterString.read(from: &buf), 
+                preferredModel: FfiConverterString.read(from: &buf), 
+                strictModelLock: FfiConverterBool.read(from: &buf), 
+                codingMinTier: FfiConverterOptionString.read(from: &buf), 
+                nonCodingFlexible: FfiConverterBool.read(from: &buf), 
+                machineLocked: FfiConverterBool.read(from: &buf), 
+                builderPaused: FfiConverterBool.read(from: &buf), 
+                desiredWorktreeLimit: FfiConverterUInt8.read(from: &buf), 
+                attachedContexts: FfiConverterSequenceString.read(from: &buf), 
+                disabledContexts: FfiConverterSequenceString.read(from: &buf), 
+                defaultSkills: FfiConverterSequenceString.read(from: &buf), 
+                focusRank: FfiConverterOptionUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileProjectPolicySummary, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.projectId, into: &buf)
+        FfiConverterString.write(value.projectName, into: &buf)
+        FfiConverterString.write(value.contextPolicy, into: &buf)
+        FfiConverterString.write(value.isolationSummary, into: &buf)
+        FfiConverterString.write(value.preferredHarness, into: &buf)
+        FfiConverterString.write(value.preferredModel, into: &buf)
+        FfiConverterBool.write(value.strictModelLock, into: &buf)
+        FfiConverterOptionString.write(value.codingMinTier, into: &buf)
+        FfiConverterBool.write(value.nonCodingFlexible, into: &buf)
+        FfiConverterBool.write(value.machineLocked, into: &buf)
+        FfiConverterBool.write(value.builderPaused, into: &buf)
+        FfiConverterUInt8.write(value.desiredWorktreeLimit, into: &buf)
+        FfiConverterSequenceString.write(value.attachedContexts, into: &buf)
+        FfiConverterSequenceString.write(value.disabledContexts, into: &buf)
+        FfiConverterSequenceString.write(value.defaultSkills, into: &buf)
+        FfiConverterOptionUInt32.write(value.focusRank, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileProjectPolicySummary_lift(_ buf: RustBuffer) throws -> MobileProjectPolicySummary {
+    return try FfiConverterTypeMobileProjectPolicySummary.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileProjectPolicySummary_lower(_ value: MobileProjectPolicySummary) -> RustBuffer {
+    return FfiConverterTypeMobileProjectPolicySummary.lower(value)
 }
 
 
@@ -3200,6 +4800,354 @@ public func FfiConverterTypeMobileReceiptItem_lift(_ buf: RustBuffer) throws -> 
 
 
 /**
+ * One active resolved context in a `PreviewComposedContexts` bundle.
+ */
+public struct MobileResolvedComposedContext: Equatable, Hashable {
+    public var id: String
+    public var name: String
+    public var shortLabel: String
+    public var kind: String
+    public var responsibility: String
+    public var scope: String
+    public var priority: Int32
+    public var activationSource: String
+    public var resolvedTargets: [String]
+    public var targetModels: [String]
+    public var targetProfiles: [String]
+    public var skills: [String]
+    public var origin: String
+    public var directive: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(id: String, name: String, shortLabel: String, kind: String, responsibility: String, scope: String, priority: Int32, activationSource: String, resolvedTargets: [String], targetModels: [String], targetProfiles: [String], skills: [String], origin: String, directive: String) {
+        self.id = id
+        self.name = name
+        self.shortLabel = shortLabel
+        self.kind = kind
+        self.responsibility = responsibility
+        self.scope = scope
+        self.priority = priority
+        self.activationSource = activationSource
+        self.resolvedTargets = resolvedTargets
+        self.targetModels = targetModels
+        self.targetProfiles = targetProfiles
+        self.skills = skills
+        self.origin = origin
+        self.directive = directive
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileResolvedComposedContext: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileResolvedComposedContext: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileResolvedComposedContext {
+        return
+            try MobileResolvedComposedContext(
+                id: FfiConverterString.read(from: &buf), 
+                name: FfiConverterString.read(from: &buf), 
+                shortLabel: FfiConverterString.read(from: &buf), 
+                kind: FfiConverterString.read(from: &buf), 
+                responsibility: FfiConverterString.read(from: &buf), 
+                scope: FfiConverterString.read(from: &buf), 
+                priority: FfiConverterInt32.read(from: &buf), 
+                activationSource: FfiConverterString.read(from: &buf), 
+                resolvedTargets: FfiConverterSequenceString.read(from: &buf), 
+                targetModels: FfiConverterSequenceString.read(from: &buf), 
+                targetProfiles: FfiConverterSequenceString.read(from: &buf), 
+                skills: FfiConverterSequenceString.read(from: &buf), 
+                origin: FfiConverterString.read(from: &buf), 
+                directive: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileResolvedComposedContext, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterString.write(value.shortLabel, into: &buf)
+        FfiConverterString.write(value.kind, into: &buf)
+        FfiConverterString.write(value.responsibility, into: &buf)
+        FfiConverterString.write(value.scope, into: &buf)
+        FfiConverterInt32.write(value.priority, into: &buf)
+        FfiConverterString.write(value.activationSource, into: &buf)
+        FfiConverterSequenceString.write(value.resolvedTargets, into: &buf)
+        FfiConverterSequenceString.write(value.targetModels, into: &buf)
+        FfiConverterSequenceString.write(value.targetProfiles, into: &buf)
+        FfiConverterSequenceString.write(value.skills, into: &buf)
+        FfiConverterString.write(value.origin, into: &buf)
+        FfiConverterString.write(value.directive, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileResolvedComposedContext_lift(_ buf: RustBuffer) throws -> MobileResolvedComposedContext {
+    return try FfiConverterTypeMobileResolvedComposedContext.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileResolvedComposedContext_lower(_ value: MobileResolvedComposedContext) -> RustBuffer {
+    return FfiConverterTypeMobileResolvedComposedContext.lower(value)
+}
+
+
+/**
+ * Consolidated read-only snapshot of active Leader ops, cluster, runtime, and project policies.
+ */
+public struct MobileRuntimePolicies: Equatable, Hashable {
+    public var leaderNodeId: String
+    public var leaderNodeLabel: String
+    public var failoverPolicy: String
+    public var clusterHealth: String
+    public var opsPolicy: MobileOpsPolicySummary
+    public var burstConfig: MobileBurstPolicySummary
+    public var goalDirector: MobileGoalDirectorPolicySummary
+    public var inboxSteward: MobileInboxStewardPolicySummary
+    public var telemetryWatch: MobileTelemetryWatchPolicySummary
+    public var clusterUpdatePolicy: MobileClusterUpdatePolicySummary?
+    public var projects: [MobileProjectPolicySummary]
+    public var generatedAtEpochMs: Int64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(leaderNodeId: String, leaderNodeLabel: String, failoverPolicy: String, clusterHealth: String, opsPolicy: MobileOpsPolicySummary, burstConfig: MobileBurstPolicySummary, goalDirector: MobileGoalDirectorPolicySummary, inboxSteward: MobileInboxStewardPolicySummary, telemetryWatch: MobileTelemetryWatchPolicySummary, clusterUpdatePolicy: MobileClusterUpdatePolicySummary?, projects: [MobileProjectPolicySummary], generatedAtEpochMs: Int64) {
+        self.leaderNodeId = leaderNodeId
+        self.leaderNodeLabel = leaderNodeLabel
+        self.failoverPolicy = failoverPolicy
+        self.clusterHealth = clusterHealth
+        self.opsPolicy = opsPolicy
+        self.burstConfig = burstConfig
+        self.goalDirector = goalDirector
+        self.inboxSteward = inboxSteward
+        self.telemetryWatch = telemetryWatch
+        self.clusterUpdatePolicy = clusterUpdatePolicy
+        self.projects = projects
+        self.generatedAtEpochMs = generatedAtEpochMs
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileRuntimePolicies: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileRuntimePolicies: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileRuntimePolicies {
+        return
+            try MobileRuntimePolicies(
+                leaderNodeId: FfiConverterString.read(from: &buf), 
+                leaderNodeLabel: FfiConverterString.read(from: &buf), 
+                failoverPolicy: FfiConverterString.read(from: &buf), 
+                clusterHealth: FfiConverterString.read(from: &buf), 
+                opsPolicy: FfiConverterTypeMobileOpsPolicySummary.read(from: &buf), 
+                burstConfig: FfiConverterTypeMobileBurstPolicySummary.read(from: &buf), 
+                goalDirector: FfiConverterTypeMobileGoalDirectorPolicySummary.read(from: &buf), 
+                inboxSteward: FfiConverterTypeMobileInboxStewardPolicySummary.read(from: &buf), 
+                telemetryWatch: FfiConverterTypeMobileTelemetryWatchPolicySummary.read(from: &buf), 
+                clusterUpdatePolicy: FfiConverterOptionTypeMobileClusterUpdatePolicySummary.read(from: &buf), 
+                projects: FfiConverterSequenceTypeMobileProjectPolicySummary.read(from: &buf), 
+                generatedAtEpochMs: FfiConverterInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileRuntimePolicies, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.leaderNodeId, into: &buf)
+        FfiConverterString.write(value.leaderNodeLabel, into: &buf)
+        FfiConverterString.write(value.failoverPolicy, into: &buf)
+        FfiConverterString.write(value.clusterHealth, into: &buf)
+        FfiConverterTypeMobileOpsPolicySummary.write(value.opsPolicy, into: &buf)
+        FfiConverterTypeMobileBurstPolicySummary.write(value.burstConfig, into: &buf)
+        FfiConverterTypeMobileGoalDirectorPolicySummary.write(value.goalDirector, into: &buf)
+        FfiConverterTypeMobileInboxStewardPolicySummary.write(value.inboxSteward, into: &buf)
+        FfiConverterTypeMobileTelemetryWatchPolicySummary.write(value.telemetryWatch, into: &buf)
+        FfiConverterOptionTypeMobileClusterUpdatePolicySummary.write(value.clusterUpdatePolicy, into: &buf)
+        FfiConverterSequenceTypeMobileProjectPolicySummary.write(value.projects, into: &buf)
+        FfiConverterInt64.write(value.generatedAtEpochMs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileRuntimePolicies_lift(_ buf: RustBuffer) throws -> MobileRuntimePolicies {
+    return try FfiConverterTypeMobileRuntimePolicies.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileRuntimePolicies_lower(_ value: MobileRuntimePolicies) -> RustBuffer {
+    return FfiConverterTypeMobileRuntimePolicies.lower(value)
+}
+
+
+/**
+ * Full readable `SKILL.md` body returned by `GetSkillContent`.
+ */
+public struct MobileSkillContent: Equatable, Hashable {
+    public var name: String
+    public var description: String
+    public var source: String
+    public var path: String
+    public var contentMd: String
+    public var chars: UInt64
+    public var estimatedTokens: UInt64
+    public var truncated: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(name: String, description: String, source: String, path: String, contentMd: String, chars: UInt64, estimatedTokens: UInt64, truncated: Bool) {
+        self.name = name
+        self.description = description
+        self.source = source
+        self.path = path
+        self.contentMd = contentMd
+        self.chars = chars
+        self.estimatedTokens = estimatedTokens
+        self.truncated = truncated
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileSkillContent: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileSkillContent: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileSkillContent {
+        return
+            try MobileSkillContent(
+                name: FfiConverterString.read(from: &buf), 
+                description: FfiConverterString.read(from: &buf), 
+                source: FfiConverterString.read(from: &buf), 
+                path: FfiConverterString.read(from: &buf), 
+                contentMd: FfiConverterString.read(from: &buf), 
+                chars: FfiConverterUInt64.read(from: &buf), 
+                estimatedTokens: FfiConverterUInt64.read(from: &buf), 
+                truncated: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileSkillContent, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterString.write(value.description, into: &buf)
+        FfiConverterString.write(value.source, into: &buf)
+        FfiConverterString.write(value.path, into: &buf)
+        FfiConverterString.write(value.contentMd, into: &buf)
+        FfiConverterUInt64.write(value.chars, into: &buf)
+        FfiConverterUInt64.write(value.estimatedTokens, into: &buf)
+        FfiConverterBool.write(value.truncated, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileSkillContent_lift(_ buf: RustBuffer) throws -> MobileSkillContent {
+    return try FfiConverterTypeMobileSkillContent.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileSkillContent_lower(_ value: MobileSkillContent) -> RustBuffer {
+    return FfiConverterTypeMobileSkillContent.lower(value)
+}
+
+
+/**
+ * One skipped context in a `PreviewComposedContexts` bundle.
+ */
+public struct MobileSkippedComposedContext: Equatable, Hashable {
+    public var id: String
+    public var name: String
+    public var kind: String
+    public var reason: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(id: String, name: String, kind: String, reason: String) {
+        self.id = id
+        self.name = name
+        self.kind = kind
+        self.reason = reason
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileSkippedComposedContext: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileSkippedComposedContext: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileSkippedComposedContext {
+        return
+            try MobileSkippedComposedContext(
+                id: FfiConverterString.read(from: &buf), 
+                name: FfiConverterString.read(from: &buf), 
+                kind: FfiConverterString.read(from: &buf), 
+                reason: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileSkippedComposedContext, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterString.write(value.kind, into: &buf)
+        FfiConverterString.write(value.reason, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileSkippedComposedContext_lift(_ buf: RustBuffer) throws -> MobileSkippedComposedContext {
+    return try FfiConverterTypeMobileSkippedComposedContext.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileSkippedComposedContext_lower(_ value: MobileSkippedComposedContext) -> RustBuffer {
+    return FfiConverterTypeMobileSkippedComposedContext.lower(value)
+}
+
+
+/**
  * One structured question inside a [`MobileQuestionPrompt`].
  */
 public struct MobileStructuredQuestion: Equatable, Hashable {
@@ -3338,6 +5286,297 @@ public func FfiConverterTypeMobileSyncProgress_lift(_ buf: RustBuffer) throws ->
 #endif
 @Sendable public func FfiConverterTypeMobileSyncProgress_lower(_ value: MobileSyncProgress) -> RustBuffer {
     return FfiConverterTypeMobileSyncProgress.lower(value)
+}
+
+
+/**
+ * Complete verbatim catalog of all system prompts across Anvil LLM buildings.
+ */
+public struct MobileSystemPromptCatalog: Equatable, Hashable {
+    public var entries: [MobileSystemPromptEntry]
+    public var totalPrompts: UInt32
+    public var totalChars: UInt64
+    public var totalEstimatedTokens: UInt64
+    public var generatedAtEpochMs: Int64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(entries: [MobileSystemPromptEntry], totalPrompts: UInt32, totalChars: UInt64, totalEstimatedTokens: UInt64, generatedAtEpochMs: Int64) {
+        self.entries = entries
+        self.totalPrompts = totalPrompts
+        self.totalChars = totalChars
+        self.totalEstimatedTokens = totalEstimatedTokens
+        self.generatedAtEpochMs = generatedAtEpochMs
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileSystemPromptCatalog: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileSystemPromptCatalog: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileSystemPromptCatalog {
+        return
+            try MobileSystemPromptCatalog(
+                entries: FfiConverterSequenceTypeMobileSystemPromptEntry.read(from: &buf), 
+                totalPrompts: FfiConverterUInt32.read(from: &buf), 
+                totalChars: FfiConverterUInt64.read(from: &buf), 
+                totalEstimatedTokens: FfiConverterUInt64.read(from: &buf), 
+                generatedAtEpochMs: FfiConverterInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileSystemPromptCatalog, into buf: inout [UInt8]) {
+        FfiConverterSequenceTypeMobileSystemPromptEntry.write(value.entries, into: &buf)
+        FfiConverterUInt32.write(value.totalPrompts, into: &buf)
+        FfiConverterUInt64.write(value.totalChars, into: &buf)
+        FfiConverterUInt64.write(value.totalEstimatedTokens, into: &buf)
+        FfiConverterInt64.write(value.generatedAtEpochMs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileSystemPromptCatalog_lift(_ buf: RustBuffer) throws -> MobileSystemPromptCatalog {
+    return try FfiConverterTypeMobileSystemPromptCatalog.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileSystemPromptCatalog_lower(_ value: MobileSystemPromptCatalog) -> RustBuffer {
+    return FfiConverterTypeMobileSystemPromptCatalog.lower(value)
+}
+
+
+/**
+ * One verbatim system prompt entry in the Anvil prompt catalog.
+ */
+public struct MobileSystemPromptEntry: Equatable, Hashable {
+    public var id: String
+    public var buildingId: String
+    public var buildingLabel: String
+    public var roleId: String
+    public var title: String
+    public var category: String
+    public var sourceCrate: String
+    public var sourceFile: String
+    public var sourceSymbol: String
+    public var injectionChannel: String
+    public var summary: String
+    public var promptText: String
+    public var chars: UInt64
+    public var estimatedTokens: UInt64
+    public var isOverridden: Bool
+    public var overrideVersion: UInt32
+    public var pinnedByOperator: Bool
+    public var canonicalBaseline: String?
+    public var overrideRationale: String?
+    public var overrideUpdatedBy: String?
+    public var overrideUpdatedAtEpochMs: Int64?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(id: String, buildingId: String, buildingLabel: String, roleId: String, title: String, category: String, sourceCrate: String, sourceFile: String, sourceSymbol: String, injectionChannel: String, summary: String, promptText: String, chars: UInt64, estimatedTokens: UInt64, isOverridden: Bool, overrideVersion: UInt32, pinnedByOperator: Bool, canonicalBaseline: String?, overrideRationale: String?, overrideUpdatedBy: String?, overrideUpdatedAtEpochMs: Int64?) {
+        self.id = id
+        self.buildingId = buildingId
+        self.buildingLabel = buildingLabel
+        self.roleId = roleId
+        self.title = title
+        self.category = category
+        self.sourceCrate = sourceCrate
+        self.sourceFile = sourceFile
+        self.sourceSymbol = sourceSymbol
+        self.injectionChannel = injectionChannel
+        self.summary = summary
+        self.promptText = promptText
+        self.chars = chars
+        self.estimatedTokens = estimatedTokens
+        self.isOverridden = isOverridden
+        self.overrideVersion = overrideVersion
+        self.pinnedByOperator = pinnedByOperator
+        self.canonicalBaseline = canonicalBaseline
+        self.overrideRationale = overrideRationale
+        self.overrideUpdatedBy = overrideUpdatedBy
+        self.overrideUpdatedAtEpochMs = overrideUpdatedAtEpochMs
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileSystemPromptEntry: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileSystemPromptEntry: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileSystemPromptEntry {
+        return
+            try MobileSystemPromptEntry(
+                id: FfiConverterString.read(from: &buf), 
+                buildingId: FfiConverterString.read(from: &buf), 
+                buildingLabel: FfiConverterString.read(from: &buf), 
+                roleId: FfiConverterString.read(from: &buf), 
+                title: FfiConverterString.read(from: &buf), 
+                category: FfiConverterString.read(from: &buf), 
+                sourceCrate: FfiConverterString.read(from: &buf), 
+                sourceFile: FfiConverterString.read(from: &buf), 
+                sourceSymbol: FfiConverterString.read(from: &buf), 
+                injectionChannel: FfiConverterString.read(from: &buf), 
+                summary: FfiConverterString.read(from: &buf), 
+                promptText: FfiConverterString.read(from: &buf), 
+                chars: FfiConverterUInt64.read(from: &buf), 
+                estimatedTokens: FfiConverterUInt64.read(from: &buf), 
+                isOverridden: FfiConverterBool.read(from: &buf), 
+                overrideVersion: FfiConverterUInt32.read(from: &buf), 
+                pinnedByOperator: FfiConverterBool.read(from: &buf), 
+                canonicalBaseline: FfiConverterOptionString.read(from: &buf), 
+                overrideRationale: FfiConverterOptionString.read(from: &buf), 
+                overrideUpdatedBy: FfiConverterOptionString.read(from: &buf), 
+                overrideUpdatedAtEpochMs: FfiConverterOptionInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileSystemPromptEntry, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterString.write(value.buildingId, into: &buf)
+        FfiConverterString.write(value.buildingLabel, into: &buf)
+        FfiConverterString.write(value.roleId, into: &buf)
+        FfiConverterString.write(value.title, into: &buf)
+        FfiConverterString.write(value.category, into: &buf)
+        FfiConverterString.write(value.sourceCrate, into: &buf)
+        FfiConverterString.write(value.sourceFile, into: &buf)
+        FfiConverterString.write(value.sourceSymbol, into: &buf)
+        FfiConverterString.write(value.injectionChannel, into: &buf)
+        FfiConverterString.write(value.summary, into: &buf)
+        FfiConverterString.write(value.promptText, into: &buf)
+        FfiConverterUInt64.write(value.chars, into: &buf)
+        FfiConverterUInt64.write(value.estimatedTokens, into: &buf)
+        FfiConverterBool.write(value.isOverridden, into: &buf)
+        FfiConverterUInt32.write(value.overrideVersion, into: &buf)
+        FfiConverterBool.write(value.pinnedByOperator, into: &buf)
+        FfiConverterOptionString.write(value.canonicalBaseline, into: &buf)
+        FfiConverterOptionString.write(value.overrideRationale, into: &buf)
+        FfiConverterOptionString.write(value.overrideUpdatedBy, into: &buf)
+        FfiConverterOptionInt64.write(value.overrideUpdatedAtEpochMs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileSystemPromptEntry_lift(_ buf: RustBuffer) throws -> MobileSystemPromptEntry {
+    return try FfiConverterTypeMobileSystemPromptEntry.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileSystemPromptEntry_lower(_ value: MobileSystemPromptEntry) -> RustBuffer {
+    return FfiConverterTypeMobileSystemPromptEntry.lower(value)
+}
+
+
+/**
+ * Background cluster telemetry threshold policy summary.
+ */
+public struct MobileTelemetryWatchPolicySummary: Equatable, Hashable {
+    public var enabled: Bool
+    public var resourcePollSecs: UInt64
+    public var quotaPollSecs: UInt64
+    public var quotaRemainingWarnPercent: Double
+    public var diskFreeWarnPercent: Double
+    public var memUsedWarnPercent: Double
+    public var cpuUsedWarnPercent: Double
+    public var consecutiveSamplesRequired: UInt8
+    public var cooldownSecs: UInt64
+    public var diskCleanupOnLowDisk: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(enabled: Bool, resourcePollSecs: UInt64, quotaPollSecs: UInt64, quotaRemainingWarnPercent: Double, diskFreeWarnPercent: Double, memUsedWarnPercent: Double, cpuUsedWarnPercent: Double, consecutiveSamplesRequired: UInt8, cooldownSecs: UInt64, diskCleanupOnLowDisk: Bool) {
+        self.enabled = enabled
+        self.resourcePollSecs = resourcePollSecs
+        self.quotaPollSecs = quotaPollSecs
+        self.quotaRemainingWarnPercent = quotaRemainingWarnPercent
+        self.diskFreeWarnPercent = diskFreeWarnPercent
+        self.memUsedWarnPercent = memUsedWarnPercent
+        self.cpuUsedWarnPercent = cpuUsedWarnPercent
+        self.consecutiveSamplesRequired = consecutiveSamplesRequired
+        self.cooldownSecs = cooldownSecs
+        self.diskCleanupOnLowDisk = diskCleanupOnLowDisk
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileTelemetryWatchPolicySummary: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileTelemetryWatchPolicySummary: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileTelemetryWatchPolicySummary {
+        return
+            try MobileTelemetryWatchPolicySummary(
+                enabled: FfiConverterBool.read(from: &buf), 
+                resourcePollSecs: FfiConverterUInt64.read(from: &buf), 
+                quotaPollSecs: FfiConverterUInt64.read(from: &buf), 
+                quotaRemainingWarnPercent: FfiConverterDouble.read(from: &buf), 
+                diskFreeWarnPercent: FfiConverterDouble.read(from: &buf), 
+                memUsedWarnPercent: FfiConverterDouble.read(from: &buf), 
+                cpuUsedWarnPercent: FfiConverterDouble.read(from: &buf), 
+                consecutiveSamplesRequired: FfiConverterUInt8.read(from: &buf), 
+                cooldownSecs: FfiConverterUInt64.read(from: &buf), 
+                diskCleanupOnLowDisk: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileTelemetryWatchPolicySummary, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.enabled, into: &buf)
+        FfiConverterUInt64.write(value.resourcePollSecs, into: &buf)
+        FfiConverterUInt64.write(value.quotaPollSecs, into: &buf)
+        FfiConverterDouble.write(value.quotaRemainingWarnPercent, into: &buf)
+        FfiConverterDouble.write(value.diskFreeWarnPercent, into: &buf)
+        FfiConverterDouble.write(value.memUsedWarnPercent, into: &buf)
+        FfiConverterDouble.write(value.cpuUsedWarnPercent, into: &buf)
+        FfiConverterUInt8.write(value.consecutiveSamplesRequired, into: &buf)
+        FfiConverterUInt64.write(value.cooldownSecs, into: &buf)
+        FfiConverterBool.write(value.diskCleanupOnLowDisk, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileTelemetryWatchPolicySummary_lift(_ buf: RustBuffer) throws -> MobileTelemetryWatchPolicySummary {
+    return try FfiConverterTypeMobileTelemetryWatchPolicySummary.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileTelemetryWatchPolicySummary_lower(_ value: MobileTelemetryWatchPolicySummary) -> RustBuffer {
+    return FfiConverterTypeMobileTelemetryWatchPolicySummary.lower(value)
 }
 
 
@@ -4025,6 +6264,30 @@ public func FfiConverterCallbackInterfaceMobileChatObserver_lift(_ handle: UInt6
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionUInt32: FfiConverterRustBuffer {
+    typealias SwiftType = UInt32?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterUInt32.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterUInt32.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionUInt64: FfiConverterRustBuffer {
     typealias SwiftType = UInt64?
 
@@ -4137,6 +6400,30 @@ fileprivate struct FfiConverterOptionTypeMobileClusterSummary: FfiConverterRustB
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeMobileClusterSummary.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeMobileClusterUpdatePolicySummary: FfiConverterRustBuffer {
+    typealias SwiftType = MobileClusterUpdatePolicySummary?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeMobileClusterUpdatePolicySummary.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeMobileClusterUpdatePolicySummary.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -4362,6 +6649,31 @@ fileprivate struct FfiConverterSequenceString: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeMobileAvailableSkill: FfiConverterRustBuffer {
+    typealias SwiftType = [MobileAvailableSkill]
+
+    public static func write(_ value: [MobileAvailableSkill], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMobileAvailableSkill.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MobileAvailableSkill] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MobileAvailableSkill]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMobileAvailableSkill.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeMobileChatAsideThread: FfiConverterRustBuffer {
     typealias SwiftType = [MobileChatAsideThread]
 
@@ -4429,6 +6741,106 @@ fileprivate struct FfiConverterSequenceTypeMobileChatMessage: FfiConverterRustBu
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeMobileChatMessage.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeMobileComposableContext: FfiConverterRustBuffer {
+    typealias SwiftType = [MobileComposableContext]
+
+    public static func write(_ value: [MobileComposableContext], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMobileComposableContext.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MobileComposableContext] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MobileComposableContext]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMobileComposableContext.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeMobileComposedSkillRef: FfiConverterRustBuffer {
+    typealias SwiftType = [MobileComposedSkillRef]
+
+    public static func write(_ value: [MobileComposedSkillRef], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMobileComposedSkillRef.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MobileComposedSkillRef] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MobileComposedSkillRef]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMobileComposedSkillRef.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeMobileContextExclusionItem: FfiConverterRustBuffer {
+    typealias SwiftType = [MobileContextExclusionItem]
+
+    public static func write(_ value: [MobileContextExclusionItem], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMobileContextExclusionItem.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MobileContextExclusionItem] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MobileContextExclusionItem]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMobileContextExclusionItem.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeMobileContextSelectionItem: FfiConverterRustBuffer {
+    typealias SwiftType = [MobileContextSelectionItem]
+
+    public static func write(_ value: [MobileContextSelectionItem], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMobileContextSelectionItem.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MobileContextSelectionItem] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MobileContextSelectionItem]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMobileContextSelectionItem.read(from: &buf))
         }
         return seq
     }
@@ -4562,6 +6974,56 @@ fileprivate struct FfiConverterSequenceTypeMobilePendingReply: FfiConverterRustB
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeMobileProcessContextSpec: FfiConverterRustBuffer {
+    typealias SwiftType = [MobileProcessContextSpec]
+
+    public static func write(_ value: [MobileProcessContextSpec], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMobileProcessContextSpec.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MobileProcessContextSpec] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MobileProcessContextSpec]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMobileProcessContextSpec.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeMobileProjectPolicySummary: FfiConverterRustBuffer {
+    typealias SwiftType = [MobileProjectPolicySummary]
+
+    public static func write(_ value: [MobileProjectPolicySummary], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMobileProjectPolicySummary.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MobileProjectPolicySummary] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MobileProjectPolicySummary]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMobileProjectPolicySummary.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeMobileQuestionAnswer: FfiConverterRustBuffer {
     typealias SwiftType = [MobileQuestionAnswer]
 
@@ -4687,6 +7149,56 @@ fileprivate struct FfiConverterSequenceTypeMobileReceiptItem: FfiConverterRustBu
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeMobileResolvedComposedContext: FfiConverterRustBuffer {
+    typealias SwiftType = [MobileResolvedComposedContext]
+
+    public static func write(_ value: [MobileResolvedComposedContext], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMobileResolvedComposedContext.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MobileResolvedComposedContext] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MobileResolvedComposedContext]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMobileResolvedComposedContext.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeMobileSkippedComposedContext: FfiConverterRustBuffer {
+    typealias SwiftType = [MobileSkippedComposedContext]
+
+    public static func write(_ value: [MobileSkippedComposedContext], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMobileSkippedComposedContext.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MobileSkippedComposedContext] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MobileSkippedComposedContext]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMobileSkippedComposedContext.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeMobileStructuredQuestion: FfiConverterRustBuffer {
     typealias SwiftType = [MobileStructuredQuestion]
 
@@ -4704,6 +7216,31 @@ fileprivate struct FfiConverterSequenceTypeMobileStructuredQuestion: FfiConverte
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeMobileStructuredQuestion.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeMobileSystemPromptEntry: FfiConverterRustBuffer {
+    typealias SwiftType = [MobileSystemPromptEntry]
+
+    public static func write(_ value: [MobileSystemPromptEntry], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMobileSystemPromptEntry.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MobileSystemPromptEntry] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MobileSystemPromptEntry]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMobileSystemPromptEntry.read(from: &buf))
         }
         return seq
     }
@@ -4782,13 +7319,34 @@ private let initializationResult: InitializationResult = {
     if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_execute_inbox_action() != 45204) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_get_runtime_policies() != 58379) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_get_skill_content() != 43333) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_inspect_context_composition() != 23814) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_list_available_skills() != 13117) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_list_chat_asides() != 16139) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_list_contexts() != 53753) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_list_system_prompts() != 43424) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_load_older_messages() != 15969) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_pair_with_code() != 47369) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_preview_composed_contexts() != 22206) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_refresh_inbox() != 28063) {

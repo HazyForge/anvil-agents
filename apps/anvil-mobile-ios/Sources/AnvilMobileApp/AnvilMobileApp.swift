@@ -51,6 +51,10 @@ private struct PairedTabsContainerView: View {
                     ChatView(store: store)
                 }
 
+                Tab("Guidelines", systemImage: "doc.text.magnifyingglass", value: MobileAppTab.guidelines) {
+                    GuidelinesView(store: store, guidelines: store.guidelines)
+                }
+
                 Tab("Live Iso", systemImage: "cube.transparent", value: MobileAppTab.liveIso) {
                     LiveIsoTabView(store: store)
                 }
@@ -70,6 +74,12 @@ private struct PairedTabsContainerView: View {
                         Label("Chat", systemImage: "bubble.left.and.bubble.right.fill")
                     }
                     .tag(MobileAppTab.chat)
+
+                GuidelinesView(store: store, guidelines: store.guidelines)
+                    .tabItem {
+                        Label("Guidelines", systemImage: "doc.text.magnifyingglass")
+                    }
+                    .tag(MobileAppTab.guidelines)
 
                 LiveIsoTabView(store: store)
                     .tabItem {
