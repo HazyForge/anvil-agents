@@ -45,9 +45,8 @@ use crate::workbench::{
     BuildingDebugSnapshotDto, CheckpointRecoveryAssessmentDto, CheckpointResumeResultDto,
     ClusterCapacityReportDto, ContextCompositionReportDto, ExecutionCheckpointDto,
     ExecutionInboxDto, HistoricalBranchResultDto, InboxStewardConfigDto, InterventionActionDto,
-    InterventionRecordDto, MessageTraceDto, MessageTraceSummaryDto, SystemPromptCatalogDto,
-    WorkItemDetailDto,
-    WorkVerificationEvidenceDto,
+    InterventionRecordDto, MessageTraceDto, MessageTraceSummaryDto, RuntimePoliciesDto,
+    SkillContentDto, SystemPromptCatalogDto, WorkItemDetailDto, WorkVerificationEvidenceDto,
 };
 
 /// Structured wire error returned on failed `ClientRequestFrame` execution.
@@ -924,6 +923,19 @@ pub enum ClientRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project_id: Option<String>,
     },
+    /// Safely read the full `SKILL.md` body for one allowlisted skill from the Leader filesystem.
+    GetSkillContent {
+        skill_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
+    },
+    /// Read-only consolidated snapshot of active Leader ops, cluster, runtime, and per-project policies.
+    GetRuntimePolicies {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
+    },
 
     // --- Device Pairing & Notification Hooks ---
     CreatePairingCode {
@@ -1435,6 +1447,8 @@ pub enum ClientResponsePayload {
     PromptOverrides {
         overrides: Vec<PromptOverrideDto>,
     },
+    SkillContent(SkillContentDto),
+    RuntimePolicies(RuntimePoliciesDto),
 }
 
 /// Server-to-client wire frame streamed over UDS (JSONL) and WebSocket.
@@ -1530,12 +1544,50 @@ mod entity_wire_roundtrip_tests {
                 "r4",
                 ClientResponsePayload::Json(serde_json::json!({ "messages": [] })),
             ),
+            DaemonWireFrame::ok(
+                "r5",
+                ClientResponsePayload::SkillContent(SkillContentDto {
+                    name: "lean4-spec".into(),
+                    description: "Verify proofs".into(),
+                    source: "agents".into(),
+                    path: "/home/user/.agents/skills/lean4-spec/SKILL.md".into(),
+                    content_md: "# Lean 4 Spec\nNo sorry.".into(),
+                    chars: 23,
+                    estimated_tokens: 6,
+                    truncated: false,
+                }),
+            ),
         ];
         for frame in frames {
             let raw = serde_json::to_string(&frame).expect("wire frame must serialize cleanly");
             let back: DaemonWireFrame =
                 serde_json::from_str(&raw).expect("wire frame must deserialize cleanly");
             assert_eq!(back, frame);
+        }
+
+        let reqs = vec![
+            ClientRequestFrame {
+                request_id: "q1".into(),
+                idempotency_key: None,
+                request: ClientRequest::GetSkillContent {
+                    skill_name: "lean4-spec".into(),
+                    project_id: Some("anvil-agents".into()),
+                    source: Some("agents".into()),
+                },
+            },
+            ClientRequestFrame {
+                request_id: "q2".into(),
+                idempotency_key: None,
+                request: ClientRequest::GetRuntimePolicies {
+                    project_id: Some("anvil-agents".into()),
+                },
+            },
+        ];
+        for req in reqs {
+            let raw = serde_json::to_string(&req).expect("request frame must serialize cleanly");
+            let back: ClientRequestFrame =
+                serde_json::from_str(&raw).expect("request frame must deserialize cleanly");
+            assert_eq!(back, req);
         }
     }
 }

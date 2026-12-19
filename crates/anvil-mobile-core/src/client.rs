@@ -14,6 +14,13 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
+use crate::guidelines::{
+    MobileAvailableSkill, MobileComposedContextsPreview, MobileContextCompositionReport,
+    MobileContextsCatalog, MobileRuntimePolicies, MobileSkillContent, MobileSystemPromptCatalog,
+    decode_available_skills, decode_composed_contexts_preview, decode_contexts_catalog,
+    map_context_composition_report, map_runtime_policies, map_skill_content,
+    map_system_prompt_catalog,
+};
 use crate::state::{
     MobileChatStore, is_inbox_affecting_event, map_push_prefs_from_mobile, map_push_status,
 };
@@ -1664,6 +1671,269 @@ impl AnvilMobileClient {
             }
         })
     }
+
+    // --- Guidelines Viewer Read APIs over `/v1/rpc` (`AuthScope::View`) ---
+
+    /// List all Composable Contexts (Laws, Guardrails, Guidance), built-in Process Contexts,
+    /// starter templates, and model-driving playbooks from the Leader via `/v1/rpc`.
+    pub fn list_contexts(&self) -> Result<MobileContextsCatalog, MobileClientError> {
+        let Some((base_url, token, _)) = self.active_target() else {
+            return Err(MobileClientError::Network {
+                message: "not connected to a daemon".into(),
+            });
+        };
+        let http = self.http.clone();
+        self.rt.block_on(async move {
+            match rpc_call(&http, &base_url, &token, ClientRequest::ListComposableContexts, None)
+                .await?
+            {
+                DaemonWireFrame::Response {
+                    ok: true,
+                    payload: Some(ClientResponsePayload::Json(val)),
+                    ..
+                } => decode_contexts_catalog(val),
+                DaemonWireFrame::Response {
+                    error: Some(err), ..
+                } => Err(wire_error_to_mobile(err)),
+                other => Err(MobileClientError::Protocol {
+                    message: format!("unexpected list_contexts reply: {other:?}"),
+                }),
+            }
+        })
+    }
+
+    /// List the complete verbatim catalog of all Anvil system prompts (including live override
+    /// metadata) from the Leader via `/v1/rpc`.
+    pub fn list_system_prompts(&self) -> Result<MobileSystemPromptCatalog, MobileClientError> {
+        let Some((base_url, token, _)) = self.active_target() else {
+            return Err(MobileClientError::Network {
+                message: "not connected to a daemon".into(),
+            });
+        };
+        let http = self.http.clone();
+        self.rt.block_on(async move {
+            match rpc_call(&http, &base_url, &token, ClientRequest::ListSystemPrompts, None).await?
+            {
+                DaemonWireFrame::Response {
+                    ok: true,
+                    payload: Some(ClientResponsePayload::SystemPromptCatalog(catalog)),
+                    ..
+                } => Ok(map_system_prompt_catalog(catalog)),
+                DaemonWireFrame::Response {
+                    error: Some(err), ..
+                } => Err(wire_error_to_mobile(err)),
+                other => Err(MobileClientError::Protocol {
+                    message: format!("unexpected list_system_prompts reply: {other:?}"),
+                }),
+            }
+        })
+    }
+
+    /// Inspect transparent pre-execution context composition (included buckets, exclusions,
+    /// token breakdown, and composed prompt preview) for a role/project/harness via `/v1/rpc`.
+    pub fn inspect_context_composition(
+        &self,
+        project_id: Option<String>,
+        target_role: String,
+        harness: Option<String>,
+    ) -> Result<MobileContextCompositionReport, MobileClientError> {
+        let Some((base_url, token, _)) = self.active_target() else {
+            return Err(MobileClientError::Network {
+                message: "not connected to a daemon".into(),
+            });
+        };
+        let http = self.http.clone();
+        self.rt.block_on(async move {
+            match rpc_call(
+                &http,
+                &base_url,
+                &token,
+                ClientRequest::InspectContextComposition {
+                    project_id,
+                    target_role,
+                    harness,
+                },
+                None,
+            )
+            .await?
+            {
+                DaemonWireFrame::Response {
+                    ok: true,
+                    payload: Some(ClientResponsePayload::ContextComposition(report)),
+                    ..
+                } => Ok(map_context_composition_report(report)),
+                DaemonWireFrame::Response {
+                    error: Some(err), ..
+                } => Err(wire_error_to_mobile(err)),
+                other => Err(MobileClientError::Protocol {
+                    message: format!("unexpected inspect_context_composition reply: {other:?}"),
+                }),
+            }
+        })
+    }
+
+    /// Preview effective composed contexts, skipped contexts, composed skills, and isolation
+    /// summary for interactive target/project/harness/model/profile selection via `/v1/rpc`.
+    pub fn preview_composed_contexts(
+        &self,
+        project_id: Option<String>,
+        target: String,
+        harness: Option<String>,
+        model: Option<String>,
+        profile_id: Option<String>,
+    ) -> Result<MobileComposedContextsPreview, MobileClientError> {
+        let Some((base_url, token, _)) = self.active_target() else {
+            return Err(MobileClientError::Network {
+                message: "not connected to a daemon".into(),
+            });
+        };
+        let http = self.http.clone();
+        self.rt.block_on(async move {
+            match rpc_call(
+                &http,
+                &base_url,
+                &token,
+                ClientRequest::PreviewComposedContexts {
+                    project_id,
+                    target,
+                    harness,
+                    model,
+                    profile_id,
+                },
+                None,
+            )
+            .await?
+            {
+                DaemonWireFrame::Response {
+                    ok: true,
+                    payload: Some(ClientResponsePayload::Json(val)),
+                    ..
+                } => decode_composed_contexts_preview(val),
+                DaemonWireFrame::Response {
+                    error: Some(err), ..
+                } => Err(wire_error_to_mobile(err)),
+                other => Err(MobileClientError::Protocol {
+                    message: format!("unexpected preview_composed_contexts reply: {other:?}"),
+                }),
+            }
+        })
+    }
+
+    /// List available skills discovered on the Leader filesystem (optionally scoped with one
+    /// project's workspace skill roots) via `/v1/rpc`.
+    pub fn list_available_skills(
+        &self,
+        project_id: Option<String>,
+    ) -> Result<Vec<MobileAvailableSkill>, MobileClientError> {
+        let Some((base_url, token, _)) = self.active_target() else {
+            return Err(MobileClientError::Network {
+                message: "not connected to a daemon".into(),
+            });
+        };
+        let http = self.http.clone();
+        self.rt.block_on(async move {
+            match rpc_call(
+                &http,
+                &base_url,
+                &token,
+                ClientRequest::ListAvailableSkills { project_id },
+                None,
+            )
+            .await?
+            {
+                DaemonWireFrame::Response {
+                    ok: true,
+                    payload: Some(ClientResponsePayload::Json(val)),
+                    ..
+                } => decode_available_skills(val),
+                DaemonWireFrame::Response {
+                    error: Some(err), ..
+                } => Err(wire_error_to_mobile(err)),
+                other => Err(MobileClientError::Protocol {
+                    message: format!("unexpected list_available_skills reply: {other:?}"),
+                }),
+            }
+        })
+    }
+
+    /// Safely fetch the full `SKILL.md` body for one catalog skill from the Leader via `/v1/rpc`.
+    pub fn get_skill_content(
+        &self,
+        skill_name: String,
+        project_id: Option<String>,
+        source: Option<String>,
+    ) -> Result<MobileSkillContent, MobileClientError> {
+        let Some((base_url, token, _)) = self.active_target() else {
+            return Err(MobileClientError::Network {
+                message: "not connected to a daemon".into(),
+            });
+        };
+        let http = self.http.clone();
+        self.rt.block_on(async move {
+            match rpc_call(
+                &http,
+                &base_url,
+                &token,
+                ClientRequest::GetSkillContent {
+                    skill_name,
+                    project_id,
+                    source,
+                },
+                None,
+            )
+            .await?
+            {
+                DaemonWireFrame::Response {
+                    ok: true,
+                    payload: Some(ClientResponsePayload::SkillContent(skill)),
+                    ..
+                } => Ok(map_skill_content(skill)),
+                DaemonWireFrame::Response {
+                    error: Some(err), ..
+                } => Err(wire_error_to_mobile(err)),
+                other => Err(MobileClientError::Protocol {
+                    message: format!("unexpected get_skill_content reply: {other:?}"),
+                }),
+            }
+        })
+    }
+
+    /// Fetch the read-only consolidated snapshot of active Leader ops, cluster, runtime, and
+    /// per-project policies via `/v1/rpc`.
+    pub fn get_runtime_policies(
+        &self,
+        project_id: Option<String>,
+    ) -> Result<MobileRuntimePolicies, MobileClientError> {
+        let Some((base_url, token, _)) = self.active_target() else {
+            return Err(MobileClientError::Network {
+                message: "not connected to a daemon".into(),
+            });
+        };
+        let http = self.http.clone();
+        self.rt.block_on(async move {
+            match rpc_call(
+                &http,
+                &base_url,
+                &token,
+                ClientRequest::GetRuntimePolicies { project_id },
+                None,
+            )
+            .await?
+            {
+                DaemonWireFrame::Response {
+                    ok: true,
+                    payload: Some(ClientResponsePayload::RuntimePolicies(policies)),
+                    ..
+                } => Ok(map_runtime_policies(policies)),
+                DaemonWireFrame::Response {
+                    error: Some(err), ..
+                } => Err(wire_error_to_mobile(err)),
+                other => Err(MobileClientError::Protocol {
+                    message: format!("unexpected get_runtime_policies reply: {other:?}"),
+                }),
+            }
+        })
+    }
 }
 
 impl AnvilMobileClient {
@@ -2123,6 +2393,25 @@ fn map_aside_thread_to_mobile(
             .collect(),
         created_at_ms: dto.created_at.timestamp_millis(),
         updated_at_ms: dto.updated_at.timestamp_millis(),
+    }
+}
+
+fn wire_error_to_mobile(err: anvil_protocol::WireError) -> MobileClientError {
+    match err.code {
+        anvil_protocol::WireErrorCode::Unauthorized => {
+            MobileClientError::Unauthorized { message: err.message }
+        }
+        anvil_protocol::WireErrorCode::InvalidRequest => {
+            MobileClientError::InvalidInput { message: err.message }
+        }
+        anvil_protocol::WireErrorCode::NotLeader | anvil_protocol::WireErrorCode::HostOffline => {
+            MobileClientError::Network { message: err.message }
+        }
+        anvil_protocol::WireErrorCode::NotFound
+        | anvil_protocol::WireErrorCode::Conflict
+        | anvil_protocol::WireErrorCode::Internal => {
+            MobileClientError::Protocol { message: err.message }
+        }
     }
 }
 

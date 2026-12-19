@@ -2,8 +2,12 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::node::ToolchainInfo;
-use crate::peer::{SharedHostPoolDto, SubscriptionQuotaDto};
+use crate::goals::GoalDirectorConfigDto;
+use crate::node::{ClusterHealthState, FailoverPolicy, NodeId, ToolchainInfo};
+use crate::ops::OpsPolicySummary;
+use crate::peer::{SharedHostPoolDto, SubscriptionQuotaDto, TelemetryWatchConfig};
+use crate::profiles::BurstConfigSnapshot;
+use crate::update::ClusterUpdatePolicy;
 
 // ============================================================================
 // ANV-14 — Iso Interactive Execution Debugger & ANV-20 — Transparent Context
@@ -1400,4 +1404,75 @@ pub struct HistoricalBranchResultDto {
 
 fn default_delivery_kind() -> String {
     "implementation".to_string()
+}
+
+// ============================================================================
+// Mobile-Native Guidelines Viewer — Skill Content & Consolidated Runtime Policies
+// ============================================================================
+
+/// Full readable `SKILL.md` document returned by `ClientRequest::GetSkillContent`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillContentDto {
+    pub name: String,
+    pub description: String,
+    /// Origin bucket (`"project:.anvil/skills"`, `"project:skills"`, `"anvil"`, `"agents"`, `"claude"`).
+    pub source: String,
+    pub path: String,
+    pub content_md: String,
+    pub chars: usize,
+    pub estimated_tokens: u64,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// Read-only summary of one project's isolation, model lock, machine lock, and worktree policies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectPolicySummaryDto {
+    pub project_id: String,
+    pub project_name: String,
+    /// `"strict"`, `"project_only"`, or `"host_default"`.
+    pub context_policy: String,
+    /// Human-readable summary of exact harness isolation applied for `(preferred_harness, context_policy)`.
+    pub isolation_summary: String,
+    pub preferred_harness: String,
+    pub preferred_model: String,
+    #[serde(default)]
+    pub strict_model_lock: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coding_min_tier: Option<String>,
+    #[serde(default = "default_true_workbench")]
+    pub non_coding_flexible: bool,
+    #[serde(default = "default_true_workbench")]
+    pub machine_locked: bool,
+    #[serde(default)]
+    pub builder_paused: bool,
+    pub desired_worktree_limit: u8,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attached_contexts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_contexts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub default_skills: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_rank: Option<u32>,
+}
+
+/// Consolidated read-only snapshot of active Leader ops, cluster, runtime, and per-project policies
+/// returned by `ClientRequest::GetRuntimePolicies` (`AuthScope::View`, leader-forwarded).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RuntimePoliciesDto {
+    pub leader_node_id: NodeId,
+    pub leader_node_label: String,
+    pub failover_policy: FailoverPolicy,
+    pub cluster_health: ClusterHealthState,
+    pub ops_policy: OpsPolicySummary,
+    pub burst_config: BurstConfigSnapshot,
+    pub goal_director: GoalDirectorConfigDto,
+    pub inbox_steward: InboxStewardConfigDto,
+    pub telemetry_watch: TelemetryWatchConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_update_policy: Option<ClusterUpdatePolicy>,
+    #[serde(default)]
+    pub projects: Vec<ProjectPolicySummaryDto>,
+    pub generated_at: DateTime<Utc>,
 }

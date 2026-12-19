@@ -1608,6 +1608,46 @@ impl DaemonClient {
         .await
     }
 
+    pub async fn get_runtime_policies(
+        &self,
+        project_id: Option<String>,
+    ) -> Result<anvil_protocol::RuntimePoliciesDto, String> {
+        self.call_expect(
+            ClientRequest::GetRuntimePolicies { project_id },
+            None,
+            "runtime policies",
+            true,
+            |p| match p {
+                ClientResponsePayload::RuntimePolicies(policies) => Ok(policies),
+                other => Err(other),
+            },
+        )
+        .await
+    }
+
+    pub async fn get_skill_content(
+        &self,
+        skill_name: &str,
+        project_id: Option<String>,
+        source: Option<String>,
+    ) -> Result<anvil_protocol::SkillContentDto, String> {
+        self.call_expect(
+            ClientRequest::GetSkillContent {
+                skill_name: skill_name.to_string(),
+                project_id,
+                source,
+            },
+            None,
+            "skill content",
+            true,
+            |p| match p {
+                ClientResponsePayload::SkillContent(skill) => Ok(skill),
+                other => Err(other),
+            },
+        )
+        .await
+    }
+
     pub async fn list_browser_handoffs(&self) -> Result<Vec<BrowserHandoffSessionDto>, String> {
         self.call_expect(
             ClientRequest::ListBrowserHandoffs,

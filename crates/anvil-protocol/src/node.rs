@@ -135,6 +135,14 @@ pub enum FailoverPolicy {
 }
 
 impl FailoverPolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Availability => "availability",
+            Self::Quorum => "quorum",
+        }
+    }
+
     pub fn parse_loose(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "auto" => Some(Self::Auto),

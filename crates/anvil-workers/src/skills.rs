@@ -8,7 +8,8 @@
 //! composed system prompts (`stack-contract.md`) and explicitly composed skills.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 
 use anvil_projects::{ContextPolicy, HarnessKind, LeaseAccess, ProjectId};
 use serde::{Deserialize, Serialize};
@@ -18,6 +19,10 @@ use crate::error::{Result, WorkerError};
 
 const MAX_SKILL_CHARS: usize = 6000;
 const MAX_REPO_DOC_CHARS: usize = 12_000;
+/// Maximum characters returned by read-only `GetSkillContent` viewers (well above prompt-injection
+/// truncation so full `SKILL.md` guides render verbatim while remaining memory-bounded).
+pub const MAX_SKILL_VIEW_CHARS: usize = 256_000;
+const MAX_SKILL_VIEW_BYTES: u64 = 1024 * 1024;
 
 /// Per-project/per-harness launch isolation & skill-composition envelope applied when spawning
 /// or reconfiguring a coding builder thread.
@@ -117,6 +122,145 @@ pub struct AvailableSkillInfo {
     /// Origin bucket (`"project:.anvil/skills"`, `"project:skills"`, `"anvil"`, `"agents"`, `"claude"`).
     pub source: String,
     pub path: String,
+}
+
+/// Full readable `SKILL.md` body returned by [`read_available_skill_content`] for read-only viewers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillContent {
+    pub name: String,
+    pub description: String,
+    /// Origin bucket (`"project:.anvil/skills"`, `"project:skills"`, `"anvil"`, `"agents"`, `"claude"`).
+    pub source: String,
+    pub path: String,
+    pub content_md: String,
+    pub chars: usize,
+    pub truncated: bool,
+}
+
+/// Structured error returned by [`read_available_skill_content`] and [`validate_skill_name`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkillLookupError {
+    InvalidName(String),
+    NotFound(String),
+    Io(String),
+}
+
+impl std::fmt::Display for SkillLookupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidName(msg) | Self::NotFound(msg) | Self::Io(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for SkillLookupError {}
+
+/// Validate a catalog skill name so callers can never pass path separators, traversal segments,
+/// or control characters into skill lookup APIs.
+pub fn validate_skill_name(raw: &str) -> std::result::Result<&str, SkillLookupError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(SkillLookupError::InvalidName(
+            "skill_name cannot be empty".to_string(),
+        ));
+    }
+    if trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed.contains("..")
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return Err(SkillLookupError::InvalidName(format!(
+            "invalid skill_name '{trimmed}': path separators and traversal segments are forbidden"
+        )));
+    }
+    let mut comps = Path::new(trimmed).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(trimmed),
+        _ => Err(SkillLookupError::InvalidName(format!(
+            "invalid skill_name '{trimmed}': must be a single catalog skill name"
+        ))),
+    }
+}
+
+fn skill_roots(workspace_root: Option<&Path>) -> Vec<(String, PathBuf)> {
+    let mut roots: Vec<(String, PathBuf)> = Vec::new();
+    if let Some(ws) = workspace_root {
+        roots.push(("project:.anvil/skills".to_string(), ws.join(".anvil/skills")));
+        roots.push(("project:skills".to_string(), ws.join("skills")));
+    }
+    if let Some(home) = home_dir() {
+        roots.push((
+            "anvil".to_string(),
+            home.join(".local/share/anvil-agentd/skills"),
+        ));
+        roots.push(("agents".to_string(), home.join(".agents/skills")));
+        roots.push(("claude".to_string(), home.join(".claude/skills")));
+    }
+    roots
+}
+
+fn is_markdown_file(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+}
+
+fn read_skill_file_bounded(
+    file_path: &Path,
+    max_chars: usize,
+) -> std::result::Result<Option<(String, usize, bool)>, SkillLookupError> {
+    let file = std::fs::File::open(file_path).map_err(|e| {
+        SkillLookupError::Io(format!(
+            "failed to open skill file '{}': {e}",
+            file_path.display()
+        ))
+    })?;
+    let mut raw_bytes = Vec::new();
+    let max_bytes = MAX_SKILL_VIEW_BYTES;
+    file.take(max_bytes + 1)
+        .read_to_end(&mut raw_bytes)
+        .map_err(|e| {
+            SkillLookupError::Io(format!(
+                "failed to read skill file '{}': {e}",
+                file_path.display()
+            ))
+        })?;
+
+    let mut bytes_truncated = false;
+    if raw_bytes.len() as u64 > max_bytes {
+        raw_bytes.truncate(max_bytes as usize);
+        bytes_truncated = true;
+    }
+
+    let raw_text = match String::from_utf8(raw_bytes) {
+        Ok(s) => s,
+        Err(err) => {
+            if bytes_truncated {
+                let valid_up_to = err.utf8_error().valid_up_to();
+                let bytes = err.into_bytes();
+                String::from_utf8_lossy(&bytes[..valid_up_to]).into_owned()
+            } else {
+                String::from_utf8_lossy(&err.into_bytes()).into_owned()
+            }
+        }
+    };
+
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+
+    let char_count = trimmed.chars().count();
+    if char_count > max_chars {
+        let prefix: String = trimmed.chars().take(max_chars).collect();
+        let chars = prefix.chars().count();
+        Ok(Some((prefix, chars, true)))
+    } else {
+        Ok(Some((trimmed.to_string(), char_count, bytes_truncated)))
+    }
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -278,19 +422,7 @@ pub fn resolve_skill_sources(
 ///
 /// Order matches [`resolve_skill_sources`] precedence; deduplicated by skill name (first wins).
 pub fn discover_available_skills(workspace_root: Option<&Path>) -> Vec<AvailableSkillInfo> {
-    let mut roots: Vec<(String, PathBuf)> = Vec::new();
-    if let Some(ws) = workspace_root {
-        roots.push(("project:.anvil/skills".to_string(), ws.join(".anvil/skills")));
-        roots.push(("project:skills".to_string(), ws.join("skills")));
-    }
-    if let Some(home) = home_dir() {
-        roots.push((
-            "anvil".to_string(),
-            home.join(".local/share/anvil-agentd/skills"),
-        ));
-        roots.push(("agents".to_string(), home.join(".agents/skills")));
-        roots.push(("claude".to_string(), home.join(".claude/skills")));
-    }
+    let roots = skill_roots(workspace_root);
 
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -302,6 +434,9 @@ pub fn discover_available_skills(workspace_root: Option<&Path>) -> Vec<Available
         let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
         paths.sort();
         for path in paths {
+            if !path.is_dir() && !is_markdown_file(&path) {
+                continue;
+            }
             let fallback = path
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -325,6 +460,89 @@ pub fn discover_available_skills(workspace_root: Option<&Path>) -> Vec<Available
 
     out.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
     out
+}
+
+/// Safely read the full `SKILL.md` body for a single catalog skill from Anvil's allowlisted
+/// skill roots without permitting path traversal or arbitrary file reads.
+///
+/// Search order matches [`discover_available_skills`]. When `source_filter` is provided, only
+/// that source bucket (e.g. `"project:.anvil/skills"`, `"agents"`, `"claude"`) is searched.
+pub fn read_available_skill_content(
+    workspace_root: Option<&Path>,
+    skill_name: &str,
+    source_filter: Option<&str>,
+) -> std::result::Result<SkillContent, SkillLookupError> {
+    let roots = skill_roots(workspace_root);
+    read_available_skill_content_in_roots(&roots, skill_name, source_filter, MAX_SKILL_VIEW_CHARS)
+}
+
+fn read_available_skill_content_in_roots(
+    roots: &[(String, PathBuf)],
+    skill_name: &str,
+    source_filter: Option<&str>,
+    max_chars: usize,
+) -> std::result::Result<SkillContent, SkillLookupError> {
+    let slug = validate_skill_name(skill_name)?;
+    let requested_source = source_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    for (source, dir) in roots {
+        if let Some(expected_source) = requested_source
+            && !source.eq_ignore_ascii_case(expected_source)
+        {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for entry_path in paths {
+            let (candidate_name, file_path) = if entry_path.is_dir() {
+                let skill_md = entry_path.join("SKILL.md");
+                if !skill_md.is_file() {
+                    continue;
+                }
+                let Some(name) = entry_path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                (name.to_string(), skill_md)
+            } else if is_markdown_file(&entry_path) {
+                let Some(name) = entry_path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                (name.to_string(), entry_path)
+            } else {
+                continue;
+            };
+
+            if !candidate_name.eq_ignore_ascii_case(slug) {
+                continue;
+            }
+
+            let Some((content_md, chars, truncated)) =
+                read_skill_file_bounded(&file_path, max_chars)?
+            else {
+                continue;
+            };
+            let description = extract_skill_description(&content_md);
+            return Ok(SkillContent {
+                name: candidate_name,
+                description,
+                source: source.clone(),
+                path: file_path.to_string_lossy().into_owned(),
+                content_md,
+                chars,
+                truncated,
+            });
+        }
+    }
+
+    Err(SkillLookupError::NotFound(match requested_source {
+        Some(src) => format!("skill '{slug}' not found in source '{src}'"),
+        None => format!("skill '{slug}' not found in available skill roots"),
+    }))
 }
 
 /// Deterministically read ONLY the bound workspace root's `AGENTS.md` / `CLAUDE.md` files
@@ -681,6 +899,151 @@ mod tests {
             std::fs::read_to_string(pi_dir.join("settings.json")).unwrap(),
             "{}\n"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn read_available_skill_content_reads_full_body_supports_symlinks_and_blocks_traversal() {
+        let tmp = std::env::temp_dir().join(format!(
+            "anvil-skill-content-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let proj_skills = tmp.join("repo/.anvil/skills");
+        let agents_skills = tmp.join("agents");
+        let external_skill_dir = tmp.join("external/linked-skill");
+        let outside_secret = tmp.join("secret.md");
+
+        std::fs::create_dir_all(proj_skills.join("long-guide")).unwrap();
+        std::fs::create_dir_all(&agents_skills).unwrap();
+        std::fs::create_dir_all(&external_skill_dir).unwrap();
+
+        // Body longer than prompt-injection MAX_SKILL_CHARS (6000) must return verbatim in viewer.
+        let long_body = format!(
+            "---\nname: long-guide\ndescription: Long guide beyond 6k\n---\n# Long Guide\n{}",
+            "A".repeat(7500)
+        );
+        std::fs::write(proj_skills.join("long-guide/SKILL.md"), &long_body).unwrap();
+        std::fs::write(
+            proj_skills.join("flat-skill.md"),
+            "---\ndescription: Flat markdown skill\n---\n# Flat\nWorks directly.",
+        )
+        .unwrap();
+        // Non-markdown file directly inside a skill root must never be served.
+        std::fs::write(proj_skills.join("secrets.txt"), "TOP_SECRET").unwrap();
+        std::fs::write(&outside_secret, "# Secret\nMust never be read via traversal").unwrap();
+        std::fs::write(
+            external_skill_dir.join("SKILL.md"),
+            "---\ndescription: Symlinked catalog skill\n---\n# Linked\nSymlink OK.",
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&external_skill_dir, agents_skills.join("linked-skill"))
+            .unwrap();
+
+        let roots = vec![
+            ("project:.anvil/skills".to_string(), proj_skills.clone()),
+            ("agents".to_string(), agents_skills.clone()),
+        ];
+
+        // 1. Full >6k SKILL.md body returned without prompt-injection truncation.
+        let loaded = read_available_skill_content_in_roots(
+            &roots,
+            "long-guide",
+            None,
+            MAX_SKILL_VIEW_CHARS,
+        )
+        .expect("read long-guide");
+        assert_eq!(loaded.name, "long-guide");
+        assert_eq!(loaded.source, "project:.anvil/skills");
+        assert_eq!(loaded.description, "Long guide beyond 6k");
+        assert!(!loaded.truncated);
+        assert!(loaded.chars > MAX_SKILL_CHARS);
+        assert_eq!(loaded.content_md, long_body);
+
+        // 2. Flat <slug>.md file works and respects source filter.
+        let flat = read_available_skill_content_in_roots(
+            &roots,
+            "flat-skill",
+            Some("project:.anvil/skills"),
+            MAX_SKILL_VIEW_CHARS,
+        )
+        .expect("read flat-skill");
+        assert_eq!(flat.name, "flat-skill");
+        assert!(flat.content_md.contains("Works directly."));
+        assert!(matches!(
+            read_available_skill_content_in_roots(
+                &roots,
+                "flat-skill",
+                Some("agents"),
+                MAX_SKILL_VIEW_CHARS,
+            ),
+            Err(SkillLookupError::NotFound(_))
+        ));
+
+        // 3. Symlinked skill directory inside an allowlisted root works.
+        #[cfg(unix)]
+        {
+            let linked = read_available_skill_content_in_roots(
+                &roots,
+                "linked-skill",
+                None,
+                MAX_SKILL_VIEW_CHARS,
+            )
+            .expect("read linked-skill");
+            assert_eq!(linked.source, "agents");
+            assert!(linked.content_md.contains("Symlink OK."));
+        }
+
+        // 4. Non-markdown sibling files are ignored (NotFound).
+        assert!(matches!(
+            read_available_skill_content_in_roots(&roots, "secrets", None, MAX_SKILL_VIEW_CHARS),
+            Err(SkillLookupError::NotFound(_))
+        ));
+        assert!(matches!(
+            read_available_skill_content_in_roots(
+                &roots,
+                "secrets.txt",
+                None,
+                MAX_SKILL_VIEW_CHARS
+            ),
+            Err(SkillLookupError::NotFound(_))
+        ));
+
+        // 5. Path traversal, slashes, absolute paths, dot segments, and control chars are rejected.
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "../secret",
+            "../secret.md",
+            "../../etc/passwd",
+            "long-guide/SKILL.md",
+            "long-guide\\SKILL.md",
+            "/etc/passwd",
+            "foo\0bar",
+            "foo\nbar",
+        ] {
+            let err = read_available_skill_content_in_roots(
+                &roots,
+                bad,
+                None,
+                MAX_SKILL_VIEW_CHARS,
+            )
+            .expect_err(&format!("must reject invalid skill name: {bad:?}"));
+            assert!(
+                matches!(err, SkillLookupError::InvalidName(_)),
+                "expected InvalidName for {bad:?}, got {err:?}"
+            );
+        }
+
+        // 6. Explicit truncation guard sets `truncated = true` when exceeding max_chars.
+        let capped =
+            read_available_skill_content_in_roots(&roots, "long-guide", None, 128).unwrap();
+        assert!(capped.truncated);
+        assert_eq!(capped.chars, 128);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

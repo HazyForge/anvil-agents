@@ -110,7 +110,10 @@ pub use readiness::{
     inspect_workspace_readiness, parse_cargo_lock_packages, prepare_verified_cargo_crate_cache,
     remediation_for_missing_tool, sha256_hex,
 };
-pub use runtime::{AnvilRuntime, AnvilRuntimeConfig, AnvilRuntimeOverrides};
+pub use runtime::{
+    AnvilRuntime, AnvilRuntimeConfig, AnvilRuntimeOverrides, request_requires_leader,
+    required_scope_for_request,
+};
 pub use system_ops::{
     HarnessSystemOpsAgent, MeshDiscoveryProbe, PeerConnectResult, PeerOpsPort, PeerProbeReport,
     RuntimeClusterContextProvider,

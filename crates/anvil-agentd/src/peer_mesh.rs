@@ -309,10 +309,11 @@ impl PeerMeshManager {
             };
         }
 
-        let resp = self
+        let mut resp = self
             .runtime
             .execute_request_with_scopes(frame.clone(), caller_scopes, caller_device_id)
             .await;
+        self.enrich_leader_response(&mut resp);
 
         if is_reconcile && matches!(&resp, DaemonWireFrame::Response { ok: true, .. }) {
             // Only Followers should adopt a remote Leader's snapshot; if this node IS the current
@@ -347,7 +348,9 @@ impl PeerMeshManager {
                 .await
             {
                 Ok(forwarded) => {
-                    if !matches!(frame.request, ClientRequest::GetClusterDoctor)
+                    let is_read_only = anvil_runtime::required_scope_for_request(&frame.request)
+                        == anvil_protocol::AuthScope::View;
+                    if !is_read_only
                         && !self.runtime.leadership().is_non_voting()
                         && self.runtime.leadership().pending_reconciliation().is_none()
                     {
@@ -383,9 +386,26 @@ impl PeerMeshManager {
         {
             return handled;
         }
-        self.runtime
+        let mut resp = self
+            .runtime
             .execute_request_with_scopes(frame, caller_scopes, caller_device_id)
-            .await
+            .await;
+        self.enrich_leader_response(&mut resp);
+        resp
+    }
+
+    /// Attach PeerMesh-owned cluster policy metadata (such as `ClusterUpdatePolicy`) onto
+    /// Leader-computed read responses before returning them to local or forwarded callers.
+    fn enrich_leader_response(&self, resp: &mut DaemonWireFrame) {
+        if let DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(anvil_protocol::ClientResponsePayload::RuntimePolicies(dto)),
+            ..
+        } = resp
+            && self.runtime.leadership().is_leader()
+        {
+            dto.cluster_update_policy = Some(self.updater.policy());
+        }
     }
 
     async fn try_handle_cluster_update_frame(

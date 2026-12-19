@@ -982,3 +982,372 @@ async fn mobile_core_inbox_reels_push_registration_and_actions_via_follower() {
     let _ = std::fs::remove_dir_all(&dir_arch);
     let _ = std::fs::remove_dir_all(&dir_wsl);
 }
+
+#[tokio::test]
+async fn mobile_core_reads_guidelines_and_enforces_readonly_via_follower_to_leader() {
+    let dir_wsl = temp_dir("guidelines-wsl-leader");
+    let dir_arch = temp_dir("guidelines-arch-follower");
+    let leader_repo = dir_wsl.join("leader-only-repo");
+    std::fs::create_dir_all(leader_repo.join(".anvil/skills/leader-only-skill"))
+        .expect("create leader skill dir");
+    let long_skill_body = format!(
+        "---\nname: leader-only-skill\ndescription: Leader-only verification skill\n---\n# Leader Only Skill\n{}",
+        "verify-step ".repeat(600).trim_end()
+    );
+    std::fs::write(
+        leader_repo.join(".anvil/skills/leader-only-skill/SKILL.md"),
+        &long_skill_body,
+    )
+    .expect("write SKILL.md");
+
+    let port_wsl = free_local_port();
+    let port_arch = free_local_port();
+    let addr_wsl = format!("http://127.0.0.1:{port_wsl}");
+    let addr_arch = format!("http://127.0.0.1:{port_arch}");
+    let cluster_token = "mobile-guidelines-cluster-token".to_string();
+
+    let cfg_wsl = node_config(
+        dir_wsl.clone(),
+        "node-wsl",
+        "ubuntu-wsl",
+        port_wsl,
+        vec![addr_arch.clone()],
+        cluster_token.clone(),
+        false,
+    );
+    let daemon_wsl = DaemonServer::start(cfg_wsl).await.expect("start wsl leader");
+    for _ in 0..40 {
+        if daemon_wsl.runtime.leadership().is_leader() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(daemon_wsl.runtime.leadership().is_leader());
+
+    // Register project + custom ComposableContext ONLY on Leader (`ubuntu-wsl`).
+    let wsl_uds = DaemonClient::unix(daemon_wsl.socket_path.as_ref().unwrap());
+    wsl_uds
+        .call(
+            ClientRequest::RegisterProject {
+                id: "demo-guideline".into(),
+                name: Some("Demo Guideline".into()),
+                summary: Some("Project for guidelines viewer E2E".into()),
+                aliases: Vec::new(),
+            },
+            None,
+        )
+        .await
+        .expect("register project on leader");
+    wsl_uds
+        .call(
+            ClientRequest::BindWorkspace {
+                project_id: "demo-guideline".into(),
+                path: leader_repo.to_string_lossy().into_owned(),
+                worker_id: Some("node-wsl".into()),
+            },
+            None,
+        )
+        .await
+        .expect("bind leader repo");
+    wsl_uds
+        .call(
+            ClientRequest::UpsertComposableContext {
+                context: serde_json::json!({
+                    "id": "mobile-test-law",
+                    "name": "Mobile Test Law",
+                    "kind": "law",
+                    "scope": "global",
+                    "targets": ["builders"],
+                    "priority": 75,
+                    "directive": "Always forward guideline reads from follower to leader.",
+                    "skills": ["leader-only-skill"],
+                    "enabled": true
+                }),
+            },
+            None,
+        )
+        .await
+        .expect("upsert composable context on leader");
+
+    let cfg_arch = node_config(
+        dir_arch.clone(),
+        "node-arch",
+        "archlinux",
+        port_arch,
+        vec![addr_wsl.clone()],
+        cluster_token,
+        true,
+    );
+    let daemon_arch = DaemonServer::start(cfg_arch)
+        .await
+        .expect("start arch follower");
+
+    let mut arch_is_follower = false;
+    for _ in 0..60 {
+        if matches!(
+            daemon_arch.runtime.leadership().role(),
+            anvil_protocol::NodeRole::Follower { .. }
+        ) && daemon_wsl.runtime.leadership().is_leader()
+        {
+            arch_is_follower = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert!(arch_is_follower, "archlinux must attach as follower");
+
+    // Pair default mobile device ([View, Execute]) against Follower (`archlinux`).
+    let arch_uds = DaemonClient::unix(daemon_arch.socket_path.as_ref().unwrap());
+    let pairing = arch_uds
+        .create_pairing_code("iPhone Guidelines", ClientSurface::Mobile, 300)
+        .await
+        .expect("mint pairing code on follower");
+
+    let client = AnvilMobileClient::new(None);
+    let c_pair = Arc::clone(&client);
+    let arch_url = addr_arch.clone();
+    let code = pairing.code.clone();
+    let creds = tokio::task::spawn_blocking(move || {
+        c_pair.pair_with_code(arch_url, code, "iPhone Guidelines".into())
+    })
+    .await
+    .unwrap()
+    .expect("pair mobile core with follower");
+
+    client
+        .connect(
+            creds.base_url.clone(),
+            creds.bearer_token.clone(),
+            Some(creds.device_label.clone()),
+        )
+        .expect("connect to follower");
+
+    for _ in 0..60 {
+        if client.current_snapshot().connection_phase == MobileConnectionPhase::Connected {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert_eq!(
+        client.current_snapshot().connection_phase,
+        MobileConnectionPhase::Connected
+    );
+
+    // 1. Contexts catalog (forwarded Follower -> Leader)
+    let c1 = Arc::clone(&client);
+    let contexts = tokio::task::spawn_blocking(move || c1.list_contexts())
+        .await
+        .unwrap()
+        .expect("list_contexts via follower");
+    assert!(
+        contexts.contexts.iter().any(|c| c.id == "mobile-test-law"),
+        "expected mobile-test-law from leader, got {:?}",
+        contexts.contexts
+    );
+    assert!(!contexts.process_contexts.is_empty());
+
+    // 2. System Prompts catalog (previously missing from request_requires_leader!)
+    let c2 = Arc::clone(&client);
+    let prompts = tokio::task::spawn_blocking(move || c2.list_system_prompts())
+        .await
+        .unwrap()
+        .expect("list_system_prompts via follower");
+    assert!(prompts.total_prompts > 0);
+    assert!(!prompts.entries.is_empty());
+
+    // 3. Context Composition inspection (previously missing from request_requires_leader!)
+    let c3 = Arc::clone(&client);
+    let composition = tokio::task::spawn_blocking(move || {
+        c3.inspect_context_composition(
+            Some("demo-guideline".into()),
+            "builder".into(),
+            Some("codex".into()),
+        )
+    })
+    .await
+    .unwrap()
+    .expect("inspect_context_composition via follower");
+    assert_eq!(composition.project_id.as_deref(), Some("demo-guideline"));
+    assert!(composition.token_breakdown.total_estimated_tokens > 0);
+
+    // 4. PreviewComposedContexts (previously missing from request_requires_leader!)
+    let c4 = Arc::clone(&client);
+    let preview = tokio::task::spawn_blocking(move || {
+        c4.preview_composed_contexts(
+            Some("demo-guideline".into()),
+            "builders".into(),
+            Some("codex".into()),
+            None,
+            None,
+        )
+    })
+    .await
+    .unwrap()
+    .expect("preview_composed_contexts via follower");
+    assert!(
+        preview.active.iter().any(|c| c.id == "mobile-test-law"),
+        "expected mobile-test-law active in leader preview: {:?}",
+        preview.active
+    );
+    assert!(
+        preview
+            .composed_skills
+            .iter()
+            .any(|s| s.skill == "leader-only-skill")
+    );
+
+    // 5. ListAvailableSkills (previously missing from request_requires_leader — must read Leader FS!)
+    let c5 = Arc::clone(&client);
+    let skills = tokio::task::spawn_blocking(move || {
+        c5.list_available_skills(Some("demo-guideline".into()))
+    })
+    .await
+    .unwrap()
+    .expect("list_available_skills via follower");
+    assert!(
+        skills
+            .iter()
+            .any(|s| s.name == "leader-only-skill" && s.source == "project:.anvil/skills"),
+        "expected leader-only-skill from leader FS, got {skills:?}"
+    );
+
+    // 6. GetSkillContent (new AuthScope::View leader-forwarded RPC + traversal block)
+    let c6 = Arc::clone(&client);
+    let skill_body = tokio::task::spawn_blocking(move || {
+        c6.get_skill_content(
+            "leader-only-skill".into(),
+            Some("demo-guideline".into()),
+            Some("project:.anvil/skills".into()),
+        )
+    })
+    .await
+    .unwrap()
+    .expect("get_skill_content via follower");
+    assert_eq!(skill_body.name, "leader-only-skill");
+    assert!(!skill_body.truncated);
+    assert_eq!(skill_body.content_md, long_skill_body);
+
+    let c6_bad = Arc::clone(&client);
+    let bad_err = tokio::task::spawn_blocking(move || {
+        c6_bad.get_skill_content("../../etc/passwd".into(), Some("demo-guideline".into()), None)
+    })
+    .await
+    .unwrap()
+    .expect_err("path traversal must fail");
+    assert!(
+        matches!(bad_err, anvil_mobile_core::MobileClientError::InvalidInput { .. }),
+        "expected InvalidInput for traversal, got {bad_err:?}"
+    );
+
+    // 7. GetRuntimePolicies (new AuthScope::View leader-forwarded Policy RPC with PeerMesh enrichment!)
+    let c7 = Arc::clone(&client);
+    let policies = tokio::task::spawn_blocking(move || {
+        c7.get_runtime_policies(Some("demo-guideline".into()))
+    })
+    .await
+    .unwrap()
+    .expect("get_runtime_policies via follower");
+    assert_eq!(
+        policies.leader_node_label, "ubuntu-wsl",
+        "GetRuntimePolicies must forward to Leader (ubuntu-wsl), not serve archlinux follower"
+    );
+    assert!(
+        policies.cluster_update_policy.is_some(),
+        "Leader PeerMeshManager must populate cluster_update_policy"
+    );
+    assert_eq!(policies.projects.len(), 1);
+    assert_eq!(policies.projects[0].project_id, "demo-guideline");
+
+    // 8. Verify InspectBuildingExecution forwards via Follower /v1/rpc AND Admin edits are denied for [View, Execute].
+    let http = reqwest::Client::new();
+    let inspect_resp: anvil_protocol::DaemonWireFrame = http
+        .post(format!("{addr_arch}/v1/rpc"))
+        .bearer_auth(&creds.bearer_token)
+        .json(&anvil_protocol::ClientRequestFrame {
+            request_id: "mob-inspect-bldg".into(),
+            idempotency_key: None,
+            request: ClientRequest::InspectBuildingExecution {
+                building_id: "belt".into(),
+                limit: 5,
+            },
+        })
+        .send()
+        .await
+        .expect("POST /v1/rpc InspectBuildingExecution")
+        .json()
+        .await
+        .expect("decode InspectBuildingExecution");
+    assert!(
+        matches!(
+            inspect_resp,
+            anvil_protocol::DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(anvil_protocol::ClientResponsePayload::BuildingDebugSnapshot(_)),
+                ..
+            }
+        ),
+        "InspectBuildingExecution must succeed via follower -> leader, got {inspect_resp:?}"
+    );
+
+    for denied_edit in [
+        ClientRequest::UpsertComposableContext {
+            context: serde_json::json!({ "id": "denied", "name": "Denied", "directive": "nope" }),
+        },
+        ClientRequest::DeleteComposableContext {
+            context_id: "mobile-test-law".into(),
+        },
+        ClientRequest::UpdateProjectContextConfig {
+            project_id: "demo-guideline".into(),
+            default_context_policy: Some("host_default".into()),
+            attached_contexts: None,
+            disabled_contexts: None,
+            default_skills: None,
+            preview_url: None,
+            launch_hint: None,
+            agent_tunings: None,
+        },
+        ClientRequest::UpsertPromptOverride {
+            prompt_id: "categorizer".into(),
+            override_text: "tamper".into(),
+            pinned_by_operator: None,
+            rationale: "denied".into(),
+            evidence: None,
+        },
+    ] {
+        let edit_resp: anvil_protocol::DaemonWireFrame = http
+            .post(format!("{addr_arch}/v1/rpc"))
+            .bearer_auth(&creds.bearer_token)
+            .json(&anvil_protocol::ClientRequestFrame {
+                request_id: "mob-edit-denied".into(),
+                idempotency_key: None,
+                request: denied_edit,
+            })
+            .send()
+            .await
+            .expect("POST /v1/rpc edit")
+            .json()
+            .await
+            .expect("decode edit response");
+        match edit_resp {
+            anvil_protocol::DaemonWireFrame::Response {
+                ok: false,
+                error: Some(err),
+                ..
+            } => assert_eq!(
+                err.code,
+                anvil_protocol::WireErrorCode::Unauthorized,
+                "[View, Execute] token must be rejected for admin guideline edits"
+            ),
+            other => panic!("expected Unauthorized for paired edit over /v1/rpc, got {other:?}"),
+        }
+    }
+
+    client.disconnect();
+    tokio::task::spawn_blocking(move || drop(client))
+        .await
+        .unwrap();
+    daemon_arch.shutdown().await;
+    daemon_wsl.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir_arch);
+    let _ = std::fs::remove_dir_all(&dir_wsl);
+}

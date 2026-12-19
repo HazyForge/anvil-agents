@@ -77,12 +77,12 @@ use anvil_protocol::{
     PeerFsDiffRequest, PeerFsDiffResponse, PeerFsTreeRequest, PeerFsTreeResponse,
     PeerOpsWsServerFrame, PeerRuntimeSnapshot, PeerTelemetryRequest, PeerTelemetryResponse,
     PmInboxItemDto, ProfileCatalogDto, ProfileSeedMode, ProfileStateSummary, ProjectOverviewDto,
-    ProjectQuotaAllocationInput, ProjectQuotaAllocationInsightDto, ProviderBackoffDto,
-    QuestionAnswerDto, QuestionOptionDto, QuestionPromptDto, QuestionPromptSource,
-    QuestionPromptStatus, QuotaDispatchMode, QuotaEntropyPosture, QuotaPacingMode,
-    ReconciliationStrategy, ReconciliationSummaryDto, ReplicatedKbDoc,
-    ReplyContextDto, RuntimeProfileDto, RuntimeSnapshotDto, StructuredQuestionDto,
-    SubscriptionQuotasSnapshot,
+    ProjectPolicySummaryDto, ProjectQuotaAllocationInput, ProjectQuotaAllocationInsightDto,
+    ProviderBackoffDto, QuestionAnswerDto, QuestionOptionDto, QuestionPromptDto,
+    QuestionPromptSource, QuestionPromptStatus, QuotaDispatchMode, QuotaEntropyPosture,
+    QuotaPacingMode, ReconciliationStrategy, ReconciliationSummaryDto, ReplicatedKbDoc,
+    ReplyContextDto, RuntimePoliciesDto, RuntimeProfileDto, RuntimeSnapshotDto, SkillContentDto,
+    StructuredQuestionDto, SubscriptionQuotasSnapshot,
     TelemetryThresholdBreach, TelemetryWatchConfig, WireError, WireErrorCode, WorkspaceHostStatus,
     WorkspaceReplicaDto, WorkspaceSyncConflictDto, WorkspaceSyncResolution,
     compute_project_quota_allocations_with_profiles, default_model_expertise_kb,
@@ -91,9 +91,10 @@ use anvil_protocol::{
 };
 use anvil_workers::{
     BuilderQuestionAnswer, BuilderQuestionItem, BuilderUserInputResolution, CanonicalThreadEvent,
-    REMOTE_SCRATCH_PREFIX, WorkerRegistry, WorkspaceReplicationReport, describe_harness_isolation,
-    discover_available_skills, normalize_agy_model, normalize_claude_model, normalize_codex_model,
-    normalize_pi_model, read_project_root_instructions,
+    REMOTE_SCRATCH_PREFIX, SkillLookupError, WorkerRegistry, WorkspaceReplicationReport,
+    describe_harness_isolation, discover_available_skills, normalize_agy_model,
+    normalize_claude_model, normalize_codex_model, normalize_pi_model,
+    read_available_skill_content, read_project_root_instructions,
 };
 use async_trait::async_trait;
 use chrono::Utc;
@@ -8238,6 +8239,97 @@ impl AnvilRuntime {
         self.ops_runner.policy_summary()
     }
 
+    /// Resolve a project's workspace path if it exists locally on this node (matching `"local"`,
+    /// this node's own `node_id`/label, a local `workspace_replicas` entry, or legacy `repo_path`).
+    fn resolve_local_project_workspace_path(&self, project: &Project) -> Option<PathBuf> {
+        let self_id = self.identity.node_id.as_str();
+        let self_label = self.identity.label.as_str();
+        if let Some(binding) = project.properties.git_repo.as_acquired()
+            && (binding.worker_id.is_local()
+                || binding.worker_id.as_str().eq_ignore_ascii_case(self_id)
+                || (!self_label.is_empty()
+                    && binding.worker_id.as_str().eq_ignore_ascii_case(self_label)))
+        {
+            return Some(PathBuf::from(&binding.path));
+        }
+        if let Some(rep) = project.properties.workspace_replicas.iter().find(|r| {
+            r.worker_id.is_local()
+                || r.worker_id.as_str().eq_ignore_ascii_case(self_id)
+                || (!self_label.is_empty()
+                    && !r.worker_label.is_empty()
+                    && r.worker_label.eq_ignore_ascii_case(self_label))
+        }) {
+            return Some(PathBuf::from(&rep.path));
+        }
+        project.local_repo_path()
+    }
+
+    /// Build a read-only consolidated snapshot of active Leader ops, cluster, runtime, and
+    /// per-project policies (`ClientRequest::GetRuntimePolicies`).
+    pub async fn runtime_policies_summary(
+        &self,
+        project_id: Option<&str>,
+    ) -> RuntimePoliciesDto {
+        let filter_pid = project_id.map(str::trim).filter(|s| !s.is_empty());
+        let mut projects: Vec<ProjectPolicySummaryDto> = self
+            .registry()
+            .list_projects()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| filter_pid.is_none_or(|pid| p.id.as_str() == pid))
+            .map(|p| {
+                let props = &p.properties;
+                ProjectPolicySummaryDto {
+                    project_id: p.id.as_str().to_string(),
+                    project_name: p.name.clone(),
+                    context_policy: props.default_context_policy.as_str().to_string(),
+                    isolation_summary: describe_harness_isolation(
+                        props.preferred_harness,
+                        props.default_context_policy,
+                    ),
+                    preferred_harness: props.preferred_harness.as_str().to_string(),
+                    preferred_model: props.preferred_model.clone(),
+                    strict_model_lock: props.strict_model_lock,
+                    coding_min_tier: props.coding_min_tier.clone(),
+                    non_coding_flexible: props.non_coding_flexible,
+                    machine_locked: props.machine_locked,
+                    builder_paused: props.builder_paused,
+                    desired_worktree_limit: props.desired_worktree_limit,
+                    attached_contexts: props.attached_contexts.clone(),
+                    disabled_contexts: props.disabled_contexts.clone(),
+                    default_skills: props.default_skills.clone(),
+                    focus_rank: props.focus_rank,
+                }
+            })
+            .collect();
+        projects.sort_by(|a, b| {
+            a.focus_rank
+                .unwrap_or(u32::MAX)
+                .cmp(&b.focus_rank.unwrap_or(u32::MAX))
+                .then_with(|| {
+                    a.project_name
+                        .to_ascii_lowercase()
+                        .cmp(&b.project_name.to_ascii_lowercase())
+                })
+        });
+
+        RuntimePoliciesDto {
+            leader_node_id: self.identity.node_id.clone(),
+            leader_node_label: self.identity.label.clone(),
+            failover_policy: self.leadership.effective_failover_policy(),
+            cluster_health: self.leadership.cluster_health(),
+            ops_policy: self.ops_policy_summary(),
+            burst_config: self.current_burst_snapshot(),
+            goal_director: self.goal_director_config(),
+            inbox_steward: self.inbox_steward_config(),
+            telemetry_watch: self.telemetry_watch_config(),
+            cluster_update_policy: None,
+            projects,
+            generated_at: Utc::now(),
+        }
+    }
+
     /// Cancel an active local or remote-peer `run_ops_code` execution by `exec_id`.
     pub fn cancel_ops_code(&self, exec_id: &str) -> bool {
         self.ops_runner.cancel(exec_id)
@@ -10958,6 +11050,8 @@ impl AnvilRuntime {
             | ClientRequest::PreviewComposedContexts { .. }
             | ClientRequest::UpdateProjectContextConfig { .. }
             | ClientRequest::ListAvailableSkills { .. }
+            | ClientRequest::GetSkillContent { .. }
+            | ClientRequest::GetRuntimePolicies { .. }
             | ClientRequest::CreatePairingCode { .. }
             | ClientRequest::ClaimPairingCode { .. }
             | ClientRequest::ListDevices
@@ -14294,7 +14388,7 @@ impl AnvilRuntime {
                 {
                     project
                         .as_ref()
-                        .and_then(|p| p.local_repo_path())
+                        .and_then(|p| self.resolve_local_project_workspace_path(p))
                         .and_then(|ws| read_project_root_instructions(&ws))
                 } else {
                     None
@@ -14400,7 +14494,7 @@ impl AnvilRuntime {
                         .await
                         .ok()
                         .flatten()
-                        .and_then(|p| p.local_repo_path())
+                        .and_then(|p| self.resolve_local_project_workspace_path(&p))
                 } else {
                     None
                 };
@@ -14409,6 +14503,61 @@ impl AnvilRuntime {
                     req_id,
                     ClientResponsePayload::Json(json!({ "skills": skills })),
                 )
+            }
+            ClientRequest::GetSkillContent {
+                skill_name,
+                project_id,
+                source,
+            } => {
+                let ws_path = if let Some(raw_pid) = project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.registry()
+                        .get_project(&ProjectId::new(raw_pid))
+                        .await
+                        .ok()
+                        .flatten()
+                        .and_then(|p| self.resolve_local_project_workspace_path(&p))
+                } else {
+                    None
+                };
+                match read_available_skill_content(
+                    ws_path.as_deref(),
+                    &skill_name,
+                    source.as_deref(),
+                ) {
+                    Ok(skill) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::SkillContent(SkillContentDto {
+                            name: skill.name,
+                            description: skill.description,
+                            source: skill.source,
+                            path: skill.path,
+                            content_md: skill.content_md,
+                            chars: skill.chars,
+                            estimated_tokens: ((skill.chars as u64) + 3) / 4,
+                            truncated: skill.truncated,
+                        }),
+                    ),
+                    Err(SkillLookupError::InvalidName(msg)) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::InvalidRequest, msg),
+                    ),
+                    Err(SkillLookupError::NotFound(msg)) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::NotFound, msg),
+                    ),
+                    Err(SkillLookupError::Io(msg)) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::Internal, msg),
+                    ),
+                }
+            }
+            ClientRequest::GetRuntimePolicies { project_id } => {
+                let summary = self.runtime_policies_summary(project_id.as_deref()).await;
+                DaemonWireFrame::ok(req_id, ClientResponsePayload::RuntimePolicies(summary))
             }
             ClientRequest::CreatePairingCode {
                 label,
@@ -22525,6 +22674,8 @@ pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
         | ClientRequest::ListComposableContexts
         | ClientRequest::PreviewComposedContexts { .. }
         | ClientRequest::ListAvailableSkills { .. }
+        | ClientRequest::GetSkillContent { .. }
+        | ClientRequest::GetRuntimePolicies { .. }
         | ClientRequest::GetProjectThreads { .. }
         | ClientRequest::GetProjectHarnessEvents { .. }
         | ClientRequest::GetProjectEvidence { .. }
@@ -22670,7 +22821,7 @@ pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
     }
 }
 
-fn request_requires_leader(req: &ClientRequest) -> bool {
+pub fn request_requires_leader(req: &ClientRequest) -> bool {
     matches!(
         req,
         ClientRequest::SendMessage { .. }
@@ -22710,6 +22861,7 @@ fn request_requires_leader(req: &ClientRequest) -> bool {
             | ClientRequest::FlushOutbound
             | ClientRequest::ResolvePendingReply { .. }
             | ClientRequest::GetExecutionInbox
+            | ClientRequest::GetInboxStewardConfig
             | ClientRequest::DismissInboxEntry { .. }
             | ClientRequest::TriggerInboxCuration { .. }
             | ClientRequest::RestoreInboxCuration { .. }
@@ -22758,7 +22910,14 @@ fn request_requires_leader(req: &ClientRequest) -> bool {
             | ClientRequest::ListComposableContexts
             | ClientRequest::UpsertComposableContext { .. }
             | ClientRequest::DeleteComposableContext { .. }
+            | ClientRequest::PreviewComposedContexts { .. }
             | ClientRequest::UpdateProjectContextConfig { .. }
+            | ClientRequest::ListAvailableSkills { .. }
+            | ClientRequest::GetSkillContent { .. }
+            | ClientRequest::GetRuntimePolicies { .. }
+            | ClientRequest::InspectBuildingExecution { .. }
+            | ClientRequest::InspectContextComposition { .. }
+            | ClientRequest::ListSystemPrompts
             | ClientRequest::GetGoalDirectorOverview { .. }
             | ClientRequest::GetModelExpertiseKb
             | ClientRequest::UpdateModelExpertiseKb { .. }
@@ -28030,6 +28189,332 @@ mod builder_error_tests {
             resolve_control_plane_question_target(&legacy_qs_prompt),
             Some("quota_strategist")
         );
+    }
+
+    #[test]
+    fn guideline_and_policy_rpcs_require_leader_forwarding() {
+        let leader_forwarded_reads = vec![
+            ClientRequest::PreviewComposedContexts {
+                project_id: Some("anvil-agents".into()),
+                target: "builders".into(),
+                harness: Some("codex".into()),
+                model: None,
+                profile_id: None,
+            },
+            ClientRequest::ListAvailableSkills {
+                project_id: Some("anvil-agents".into()),
+            },
+            ClientRequest::GetSkillContent {
+                skill_name: "lean4-spec".into(),
+                project_id: Some("anvil-agents".into()),
+                source: None,
+            },
+            ClientRequest::GetRuntimePolicies {
+                project_id: Some("anvil-agents".into()),
+            },
+            ClientRequest::InspectBuildingExecution {
+                building_id: "belt".into(),
+                limit: 10,
+            },
+            ClientRequest::InspectContextComposition {
+                project_id: Some("anvil-agents".into()),
+                target_role: "builder".into(),
+                harness: Some("codex".into()),
+            },
+            ClientRequest::ListSystemPrompts,
+            ClientRequest::ListComposableContexts,
+            ClientRequest::ListPromptOverrides,
+            ClientRequest::GetPromptHistory {
+                prompt_id: "categorizer".into(),
+            },
+            ClientRequest::GetInboxStewardConfig,
+        ];
+
+        for req in &leader_forwarded_reads {
+            assert!(
+                request_requires_leader(req),
+                "expected leader forwarding for {req:?}"
+            );
+        }
+
+        // GetOpsPolicy remains intentionally node-local for per-host ops inspection.
+        assert!(!request_requires_leader(&ClientRequest::GetOpsPolicy));
+    }
+
+    #[test]
+    fn guideline_and_policy_rpcs_enforce_view_vs_admin_scopes() {
+        let read_rpcs = vec![
+            ClientRequest::ListComposableContexts,
+            ClientRequest::PreviewComposedContexts {
+                project_id: None,
+                target: "builders".into(),
+                harness: None,
+                model: None,
+                profile_id: None,
+            },
+            ClientRequest::ListAvailableSkills { project_id: None },
+            ClientRequest::GetSkillContent {
+                skill_name: "demo".into(),
+                project_id: None,
+                source: None,
+            },
+            ClientRequest::InspectBuildingExecution {
+                building_id: "belt".into(),
+                limit: 5,
+            },
+            ClientRequest::InspectContextComposition {
+                project_id: None,
+                target_role: "builder".into(),
+                harness: None,
+            },
+            ClientRequest::ListSystemPrompts,
+            ClientRequest::ListPromptOverrides,
+            ClientRequest::GetPromptHistory {
+                prompt_id: "categorizer".into(),
+            },
+            ClientRequest::GetOpsPolicy,
+            ClientRequest::GetRuntimePolicies { project_id: None },
+            ClientRequest::GetInboxStewardConfig,
+        ];
+
+        for req in &read_rpcs {
+            assert_eq!(
+                required_scope_for_request(req),
+                AuthScope::View,
+                "expected AuthScope::View for read RPC {req:?}"
+            );
+        }
+
+        let admin_rpcs = vec![
+            ClientRequest::UpsertComposableContext {
+                context: json!({}),
+            },
+            ClientRequest::DeleteComposableContext {
+                context_id: "c1".into(),
+            },
+            ClientRequest::UpdateProjectContextConfig {
+                project_id: "p1".into(),
+                default_context_policy: Some("strict".into()),
+                attached_contexts: None,
+                disabled_contexts: None,
+                default_skills: None,
+                preview_url: None,
+                launch_hint: None,
+                agent_tunings: None,
+            },
+            ClientRequest::UpsertPromptOverride {
+                prompt_id: "categorizer".into(),
+                override_text: "new".into(),
+                pinned_by_operator: None,
+                rationale: "test".into(),
+                evidence: None,
+            },
+            ClientRequest::RevertPromptOverride {
+                prompt_id: "categorizer".into(),
+                to_version: None,
+                rationale: "test".into(),
+            },
+            ClientRequest::UpdateBurstConfig {
+                quiet_window_ms: 1000,
+                max_window_ms: 5000,
+                max_messages: 5,
+                checkpoint_interval_secs: None,
+            },
+            ClientRequest::UpdateGoalDirectorConfig {
+                config: GoalDirectorConfigDto::default(),
+            },
+            ClientRequest::UpdateInboxStewardConfig {
+                config: InboxStewardConfigDto::default(),
+            },
+            ClientRequest::UpdateClusterUpdatePolicy {
+                patch: anvil_protocol::ClusterUpdatePolicyPatch::default(),
+            },
+        ];
+
+        let paired = AuthScope::default_paired(); // [View, Execute]
+        for req in &admin_rpcs {
+            assert_eq!(
+                required_scope_for_request(req),
+                AuthScope::Admin,
+                "expected AuthScope::Admin for edit RPC {req:?}"
+            );
+            assert!(
+                !AuthScope::set_allows(&paired, required_scope_for_request(req)),
+                "[View, Execute] paired token must never satisfy Admin edit RPC {req:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn get_skill_content_and_runtime_policies_enforce_auth_and_reject_traversal() {
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-guideline-rpcs-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let repo_dir = dir.join("demo-repo");
+        std::fs::create_dir_all(repo_dir.join(".anvil/skills/guide-demo")).unwrap();
+        let long_skill = format!(
+            "---\nname: guide-demo\ndescription: Demo guide skill\n---\n# Guide Demo\n{}",
+            "x".repeat(7000)
+        );
+        std::fs::write(
+            repo_dir.join(".anvil/skills/guide-demo/SKILL.md"),
+            &long_skill,
+        )
+        .unwrap();
+
+        let rt = AnvilRuntime::start(AnvilRuntimeConfig {
+            data_dir: Some(dir.clone()),
+            node_id: Some("node-guide-leader".into()),
+            node_label: Some("guide-leader".into()),
+            enable_live_llm: false,
+            ..AnvilRuntimeConfig::default()
+        })
+        .await
+        .expect("start runtime");
+
+        let pid = ProjectId::new("demo-proj");
+        let mut proj = Project::new(pid.clone(), "Demo Project");
+        proj.properties.git_repo = anvil_projects::PropertyState::Acquired(WorkspaceBinding {
+            worker_id: WorkerId::new("node-guide-leader"),
+            path: repo_dir.to_string_lossy().into_owned(),
+            verified_git: true,
+            default_branch: Some("master".into()),
+            git_remote: None,
+        });
+        proj.properties.default_context_policy = ContextPolicy::ProjectOnly;
+        proj.properties.strict_model_lock = true;
+        proj.properties.desired_worktree_limit = 2;
+        rt.registry().register_project(proj).await.unwrap();
+
+        let view_only = [AuthScope::View];
+        let paired_scopes = AuthScope::default_paired();
+
+        // 1. GetSkillContent succeeds under AuthScope::View and returns full >6k body.
+        let frame = ClientRequestFrame {
+            request_id: "r-skill".into(),
+            idempotency_key: None,
+            request: ClientRequest::GetSkillContent {
+                skill_name: "guide-demo".into(),
+                project_id: Some("demo-proj".into()),
+                source: Some("project:.anvil/skills".into()),
+            },
+        };
+        match rt
+            .execute_request_with_scopes(frame, &view_only, Some("dev-1"))
+            .await
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::SkillContent(skill)),
+                ..
+            } => {
+                assert_eq!(skill.name, "guide-demo");
+                assert_eq!(skill.source, "project:.anvil/skills");
+                assert!(!skill.truncated);
+                assert_eq!(skill.content_md, long_skill);
+            }
+            other => panic!("unexpected GetSkillContent response: {other:?}"),
+        }
+
+        // 2. GetSkillContent rejects path traversal with InvalidRequest.
+        let bad_frame = ClientRequestFrame {
+            request_id: "r-trav".into(),
+            idempotency_key: None,
+            request: ClientRequest::GetSkillContent {
+                skill_name: "../../etc/passwd".into(),
+                project_id: Some("demo-proj".into()),
+                source: None,
+            },
+        };
+        match rt
+            .execute_request_with_scopes(bad_frame, &view_only, Some("dev-1"))
+            .await
+        {
+            DaemonWireFrame::Response {
+                ok: false,
+                error: Some(err),
+                ..
+            } => assert_eq!(err.code, WireErrorCode::InvalidRequest),
+            other => panic!("expected InvalidRequest for traversal, got {other:?}"),
+        }
+
+        // 3. GetRuntimePolicies succeeds under AuthScope::View and reflects leader + project policies.
+        let pol_frame = ClientRequestFrame {
+            request_id: "r-pol".into(),
+            idempotency_key: None,
+            request: ClientRequest::GetRuntimePolicies {
+                project_id: Some("demo-proj".into()),
+            },
+        };
+        match rt
+            .execute_request_with_scopes(pol_frame, &view_only, Some("dev-1"))
+            .await
+        {
+            DaemonWireFrame::Response {
+                ok: true,
+                payload: Some(ClientResponsePayload::RuntimePolicies(pol)),
+                ..
+            } => {
+                assert_eq!(pol.leader_node_label, "guide-leader");
+                assert_eq!(pol.projects.len(), 1);
+                assert_eq!(pol.projects[0].project_id, "demo-proj");
+                assert_eq!(pol.projects[0].context_policy, "project_only");
+                assert!(pol.projects[0].strict_model_lock);
+                assert_eq!(pol.projects[0].desired_worktree_limit, 2);
+            }
+            other => panic!("unexpected GetRuntimePolicies response: {other:?}"),
+        }
+
+        // 4. [View, Execute] paired tokens stay strictly read-only on guideline/policy edits.
+        for edit_req in [
+            ClientRequest::UpsertComposableContext {
+                context: json!({ "id": "x", "name": "X", "directive": "Y" }),
+            },
+            ClientRequest::DeleteComposableContext {
+                context_id: "direct-to-master".into(),
+            },
+            ClientRequest::UpdateProjectContextConfig {
+                project_id: "demo-proj".into(),
+                default_context_policy: Some("host_default".into()),
+                attached_contexts: None,
+                disabled_contexts: None,
+                default_skills: None,
+                preview_url: None,
+                launch_hint: None,
+                agent_tunings: None,
+            },
+            ClientRequest::UpsertPromptOverride {
+                prompt_id: "categorizer".into(),
+                override_text: "hijack".into(),
+                pinned_by_operator: None,
+                rationale: "unauthorized".into(),
+                evidence: None,
+            },
+        ] {
+            let resp = rt
+                .execute_request_with_scopes(
+                    ClientRequestFrame {
+                        request_id: "r-edit".into(),
+                        idempotency_key: None,
+                        request: edit_req,
+                    },
+                    &paired_scopes,
+                    Some("dev-1"),
+                )
+                .await;
+            match resp {
+                DaemonWireFrame::Response {
+                    ok: false,
+                    error: Some(err),
+                    ..
+                } => assert_eq!(err.code, WireErrorCode::Unauthorized),
+                other => panic!("expected Unauthorized for paired edit, got {other:?}"),
+            }
+        }
+
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

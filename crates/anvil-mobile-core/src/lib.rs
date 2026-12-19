@@ -12,6 +12,7 @@ uniffi::setup_scaffolding!();
 
 #[cfg(feature = "native")]
 pub mod client;
+pub mod guidelines;
 pub mod state;
 #[cfg(feature = "native")]
 pub mod transport;
@@ -19,6 +20,16 @@ pub mod types;
 
 #[cfg(feature = "native")]
 pub use client::AnvilMobileClient;
+pub use guidelines::{
+    MobileAvailableSkill, MobileBurstPolicySummary, MobileClusterUpdatePolicySummary,
+    MobileComposableContext, MobileComposedContextsPreview, MobileComposedSkillRef,
+    MobileContextCompositionReport, MobileContextExclusionItem, MobileContextSelectionItem,
+    MobileContextTokenBreakdown, MobileContextsCatalog, MobileGoalDirectorPolicySummary,
+    MobileInboxStewardPolicySummary, MobileOpsPolicySummary, MobileProcessContextSpec,
+    MobileProjectPolicySummary, MobileResolvedComposedContext, MobileRuntimePolicies,
+    MobileSkillContent, MobileSkippedComposedContext, MobileSystemPromptCatalog,
+    MobileSystemPromptEntry, MobileTelemetryWatchPolicySummary,
+};
 pub use state::{DEFAULT_DESTINATION, MobileChatStore};
 #[cfg(feature = "native")]
 pub use types::MobileChatObserver;
