@@ -1,0 +1,363 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Anvil Agents" />
+  <meta name="theme-color" content="#0b0e14" />
+  <link rel="icon" type="image/png" href="/mobile/favicon.png" />
+  <link rel="apple-touch-icon" href="/mobile/icon-192.png" />
+  <link rel="manifest" href="/mobile/manifest.json" />
+  <link rel="stylesheet" href="/mobile/styles.css?v=__ANVIL_SHELL_VERSION__" />
+  <link rel="stylesheet" href="/mobile/guidelines.css?v=__ANVIL_SHELL_VERSION__" />
+  <title>Anvil Agents</title>
+</head>
+<body>
+<div id="app">
+  <header>
+    <div class="brand">
+      <div class="brand-top">
+        <span id="status-dot" class="dot"></span>
+        <span>Anvil Agents</span>
+      </div>
+      <div id="topology" class="topology">Not connected</div>
+    </div>
+    <div class="header-actions">
+      <button id="aside-btn" class="aside-header-btn" type="button" style="display:none;">
+        <span class="aside-dot"></span>
+        <span>Aside</span>
+        <span id="aside-count-badge" class="aside-badge" style="display:none;">0</span>
+      </button>
+      <button id="settings-btn" class="icon-btn" type="button">Info</button>
+    </div>
+  </header>
+
+  <div id="offline-banner" role="status" aria-live="polite">
+    <span>Offline — showing cached shell. Live chat &amp; RPC will resume when reconnected.</span>
+  </div>
+
+  <section id="pair-view">
+    <div class="card">
+      <h2>Pair This Phone</h2>
+      <p>Connect to your Arch Linux (or any peer) <code>anvil-agentd</code> daemon. Writes automatically forward to the elected leader (e.g. WSL).</p>
+      <div id="pair-error" class="error-banner"></div>
+      <label>
+        Daemon URL
+        <input id="input-url" type="url" autocomplete="off" autocapitalize="none" spellcheck="false" />
+      </label>
+      <label>
+        One-Time Pairing Code
+        <input id="input-code" type="text" placeholder="XXXX-XXXX" autocomplete="off" autocapitalize="characters" />
+      </label>
+      <label>
+        Device Name
+        <input id="input-label" type="text" value="iPhone" autocomplete="off" />
+      </label>
+      <button id="pair-btn" class="primary-btn" type="button">Pair &amp; Connect</button>
+      <div class="hint-code">anvil-agentd pair --label "iPhone" --surface mobile</div>
+    </div>
+
+    <div class="card">
+      <h2 style="font-size:15px;">Or Use Existing Bearer Token</h2>
+      <label>
+        Bearer Token
+        <input id="input-token" type="password" placeholder="anv_..." autocomplete="off" />
+      </label>
+      <button id="token-btn" class="icon-btn" type="button" style="padding:11px;">Connect with Token</button>
+    </div>
+  </section>
+
+  <section id="chat-view">
+    <div id="chat-inbox-banner" role="button" tabindex="0">
+      <span id="chat-inbox-banner-text">0 Inbox items waiting</span>
+      <span class="cta">Swipe Reels ›</span>
+    </div>
+    <div id="pending-bar"></div>
+    <div id="timeline">
+      <button id="load-older" type="button">Load earlier messages</button>
+      <div id="empty-state" class="empty-state">Connected. Send a message below to chat with your Anvil leader daemon.</div>
+    </div>
+    <div id="handoff-bar"></div>
+    <div id="ops-stream-bar"></div>
+    <div id="activity-bar"><span class="pulse"></span><span id="activity-text">Thinking…</span></div>
+    <div id="worker-bar"><span class="worker-label">Work on:</span></div>
+    <form id="composer" autocomplete="off">
+      <textarea id="msg-input" rows="1" placeholder="Message Anvil…"></textarea>
+      <button id="send-btn" type="submit" aria-label="Send">↑</button>
+    </form>
+  </section>
+
+  <section id="inbox-view">
+    <div class="reels-topbar">
+      <div class="reels-topbar-row">
+        <div class="reels-title-wrap">
+          <span class="reels-title">Inbox Reels</span>
+          <span id="reels-pos" class="reels-pos-pill" style="display:none;">0/0</span>
+          <span id="reels-cleared" class="reels-cleared-pill">✓ 0</span>
+        </div>
+        <div class="reels-tools">
+          <button id="reels-curated-btn" class="reels-tool-btn purple" type="button" style="display:none;">✦ 0</button>
+          <button id="reels-curate-btn" class="reels-tool-btn purple" type="button" title="Run Inbox Steward curation">Curate</button>
+          <button id="reels-notify-btn" class="reels-tool-btn" type="button" title="Toggle browser inbox notifications">🔔</button>
+          <button id="reels-refresh-btn" class="reels-tool-btn" type="button" title="Refresh Inbox">↻</button>
+        </div>
+      </div>
+      <div id="reels-filters" class="reels-filters"></div>
+    </div>
+    <div id="reels-scroller"></div>
+    <div id="reels-toast"></div>
+  </section>
+
+  <section id="guidelines-view" aria-label="Guidelines Viewer">
+    <div class="gd-topbar">
+      <div class="gd-topbar-row">
+        <div class="gd-title-wrap">
+          <span class="gd-title">Guidelines</span>
+          <span id="gd-scope-pill" class="gd-scope-pill readonly">Read-Only</span>
+        </div>
+        <div class="gd-tools">
+          <button id="gd-new-ctx-btn" class="gd-tool-btn accent" type="button" style="display:none;">+ Context</button>
+          <button id="gd-refresh-btn" class="gd-tool-btn" type="button" aria-label="Refresh Guidelines" title="Refresh Guidelines">↻</button>
+        </div>
+      </div>
+      <div id="gd-project-chips" class="gd-chip-row" aria-label="Project Scope"></div>
+      <div id="gd-subtabs" class="gd-subtabs" role="tablist" aria-label="Guidelines Sections">
+        <button class="gd-subtab active" type="button" role="tab" data-section="contexts">Contexts</button>
+        <button class="gd-subtab" type="button" role="tab" data-section="prompts">Prompts</button>
+        <button class="gd-subtab" type="button" role="tab" data-section="composition">Composition</button>
+        <button class="gd-subtab" type="button" role="tab" data-section="skills">Skills</button>
+        <button class="gd-subtab" type="button" role="tab" data-section="policies">Policies</button>
+      </div>
+    </div>
+    <div id="guidelines-body" class="gd-body"></div>
+    <div id="guidelines-toast" class="gd-toast" role="status" aria-live="polite"></div>
+  </section>
+
+  <nav id="mobile-tabs" aria-label="Navigation">
+    <button id="tab-inbox-btn" class="tab-btn" type="button">
+      <span>Inbox Reels</span>
+      <span id="tab-inbox-badge" class="tab-badge" style="display:none;">0</span>
+    </button>
+    <button id="tab-chat-btn" class="tab-btn active" type="button">
+      <span>Chat</span>
+    </button>
+    <button id="tab-guidelines-btn" class="tab-btn" type="button">
+      <span>Guidelines</span>
+    </button>
+  </nav>
+</div>
+
+<div id="guideline-detail-backdrop" class="gd-sheet-backdrop">
+  <div class="gd-sheet" role="dialog" aria-label="Guideline Document Viewer">
+    <div class="gd-sheet-head">
+      <div class="gd-sheet-title-wrap">
+        <div id="gd-detail-title" class="gd-sheet-title">Document</div>
+        <div id="gd-detail-sub" class="gd-sheet-sub"></div>
+      </div>
+      <div class="gd-sheet-actions">
+        <button id="gd-detail-mode-btn" class="icon-btn" type="button" style="display:none;padding:6px 10px;font-size:12px;">Raw</button>
+        <button id="gd-detail-copy-btn" class="icon-btn" type="button" style="padding:6px 10px;font-size:12px;">Copy</button>
+        <button id="gd-detail-close-btn" class="icon-btn" type="button" style="padding:6px 10px;font-size:12px;">Done</button>
+      </div>
+    </div>
+    <div id="gd-detail-meta" class="gd-detail-meta"></div>
+    <div id="gd-detail-body" class="gd-detail-body"></div>
+  </div>
+</div>
+
+<div id="guideline-edit-backdrop" class="gd-sheet-backdrop">
+  <div class="gd-sheet" role="dialog" aria-label="Edit Composable Context">
+    <div class="gd-sheet-head">
+      <div class="gd-sheet-title-wrap">
+        <div id="gd-edit-title" class="gd-sheet-title">Edit Context</div>
+        <div class="gd-sheet-sub">Admin scope required · synced to Leader</div>
+      </div>
+      <button id="gd-edit-close-btn" class="icon-btn" type="button" style="padding:6px 10px;font-size:12px;">Cancel</button>
+    </div>
+    <form id="gd-edit-form" class="gd-edit-form" autocomplete="off">
+      <div id="gd-edit-error" class="error-banner"></div>
+      <label>
+        Name
+        <input id="gd-edit-name" type="text" required placeholder="e.g. Release Verification Guardrail" />
+      </label>
+      <label>
+        ID (slug)
+        <input id="gd-edit-id" type="text" placeholder="auto-derived if empty" />
+      </label>
+      <div class="gd-edit-grid">
+        <label>
+          Kind
+          <select id="gd-edit-kind">
+            <option value="guardrail">Guardrail</option>
+            <option value="law">Law</option>
+            <option value="guidance">Guidance</option>
+          </select>
+        </label>
+        <label>
+          Scope
+          <select id="gd-edit-scope">
+            <option value="global">Global</option>
+            <option value="projects">Projects</option>
+            <option value="attached_only">Attached Only</option>
+          </select>
+        </label>
+        <label>
+          Priority
+          <input id="gd-edit-priority" type="number" value="70" min="0" max="100" />
+        </label>
+      </div>
+      <label>
+        Description
+        <input id="gd-edit-desc" type="text" placeholder="Short summary" />
+      </label>
+      <label>
+        Targets (comma-separated, e.g. auto, builders, project_manager)
+        <input id="gd-edit-targets" type="text" value="auto" />
+      </label>
+      <label>
+        Bound Projects (comma-separated project IDs when Scope = Projects)
+        <input id="gd-edit-projects" type="text" placeholder="anvil-agents" />
+      </label>
+      <label>
+        Skills (comma-separated catalog skill names)
+        <input id="gd-edit-skills" type="text" placeholder="skill-a, skill-b" />
+      </label>
+      <label>
+        Directive (Markdown)
+        <textarea id="gd-edit-directive" rows="6" required placeholder="Exact operating rules injected into matching agents…"></textarea>
+      </label>
+      <label class="gd-check-row">
+        <input id="gd-edit-enabled" type="checkbox" checked />
+        <span>Enabled</span>
+      </label>
+      <div class="gd-edit-footer">
+        <button id="gd-edit-delete-btn" class="danger-btn" type="button" style="display:none;">Delete</button>
+        <button id="gd-edit-save-btn" class="primary-btn" type="submit" style="flex:1;">Save Context</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<div id="discuss-backdrop">
+  <div class="aside-sheet" role="dialog" aria-label="Discuss Inbox Card">
+    <div class="aside-sheet-head">
+      <div class="aside-sheet-title">
+        <div class="aside-sheet-title-row">
+          <span id="discuss-title">Discuss Card</span>
+          <span class="aside-ro-pill" style="background:rgba(255,122,47,0.2);color:#ffad7a;">Card Stays Open</span>
+        </div>
+        <div id="discuss-sub" class="aside-sheet-sub">Ask the owning agent directly before deciding</div>
+      </div>
+      <button id="discuss-close-btn" class="icon-btn" type="button" style="padding:5px 9px;font-size:12px;">Done</button>
+    </div>
+    <div class="discuss-mode-bar">
+      <button id="discuss-mode-direct" class="discuss-mode-btn active" type="button">Direct Agent</button>
+      <button id="discuss-mode-aside" class="discuss-mode-btn" type="button">Aside Advisor (Read-Only)</button>
+    </div>
+    <div id="discuss-anchor-box" class="aside-anchor-box" style="display:block;"></div>
+    <div id="discuss-body" style="flex:1;overflow-y:auto;padding:12px 14px;display:flex;flex-direction:column;gap:10px;"></div>
+    <div id="discuss-error" style="display:none;margin:0 14px 8px;padding:8px 10px;border-radius:10px;background:rgba(239,68,68,0.16);color:#fecaca;font-size:12px;"></div>
+    <form id="discuss-composer" style="display:flex;gap:8px;align-items:flex-end;padding:8px 12px calc(10px + env(safe-area-inset-bottom));border-top:1px solid var(--border);background:var(--surface);" autocomplete="off">
+      <textarea id="discuss-input" rows="1" placeholder="Ask about this card…" style="flex:1;background:var(--bg);color:var(--text);border:1px solid rgba(255,122,47,0.38);border-radius:18px;padding:9px 12px;font-size:15px;font-family:inherit;resize:none;outline:none;max-height:110px;"></textarea>
+      <button id="discuss-send" type="submit" aria-label="Ask" style="background:var(--accent);color:#111;border:none;border-radius:50%;width:38px;height:38px;font-size:17px;font-weight:800;cursor:pointer;flex-shrink:0;">↑</button>
+    </form>
+  </div>
+</div>
+
+<div id="curated-backdrop">
+  <div class="aside-sheet" role="dialog" aria-label="Steward Curated Items">
+    <div class="aside-sheet-head">
+      <div class="aside-sheet-title">
+        <div class="aside-sheet-title-row"><span>Steward Curated</span></div>
+        <div id="curated-sub" class="aside-sheet-sub">Hidden or merged items you can restore in 1 tap</div>
+      </div>
+      <button id="curated-close-btn" class="icon-btn" type="button" style="padding:5px 9px;font-size:12px;">Done</button>
+    </div>
+    <div id="curated-body" style="flex:1;overflow-y:auto;padding:12px 14px;display:flex;flex-direction:column;gap:8px;"></div>
+  </div>
+</div>
+
+<div id="handoff-backdrop">
+  <div class="handoff-modal">
+    <div class="handoff-row" style="justify-content:space-between;">
+      <strong id="hm-title">Live Browser Handoff</strong>
+      <button id="hm-hide" class="handoff-btn ghost" type="button">Hide</button>
+    </div>
+    <div id="hm-reason" style="font-size:12px;color:var(--muted);"></div>
+    <div class="handoff-img-wrap">
+      <img id="hm-img" class="handoff-img" alt="Remote Browser Viewport" style="display:none;" />
+      <div id="hm-empty" style="font-size:12px;color:var(--muted);padding:20px;text-align:center;">Loading live viewport…</div>
+    </div>
+    <div class="handoff-row">
+      <input id="hm-text" class="handoff-input" type="text" placeholder="Type text into focused field…" />
+      <button id="hm-type" class="handoff-btn" type="button">Type</button>
+      <button id="hm-enter" class="handoff-btn ghost" type="button">Enter</button>
+      <button id="hm-snap" class="handoff-btn ghost" type="button">Snap</button>
+    </div>
+    <div class="handoff-row">
+      <input id="hm-oauth" class="handoff-input" type="text" placeholder="Paste http://localhost:1455/… callback URL" />
+      <button id="hm-relay" class="handoff-btn ghost" type="button">Relay OAuth</button>
+    </div>
+    <div id="hm-status" style="font-size:12px;color:var(--muted);"></div>
+    <div class="handoff-row" style="justify-content:flex-end;">
+      <a id="hm-oauth-link" class="handoff-btn ghost" target="_blank" rel="noreferrer" style="display:none;">Open OAuth URL ↗</a>
+      <button id="hm-done" class="handoff-btn" type="button">I'm Done — Resume</button>
+    </div>
+  </div>
+</div>
+
+<div id="aside-backdrop">
+  <div class="aside-sheet" role="dialog" aria-label="Chat Aside Advisor">
+    <div class="aside-sheet-head">
+      <div class="aside-sheet-title">
+        <div class="aside-sheet-title-row">
+          <span>Aside Advisor</span>
+          <span class="aside-ro-pill">Read-Only · Live + Code</span>
+        </div>
+        <div class="aside-sheet-sub">Discuss right here without touching main chat or cards</div>
+      </div>
+      <div style="display:flex;gap:6px;align-items:center;">
+        <button id="aside-new-btn" class="icon-btn" type="button" style="padding:5px 8px;font-size:12px;">+ New</button>
+        <button id="aside-clear-btn" class="icon-btn" type="button" style="padding:5px 8px;font-size:12px;display:none;">Clear</button>
+        <button id="aside-close-btn" class="icon-btn" type="button" style="padding:5px 9px;font-size:12px;">Done</button>
+      </div>
+    </div>
+    <div id="aside-thread-bar" class="aside-thread-bar" style="display:none;">
+      <select id="aside-thread-select" class="aside-thread-select"></select>
+    </div>
+    <div id="aside-anchor-box" class="aside-anchor-box" style="display:none;"></div>
+    <div id="aside-body"></div>
+    <div id="aside-error"></div>
+    <form id="aside-composer" autocomplete="off">
+      <textarea id="aside-input" rows="1" placeholder="Ask Aside Advisor anything…"></textarea>
+      <button id="aside-send" type="submit" aria-label="Ask Aside">↑</button>
+    </form>
+  </div>
+</div>
+
+<div id="sheet-backdrop">
+  <div class="sheet">
+    <div style="display:flex;justify-content:space-between;align-items:center;">
+      <strong>Daemon &amp; Cluster Info</strong>
+      <button id="close-sheet" class="icon-btn" type="button">Done</button>
+    </div>
+    <div class="kv"><span>Target Daemon</span><span id="info-url">-</span></div>
+    <div class="kv"><span>Node / Role</span><span id="info-node">-</span></div>
+    <div class="kv"><span>Elected Leader</span><span id="info-leader">-</span></div>
+    <div class="kv"><span>Head Cursor</span><span id="info-cursor">-</span></div>
+    <div class="kv"><span>LLM Model</span><span id="info-llm">-</span></div>
+    <div class="kv"><span>Device</span><span id="info-device">-</span></div>
+    <div class="kv"><span>Auth Scopes</span><span id="info-scopes">-</span></div>
+    <div class="kv"><span>Service Worker</span><span id="info-sw">-</span></div>
+    <button id="reconnect-btn" class="icon-btn" type="button" style="padding:11px;">Reconnect &amp; Sync</button>
+    <button id="unpair-btn" class="danger-btn" type="button">Disconnect &amp; Clear Credentials</button>
+  </div>
+</div>
+
+<script defer src="/mobile/app.js?v=__ANVIL_SHELL_VERSION__"></script>
+<script defer src="/mobile/inbox.js?v=__ANVIL_SHELL_VERSION__"></script>
+<script defer src="/mobile/guidelines.js?v=__ANVIL_SHELL_VERSION__"></script>
+</body>
+</html>

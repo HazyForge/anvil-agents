@@ -33,9 +33,7 @@ use tokio::sync::{broadcast, mpsc};
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
 use crate::config::DaemonAuthMode;
-use crate::mobile_web::{
-    mobile_chat_html, mobile_favicon_png, mobile_icon_192_png, mobile_manifest_json,
-};
+use crate::mobile_web::mobile_web_routes;
 use crate::peer_mesh::{CLUSTER_TOKEN_HEADER, PeerMeshManager};
 use crate::remote_ops::{serve_peer_ops_events_ws, serve_peer_ops_exec_ws};
 use crate::remote_worker::{
@@ -149,13 +147,8 @@ pub fn build_http_router(state: HttpState) -> Router {
         .allow_headers(Any);
 
     Router::new()
-        // Embedded mobile-first PWA chat surface (speaks `/v1/*` directly for instant phone testing)
-        .route("/mobile", get(mobile_chat_html))
-        .route("/mobile/", get(mobile_chat_html))
-        .route("/mobile/manifest.json", get(mobile_manifest_json))
-        .route("/mobile/favicon.png", get(mobile_favicon_png))
-        .route("/mobile/icon-192.png", get(mobile_icon_192_png))
-        .route("/favicon.png", get(mobile_favicon_png))
+        // Embedded mobile-first PWA surface (Inbox Reels, Chat, Guidelines, Manifest, Service Worker & assets)
+        .merge(mobile_web_routes())
         // Public health & rate-limited one-time pairing claim
         .route("/v1/health", get(health))
         .route("/v1/pair/claim", post(claim_pairing_code))

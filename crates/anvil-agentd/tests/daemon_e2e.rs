@@ -7402,3 +7402,441 @@ async fn gzip_peer_snapshot_and_clean_leader_shutdown_flushes_to_follower() {
     let _ = std::fs::remove_dir_all(&dir_a);
     let _ = std::fs::remove_dir_all(&dir_b);
 }
+
+#[tokio::test]
+async fn mobile_pwa_guidelines_tab_service_worker_and_scope_enforcement_via_follower() {
+    let _slot = acquire_e2e_slot().await;
+
+    let dir_leader = temp_dir("pwa-gd-leader");
+    let dir_follower = temp_dir("pwa-gd-follower");
+    let leader_repo = dir_leader.join("pwa-skill-repo");
+    std::fs::create_dir_all(leader_repo.join(".anvil/skills/pwa-guide-skill"))
+        .expect("create leader skill dir");
+    let skill_body = "---\nname: pwa-guide-skill\ndescription: Skill verified through /mobile PWA\n---\n# PWA Guide Skill\nAlways serve static shell safely and keep /v1/rpc network-only.";
+    std::fs::write(
+        leader_repo.join(".anvil/skills/pwa-guide-skill/SKILL.md"),
+        skill_body,
+    )
+    .expect("write SKILL.md");
+
+    let port_leader = free_local_port();
+    let port_follower = free_local_port();
+    let addr_leader = format!("http://127.0.0.1:{port_leader}");
+    let addr_follower = format!("http://127.0.0.1:{port_follower}");
+    let cluster_token = Some("pwa-guidelines-cluster-tok".to_string());
+    let admin_token = "pwa-guidelines-admin-tok".to_string();
+
+    let mut cfg_leader = fast_node_config(
+        dir_leader.clone(),
+        "pwa-leader",
+        port_leader,
+        vec![addr_follower.clone()],
+        cluster_token.clone(),
+    );
+    cfg_leader.failover_policy = FailoverPolicy::Availability;
+    cfg_leader.admin_token = Some(admin_token.clone());
+    let daemon_leader = DaemonServer::start(cfg_leader).await.expect("start leader");
+    for _ in 0..40 {
+        if daemon_leader.runtime.leadership().is_leader() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(daemon_leader.runtime.leadership().is_leader());
+
+    // Register a project + workspace + custom context on the Leader.
+    let leader_uds = DaemonClient::unix(daemon_leader.socket_path.as_ref().unwrap());
+    leader_uds
+        .call(
+            ClientRequest::RegisterProject {
+                id: "pwa-demo".into(),
+                name: Some("PWA Demo".into()),
+                summary: Some("Guidelines PWA E2E project".into()),
+                aliases: Vec::new(),
+            },
+            None,
+        )
+        .await
+        .expect("register project");
+    leader_uds
+        .call(
+            ClientRequest::BindWorkspace {
+                project_id: "pwa-demo".into(),
+                path: leader_repo.to_string_lossy().into_owned(),
+                worker_id: Some("pwa-leader".into()),
+            },
+            None,
+        )
+        .await
+        .expect("bind leader workspace");
+    leader_uds
+        .call(
+            ClientRequest::UpsertComposableContext {
+                context: serde_json::json!({
+                    "id": "pwa-law-1",
+                    "name": "PWA Verification Law",
+                    "kind": "law",
+                    "scope": "global",
+                    "targets": ["builders"],
+                    "priority": 72,
+                    "directive": "Verify mobile guidelines over /v1/rpc on follower nodes.",
+                    "skills": ["pwa-guide-skill"],
+                    "enabled": true
+                }),
+            },
+            None,
+        )
+        .await
+        .expect("upsert context on leader");
+
+    let mut cfg_follower = fast_node_config(
+        dir_follower.clone(),
+        "pwa-follower",
+        port_follower,
+        vec![addr_leader.clone()],
+        cluster_token,
+    );
+    cfg_follower.failover_policy = FailoverPolicy::Availability;
+    cfg_follower.allow_unauthenticated_loopback = false;
+    cfg_follower.admin_token = Some(admin_token.clone());
+    let daemon_follower = DaemonServer::start(cfg_follower)
+        .await
+        .expect("start follower");
+
+    let mut attached = false;
+    for _ in 0..60 {
+        if matches!(
+            daemon_follower.runtime.leadership().role(),
+            anvil_protocol::NodeRole::Follower { .. }
+        ) && daemon_leader.runtime.leadership().is_leader()
+        {
+            attached = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert!(attached, "follower must attach to leader");
+
+    let http = reqwest::Client::new();
+    let expected_ver = anvil_agentd::mobile_web::shell_version();
+
+    // 1. Verify modular /mobile shell HTML, manifest, Service Worker, CSS, JS, and icon routes.
+    let html_resp = http
+        .get(format!("{addr_follower}/mobile"))
+        .send()
+        .await
+        .expect("GET /mobile");
+    assert!(html_resp.status().is_success());
+    assert!(
+        html_resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.contains("text/html"))
+    );
+    let html = html_resp.text().await.unwrap();
+    assert!(html.contains("tab-guidelines-btn"));
+    assert!(html.contains("guidelines-view"));
+    assert!(html.contains("offline-banner"));
+    assert!(html.contains(&format!("/mobile/guidelines.js?v={expected_ver}")));
+    assert!(html.contains(&format!("/mobile/guidelines.css?v={expected_ver}")));
+    assert!(html.contains("Inbox Reels"));
+    assert!(html.contains("reels-scroller"));
+
+    let sw_resp = http
+        .get(format!("{addr_follower}/mobile/sw.js"))
+        .send()
+        .await
+        .expect("GET /mobile/sw.js");
+    assert!(sw_resp.status().is_success());
+    assert!(
+        sw_resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.contains("application/javascript"))
+    );
+    assert_eq!(
+        sw_resp
+            .headers()
+            .get(reqwest::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache")
+    );
+    assert_eq!(
+        sw_resp
+            .headers()
+            .get("service-worker-allowed")
+            .and_then(|v| v.to_str().ok()),
+        Some("/mobile")
+    );
+    let sw_body = sw_resp.text().await.unwrap();
+    assert!(sw_body.contains(&format!("const SHELL_VERSION = \"{expected_ver}\";")));
+    assert!(sw_body.contains("url.pathname.startsWith(\"/v1/\")"));
+    assert!(sw_body.contains("request.headers.has(\"authorization\")"));
+
+    let manifest_resp = http
+        .get(format!("{addr_follower}/mobile/manifest.json"))
+        .send()
+        .await
+        .expect("GET /mobile/manifest.json");
+    assert!(manifest_resp.status().is_success());
+    let manifest: serde_json::Value = manifest_resp.json().await.expect("manifest JSON");
+    assert_eq!(manifest["start_url"], "/mobile");
+    assert_eq!(manifest["scope"], "/mobile");
+    assert_eq!(manifest["display"], "standalone");
+
+    for (path, expected_ct) in [
+        ("/mobile/", "text/html"),
+        ("/mobile/styles.css", "text/css"),
+        ("/mobile/guidelines.css", "text/css"),
+        ("/mobile/app.js", "application/javascript"),
+        ("/mobile/inbox.js", "application/javascript"),
+        ("/mobile/guidelines.js", "application/javascript"),
+        ("/mobile/favicon.png", "image/png"),
+        ("/mobile/icon-192.png", "image/png"),
+    ] {
+        let r = http
+            .get(format!("{addr_follower}{path}"))
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("GET {path} failed: {e}"));
+        assert!(r.status().is_success(), "GET {path} returned {}", r.status());
+        assert!(
+            r.headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|ct| ct.contains(expected_ct)),
+            "unexpected Content-Type for {path}"
+        );
+    }
+
+    // 2. Pair a default [View, Execute] mobile token against Follower and verify health scopes.
+    let follower_uds = DaemonClient::unix(daemon_follower.socket_path.as_ref().unwrap());
+    let pair = follower_uds
+        .create_pairing_code("iPhone PWA", ClientSurface::Mobile, 300)
+        .await
+        .expect("create pairing code on follower");
+    let claimed: anvil_protocol::ClaimedDeviceTokenDto = http
+        .post(format!("{addr_follower}/v1/pair/claim"))
+        .json(&serde_json::json!({
+            "code": pair.code,
+            "label": "iPhone PWA",
+            "surface": "mobile",
+        }))
+        .send()
+        .await
+        .expect("POST /v1/pair/claim")
+        .json()
+        .await
+        .expect("decode claimed token");
+
+    let health_ro: serde_json::Value = http
+        .get(format!("{addr_follower}/v1/health"))
+        .bearer_auth(&claimed.token)
+        .send()
+        .await
+        .expect("GET /v1/health paired")
+        .json()
+        .await
+        .unwrap();
+    let ro_scopes: Vec<String> = health_ro["auth_scopes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str().map(ToString::to_string))
+        .collect();
+    assert!(ro_scopes.contains(&"view".to_string()));
+    assert!(!ro_scopes.contains(&"admin".to_string()));
+
+    // Helper matching /mobile `apiRpc` over Follower `/v1/rpc`.
+    let call_rpc = |tok: &str, body: serde_json::Value| {
+        let http = http.clone();
+        let url = format!("{addr_follower}/v1/rpc");
+        let tok = tok.to_string();
+        async move {
+            let mut frame = serde_json::json!({ "request_id": format!("pwa-{}", Uuid::new_v4().simple()) });
+            for (k, v) in body.as_object().unwrap() {
+                frame[k] = v.clone();
+            }
+            http.post(url)
+                .bearer_auth(tok)
+                .json(&frame)
+                .send()
+                .await
+                .expect("POST /v1/rpc")
+                .json::<serde_json::Value>()
+                .await
+                .expect("decode /v1/rpc JSON")
+        }
+    };
+
+    // 3. All Guidelines read RPCs succeed via Follower -> Leader with [View, Execute] token.
+    let ctx_resp = call_rpc(&claimed.token, serde_json::json!({ "op": "list_composable_contexts" })).await;
+    assert_eq!(ctx_resp["ok"], true);
+    assert!(
+        ctx_resp["payload"]["contexts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == "pwa-law-1")
+    );
+
+    let prompts_resp = call_rpc(&claimed.token, serde_json::json!({ "op": "list_system_prompts" })).await;
+    assert_eq!(prompts_resp["ok"], true);
+    assert!(prompts_resp["payload"]["total_prompts"].as_u64().unwrap() > 0);
+
+    let prev_resp = call_rpc(
+        &claimed.token,
+        serde_json::json!({
+            "op": "preview_composed_contexts",
+            "project_id": "pwa-demo",
+            "target": "builders",
+            "harness": "codex"
+        }),
+    )
+    .await;
+    assert_eq!(prev_resp["ok"], true);
+    assert!(
+        prev_resp["payload"]["bundle"]["active"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == "pwa-law-1")
+    );
+
+    let comp_resp = call_rpc(
+        &claimed.token,
+        serde_json::json!({
+            "op": "inspect_context_composition",
+            "project_id": "pwa-demo",
+            "target_role": "builder",
+            "harness": "codex"
+        }),
+    )
+    .await;
+    assert_eq!(comp_resp["ok"], true);
+    assert!(comp_resp["payload"]["token_breakdown"]["total_estimated_tokens"].as_u64().unwrap() > 0);
+
+    let bldg_resp = call_rpc(
+        &claimed.token,
+        serde_json::json!({
+            "op": "inspect_building_execution",
+            "building_id": "belt",
+            "limit": 5
+        }),
+    )
+    .await;
+    assert_eq!(bldg_resp["ok"], true);
+
+    let skills_resp = call_rpc(
+        &claimed.token,
+        serde_json::json!({ "op": "list_available_skills", "project_id": "pwa-demo" }),
+    )
+    .await;
+    assert_eq!(skills_resp["ok"], true);
+    assert!(
+        skills_resp["payload"]["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == "pwa-guide-skill")
+    );
+
+    let skill_body_resp = call_rpc(
+        &claimed.token,
+        serde_json::json!({
+            "op": "get_skill_content",
+            "skill_name": "pwa-guide-skill",
+            "project_id": "pwa-demo",
+            "source": "project:.anvil/skills"
+        }),
+    )
+    .await;
+    assert_eq!(skill_body_resp["ok"], true);
+    assert_eq!(skill_body_resp["payload"]["content_md"], skill_body);
+
+    let pol_resp = call_rpc(
+        &claimed.token,
+        serde_json::json!({ "op": "get_runtime_policies", "project_id": "pwa-demo" }),
+    )
+    .await;
+    assert_eq!(pol_resp["ok"], true);
+    assert_eq!(pol_resp["payload"]["leader_node_label"], "host-pwa-leader");
+    assert!(pol_resp["payload"]["cluster_update_policy"].is_object());
+
+    // 4. [View, Execute] token is strictly read-only for context edits over Follower /v1/rpc.
+    let denied_upsert = call_rpc(
+        &claimed.token,
+        serde_json::json!({
+            "op": "upsert_composable_context",
+            "context": { "id": "blocked-edit", "name": "Blocked", "directive": "No admin" }
+        }),
+    )
+    .await;
+    assert_eq!(denied_upsert["ok"], false);
+    assert_eq!(denied_upsert["error"]["code"], "unauthorized");
+
+    let denied_delete = call_rpc(
+        &claimed.token,
+        serde_json::json!({
+            "op": "delete_composable_context",
+            "context_id": "pwa-law-1"
+        }),
+    )
+    .await;
+    assert_eq!(denied_delete["ok"], false);
+    assert_eq!(denied_delete["error"]["code"], "unauthorized");
+
+    // 5. Admin token sees "admin" scope in /v1/health and can upsert + delete contexts via Follower.
+    let health_admin: serde_json::Value = http
+        .get(format!("{addr_follower}/v1/health"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .expect("GET /v1/health admin")
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        health_admin["auth_scopes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "admin")
+    );
+
+    let admin_upsert = call_rpc(
+        &admin_token,
+        serde_json::json!({
+            "op": "upsert_composable_context",
+            "context": {
+                "id": "pwa-admin-ctx",
+                "name": "Admin Created Context",
+                "kind": "guidance",
+                "scope": "global",
+                "targets": ["auto"],
+                "priority": 55,
+                "directive": "Created by admin token via follower.",
+                "enabled": true
+            }
+        }),
+    )
+    .await;
+    assert_eq!(admin_upsert["ok"], true);
+
+    let admin_delete = call_rpc(
+        &admin_token,
+        serde_json::json!({
+            "op": "delete_composable_context",
+            "context_id": "pwa-admin-ctx"
+        }),
+    )
+    .await;
+    assert_eq!(admin_delete["ok"], true);
+
+    daemon_follower.shutdown().await;
+    daemon_leader.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir_follower);
+    let _ = std::fs::remove_dir_all(&dir_leader);
+}
