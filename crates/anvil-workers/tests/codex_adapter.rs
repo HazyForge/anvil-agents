@@ -1242,3 +1242,153 @@ elif "MODE=transient_error_recovered" in prompt:
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn codex_ephemeral_browseros_uses_loopback_isolated_sandbox_while_readonly_stays_strict() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "anvil-codex-sbx-wi43-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let ws = tmp.join("project-ws");
+    let contracts = tmp.join("contracts");
+    let capture_log = tmp.join("capture.jsonl");
+    let mock_bin = tmp.join("mock-codex-sbx.py");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&contracts).unwrap();
+
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, os, sys
+
+capture_path = {capture_path:?}
+argv = sys.argv[1:]
+stdin_text = sys.stdin.read()
+cd_dir = argv[argv.index("-C") + 1] if "-C" in argv else ""
+rec = {{
+    "argv": argv,
+    "stdin": stdin_text,
+    "codex_home": os.environ.get("CODEX_HOME", ""),
+    "tmpdir": os.environ.get("TMPDIR", ""),
+    "cd_exists": os.path.isdir(cd_dir),
+}}
+with open(capture_path, "a", encoding="utf-8") as f:
+    f.write(json.dumps(rec) + "\n")
+
+print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": "ok"}}}}), flush=True)
+print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 10, "cached_input_tokens": 0, "output_tokens": 5}}}}), flush=True)
+"#,
+        capture_path = capture_log.to_string_lossy(),
+    );
+    std::fs::write(&mock_bin, script).unwrap();
+    std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let adapter = CodexLocalAdapter::new(contracts)
+        .with_codex_binary(&mock_bin)
+        .with_ephemeral_min_timeout_secs(1);
+    let binding = WorkspaceBinding::local(ws.to_string_lossy().to_string());
+
+    // 1. Plain read-only side consultation -> strictly `--sandbox read-only` at `ws`, no network.
+    adapter
+        .consult_side_thread(&binding, "gpt-5.4:high", "Check architecture")
+        .await
+        .expect("side consult ok");
+
+    // 2. Non-browser read-only specialist (even with web research) -> strictly `--sandbox read-only` at `ws`.
+    adapter
+        .run_ephemeral_specialist(
+            &binding,
+            &anvil_workers::EphemeralHarnessRunSpec {
+                model: "gpt-5.4:medium".into(),
+                prompt: "Audit docs".into(),
+                allow_web_research: true,
+                allow_browseros: false,
+                allow_shell: false,
+                timeout_secs: 15,
+            },
+        )
+        .await
+        .expect("readonly specialist ok");
+
+    // 3. BrowserOS / Human Trier run -> `--sandbox workspace-write` + loopback network flags
+    //    rooted at an isolated throwaway directory (NOT `ws`), cleaned up on drop!
+    adapter
+        .run_ephemeral_specialist(
+            &binding,
+            &anvil_workers::EphemeralHarnessRunSpec {
+                model: "gpt-5.4:high".into(),
+                prompt: "Test http://127.0.0.1:3410 via browseros-neo".into(),
+                allow_web_research: false,
+                allow_browseros: true,
+                allow_shell: false,
+                timeout_secs: 15,
+            },
+        )
+        .await
+        .expect("browseros human trier run ok");
+
+    let captures: Vec<serde_json::Value> = std::fs::read_to_string(&capture_log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(captures.len(), 3);
+
+    let ws_str = ws.to_string_lossy().to_string();
+
+    // Verify 1 & 2: strictly read-only at project workspace, no network_access / workspace-write.
+    for (idx, label) in [(0, "side_consult"), (1, "non_browser_specialist")] {
+        let argv: Vec<&str> = captures[idx]["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        let sbx_idx = argv.iter().position(|a| *a == "--sandbox").unwrap();
+        assert_eq!(argv[sbx_idx + 1], "read-only", "{label} must stay read-only: {argv:?}");
+        let cd_idx = argv.iter().position(|a| *a == "-C").unwrap();
+        assert_eq!(argv[cd_idx + 1], ws_str, "{label} -C must target project workspace");
+        assert!(
+            !argv.iter().any(|a| a.contains("network_access")),
+            "{label} must NOT enable network_access: {argv:?}"
+        );
+    }
+
+    // Verify 3: BrowserOS / Human Trier run enables loopback/network on an isolated throwaway cwd.
+    let trier_argv: Vec<&str> = captures[2]["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let sbx_idx = trier_argv.iter().position(|a| *a == "--sandbox").unwrap();
+    assert_eq!(trier_argv[sbx_idx + 1], "workspace-write");
+    assert!(trier_argv.contains(&"sandbox_workspace_write.network_access=true"));
+    assert!(trier_argv.contains(&"sandbox_workspace_write.exclude_slash_tmp=true"));
+    assert!(trier_argv.contains(&"sandbox_workspace_write.exclude_tmpdir_env_var=true"));
+    assert!(!trier_argv.contains(&"--add-dir"));
+    assert!(!trier_argv.contains(&"danger-full-access"));
+    let cd_idx = trier_argv.iter().position(|a| *a == "-C").unwrap();
+    let trier_cd = trier_argv[cd_idx + 1];
+    assert_ne!(
+        trier_cd, ws_str,
+        "Human Trier writable root MUST NOT be the project workspace"
+    );
+    assert!(
+        trier_cd.contains("_ephemeral_runs") && trier_cd.ends_with("sandbox-cwd"),
+        "Human Trier -C should point to per-run isolated sandbox-cwd, got: {trier_cd}"
+    );
+    assert_eq!(captures[2]["cd_exists"], true);
+    let trier_tmpdir = captures[2]["tmpdir"].as_str().unwrap();
+    assert!(
+        trier_tmpdir.starts_with(trier_cd),
+        "TMPDIR must stay inside isolated sandbox-cwd, got: {trier_tmpdir}"
+    );
+    assert!(
+        !std::path::Path::new(trier_cd).exists(),
+        "RAII StagedEphemeralHome drop must remove isolated sandbox-cwd after exit"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

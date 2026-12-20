@@ -491,25 +491,17 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
                 },
             )?;
         let mut cmd = Command::new(&self.codex_binary);
-        cmd.arg("exec")
-            .arg("--json")
-            .arg("--ephemeral")
-            .arg("--sandbox")
-            .arg("read-only")
-            .arg("--skip-git-repo-check")
-            .arg("-C")
-            .arg(&ws_path)
-            .arg("-m")
-            .arg(&codex_base_model);
-        if let Some(ref effort) = codex_effort {
-            cmd.arg("-c")
-                .arg(format!("model_reasoning_effort=\"{effort}\""));
-        }
-        cmd.arg("-")
-            .env("CODEX_HOME", _staged_home.path())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        cmd.args(build_codex_ephemeral_exec_args(
+            CodexEphemeralSandbox::ReadOnly {
+                workspace_path: &ws_path,
+            },
+            &codex_base_model,
+            codex_effort.as_deref(),
+        ))
+        .env("CODEX_HOME", _staged_home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
         anvil_cli_runtime::configure_process_group(&mut cmd);
 
         let child = cmd.spawn().map_err(|e| {
@@ -594,24 +586,38 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
         })?;
 
         let mut cmd = Command::new(&self.codex_binary);
-        cmd.arg("exec")
-            .arg("--json")
-            .arg("--ephemeral")
-            .arg("--sandbox")
-            .arg("read-only")
-            .arg("--skip-git-repo-check")
-            .arg("-C")
-            .arg(&ws_path)
-            .arg("-m")
-            .arg(&codex_base_model);
-        if let Some(ref effort) = codex_effort {
-            cmd.arg("-c")
-                .arg(format!("model_reasoning_effort=\"{effort}\""));
+        if spec.allow_browseros {
+            // BrowserOS / Human Trier runs need loopback & network access (local preview servers
+            // such as `127.0.0.1:3410` and BrowserOS neo / CDP on `127.0.0.1:44018`) WITHOUT
+            // allowing writes to the project workspace. Root `workspace-write` strictly at a
+            // fresh per-run throwaway directory under `_staged_home.run_dir()` (auto-deleted on
+            // drop) and exclude `/tmp` & `$TMPDIR` so even `/tmp`-hosted workspaces stay read-only.
+            let sandbox_cwd = _staged_home.run_dir().join("sandbox-cwd");
+            let sandbox_tmp = sandbox_cwd.join(".tmp");
+            std::fs::create_dir_all(&sandbox_tmp).map_err(|e| {
+                WorkerError::Process(format!(
+                    "failed to stage isolated codex sandbox working directory `{}`: {e}",
+                    sandbox_cwd.display()
+                ))
+            })?;
+            cmd.args(build_codex_ephemeral_exec_args(
+                CodexEphemeralSandbox::LoopbackIsolated {
+                    sandbox_cwd: &sandbox_cwd,
+                },
+                &codex_base_model,
+                codex_effort.as_deref(),
+            ))
+            .env("TMPDIR", &sandbox_tmp);
+        } else {
+            cmd.args(build_codex_ephemeral_exec_args(
+                CodexEphemeralSandbox::ReadOnly {
+                    workspace_path: &ws_path,
+                },
+                &codex_base_model,
+                codex_effort.as_deref(),
+            ));
         }
-        // Pipe prompt via stdin (`codex exec ... -`) so >128 KiB prompts never hit E2BIG
-        // and prompts starting with `-` are never parsed as CLI flags.
-        cmd.arg("-")
-            .env("CODEX_HOME", _staged_home.path())
+        cmd.env("CODEX_HOME", _staged_home.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -2954,4 +2960,129 @@ fn spawn_codex_stdout_reader(
             });
         }
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CodexEphemeralSandbox<'a> {
+    /// Strictly `--sandbox read-only` (no writes, no network), rooted at the project workspace.
+    ReadOnly { workspace_path: &'a Path },
+    /// Loopback/network-enabled sandbox for BrowserOS / Human Trier runs, rooted strictly at an
+    /// isolated throwaway directory (`sandbox_cwd`) so the project workspace remains non-writable.
+    LoopbackIsolated { sandbox_cwd: &'a Path },
+}
+
+/// Build the exact `codex exec` argv for an ephemeral non-interactive read-only run.
+pub(crate) fn build_codex_ephemeral_exec_args(
+    sandbox: CodexEphemeralSandbox<'_>,
+    codex_base_model: &str,
+    codex_effort: Option<&str>,
+) -> Vec<String> {
+    let mut args = vec![
+        "exec".to_string(),
+        "--json".to_string(),
+        "--ephemeral".to_string(),
+        "--sandbox".to_string(),
+    ];
+    let effective_cwd = match sandbox {
+        CodexEphemeralSandbox::ReadOnly { workspace_path } => {
+            args.push("read-only".to_string());
+            workspace_path
+        }
+        CodexEphemeralSandbox::LoopbackIsolated { sandbox_cwd } => {
+            args.push("workspace-write".to_string());
+            args.push("-c".to_string());
+            args.push("sandbox_workspace_write.network_access=true".to_string());
+            args.push("-c".to_string());
+            args.push("sandbox_workspace_write.exclude_slash_tmp=true".to_string());
+            args.push("-c".to_string());
+            args.push("sandbox_workspace_write.exclude_tmpdir_env_var=true".to_string());
+            sandbox_cwd
+        }
+    };
+    args.push("--skip-git-repo-check".to_string());
+    args.push("-C".to_string());
+    args.push(effective_cwd.to_string_lossy().into_owned());
+    args.push("-m".to_string());
+    args.push(codex_base_model.to_string());
+    if let Some(effort) = codex_effort {
+        args.push("-c".to_string());
+        args.push(format!("model_reasoning_effort=\"{effort}\""));
+    }
+    // Pipe prompt via stdin (`codex exec ... -`) so >128 KiB prompts never hit E2BIG
+    // and prompts starting with `-` are never parsed as CLI flags.
+    args.push("-".to_string());
+    args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_ephemeral_args_keep_plain_readonly_strictly_read_only_without_network() {
+        let ws = Path::new("/srv/projects/wishlist");
+        let argv = build_codex_ephemeral_exec_args(
+            CodexEphemeralSandbox::ReadOnly { workspace_path: ws },
+            "gpt-5.4",
+            Some("high"),
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "exec",
+                "--json",
+                "--ephemeral",
+                "--sandbox",
+                "read-only",
+                "--skip-git-repo-check",
+                "-C",
+                "/srv/projects/wishlist",
+                "-m",
+                "gpt-5.4",
+                "-c",
+                "model_reasoning_effort=\"high\"",
+                "-",
+            ]
+        );
+        assert!(!argv.iter().any(|a| a.contains("workspace-write")));
+        assert!(!argv.iter().any(|a| a.contains("network_access")));
+    }
+
+    #[test]
+    fn codex_ephemeral_args_enable_loopback_on_isolated_cwd_for_browseros_human_trier() {
+        let scratch = Path::new("/var/lib/anvil/_ephemeral_runs/run123/sandbox-cwd");
+        let argv = build_codex_ephemeral_exec_args(
+            CodexEphemeralSandbox::LoopbackIsolated {
+                sandbox_cwd: scratch,
+            },
+            "gpt-5.4",
+            Some("medium"),
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "exec",
+                "--json",
+                "--ephemeral",
+                "--sandbox",
+                "workspace-write",
+                "-c",
+                "sandbox_workspace_write.network_access=true",
+                "-c",
+                "sandbox_workspace_write.exclude_slash_tmp=true",
+                "-c",
+                "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+                "--skip-git-repo-check",
+                "-C",
+                "/var/lib/anvil/_ephemeral_runs/run123/sandbox-cwd",
+                "-m",
+                "gpt-5.4",
+                "-c",
+                "model_reasoning_effort=\"medium\"",
+                "-",
+            ]
+        );
+        assert!(!argv.iter().any(|a| a == "--add-dir"));
+        assert!(!argv.iter().any(|a| a == "danger-full-access"));
+    }
 }

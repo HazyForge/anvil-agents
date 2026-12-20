@@ -85,6 +85,139 @@ Core Principles (Act Like a Real Human Tester):
    - Your complete step-by-step activity trace and all logged observations are automatically bundled into the packet delivered to the Project Manager's Docking Pad (`DOCK`).
 6. Finish with a crisp plain-English summary of what you tested, what you observed, and whether the Feedback Packet was deployed to the Project Manager."#;
 
+/// Tool-agnostic black-box Human Trier base prompt for external worker harnesses
+/// (`codex`, `claude`, `pi`, `agy`, `master`). Never references Anvil-native in-process tools
+/// that external worker harnesses do not possess; harness-specific tool & stdout JSON reporting
+/// instructions are appended by [`build_external_human_trier_prompt`].
+pub(crate) const HUMAN_TRIER_EXTERNAL_SYSTEM_PROMPT: &str = r#"You are Anvil Agents' **Human Trier** — an authentic, thorough, black-box human software tester.
+
+Your mission: try out and test the running software AS MUCH LIKE A REAL HUMAN USER / QA TESTER AS POSSIBLE from the outside, record every bug, visual flaw, UX friction, error, or question you encounter, and return a structured JSON QA report in your final response so Anvil automatically delivers your Feedback Packet to the Project Manager.
+
+Core Principles (Act Like a Real Human Tester):
+1. **STRICT BLACK-BOX BOUNDARY (NEVER EDIT CODE):**
+   - You are a tester, NOT a developer or builder. NEVER edit source code, never patch files, never mutate git history, and never dispatch coding builders.
+   - Test the live software strictly from the outside using only the tools exposed in your active worker harness session.
+2. **TEST LIKE A CURIOUS, CRITICAL REAL USER:**
+   - Start from the provided target URL or launch hint.
+   - Open the live app in the browser, inspect rendered pages and screenshots carefully, and interact like a real user: click real buttons, fill out forms, test happy paths AND messy real-world edge cases (empty submissions, invalid inputs, rapid clicks, page reload/persistence, back/forward navigation, and responsive desktop/mobile layouts).
+   - Inspect visible errors, console/network failures, clipped layouts, broken images, confusing copy, or stalled loading states.
+3. **SAFE HANDLING OF AUTH / CAPTCHA:**
+   - NEVER attempt to bypass CAPTCHAs, guess passwords/2FA codes, or access credentials/payment/upload tools.
+   - If real human login, OAuth consent, MFA, or a CAPTCHA blocks testing, stop trying to work around it, record a blocker observation (`category="question"` or `"bug"`, `severity="blocker"`), and set `"verdict": "blocked"` in your final JSON report.
+4. **BE HONEST, CONCRETE & REPRODUCIBLE:**
+   - Record concrete observations (`pass`, `bug`, `visual`, `ux_friction`, `error`, `performance`, `question`) stating exact **what you did**, **what you saw**, **what a human would expect**, and **evidence** (URL, viewport, visible error text, status code).
+   - Report BOTH what worked cleanly (`pass`) AND anything broken, confusing, visually clipped, or slow — never invent issues if the app works cleanly, and never gloss over real UX friction."#;
+
+fn external_harness_tool_guidance(exec_harness: HarnessKind) -> &'static str {
+    match exec_harness {
+        HarnessKind::Codex => {
+            "- Active worker harness (`codex`): You are running non-interactively in `codex exec` inside an isolated throwaway working directory with loopback/network access (the project repository is strictly non-writable) and pre-approved `browseros-neo` MCP tools (`name_session`, `tabs`, `tab_groups`, `navigate`, `snapshot`, `diff`, `act`, `read`, `read_output`, `grep`, `screenshot`, `wait`, `windows`).\n\
+             - Open your own browser tab with `browseros-neo` (`navigate`, `snapshot`, `screenshot`, `act`, `read`, `wait`) to drive the live target URL and leave existing user tabs untouched. You may also probe loopback HTTP endpoints if helpful.\n\
+             - Sensitive credential, payment, upload, and page-script tools are intentionally disabled."
+        }
+        HarnessKind::Claude => {
+            "- Active worker harness (`claude`): You are running non-interactively in strictly read-only `claude -p` (`dontAsk` mode, file edits and shell disabled) with read-only inspection (`Read`, `Glob`, `Grep`) and `browseros-neo` MCP tools (`tabs`, `navigate`, `snapshot`, `diff`, `act`, `read`, `grep`, `screenshot`, `wait`, `windows`).\n\
+             - Open your own browser tab with `browseros-neo` to drive the live target URL and leave existing user tabs untouched.\n\
+             - Sensitive credential, payment, upload, and page-script tools are intentionally disabled."
+        }
+        HarnessKind::Pi => {
+            "- Active worker harness (`pi`): You are running non-interactively in strictly read-only `pi -p` with read-only inspection (`read`, `grep`, `find`, `ls`) and direct `browseros-neo` MCP tools (`tabs`, `navigate`, `snapshot`, `diff`, `act`, `read`, `grep`, `screenshot`, `wait`, `windows`).\n\
+             - Open your own browser tab with `browseros-neo` to drive the live target URL and leave existing user tabs untouched.\n\
+             - Sensitive credential, payment, upload, and page-script tools are intentionally disabled."
+        }
+        HarnessKind::Agy => {
+            "- Active worker harness (`agy`): You are running in strictly read-only sandboxed plan mode (`agy --mode plan --sandbox`) with read-only inspection and `browseros-neo` MCP tools (`tabs`, `navigate`, `snapshot`, `diff`, `act`, `read`, `grep`, `screenshot`, `wait`, `windows`).\n\
+             - Open your own browser tab with `browseros-neo` to drive the live target URL and leave existing user tabs untouched.\n\
+             - Sensitive credential, payment, upload, and page-script tools are intentionally disabled."
+        }
+        HarnessKind::Master => {
+            "- Active worker harness (`master`): You are running in strictly read-only sandboxed ephemeral mode with `browseros-neo` MCP tools (`tabs`, `navigate`, `snapshot`, `diff`, `act`, `read`, `grep`, `screenshot`, `wait`, `windows`).\n\
+             - Open your own browser tab with `browseros-neo` to drive the live target URL and leave existing user tabs untouched.\n\
+             - Sensitive credential, payment, upload, and page-script tools are intentionally disabled."
+        }
+        HarnessKind::OpenCode => {
+            "- Active worker harness (`opencode`): You are running in strictly read-only sandboxed ephemeral mode with read-only inspection and `browseros-neo` MCP tools (`tabs`, `navigate`, `snapshot`, `diff`, `act`, `read`, `grep`, `screenshot`, `wait`, `windows`).\n\
+             - Open your own browser tab with `browseros-neo` to drive the live target URL and leave existing user tabs untouched.\n\
+             - Sensitive credential, payment, upload, and page-script tools are intentionally disabled."
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_external_human_trier_prompt(
+    exec_harness: HarnessKind,
+    model_badge: &str,
+    external_system_prompt: &str,
+    persona_badge: &str,
+    target_project: Option<&ProjectId>,
+    project_summary: Option<&str>,
+    effective_url: Option<&str>,
+    req: &HumanTrierRequest,
+) -> String {
+    let mut prompt = String::new();
+    prompt.push_str(external_system_prompt);
+    prompt.push_str(&format!(
+        "\n\n## External Harness Black-Box Human Trier Execution Rules ({exec_harness})\n"
+    ));
+    prompt.push_str(external_harness_tool_guidance(exec_harness));
+    prompt.push_str(
+        "\n- Execute completely autonomously — NEVER write an implementation plan, NEVER pause asking the user to approve or confirm actions. Run the live read-only QA walkthrough end-to-end and return your final JSON verdict immediately.\n\
+         - NEVER edit, write, or modify any project source files or git history. Test the live running app strictly like a human user.\n\
+         - Report delivery: Do NOT search for or attempt to call any Anvil-native packet or observation tools — they do not exist in this external harness. Instead, return your complete structured QA report directly in your final response text (stdout), and Anvil will automatically parse and deploy the Feedback Packet to the Project Manager.\n\
+         - End your final response with ONE valid JSON object (fenced in ```json ... ```) strictly matching:\n\
+           ```json\n\
+           {\n\
+             \"verdict\": \"looks_good\" | \"issues_found\" | \"blocked\" | \"needs_clarification\",\n\
+             \"summary\": \"2-4 sentence human-tester impression of what you tested and found\",\n\
+             \"recommended_focus\": \"optional concise pointer for the Project Manager\",\n\
+             \"open_questions\": [\"optional product/UX ambiguity questions\"],\n\
+             \"observations\": [\n\
+               {\n\
+                 \"category\": \"pass|bug|visual|ux_friction|error|performance|question\",\n\
+                 \"severity\": \"info|low|medium|high|blocker\",\n\
+                 \"title\": \"short concrete title\",\n\
+                 \"what_i_did\": \"exact action taken\",\n\
+                 \"what_i_saw\": \"exact behavior observed\",\n\
+                 \"expected\": \"optional human expectation\",\n\
+                 \"evidence\": \"optional URL/viewport/console error\"\n\
+               }\n\
+             ],\n\
+             \"steps_taken\": [\n\
+               { \"step\": 1, \"tool_name\": \"browser\", \"action_summary\": \"...\", \"outcome_summary\": \"...\", \"success\": true }\n\
+             ]\n\
+           }\n\
+           ```\n",
+    );
+    prompt.push_str("\n## Human Trier Testing Assignment\n");
+    if let Some(pid) = target_project {
+        prompt.push_str(&format!("- Target Project: `{pid}`"));
+        if let Some(sum) = project_summary.map(str::trim).filter(|s| !s.is_empty()) {
+            prompt.push_str(&format!(" — {sum}"));
+        }
+        prompt.push('\n');
+    }
+    prompt.push_str(&format!(
+        "- Active Tester Identity: {persona_badge} (`{model_badge}`)\n"
+    ));
+    if let Some(url) = effective_url {
+        prompt.push_str(&format!("- Starting URL: `{url}`\n"));
+    }
+    if let Some(ref hint) = req.launch_hint {
+        prompt.push_str(&format!("- Launch Hint: `{hint}`\n"));
+    }
+    if !req.focus_areas.is_empty() {
+        prompt.push_str(&format!("- Focus Areas: {}\n", req.focus_areas.join("; ")));
+    }
+    if let Some(ref q) = req.question {
+        prompt.push_str(&format!("- Specific Question To Test & Answer: {q}\n"));
+    }
+    prompt.push_str(&format!(
+        "\n### Testing Directive (topic=`{}`)\n{}\n",
+        req.topic, req.directive
+    ));
+    prompt
+}
+
 #[derive(Debug, Clone)]
 struct DeployedFeedbackState {
     packet_id: String,
@@ -543,65 +676,16 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
             .as_deref()
             .or(req.target_url.as_deref());
 
-        let mut prompt = String::new();
-        prompt.push_str(system_prompt);
-        prompt.push_str(
-            "\n\n## External Harness Black-Box Human Trier Execution Rules\n\
-             - You are running inside a strictly READ-ONLY sandboxed harness with BrowserOS neo MCP access.\n\
-             - Execute completely autonomously — NEVER write an implementation plan, NEVER pause asking the user to approve or confirm actions. Run the live read-only QA walkthrough end-to-end and return the final JSON object immediately.\n\
-             - NEVER edit, write, or modify any source files or git history. Test the live running app strictly like a human user!\n\
-             - Use BrowserOS neo (`navigate`, `snapshot`, `screenshot`, `act`, `read`) to open the target URL, click real buttons, test real user journeys, inspect console/network/visual errors, and verify edge cases.\n\
-             - When finished, end your response with ONE valid JSON object (fenced in ```json ... ```) matching:\n\
-               ```json\n\
-               {\n\
-                 \"verdict\": \"looks_good\" | \"issues_found\" | \"blocked\" | \"needs_clarification\",\n\
-                 \"summary\": \"2-4 sentence human-tester impression of what you tested and found\",\n\
-                 \"recommended_focus\": \"optional concise pointer for the Project Manager\",\n\
-                 \"open_questions\": [\"optional product/UX ambiguity questions\"],\n\
-                 \"observations\": [\n\
-                   {\n\
-                     \"category\": \"pass|bug|visual|ux_friction|error|performance|question\",\n\
-                     \"severity\": \"info|low|medium|high|blocker\",\n\
-                     \"title\": \"short concrete title\",\n\
-                     \"what_i_did\": \"exact action taken\",\n\
-                     \"what_i_saw\": \"exact behavior observed\",\n\
-                     \"expected\": \"optional human expectation\",\n\
-                     \"evidence\": \"optional URL/viewport/console error\"\n\
-                   }\n\
-                 ],\n\
-                 \"steps_taken\": [\n\
-                   { \"step\": 1, \"tool_name\": \"browser\", \"action_summary\": \"...\", \"outcome_summary\": \"...\", \"success\": true }\n\
-                 ]\n\
-               }\n\
-               ```\n",
+        let prompt = build_external_human_trier_prompt(
+            exec_harness,
+            &model_badge,
+            system_prompt,
+            persona_badge,
+            target_project,
+            project_summary,
+            effective_url_ref,
+            req,
         );
-        prompt.push_str("\n## Human Trier Testing Assignment\n");
-        if let Some(pid) = target_project {
-            prompt.push_str(&format!("- Target Project: `{pid}`"));
-            if let Some(sum) = project_summary.map(str::trim).filter(|s| !s.is_empty()) {
-                prompt.push_str(&format!(" — {sum}"));
-            }
-            prompt.push('\n');
-        }
-        prompt.push_str(&format!(
-            "- Active Tester Identity: {persona_badge} (`{model_badge}`)\n"
-        ));
-        if let Some(url) = effective_url_ref {
-            prompt.push_str(&format!("- Starting URL: `{url}`\n"));
-        }
-        if let Some(ref hint) = req.launch_hint {
-            prompt.push_str(&format!("- Launch Hint: `{hint}`\n"));
-        }
-        if !req.focus_areas.is_empty() {
-            prompt.push_str(&format!("- Focus Areas: {}\n", req.focus_areas.join("; ")));
-        }
-        if let Some(ref q) = req.question {
-            prompt.push_str(&format!("- Specific Question To Test & Answer: {q}\n"));
-        }
-        prompt.push_str(&format!(
-            "\n### Testing Directive (topic=`{}`)\n{}\n",
-            req.topic, req.directive
-        ));
 
         let active_profile_id = req
             .profile_id
@@ -2286,9 +2370,23 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
             None => "Human Trier".to_string(),
         };
 
-        let base_trier_prompt = self
-            .runtime
-            .resolve_live_prompt("human_trier", HUMAN_TRIER_SYSTEM_PROMPT);
+        // Route to an external worker harness (`claude`, `agy`, `pi`, `codex`, `master`) whenever
+        // requested explicitly or implied by a non-OpenAI/non-local model slug. Resolve the target
+        // BEFORE constructing the base system prompt so external worker harnesses NEVER inherit
+        // Anvil-native tool instructions (`open_target_app`, `deploy_feedback_packet`, etc.).
+        let (external_harness, effective_model_override) = resolve_trier_execution_target(
+            req.harness_override.as_deref(),
+            req.model_override.as_deref(),
+        )
+        .map_err(CategorizerError::Other)?;
+
+        let base_trier_prompt = if external_harness.is_some() {
+            self.runtime
+                .resolve_live_prompt("human_trier_external", HUMAN_TRIER_EXTERNAL_SYSTEM_PROMPT)
+        } else {
+            self.runtime
+                .resolve_live_prompt("human_trier", HUMAN_TRIER_SYSTEM_PROMPT)
+        };
         let mut system_prompt = if composed.prompt_markdown.is_empty() {
             base_trier_prompt
         } else {
@@ -2319,14 +2417,6 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
                  {tuning_instr}\n"
             ));
         }
-
-        // Route to an external worker harness (`claude`, `agy`, `pi`, `codex`, `master`) whenever
-        // requested explicitly or implied by a non-OpenAI/non-local model slug.
-        let (external_harness, effective_model_override) = resolve_trier_execution_target(
-            req.harness_override.as_deref(),
-            req.model_override.as_deref(),
-        )
-        .map_err(CategorizerError::Other)?;
 
         let worker_model = external_harness.map(|harness| {
             resolve_harness_model_slug(harness, effective_model_override.as_deref())
@@ -6628,6 +6718,246 @@ elif "SCENARIO=max_turns" in prompt:
         assert_eq!(ok_starts, 1);
         assert_eq!(ok_completes, 1);
         assert_eq!(ok_signal_completed, Some(vec![wi_ok.id.to_string()]));
+
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn wi43_external_human_trier_prompts_are_harness_aware_and_exclude_native_tools() {
+        use crate::AnvilRuntimeConfig;
+        use anvil_workers::{
+            BuilderLaunchScope, CanonicalThreadEvent, DispatchMode, EphemeralHarnessRunOutput,
+            EphemeralHarnessRunSpec, ExternalSessionSummary, HarnessCapabilities, RawHarnessEmit,
+            ThreadSnapshot, WorkerHarnessAdapter, WorkspaceCheckResult, WorkspaceEvidence,
+        };
+        use harness::types::{ModelRequest, ModelResponse};
+
+        const NATIVE_ONLY_TOOLS: &[&str] = &[
+            "open_target_app",
+            "look_at_screen",
+            "interact_ui",
+            "resize_viewport",
+            "run_desktop_cua",
+            "run_app_as_user",
+            "read_user_docs",
+            "request_human_handoff",
+            "ask_project_manager",
+            "log_observation",
+            "deploy_feedback_packet",
+            "schedule_with_pm",
+            "evaluate_in_page",
+        ];
+
+        #[derive(Clone)]
+        struct UnusedModel;
+        #[async_trait]
+        impl harness::Model for UnusedModel {
+            fn name(&self) -> &str { "unused" }
+            async fn complete(
+                &self,
+                _req: ModelRequest,
+                _ctx: &harness::RunContext,
+            ) -> harness::Result<ModelResponse> {
+                Ok(ModelResponse::text("unused"))
+            }
+        }
+
+        struct PromptCaptureAdapter {
+            worker_id: WorkerId,
+            harness: HarnessKind,
+            captured: Arc<StdMutex<Vec<(HarnessKind, EphemeralHarnessRunSpec)>>>,
+        }
+        #[async_trait]
+        impl WorkerHarnessAdapter for PromptCaptureAdapter {
+            fn worker_id(&self) -> &WorkerId { &self.worker_id }
+            fn harness_kind(&self) -> HarnessKind { self.harness }
+            fn capabilities(&self) -> HarnessCapabilities {
+                HarnessCapabilities {
+                    harness_kind: self.harness,
+                    transport: "test".into(),
+                    contract_injection: "test".into(),
+                    native_follow_up_queue: false,
+                    supports_mid_turn_steer: false,
+                    native_plan_stream: false,
+                    side_thread_strategy: "test".into(),
+                    default_model: "default".into(),
+                    persist_external_sessions: None,
+                }
+            }
+            fn subscribe(&self) -> broadcast::Receiver<CanonicalThreadEvent> { broadcast::channel(8).1 }
+            fn subscribe_raw(&self) -> broadcast::Receiver<RawHarnessEmit> { broadcast::channel(8).1 }
+            async fn verify_workspace(&self, _: &str) -> anvil_workers::Result<WorkspaceCheckResult> {
+                Ok(WorkspaceCheckResult { exists: true, is_git_repo: true, default_branch: Some("master".into()), git_remote: None })
+            }
+            async fn inspect_workspace_diff(&self, path: &str) -> anvil_workers::Result<WorkspaceEvidence> {
+                Ok(WorkspaceEvidence { workspace_path: path.into(), exists: true, is_git_repo: true, branch: Some("master".into()), head_commit: None, status_short: String::new(), diff_stat: String::new(), changed_files: vec![], recent_commits: vec![], worktrees: vec![] })
+            }
+            async fn init_git_workspace(&self, path: &str) -> anvil_workers::Result<WorkspaceBinding> {
+                Ok(WorkspaceBinding::on_worker(self.worker_id.clone(), path.to_string()))
+            }
+            async fn sync_stack_contract(&self, _: &ProjectId, _: &str) -> anvil_workers::Result<()> { Ok(()) }
+            async fn configure_launch_scope(&self, _: &ProjectId, _: BuilderLaunchScope) -> anvil_workers::Result<()> { Ok(()) }
+            async fn consult_side_thread(&self, _: &WorkspaceBinding, _: &str, _: &str) -> anvil_workers::Result<String> { Ok("ok".into()) }
+            async fn run_ephemeral_specialist(
+                &self,
+                _: &WorkspaceBinding,
+                spec: &EphemeralHarnessRunSpec,
+            ) -> anvil_workers::Result<EphemeralHarnessRunOutput> {
+                self.captured.lock().unwrap().push((self.harness, spec.clone()));
+                Ok(EphemeralHarnessRunOutput {
+                    final_text: "```json\n{\"verdict\":\"looks_good\",\"summary\":\"Walkthrough clean.\",\"observations\":[{\"category\":\"pass\",\"severity\":\"info\",\"title\":\"Home renders\",\"what_i_did\":\"Opened URL\",\"what_i_saw\":\"Clean layout\"}],\"steps_taken\":[{\"step\":1,\"tool_name\":\"browser\",\"action_summary\":\"navigate\",\"outcome_summary\":\"200 OK\",\"success\":true}]}\n```".into(),
+                    resolved_model: Some(spec.model.clone()),
+                    input_tokens: 40,
+                    output_tokens: 20,
+                    cached_input_tokens: 0,
+                })
+            }
+            async fn discover_external_sessions(&self, _: &ProjectId, _: &WorkspaceBinding, _: usize) -> anvil_workers::Result<Vec<ExternalSessionSummary>> { Ok(vec![]) }
+            async fn ensure_managed_thread(&self, _: &ProjectId, _: &WorkspaceBinding, _: &str) -> anvil_workers::Result<anvil_projects::TrackedThread> { unreachable!() }
+            async fn dispatch(&self, _: &ProjectId, _: DispatchMode, _: &str) -> anvil_workers::Result<String> { unreachable!() }
+            async fn abort(&self, _: &ProjectId) -> anvil_workers::Result<()> { Ok(()) }
+            async fn clear_queue(&self, _: &ProjectId) -> anvil_workers::Result<()> { Ok(()) }
+            async fn thread_snapshot(&self, _: &ProjectId) -> anvil_workers::Result<Option<ThreadSnapshot>> { Ok(None) }
+            async fn take_delta_since_last_check(&self, _: &ProjectId) -> anvil_workers::Result<Option<(String, ThreadSnapshot)>> { Ok(None) }
+            async fn shutdown_project(&self, _: &ProjectId) -> anvil_workers::Result<()> { Ok(()) }
+        }
+
+        let tmp = std::env::temp_dir().join(format!("anvil-wi43-prompts-{}", uuid::Uuid::new_v4()));
+        let ws = tmp.join("repo");
+        std::fs::create_dir_all(&ws).unwrap();
+        let runtime = AnvilRuntime::start(AnvilRuntimeConfig {
+            data_dir: Some(tmp.join("data")),
+            enable_live_llm: false,
+            ..AnvilRuntimeConfig::default()
+        })
+        .await
+        .expect("start runtime");
+
+        let pid = ProjectId::new("wishlist-qa");
+        runtime
+            .registry()
+            .register_project(
+                Project::new("wishlist-qa", "Wishlist").with_workspace(
+                    WorkspaceBinding::local(ws.to_string_lossy().to_string()).with_git_verified(true),
+                ),
+            )
+            .await
+            .unwrap();
+
+        let captured = Arc::new(StdMutex::new(Vec::new()));
+        let all_harnesses = [
+            (HarnessKind::Codex, "codex", "codex/gpt-5.4"),
+            (HarnessKind::Claude, "claude", "claude/sonnet"),
+            (HarnessKind::Pi, "pi", "pi/google-ai-ultra/gemini-4-neon"),
+            (HarnessKind::Agy, "agy", "agy/gemini-4-neon"),
+        ];
+        for (h, _, _) in all_harnesses {
+            runtime
+                .workers()
+                .register(Arc::new(PromptCaptureAdapter {
+                    worker_id: WorkerId::local(),
+                    harness: h,
+                    captured: Arc::clone(&captured),
+                }))
+                .await;
+        }
+
+        let agent = HarnessHumanTrierAgent::new(UnusedModel, runtime.clone());
+        let (ev_tx, _) = broadcast::channel(64);
+
+        for (h, h_str, m_str) in all_harnesses {
+            let req = HumanTrierRequest {
+                call_id: format!("wi43-{h_str}"),
+                burst_id: anvil_messages::BurstId::generate(),
+                reply_context: None,
+                project_id: Some(pid.to_string()),
+                topic: "wishlist_ui".into(),
+                directive: "Test the wishlist checkout flow at http://127.0.0.1:3410".into(),
+                target_url: Some("http://127.0.0.1:3410".into()),
+                launch_hint: None,
+                target_node: None,
+                focus_areas: vec!["checkout".into()],
+                question: None,
+                work_ids: vec![],
+                harness_override: Some(h_str.into()),
+                model_override: Some(m_str.into()),
+                profile_id: Some(anvil_projects::BUILTIN_HUMAN_TRIER_PROFILE_ID.into()),
+                persona_name: None,
+                persona_instructions: None,
+                origin: Some("builtin".into()),
+                auto_deploy_feedback_packet: false,
+                history_tail: vec![],
+                global_context: anvil_projects::GlobalProjectContext::default(),
+            };
+            let out = agent.handle(req, Some(&ev_tx)).await.expect("handle ok");
+            assert_eq!(out.verdict, "looks_good");
+            assert!(!out.incomplete_output);
+
+            let (cap_h, spec) = captured.lock().unwrap().last().cloned().unwrap();
+            assert_eq!(cap_h, h);
+            assert!(spec.allow_browseros, "{h} Human Trier must request BrowserOS MCP");
+            assert!(!spec.allow_shell, "{h} Human Trier must keep allow_shell=false");
+
+            for native_tool in NATIVE_ONLY_TOOLS {
+                assert!(
+                    !spec.prompt.contains(native_tool),
+                    "external {h} Human Trier prompt MUST NOT mention native-only/disallowed tool `{native_tool}`"
+                );
+            }
+            assert!(
+                spec.prompt.contains("browseros-neo"),
+                "external {h} Human Trier prompt must reference available `browseros-neo` MCP tools"
+            );
+            assert!(
+                spec.prompt.contains(&format!("Active worker harness (`{h_str}`)"))
+                    && spec.prompt.contains("final response text (stdout)"),
+                "external {h} Human Trier prompt must include harness-aware guidance and stdout JSON delivery instructions"
+            );
+            assert!(spec.prompt.contains("http://127.0.0.1:3410"));
+        }
+
+        // Also assert Master harness prompt helper stays free of native-only tools.
+        let master_req = HumanTrierRequest {
+            call_id: "wi43-master".into(),
+            burst_id: anvil_messages::BurstId::generate(),
+            reply_context: None,
+            project_id: Some(pid.to_string()),
+            topic: "wishlist_ui".into(),
+            directive: "Check UI".into(),
+            target_url: Some("http://127.0.0.1:3410".into()),
+            launch_hint: None,
+            target_node: None,
+            focus_areas: vec![],
+            question: None,
+            work_ids: vec![],
+            harness_override: Some("master".into()),
+            model_override: None,
+            profile_id: None,
+            persona_name: None,
+            persona_instructions: None,
+            origin: None,
+            auto_deploy_feedback_packet: false,
+            history_tail: vec![],
+            global_context: anvil_projects::GlobalProjectContext::default(),
+        };
+        let master_prompt = build_external_human_trier_prompt(
+            HarnessKind::Master,
+            "master:neon->astra",
+            HUMAN_TRIER_EXTERNAL_SYSTEM_PROMPT,
+            "Human Trier",
+            Some(&pid),
+            Some("Wishlist"),
+            Some("http://127.0.0.1:3410"),
+            &master_req,
+        );
+        for native_tool in NATIVE_ONLY_TOOLS {
+            assert!(
+                !master_prompt.contains(native_tool),
+                "external master prompt MUST NOT mention `{native_tool}`"
+            );
+        }
+        assert!(master_prompt.contains("Active worker harness (`master`)"));
 
         runtime.shutdown().await;
         let _ = std::fs::remove_dir_all(&tmp);
