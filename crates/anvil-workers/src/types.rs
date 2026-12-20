@@ -357,6 +357,8 @@ pub struct EphemeralHarnessRunSpec {
     pub allow_web_research: bool,
     #[serde(default)]
     pub allow_browseros: bool,
+    #[serde(default)]
+    pub allow_shell: bool,
     #[serde(default = "default_ephemeral_specialist_timeout_secs")]
     pub timeout_secs: u64,
 }

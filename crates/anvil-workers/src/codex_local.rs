@@ -21,9 +21,11 @@ use crate::codex_sessions::{default_codex_sessions_root, discover_codex_external
 use crate::error::{Result, WorkerError};
 use crate::pi_sessions::truncate_line;
 use crate::ports::WorkerHarnessAdapter;
-use crate::runtime::{HarnessCapabilities, ManagedRuntimeState};
+use crate::runtime::{
+    HarnessCapabilities, ManagedRuntimeState, run_ephemeral_streaming_process,
+};
 use crate::skills::{
-    BuilderLaunchScope, apply_launch_scope_extra_env, stage_codex_ephemeral_isolated_home,
+    BuilderLaunchScope, apply_launch_scope_extra_env, stage_codex_ephemeral_run_home,
     stage_codex_isolated_home,
 };
 use crate::types::{
@@ -218,6 +220,7 @@ pub struct CodexLocalAdapter {
     raw_events_tx: broadcast::Sender<RawHarnessEmit>,
     processes: RwLock<HashMap<ProjectId, Arc<ManagedCodexProcess>>>,
     launch_scopes: RwLock<HashMap<ProjectId, BuilderLaunchScope>>,
+    ephemeral_min_timeout_secs: u64,
 }
 
 impl CodexLocalAdapter {
@@ -247,6 +250,7 @@ impl CodexLocalAdapter {
             raw_events_tx,
             processes: RwLock::new(HashMap::new()),
             launch_scopes: RwLock::new(HashMap::new()),
+            ephemeral_min_timeout_secs: 30,
         }
     }
 
@@ -261,6 +265,11 @@ impl CodexLocalAdapter {
 
     pub fn with_codex_binary(mut self, path: impl Into<PathBuf>) -> Self {
         self.codex_binary = path.into();
+        self
+    }
+
+    pub fn with_ephemeral_min_timeout_secs(mut self, min_secs: u64) -> Self {
+        self.ephemeral_min_timeout_secs = min_secs.clamp(1, 900);
         self
     }
 
@@ -473,6 +482,14 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
             return Err(WorkerError::WorkspaceMissing(binding.path.clone()));
         }
         let (codex_base_model, codex_effort) = normalize_codex_model_and_effort(model);
+        let _staged_home =
+            stage_codex_ephemeral_run_home(&self.managed_contracts_root, false, false).map_err(
+                |e| {
+                    WorkerError::Process(format!(
+                        "failed to stage isolated ephemeral CODEX_HOME (refusing unisolated fallback): {e}"
+                    ))
+                },
+            )?;
         let mut cmd = Command::new(&self.codex_binary);
         cmd.arg("exec")
             .arg("--json")
@@ -488,14 +505,12 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
             cmd.arg("-c")
                 .arg(format!("model_reasoning_effort=\"{effort}\""));
         }
-        cmd.arg(question)
-            .stdin(Stdio::null())
+        cmd.arg("-")
+            .env("CODEX_HOME", _staged_home.path())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         anvil_cli_runtime::configure_process_group(&mut cmd);
-        if let Ok(staged_home) = stage_codex_ephemeral_isolated_home(&self.managed_contracts_root) {
-            cmd.env("CODEX_HOME", staged_home);
-        }
 
         let child = cmd.spawn().map_err(|e| {
             WorkerError::Process(format!(
@@ -503,43 +518,55 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
                 self.codex_binary.display()
             ))
         })?;
-        let mut pg_guard = anvil_cli_runtime::ProcessGroupKillGuard::new(child.id());
-        let output = match tokio::time::timeout(Duration::from_secs(45), child.wait_with_output()).await {
-            Ok(res) => {
-                pg_guard.disarm();
-                res.map_err(|e| {
-                    WorkerError::Process(format!("codex side consultation I/O failed: {e}"))
-                })?
-            }
-            Err(_) => {
-                drop(pg_guard);
-                return Err(WorkerError::Process(
-                    "codex read-only side consultation timed out after 45s".into(),
-                ));
-            }
-        };
+        let mut acc = CodexExecStreamAccumulator::default();
+        let summary = run_ephemeral_streaming_process(
+            child,
+            Some(question.as_bytes().to_vec()),
+            Duration::from_secs(45),
+            |line| acc.push_line(line),
+        )
+        .await?;
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        if let Some(answer) = parse_codex_exec_last_agent_message(&stdout) {
+        if let Some(err_msg) = acc.turn_error {
+            let _ = anvil_cli_runtime::record_builder_quota_signal(
+                "codex",
+                None,
+                &err_msg,
+                Some(1),
+                Some(1),
+            );
+            return Err(WorkerError::Process(format!(
+                "codex side consultation failed: {}",
+                truncate_line(&err_msg, 240)
+            )));
+        }
+        if summary.timed_out && !acc.saw_turn_completed {
+            return Err(WorkerError::Process(
+                "codex read-only side consultation timed out after 45s".into(),
+            ));
+        }
+        if let Some(answer) = acc.last_final_agent_message {
             return Ok(answer);
         }
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let detail = if stderr.trim().is_empty() {
-                truncate_line(&stdout, 240)
+        if summary.exit_status.is_some_and(|s| !s.success()) || !summary.stderr.trim().is_empty() {
+            let detail = summary.failure_detail(
+                acc.last_any_agent_message.as_deref(),
+                "a turn.completed event",
+            );
+            let signal_text = if !summary.stderr.trim().is_empty() {
+                summary.stderr.as_str()
             } else {
-                truncate_line(&stderr, 240)
+                detail.as_str()
             };
             let _ = anvil_cli_runtime::record_builder_quota_signal(
                 "codex",
                 None,
-                &detail,
-                None,
-                None,
+                signal_text,
+                Some(1),
+                Some(1),
             );
             return Err(WorkerError::Process(format!(
-                "codex side consultation failed ({}): {}",
-                output.status, detail
+                "codex side consultation failed: {detail}"
             )));
         }
         Ok("(codex side consultation completed with no assistant text)".to_string())
@@ -555,6 +582,17 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
             return Err(WorkerError::WorkspaceMissing(binding.path.clone()));
         }
         let (codex_base_model, codex_effort) = normalize_codex_model_and_effort(&spec.model);
+        let _staged_home = stage_codex_ephemeral_run_home(
+            &self.managed_contracts_root,
+            spec.allow_web_research,
+            spec.allow_browseros,
+        )
+        .map_err(|e| {
+            WorkerError::Process(format!(
+                "failed to stage isolated ephemeral CODEX_HOME (refusing unisolated fallback): {e}"
+            ))
+        })?;
+
         let mut cmd = Command::new(&self.codex_binary);
         cmd.arg("exec")
             .arg("--json")
@@ -570,137 +608,108 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
             cmd.arg("-c")
                 .arg(format!("model_reasoning_effort=\"{effort}\""));
         }
-        cmd.arg(&spec.prompt)
-            .stdin(Stdio::null())
+        // Pipe prompt via stdin (`codex exec ... -`) so >128 KiB prompts never hit E2BIG
+        // and prompts starting with `-` are never parsed as CLI flags.
+        cmd.arg("-")
+            .env("CODEX_HOME", _staged_home.path())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         anvil_cli_runtime::configure_process_group(&mut cmd);
-        let bucket = format!(
-            "_ephemeral_spec_{}_{}",
-            if spec.allow_web_research { "web" } else { "local" },
-            if spec.allow_browseros { "brw" } else { "nobrw" }
-        );
-        if let Ok(staged_home) = crate::skills::stage_codex_ephemeral_isolated_home_with_options(
-            &self.managed_contracts_root,
-            &bucket,
-            spec.allow_web_research,
-            spec.allow_browseros,
-        ) {
-            cmd.env("CODEX_HOME", staged_home);
-        }
 
-        let timeout_secs = spec.timeout_secs.clamp(30, 900);
+        let timeout_secs = spec
+            .timeout_secs
+            .clamp(self.ephemeral_min_timeout_secs, 900);
         let child = cmd.spawn().map_err(|e| {
             WorkerError::Process(format!(
                 "failed to spawn codex ephemeral specialist ({}): {e}",
                 self.codex_binary.display()
             ))
         })?;
-        let mut pg_guard = anvil_cli_runtime::ProcessGroupKillGuard::new(child.id());
-        let output = match tokio::time::timeout(
-            Duration::from_secs(timeout_secs),
-            child.wait_with_output(),
-        )
-        .await
-        {
-            Ok(res) => {
-                pg_guard.disarm();
-                res.map_err(|e| {
-                    WorkerError::Process(format!("codex ephemeral specialist I/O failed: {e}"))
-                })?
-            }
-            Err(_) => {
-                drop(pg_guard);
-                return Err(WorkerError::Process(format!(
-                    "codex ephemeral specialist timed out after {timeout_secs}s"
-                )));
-            }
-        };
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let (mut in_tok, mut out_tok, mut cached_tok) = (0u64, 0u64, 0u64);
-        let mut turn_error: Option<String> = None;
-        for line in stdout.lines() {
-            if let Ok(val) = serde_json::from_str::<Value>(line.trim()) {
-                match val.get("type").and_then(|v| v.as_str()) {
-                    Some("turn.completed") => {
-                        if let Some(u) = val.get("usage") {
-                            in_tok = in_tok.saturating_add(
-                                u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
-                            );
-                            cached_tok = cached_tok.saturating_add(
-                                u.get("cached_input_tokens")
-                                    .and_then(|v| v.as_u64())
-                                    .unwrap_or(0),
-                            );
-                            out_tok = out_tok.saturating_add(
-                                u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
-                            );
-                        }
-                    }
-                    Some("turn.failed" | "error") => {
-                        let msg = val
-                            .pointer("/error/message")
-                            .or_else(|| val.get("message"))
-                            .or_else(|| val.get("error"))
-                            .and_then(|v| v.as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("codex turn failed");
-                        turn_error = Some(msg.to_string());
-                    }
-                    _ => {}
-                }
-            }
-        }
+        let mut acc = CodexExecStreamAccumulator::default();
+        let summary = run_ephemeral_streaming_process(
+            child,
+            Some(spec.prompt.as_bytes().to_vec()),
+            Duration::from_secs(timeout_secs),
+            |line| acc.push_line(line),
+        )
+        .await?;
+
         let resolved_model = match codex_effort {
             Some(ref e) => format!("{codex_base_model}:{e}"),
             None => codex_base_model,
         };
-        if let Some(err_msg) = turn_error {
+        if let Some(err_msg) = acc.turn_error {
             let _ = anvil_cli_runtime::record_builder_quota_signal(
                 "codex",
                 Some(&resolved_model),
                 &err_msg,
-                None,
-                None,
+                Some(1),
+                Some(1),
             );
             return Err(WorkerError::Process(format!(
                 "codex ephemeral specialist failed: {}",
                 truncate_line(&err_msg, 240)
             )));
         }
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let detail = if stderr.trim().is_empty() {
-                truncate_line(&stdout, 240)
-            } else {
-                truncate_line(&stderr, 240)
-            };
-            let _ = anvil_cli_runtime::record_builder_quota_signal(
-                "codex",
-                Some(&resolved_model),
-                &detail,
-                None,
-                None,
-            );
+        if summary.timed_out && !acc.saw_turn_completed {
+            let last_hint = acc
+                .last_any_agent_message
+                .as_deref()
+                .map(|t| format!(" (last assistant text before timeout: {})", truncate_line(t, 160)))
+                .unwrap_or_default();
             return Err(WorkerError::Process(format!(
-                "codex ephemeral specialist failed ({}): {}",
-                output.status, detail
+                "codex ephemeral specialist timed out after {timeout_secs}s before turn.completed{last_hint}"
             )));
         }
-        if let Some(answer) = parse_codex_exec_last_agent_message(&stdout) {
+        if !acc.saw_turn_completed {
+            let detail = summary.failure_detail(
+                acc.last_any_agent_message.as_deref(),
+                "a turn.completed event",
+            );
+            if !summary.stderr.trim().is_empty()
+                || summary.exit_status.is_some_and(|s| !s.success())
+            {
+                let signal_text = if !summary.stderr.trim().is_empty() {
+                    summary.stderr.as_str()
+                } else {
+                    detail.as_str()
+                };
+                let _ = anvil_cli_runtime::record_builder_quota_signal(
+                    "codex",
+                    Some(&resolved_model),
+                    signal_text,
+                    Some(1),
+                    Some(1),
+                );
+            }
+            return Err(WorkerError::Process(format!(
+                "codex ephemeral specialist incomplete: {detail}"
+            )));
+        }
+        if let Some(answer) = acc.last_final_agent_message {
             return Ok(crate::types::EphemeralHarnessRunOutput {
                 final_text: answer,
                 resolved_model: Some(resolved_model),
-                input_tokens: in_tok,
-                output_tokens: out_tok,
-                cached_input_tokens: cached_tok,
+                input_tokens: acc.in_tok,
+                output_tokens: acc.out_tok,
+                cached_input_tokens: acc.cached_tok,
             });
         }
-        Err(WorkerError::Process(
-            "codex ephemeral specialist completed with no assistant text".to_string(),
-        ))
+        let pre_tool_hint = acc
+            .last_any_agent_message
+            .as_deref()
+            .map(|t| format!(" (last pre-tool narration: {})", truncate_line(t, 160)))
+            .unwrap_or_default();
+        let stderr_hint = if !summary.stderr.trim().is_empty() {
+            format!(" (stderr: {})", truncate_line(&summary.stderr, 240))
+        } else {
+            String::new()
+        };
+        Err(WorkerError::Process(format!(
+            "codex ephemeral specialist completed with no assistant text{pre_tool_hint}{stderr_hint}"
+        )))
     }
 
     async fn discover_external_sessions(
@@ -1521,30 +1530,151 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
     }
 }
 
-/// Split a Codex model string (e.g. `openai-codex/gpt-6.3-astra:xhigh` or `gpt-6.3-astra-xhigh`)
+/// Incremental accumulator for `codex exec --json` JSONL streams.
+#[derive(Debug, Default)]
+struct CodexExecStreamAccumulator {
+    last_final_agent_message: Option<String>,
+    last_any_agent_message: Option<String>,
+    saw_turn_completed: bool,
+    turn_error: Option<String>,
+    in_tok: u64,
+    out_tok: u64,
+    cached_tok: u64,
+}
+
+impl CodexExecStreamAccumulator {
+    /// Feed one trimmed JSONL stdout line; returns `true` when `turn.completed` arrives so callers
+    /// can terminate promptly without stalling on grandchildren holding stdout/stderr FDs.
+    fn push_line(&mut self, line: &str) -> bool {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            return false;
+        };
+        match val.get("type").and_then(|v| v.as_str()) {
+            Some("item.started" | "item.updated") => {
+                if let Some(item_type) = val
+                    .get("item")
+                    .and_then(|i| i.get("type"))
+                    .and_then(|v| v.as_str())
+                    && !matches!(item_type, "agent_message" | "reasoning")
+                {
+                    self.last_final_agent_message = None;
+                }
+                false
+            }
+            Some("item.completed") => {
+                if let Some(item) = val.get("item") {
+                    match item.get("type").and_then(|v| v.as_str()) {
+                        Some("agent_message") => {
+                            if let Some(text) = item.get("text").and_then(|v| v.as_str())
+                                && !text.trim().is_empty()
+                            {
+                                let clean = text.trim().to_string();
+                                self.last_final_agent_message = Some(clean.clone());
+                                self.last_any_agent_message = Some(clean);
+                            }
+                        }
+                        Some("reasoning") | None => {}
+                        Some(_) => {
+                            // Tool/command/search completion invalidates any pre-tool narration.
+                            self.last_final_agent_message = None;
+                        }
+                    }
+                }
+                false
+            }
+            Some("turn.completed") => {
+                self.saw_turn_completed = true;
+                // A clean `turn.completed` after a transient retryable `error` clears the
+                // transient error so recovered runs succeed cleanly.
+                self.turn_error = None;
+                if let Some(u) = val.get("usage") {
+                    self.in_tok = self.in_tok.saturating_add(
+                        u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+                    );
+                    self.cached_tok = self.cached_tok.saturating_add(
+                        u.get("cached_input_tokens")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0),
+                    );
+                    self.out_tok = self.out_tok.saturating_add(
+                        u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+                    );
+                }
+                true
+            }
+            Some("turn.failed") => {
+                let msg = val
+                    .pointer("/error/message")
+                    .or_else(|| val.get("message"))
+                    .or_else(|| val.get("error"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("codex turn failed");
+                self.saw_turn_completed = false;
+                self.turn_error = Some(msg.to_string());
+                false
+            }
+            Some("error") => {
+                let msg = val
+                    .pointer("/error/message")
+                    .or_else(|| val.get("message"))
+                    .or_else(|| val.get("error"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("codex turn error");
+                self.turn_error = Some(msg.to_string());
+                false
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Split a Codex model string (e.g. `openai-codex/gpt-6.3-astra:xhigh` or `astra-xhigh`)
 /// into `(base_model_id, optional_reasoning_effort)`.
 pub fn normalize_codex_model_and_effort(raw: &str) -> (String, Option<String>) {
     let (without_effort, explicit_effort) = anvil_projects::split_model_and_effort(raw);
-    let bare = without_effort
+    let mut trimmed = without_effort.trim();
+    if let Some((prefix, rest)) = trimmed.split_once(':')
+        && anvil_projects::HarnessKind::parse_loose(prefix)
+            == Some(anvil_projects::HarnessKind::Codex)
+        && !rest.trim().is_empty()
+    {
+        trimmed = rest.trim();
+    }
+    let bare = trimmed
         .split_once('/')
         .map(|(_, id)| id.trim())
         .filter(|s| !s.is_empty())
-        .unwrap_or(without_effort.trim());
+        .unwrap_or(trimmed);
     if bare.is_empty() {
         return (DEFAULT_CODEX_MODEL.to_string(), explicit_effort);
     }
     let lower = bare.to_ascii_lowercase();
-    if explicit_effort.is_none()
-        && let Some(prefix) = lower.strip_suffix("-xhigh")
+    let (base_lower, effective_effort, preserved_bare) = if let Some(prefix) =
+        lower.strip_suffix("-xhigh")
         && !prefix.is_empty()
     {
-        return (prefix.to_string(), Some("xhigh".to_string()));
-    }
-    let normalized = match lower.as_str() {
-        "astra" | "gpt-astra-6.3" => "gpt-6.3-astra".to_string(),
-        _ => bare.to_string(),
+        let orig_prefix = &bare[..bare.len() - "-xhigh".len()];
+        (
+            prefix,
+            explicit_effort.or_else(|| Some("xhigh".to_string())),
+            orig_prefix,
+        )
+    } else {
+        (lower.as_str(), explicit_effort, bare)
     };
-    (normalized, explicit_effort)
+    let normalized = match base_lower {
+        "astra" | "gpt-astra-6.3" => "gpt-6.3-astra".to_string(),
+        _ => preserved_bare.to_string(),
+    };
+    (normalized, effective_effort)
 }
 
 /// Normalize a provider-qualified model string (`openai-codex/gpt-6.2-sol`) into a canonical Codex
@@ -1557,27 +1687,14 @@ pub fn normalize_codex_model(raw: &str) -> String {
     }
 }
 
-/// Extract the final assistant message from `codex exec --json` JSONL stdout.
+/// Extract the final assistant message from `codex exec --json` JSONL stdout, ignoring pre-tool
+/// narration superseded by subsequent tool execution items.
 pub fn parse_codex_exec_last_agent_message(stdout: &str) -> Option<String> {
-    let mut last: Option<String> = None;
+    let mut acc = CodexExecStreamAccumulator::default();
     for line in stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        if val.get("type").and_then(|v| v.as_str()) == Some("item.completed")
-            && let Some(item) = val.get("item")
-            && item.get("type").and_then(|v| v.as_str()) == Some("agent_message")
-            && let Some(text) = item.get("text").and_then(|v| v.as_str())
-            && !text.trim().is_empty()
-        {
-            last = Some(text.trim().to_string());
-        }
+        let _ = acc.push_line(line);
     }
-    last
+    acc.last_final_agent_message
 }
 
 /// Extract cumulative `(total_input_tokens, total_output_tokens, total_cached_input_tokens)` from a

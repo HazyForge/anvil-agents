@@ -471,3 +471,375 @@ done
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pi_ephemeral_specialist_hardening_c2_h3_h4_h5_l1() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    // 0. C2: `pi/` prefix stripped cleanly in normalize_pi_model and split_provider_model.
+    assert_eq!(
+        anvil_workers::normalize_pi_model("pi/google-ai-ultra/gemini-4-neon:xhigh"),
+        "google-ai-ultra/gemini-4-neon:xhigh"
+    );
+    assert_eq!(
+        anvil_workers::split_provider_model("pi/google-ai-ultra/gemini-4-neon:xhigh"),
+        (Some("google-ai-ultra"), "gemini-4-neon:xhigh")
+    );
+    assert_eq!(
+        anvil_workers::normalize_pi_model("pi/neon:xhigh"),
+        "google-ai-ultra/gemini-4-neon:xhigh"
+    );
+
+    let tmp = std::env::temp_dir().join(format!(
+        "anvil-pi-wi41-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let ws = tmp.join("ws");
+    let sessions = tmp.join("sessions");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&sessions).unwrap();
+
+    let capture_log = tmp.join("capture.jsonl");
+    let setsid_pid_file = tmp.join("setsid.pid");
+    let inherited_pid_file = tmp.join("inherited.pid");
+    let fail_closed_marker = tmp.join("should_not_spawn.marker");
+
+    let mock_bin = tmp.join("mock-pi-wi41");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, os, subprocess, sys, time
+
+argv = sys.argv[1:]
+capture_log = {capture_log:?}
+setsid_pid_file = {setsid_pid_file:?}
+inherited_pid_file = {inherited_pid_file:?}
+fail_closed_marker = {fail_closed_marker:?}
+
+if any("stall-model" in a for a in argv):
+    time.sleep(30)
+    sys.exit(0)
+
+prompt = sys.stdin.read()
+if "MODE=must_not_spawn" in prompt:
+    with open(fail_closed_marker, "w", encoding="utf-8") as f:
+        f.write("spawned")
+    sys.exit(0)
+
+agent_dir = ""
+if "--agent-dir" in argv:
+    idx = argv.index("--agent-dir")
+    if idx + 1 < len(argv):
+        agent_dir = argv[idx + 1]
+
+with open(capture_log, "a", encoding="utf-8") as f:
+    f.write(json.dumps({{
+        "argv": argv,
+        "agent_dir": agent_dir,
+        "stdin_len": len(prompt),
+        "stdin_head": prompt[:32]
+    }}) + "\n")
+
+if "MODE=large_leading_dash" in prompt:
+    ans = f"pi_ok:len={{len(prompt)}}:head={{prompt[:16]}}"
+    print(json.dumps({{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":ans}}],"usage":{{"input":60,"output":15,"cacheRead":10}}}}}}), flush=True)
+    print(json.dumps({{"type":"agent_end","messages":[{{"role":"assistant","content":[{{"type":"text","text":ans}}]}}]}}), flush=True)
+elif "MODE=concurrent_" in prompt:
+    settings_ok = os.path.isfile(os.path.join(agent_dir, "settings.json"))
+    time.sleep(0.15)
+    ans = f"dir={{agent_dir}}|settings={{settings_ok}}"
+    print(json.dumps({{"type":"agent_end","messages":[{{"role":"assistant","content":[{{"type":"text","text":ans}}]}}]}}), flush=True)
+elif "MODE=setsid_grandchild" in prompt:
+    p = subprocess.Popen(["sleep", "120"], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    with open(setsid_pid_file, "w", encoding="utf-8") as f:
+        f.write(str(p.pid))
+    print(json.dumps({{"type":"agent_end","messages":[{{"role":"assistant","content":[{{"type":"text","text":"setsid_pi_ok"}}]}}]}}), flush=True)
+    time.sleep(10)
+elif "MODE=inherited_early_exit" in prompt:
+    p = subprocess.Popen(["sleep", "120"])
+    with open(inherited_pid_file, "w", encoding="utf-8") as f:
+        f.write(str(p.pid))
+    sys.stderr.write("pi crashed before agent_end\n")
+    sys.stderr.flush()
+    os._exit(2)
+elif "MODE=early_eof_no_agent_end" in prompt:
+    print(json.dumps({{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"partial without agent_end"}}]}}}}), flush=True)
+elif "MODE=pretool_then_tool_empty" in prompt:
+    print(json.dumps({{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Checking file first"}}]}}}}) , flush=True)
+    print(json.dumps({{"type":"tool_execution_start","toolCallId":"t1","toolName":"read"}}), flush=True)
+    print(json.dumps({{"type":"tool_execution_end","toolCallId":"t1","toolName":"read","isError":False}}), flush=True)
+    sys.stderr.write("pi diagnostic stderr hint on empty exit-0\n")
+    sys.stderr.flush()
+    print(json.dumps({{"type":"agent_end","messages":[{{"role":"assistant","content":[{{"type":"text","text":"Checking file first"}}]}},{{"role":"toolResult","content":[{{"type":"text","text":"ok"}}]}}]}}), flush=True)
+elif "MODE=transient_error_recovered" in prompt:
+    print(json.dumps({{"type":"message_end","message":{{"role":"assistant","stopReason":"error","errorMessage":"temporary 503 overload","content":[]}}}}), flush=True)
+    print(json.dumps({{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"pi_recovered_ok"}}],"usage":{{"input":30,"output":12,"cacheRead":5}}}}}}), flush=True)
+    print(json.dumps({{"type":"agent_end","messages":[{{"role":"assistant","stopReason":"stop","content":[{{"type":"text","text":"pi_recovered_ok"}}]}}]}}), flush=True)
+"#,
+        capture_log = capture_log.to_string_lossy(),
+        setsid_pid_file = setsid_pid_file.to_string_lossy(),
+        inherited_pid_file = inherited_pid_file.to_string_lossy(),
+        fail_closed_marker = fail_closed_marker.to_string_lossy(),
+    );
+    std::fs::write(&mock_bin, script).unwrap();
+    std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let adapter = std::sync::Arc::new(
+        PiLocalAdapter::new(sessions.clone())
+            .with_pi_binary(&mock_bin)
+            .with_ephemeral_min_timeout_secs(1),
+    );
+    let binding = WorkspaceBinding::local(ws.to_string_lossy().to_string());
+
+    // 1. C2 + H3: `pi/google-ai-ultra/gemini-4-neon:xhigh` strips `pi/` -> `--provider google-ai-ultra
+    //    --model gemini-4-neon:xhigh` + >128 KiB leading-`-` prompt piped via `-p` stdin.
+    let big_prompt = format!(
+        "--no-tools MODE=large_leading_dash\n{}",
+        "P".repeat(160 * 1024)
+    );
+    let out = adapter
+        .run_ephemeral_specialist(
+            &binding,
+            &anvil_workers::EphemeralHarnessRunSpec {
+                model: "pi/google-ai-ultra/gemini-4-neon:xhigh".into(),
+                prompt: big_prompt.clone(),
+                allow_web_research: false,
+                allow_browseros: false,
+                allow_shell: false,
+                timeout_secs: 15,
+            },
+        )
+        .await
+        .expect("pi/ prefixed model + large leading-dash stdin prompt must succeed");
+    assert_eq!(
+        out.final_text,
+        format!("pi_ok:len={}:head=--no-tools MODE=", big_prompt.len())
+    );
+    assert_eq!(
+        out.resolved_model.as_deref(),
+        Some("google-ai-ultra/gemini-4-neon:xhigh")
+    );
+    let caps: Vec<serde_json::Value> = std::fs::read_to_string(&capture_log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let argv: Vec<&str> = caps[0]["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let prov_idx = argv.iter().position(|a| *a == "--provider").unwrap();
+    assert_eq!(argv[prov_idx + 1], "google-ai-ultra", "C2: must not emit --provider pi: {argv:?}");
+    let model_idx = argv.iter().position(|a| *a == "--model").unwrap();
+    assert_eq!(argv[model_idx + 1], "gemini-4-neon:xhigh");
+    assert!(argv.contains(&"-p"), "H3: pi must run with -p reading prompt from stdin: {argv:?}");
+    assert!(!argv.iter().any(|a| a.contains("MODE=large_leading_dash")));
+
+    // 2. H3: Concurrent runs get unique `_ephemeral_runs/<uuid>/pi-agent-dir` dirs & RAII cleanup.
+    let spec_a = anvil_workers::EphemeralHarnessRunSpec {
+        model: "google-ai-ultra/gemini-4-neon".into(),
+        prompt: "MODE=concurrent_a".into(),
+        allow_web_research: false,
+        allow_browseros: false,
+        allow_shell: false,
+        timeout_secs: 15,
+    };
+    let spec_b = anvil_workers::EphemeralHarnessRunSpec {
+        model: "google-ai-ultra/gemini-4-neon".into(),
+        prompt: "MODE=concurrent_b".into(),
+        allow_web_research: false,
+        allow_browseros: false,
+        allow_shell: false,
+        timeout_secs: 15,
+    };
+    let (res_a, res_b) = tokio::join!(
+        adapter.run_ephemeral_specialist(&binding, &spec_a),
+        adapter.run_ephemeral_specialist(&binding, &spec_b)
+    );
+    let text_a = res_a.expect("pi concurrent A ok").final_text;
+    let text_b = res_b.expect("pi concurrent B ok").final_text;
+    assert!(text_a.contains("|settings=True") && text_b.contains("|settings=True"));
+    assert_ne!(text_a, text_b);
+    let dir_a = text_a.strip_prefix("dir=").unwrap().split('|').next().unwrap();
+    let dir_b = text_b.strip_prefix("dir=").unwrap().split('|').next().unwrap();
+    assert!(dir_a.contains("_ephemeral_runs") && dir_b.contains("_ephemeral_runs"));
+    assert!(
+        !std::path::Path::new(dir_a).exists() && !std::path::Path::new(dir_b).exists(),
+        "RAII guard must remove staged pi-agent-dir after run completes"
+    );
+
+    // 3. H3: Staging failure fails closed without spawning pi against host `~/.pi/agent`.
+    let blocking_file = tmp.join("not-a-dir");
+    std::fs::write(&blocking_file, "blocker").unwrap();
+    let fail_adapter = PiLocalAdapter::new(blocking_file)
+        .with_pi_binary(&mock_bin)
+        .with_ephemeral_min_timeout_secs(1);
+    let stage_err = fail_adapter
+        .run_ephemeral_specialist(
+            &binding,
+            &anvil_workers::EphemeralHarnessRunSpec {
+                model: "google-ai-ultra/gemini-4-neon".into(),
+                prompt: "MODE=must_not_spawn".into(),
+                allow_web_research: false,
+                allow_browseros: false,
+                allow_shell: false,
+                timeout_secs: 15,
+            },
+        )
+        .await
+        .expect_err("pi staging failure must fail closed");
+    assert!(
+        stage_err
+            .to_string()
+            .contains("stage isolated ephemeral PI_CODING_AGENT_DIR")
+    );
+    assert!(!fail_closed_marker.exists());
+
+    // 4. H2/H3: >128 KiB stdin + stalled child times out promptly at 2s.
+    let stall_start = std::time::Instant::now();
+    let stall_err = adapter
+        .run_ephemeral_specialist(
+            &binding,
+            &anvil_workers::EphemeralHarnessRunSpec {
+                model: "stall-model".into(),
+                prompt: "Q".repeat(160 * 1024),
+                allow_web_research: false,
+                allow_browseros: false,
+                allow_shell: false,
+                timeout_secs: 2,
+            },
+        )
+        .await
+        .expect_err("stalled pi must time out");
+    assert!(stall_err.to_string().contains("timed out"));
+    assert!(stall_start.elapsed() < Duration::from_secs(8));
+
+    // 5. H4: `setsid()` grandchild reaped on normal exit + inherited-FD early exit finishes promptly.
+    let setsid_out = adapter
+        .run_ephemeral_specialist(
+            &binding,
+            &anvil_workers::EphemeralHarnessRunSpec {
+                model: "google-ai-ultra/gemini-4-neon".into(),
+                prompt: "MODE=setsid_grandchild".into(),
+                allow_web_research: false,
+                allow_browseros: false,
+                allow_shell: false,
+                timeout_secs: 15,
+            },
+        )
+        .await
+        .expect("setsid pi ok");
+    assert_eq!(setsid_out.final_text, "setsid_pi_ok");
+    let setsid_pid: u32 = std::fs::read_to_string(&setsid_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let mut setsid_dead = false;
+    for _ in 0..40 {
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &setsid_pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !alive {
+            setsid_dead = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(setsid_dead, "H4: setsid() grandchild pid {setsid_pid} survived Pi exit");
+
+    let early_start = std::time::Instant::now();
+    let early_err = adapter
+        .run_ephemeral_specialist(
+            &binding,
+            &anvil_workers::EphemeralHarnessRunSpec {
+                model: "google-ai-ultra/gemini-4-neon".into(),
+                prompt: "MODE=inherited_early_exit".into(),
+                allow_web_research: false,
+                allow_browseros: false,
+                allow_shell: false,
+                timeout_secs: 30,
+            },
+        )
+        .await
+        .expect_err("early exit must return Err");
+    assert!(early_start.elapsed() < Duration::from_secs(4));
+    assert!(early_err.to_string().contains("pi crashed before agent_end"));
+    let inh_pid: u32 = std::fs::read_to_string(&inherited_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let inh_alive = std::process::Command::new("kill")
+        .args(["-0", &inh_pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(!inh_alive, "H4: inherited-FD grandchild pid {inh_pid} must be killed");
+
+    // 6. H5 + L1: Early EOF without `agent_end` returns Err; pre-tool text cleared on tool events +
+    //    exit-0 empty output includes stderr excerpt; transient error recovered by clean `agent_end` succeeds.
+    let eof_err = adapter
+        .run_ephemeral_specialist(
+            &binding,
+            &anvil_workers::EphemeralHarnessRunSpec {
+                model: "google-ai-ultra/gemini-4-neon".into(),
+                prompt: "MODE=early_eof_no_agent_end".into(),
+                allow_web_research: false,
+                allow_browseros: false,
+                allow_shell: false,
+                timeout_secs: 15,
+            },
+        )
+        .await
+        .expect_err("early EOF without agent_end must return Err");
+    assert!(eof_err.to_string().contains("agent_end"));
+
+    let empty_err = adapter
+        .run_ephemeral_specialist(
+            &binding,
+            &anvil_workers::EphemeralHarnessRunSpec {
+                model: "google-ai-ultra/gemini-4-neon".into(),
+                prompt: "MODE=pretool_then_tool_empty".into(),
+                allow_web_research: false,
+                allow_browseros: false,
+                allow_shell: false,
+                timeout_secs: 15,
+            },
+        )
+        .await
+        .expect_err("pre-tool text followed by toolResult without post-tool reply must return Err");
+    assert!(
+        empty_err
+            .to_string()
+            .contains("pi diagnostic stderr hint on empty exit-0"),
+        "L1: exit-0 empty output must include stderr excerpt, got: {empty_err}"
+    );
+
+    let recovered = adapter
+        .run_ephemeral_specialist(
+            &binding,
+            &anvil_workers::EphemeralHarnessRunSpec {
+                model: "google-ai-ultra/gemini-4-neon".into(),
+                prompt: "MODE=transient_error_recovered".into(),
+                allow_web_research: false,
+                allow_browseros: false,
+                allow_shell: false,
+                timeout_secs: 15,
+            },
+        )
+        .await
+        .expect("transient error recovered by clean agent_end must succeed");
+    assert_eq!(recovered.final_text, "pi_recovered_ok");
+    assert_eq!(recovered.input_tokens, 35);
+    assert_eq!(recovered.cached_input_tokens, 5);
+    assert_eq!(recovered.output_tokens, 12);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

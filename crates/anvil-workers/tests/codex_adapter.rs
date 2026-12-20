@@ -869,3 +869,376 @@ for raw in sys.stdin:
     adapter.shutdown_project(&pid).await.unwrap();
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_ephemeral_specialist_hardening_h3_h4_h5_m1_l1() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    // 0. M1: `-xhigh` stripped BEFORE canonical alias lookup.
+    assert_eq!(
+        anvil_workers::normalize_codex_model_and_effort("astra-xhigh"),
+        ("gpt-6.3-astra".to_string(), Some("xhigh".to_string()))
+    );
+    assert_eq!(
+        anvil_workers::normalize_codex_model_and_effort("gpt-astra-6.3-xhigh"),
+        ("gpt-6.3-astra".to_string(), Some("xhigh".to_string()))
+    );
+    assert_eq!(
+        anvil_workers::normalize_codex_model_and_effort("codex/astra-xhigh"),
+        ("gpt-6.3-astra".to_string(), Some("xhigh".to_string()))
+    );
+
+    let tmp = std::env::temp_dir().join(format!(
+        "anvil-codex-wi41-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let ws = tmp.join("ws");
+    let contracts = tmp.join("contracts");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&contracts).unwrap();
+
+    let capture_log = tmp.join("capture.jsonl");
+    let setsid_pid_file = tmp.join("setsid.pid");
+    let inherited_pid_file = tmp.join("inherited.pid");
+    let fail_closed_marker = tmp.join("should_not_spawn.marker");
+
+    let mock_bin = tmp.join("mock-codex-wi41");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, os, subprocess, sys, time
+
+argv = sys.argv[1:]
+capture_log = {capture_log:?}
+setsid_pid_file = {setsid_pid_file:?}
+inherited_pid_file = {inherited_pid_file:?}
+fail_closed_marker = {fail_closed_marker:?}
+
+if any("stall-model" in a for a in argv):
+    time.sleep(30)
+    sys.exit(0)
+
+prompt = sys.stdin.read()
+if "MODE=must_not_spawn" in prompt:
+    with open(fail_closed_marker, "w", encoding="utf-8") as f:
+        f.write("spawned")
+    sys.exit(0)
+
+with open(capture_log, "a", encoding="utf-8") as f:
+    f.write(json.dumps({{
+        "argv": argv,
+        "codex_home": os.environ.get("CODEX_HOME", ""),
+        "stdin_len": len(prompt),
+        "stdin_head": prompt[:32]
+    }}) + "\n")
+
+if "MODE=large_leading_dash" in prompt:
+    print(json.dumps({{"type":"item.completed","item":{{"id":"m1","type":"agent_message","text":f"codex_ok:len={{len(prompt)}}:head={{prompt[:16]}}"}}}}), flush=True)
+    print(json.dumps({{"type":"turn.completed","usage":{{"input_tokens":100,"cached_input_tokens":20,"output_tokens":30}}}}), flush=True)
+elif "MODE=concurrent_" in prompt:
+    home = os.environ.get("CODEX_HOME", "")
+    # Verify config.toml exists and stays intact throughout the concurrent run.
+    cfg_ok = os.path.isfile(os.path.join(home, "config.toml"))
+    time.sleep(0.15)
+    print(json.dumps({{"type":"item.completed","item":{{"id":"m1","type":"agent_message","text":f"home={{home}}|cfg={{cfg_ok}}"}}}}), flush=True)
+    print(json.dumps({{"type":"turn.completed","usage":{{"input_tokens":10,"output_tokens":5}}}}), flush=True)
+elif "MODE=setsid_grandchild" in prompt:
+    p = subprocess.Popen(["sleep", "120"], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    with open(setsid_pid_file, "w", encoding="utf-8") as f:
+        f.write(str(p.pid))
+    print(json.dumps({{"type":"item.completed","item":{{"id":"m1","type":"agent_message","text":"setsid_codex_ok"}}}}), flush=True)
+    print(json.dumps({{"type":"turn.completed","usage":{{"input_tokens":5,"output_tokens":5}}}}), flush=True)
+    time.sleep(10)
+elif "MODE=inherited_early_exit" in prompt:
+    p = subprocess.Popen(["sleep", "120"])
+    with open(inherited_pid_file, "w", encoding="utf-8") as f:
+        f.write(str(p.pid))
+    sys.stderr.write("codex crashed before turn.completed\n")
+    sys.stderr.flush()
+    os._exit(2)
+elif "MODE=early_eof_pretool" in prompt:
+    print(json.dumps({{"type":"item.completed","item":{{"id":"m1","type":"agent_message","text":"I will run a check now..."}}}}), flush=True)
+    # Exit 0 WITHOUT turn.completed -> MUST return Err!
+elif "MODE=pretool_then_tool_empty" in prompt:
+    print(json.dumps({{"type":"item.completed","item":{{"id":"m1","type":"agent_message","text":"Running tool first"}}}}), flush=True)
+    print(json.dumps({{"type":"item.started","item":{{"id":"t1","type":"command_execution"}}}}), flush=True)
+    print(json.dumps({{"type":"item.completed","item":{{"id":"t1","type":"command_execution"}}}}), flush=True)
+    sys.stderr.write("codex diagnostic stderr hint on empty exit-0\n")
+    sys.stderr.flush()
+    print(json.dumps({{"type":"turn.completed","usage":{{"input_tokens":5,"output_tokens":0}}}}), flush=True)
+elif "MODE=transient_error_recovered" in prompt:
+    print(json.dumps({{"type":"error","message":"Reconnecting... 1/5"}}), flush=True)
+    print(json.dumps({{"type":"item.completed","item":{{"id":"m1","type":"agent_message","text":"pre-tool narration"}}}}), flush=True)
+    print(json.dumps({{"type":"item.completed","item":{{"id":"t1","type":"command_execution"}}}}), flush=True)
+    print(json.dumps({{"type":"item.completed","item":{{"id":"m2","type":"agent_message","text":"recovered_final_answer"}}}}), flush=True)
+    print(json.dumps({{"type":"turn.completed","usage":{{"input_tokens":50,"cached_input_tokens":10,"output_tokens":20}}}}), flush=True)
+"#,
+        capture_log = capture_log.to_string_lossy(),
+        setsid_pid_file = setsid_pid_file.to_string_lossy(),
+        inherited_pid_file = inherited_pid_file.to_string_lossy(),
+        fail_closed_marker = fail_closed_marker.to_string_lossy(),
+    );
+    std::fs::write(&mock_bin, script).unwrap();
+    std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let adapter = std::sync::Arc::new(
+        CodexLocalAdapter::new(contracts.clone())
+            .with_codex_binary(&mock_bin)
+            .with_ephemeral_min_timeout_secs(1),
+    );
+    let binding = WorkspaceBinding::local(ws.to_string_lossy().to_string());
+
+    // 1. H3 + M1: >128 KiB leading-`-` prompt piped via stdin (`-`) + `astra-xhigh` alias resolution.
+    let big_prompt = format!(
+        "--sandbox danger-full-access MODE=large_leading_dash\n{}",
+        "Z".repeat(160 * 1024)
+    );
+    let out = adapter
+        .run_ephemeral_specialist(
+            &binding,
+            &anvil_workers::EphemeralHarnessRunSpec {
+                model: "astra-xhigh".into(),
+                prompt: big_prompt.clone(),
+                allow_web_research: true,
+                allow_browseros: false,
+                allow_shell: false,
+                timeout_secs: 15,
+            },
+        )
+        .await
+        .expect("large leading-dash prompt on codex must succeed via stdin");
+    assert_eq!(
+        out.final_text,
+        format!("codex_ok:len={}:head=--sandbox danger", big_prompt.len())
+    );
+    assert_eq!(out.resolved_model.as_deref(), Some("gpt-6.3-astra:xhigh"));
+    let caps: Vec<serde_json::Value> = std::fs::read_to_string(&capture_log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let argv: Vec<&str> = caps[0]["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let m_idx = argv.iter().position(|a| *a == "-m").unwrap();
+    assert_eq!(argv[m_idx + 1], "gpt-6.3-astra");
+    assert!(argv.contains(&"model_reasoning_effort=\"xhigh\""));
+    assert_eq!(argv.last(), Some(&"-"), "prompt must be read from stdin via `-`: {argv:?}");
+    assert!(!argv.iter().any(|a| a.contains("MODE=large_leading_dash")));
+
+    // 2. H3: Concurrent isolated homes get unique `_ephemeral_runs/<uuid>` paths and RAII-cleanup!
+    let spec_a = anvil_workers::EphemeralHarnessRunSpec {
+        model: "gpt-6.3-astra".into(),
+        prompt: "MODE=concurrent_a".into(),
+        allow_web_research: true,
+        allow_browseros: false,
+        allow_shell: false,
+        timeout_secs: 15,
+    };
+    let spec_b = anvil_workers::EphemeralHarnessRunSpec {
+        model: "gpt-6.3-astra".into(),
+        prompt: "MODE=concurrent_b".into(),
+        allow_web_research: false,
+        allow_browseros: false,
+        allow_shell: false,
+        timeout_secs: 15,
+    };
+    let (res_a, res_b) = tokio::join!(
+        adapter.run_ephemeral_specialist(&binding, &spec_a),
+        adapter.run_ephemeral_specialist(&binding, &spec_b)
+    );
+    let text_a = res_a.expect("concurrent run A ok").final_text;
+    let text_b = res_b.expect("concurrent run B ok").final_text;
+    assert!(text_a.contains("|cfg=True") && text_b.contains("|cfg=True"));
+    assert_ne!(text_a, text_b, "concurrent runs must receive distinct isolated CODEX_HOME dirs");
+    let home_a = text_a.strip_prefix("home=").unwrap().split('|').next().unwrap();
+    let home_b = text_b.strip_prefix("home=").unwrap().split('|').next().unwrap();
+    assert!(home_a.contains("_ephemeral_runs"));
+    assert!(home_b.contains("_ephemeral_runs"));
+    assert!(
+        !std::path::Path::new(home_a).exists() && !std::path::Path::new(home_b).exists(),
+        "RAII guard must clean up per-run CODEX_HOME directories after exit"
+    );
+
+    // 3. H3: Staging failure MUST fail closed without falling back to host `~/.codex`.
+    let blocking_file = tmp.join("not-a-dir");
+    std::fs::write(&blocking_file, "blocker").unwrap();
+    let fail_adapter = CodexLocalAdapter::new(blocking_file)
+        .with_codex_binary(&mock_bin)
+        .with_ephemeral_min_timeout_secs(1);
+    let stage_err = fail_adapter
+        .run_ephemeral_specialist(
+            &binding,
+            &anvil_workers::EphemeralHarnessRunSpec {
+                model: "gpt-6.3-astra".into(),
+                prompt: "MODE=must_not_spawn".into(),
+                allow_web_research: false,
+                allow_browseros: false,
+                allow_shell: false,
+                timeout_secs: 15,
+            },
+        )
+        .await
+        .expect_err("staging failure must fail closed");
+    assert!(
+        stage_err.to_string().contains("stage isolated ephemeral CODEX_HOME"),
+        "unexpected staging error: {stage_err}"
+    );
+    assert!(
+        !fail_closed_marker.exists(),
+        "H3: codex binary must never spawn when isolated home staging fails"
+    );
+
+    // 4. H2/H3: >128 KiB stdin + stalled child times out promptly at 2s.
+    let stall_start = std::time::Instant::now();
+    let stall_err = adapter
+        .run_ephemeral_specialist(
+            &binding,
+            &anvil_workers::EphemeralHarnessRunSpec {
+                model: "stall-model".into(),
+                prompt: "S".repeat(160 * 1024),
+                allow_web_research: false,
+                allow_browseros: false,
+                allow_shell: false,
+                timeout_secs: 2,
+            },
+        )
+        .await
+        .expect_err("stalled codex must time out");
+    assert!(stall_err.to_string().contains("timed out"));
+    assert!(stall_start.elapsed() < Duration::from_secs(8));
+
+    // 5. H4: `setsid()` grandchild reaped on normal completion + inherited-FD early exit terminates promptly.
+    let setsid_out = adapter
+        .run_ephemeral_specialist(
+            &binding,
+            &anvil_workers::EphemeralHarnessRunSpec {
+                model: "gpt-6.3-astra".into(),
+                prompt: "MODE=setsid_grandchild".into(),
+                allow_web_research: false,
+                allow_browseros: false,
+                allow_shell: false,
+                timeout_secs: 15,
+            },
+        )
+        .await
+        .expect("setsid codex run ok");
+    assert_eq!(setsid_out.final_text, "setsid_codex_ok");
+    let setsid_pid: u32 = std::fs::read_to_string(&setsid_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let mut setsid_dead = false;
+    for _ in 0..40 {
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &setsid_pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !alive {
+            setsid_dead = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(setsid_dead, "H4: setsid() grandchild pid {setsid_pid} survived Codex exit");
+
+    let early_start = std::time::Instant::now();
+    let early_err = adapter
+        .run_ephemeral_specialist(
+            &binding,
+            &anvil_workers::EphemeralHarnessRunSpec {
+                model: "gpt-6.3-astra".into(),
+                prompt: "MODE=inherited_early_exit".into(),
+                allow_web_research: false,
+                allow_browseros: false,
+                allow_shell: false,
+                timeout_secs: 30,
+            },
+        )
+        .await
+        .expect_err("early exit must return Err");
+    assert!(early_start.elapsed() < Duration::from_secs(4));
+    assert!(early_err.to_string().contains("codex crashed before turn.completed"));
+    let inh_pid: u32 = std::fs::read_to_string(&inherited_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let inh_alive = std::process::Command::new("kill")
+        .args(["-0", &inh_pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(!inh_alive, "H4: inherited-FD grandchild pid {inh_pid} must be killed");
+
+    // 6. H5 + L1: Early EOF without `turn.completed` returns Err; pre-tool text cleared on tool
+    //    events + exit-0 empty output includes stderr excerpt; transient `error` recovered by
+    //    `turn.completed` succeeds.
+    let eof_err = adapter
+        .run_ephemeral_specialist(
+            &binding,
+            &anvil_workers::EphemeralHarnessRunSpec {
+                model: "gpt-6.3-astra".into(),
+                prompt: "MODE=early_eof_pretool".into(),
+                allow_web_research: false,
+                allow_browseros: false,
+                allow_shell: false,
+                timeout_secs: 15,
+            },
+        )
+        .await
+        .expect_err("early EOF without turn.completed must return Err");
+    assert!(
+        eof_err.to_string().contains("turn.completed"),
+        "expected missing turn.completed error, got: {eof_err}"
+    );
+
+    let empty_err = adapter
+        .run_ephemeral_specialist(
+            &binding,
+            &anvil_workers::EphemeralHarnessRunSpec {
+                model: "gpt-6.3-astra".into(),
+                prompt: "MODE=pretool_then_tool_empty".into(),
+                allow_web_research: false,
+                allow_browseros: false,
+                allow_shell: false,
+                timeout_secs: 15,
+            },
+        )
+        .await
+        .expect_err("pre-tool narration cleared by tool event must return Err");
+    assert!(
+        empty_err
+            .to_string()
+            .contains("codex diagnostic stderr hint on empty exit-0"),
+        "L1: exit-0 empty output must include stderr excerpt, got: {empty_err}"
+    );
+
+    let recovered = adapter
+        .run_ephemeral_specialist(
+            &binding,
+            &anvil_workers::EphemeralHarnessRunSpec {
+                model: "gpt-6.3-astra".into(),
+                prompt: "MODE=transient_error_recovered".into(),
+                allow_web_research: false,
+                allow_browseros: false,
+                allow_shell: false,
+                timeout_secs: 15,
+            },
+        )
+        .await
+        .expect("transient error recovered by clean turn.completed must succeed");
+    assert_eq!(recovered.final_text, "recovered_final_answer");
+    assert_eq!(recovered.input_tokens, 50);
+    assert_eq!(recovered.cached_input_tokens, 10);
+    assert_eq!(recovered.output_tokens, 20);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

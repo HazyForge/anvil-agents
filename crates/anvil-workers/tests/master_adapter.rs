@@ -29,6 +29,8 @@ struct MockChildAdapter {
     contracts: RwLock<HashMap<ProjectId, String>>,
     snapshots: RwLock<HashMap<ProjectId, ThreadSnapshot>>,
     dispatches: Mutex<Vec<(DispatchMode, String)>>,
+    ephemeral_calls: Mutex<Vec<anvil_workers::EphemeralHarnessRunSpec>>,
+    ephemeral_resolved_model_override: Mutex<Option<String>>,
     answered: Mutex<Vec<(String, BuilderUserInputResolution)>>,
     aborted: Mutex<usize>,
     shutdowns: Mutex<usize>,
@@ -48,6 +50,8 @@ impl MockChildAdapter {
             contracts: RwLock::new(HashMap::new()),
             snapshots: RwLock::new(HashMap::new()),
             dispatches: Mutex::new(Vec::new()),
+            ephemeral_calls: Mutex::new(Vec::new()),
+            ephemeral_resolved_model_override: Mutex::new(None),
             answered: Mutex::new(Vec::new()),
             aborted: Mutex::new(0),
             shutdowns: Mutex::new(0),
@@ -146,6 +150,27 @@ impl WorkerHarnessAdapter for MockChildAdapter {
         question: &str,
     ) -> anvil_workers::Result<String> {
         Ok(format!("consult({model}): {question}"))
+    }
+
+    async fn run_ephemeral_specialist(
+        &self,
+        _binding: &WorkspaceBinding,
+        spec: &anvil_workers::EphemeralHarnessRunSpec,
+    ) -> anvil_workers::Result<anvil_workers::EphemeralHarnessRunOutput> {
+        self.ephemeral_calls.lock().await.push(spec.clone());
+        let resolved = self
+            .ephemeral_resolved_model_override
+            .lock()
+            .await
+            .clone()
+            .unwrap_or_else(|| spec.model.clone());
+        Ok(anvil_workers::EphemeralHarnessRunOutput {
+            final_text: format!("ok:{}", spec.model),
+            resolved_model: Some(resolved),
+            input_tokens: 11,
+            output_tokens: 7,
+            cached_input_tokens: 3,
+        })
     }
 
     async fn discover_external_sessions(
@@ -543,6 +568,80 @@ async fn master_adapter_drives_subordinate_through_uds_bridge_and_tracks_paired_
     assert_eq!(*mock_master.shutdowns.lock().await, 1);
     assert_eq!(*mock_sub.shutdowns.lock().await, 1);
     assert!(!sock_path.exists());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn master_ephemeral_specialist_propagates_effort_allow_shell_and_single_prefixed_resolved_model()
+{
+    let tmp = std::env::temp_dir().join(format!("anvil-master-wi41-{}", Uuid::new_v4()));
+    let ws = tmp.join("repo");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let mock_agy = Arc::new(MockChildAdapter::new(HarnessKind::Agy, false));
+    let mock_claude = Arc::new(MockChildAdapter::new(HarnessKind::Claude, false));
+    let mock_codex = Arc::new(MockChildAdapter::new(HarnessKind::Codex, false));
+
+    let mut children: HashMap<HarnessKind, Arc<dyn WorkerHarnessAdapter>> = HashMap::new();
+    children.insert(HarnessKind::Agy, mock_agy.clone());
+    children.insert(HarnessKind::Claude, mock_claude.clone());
+    children.insert(HarnessKind::Codex, mock_codex.clone());
+
+    let adapter = MasterHarnessAdapter::with_child_adapters(tmp.join("contracts"), children);
+    let binding = WorkspaceBinding::local(ws.to_string_lossy().to_string());
+
+    // 1. Colon pair spec propagates effort & allow_shell and emits single-prefixed `agy/<model>`.
+    *mock_agy.ephemeral_resolved_model_override.lock().await =
+        Some("gemini-4-neon-xhigh".to_string());
+    let out1 = adapter
+        .run_ephemeral_specialist(
+            &binding,
+            &anvil_workers::EphemeralHarnessRunSpec {
+                model: "agy:gemini-4-neon:xhigh -> codex:gpt-6.3-astra:xhigh".into(),
+                prompt: "audit master".into(),
+                allow_web_research: true,
+                allow_browseros: true,
+                allow_shell: false,
+                timeout_secs: 120,
+            },
+        )
+        .await
+        .expect("master ephemeral run 1 ok");
+    assert_eq!(out1.resolved_model.as_deref(), Some("agy/gemini-4-neon-xhigh"));
+    let agy_calls = mock_agy.ephemeral_calls.lock().await;
+    assert_eq!(agy_calls.len(), 1);
+    assert_eq!(agy_calls[0].model, "gemini-4-neon:xhigh");
+    assert!(!agy_calls[0].allow_shell);
+    drop(agy_calls);
+
+    // 2. Slash-qualified pair spec & already-prefixed child output must NEVER double-prefix
+    //    (e.g. `master:agy:...` or `agy/agy:...`).
+    *mock_claude.ephemeral_resolved_model_override.lock().await =
+        Some("master:claude:claude-opus-5-5:high".to_string());
+    let out2 = adapter
+        .run_ephemeral_specialist(
+            &binding,
+            &anvil_workers::EphemeralHarnessRunSpec {
+                model: "master/claude-cli/claude-opus-5-5:high -> codex/astra-xhigh".into(),
+                prompt: "audit with shell".into(),
+                allow_web_research: false,
+                allow_browseros: false,
+                allow_shell: true,
+                timeout_secs: 180,
+            },
+        )
+        .await
+        .expect("master ephemeral run 2 ok");
+    assert_eq!(
+        out2.resolved_model.as_deref(),
+        Some("claude/claude-opus-5-5:high"),
+        "M1: resolved_model must be single-prefixed without master: or duplicate harness prefix"
+    );
+    let claude_calls = mock_claude.ephemeral_calls.lock().await;
+    assert_eq!(claude_calls.len(), 1);
+    assert_eq!(claude_calls[0].model, "claude-opus-5-5:high");
+    assert!(claude_calls[0].allow_shell);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

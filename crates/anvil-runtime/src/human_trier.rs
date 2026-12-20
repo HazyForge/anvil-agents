@@ -607,6 +607,7 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
             prompt,
             allow_web_research: false,
             allow_browseros: true,
+            allow_shell: false,
             timeout_secs: 720,
         };
         let run_out = workers

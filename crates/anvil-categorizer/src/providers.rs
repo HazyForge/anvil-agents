@@ -2103,33 +2103,50 @@ pub struct AgyCliModel {
     agy_bin: PathBuf,
     display_name: String,
     agy_model: String,
+    agy_effort: Option<String>,
     pool: &'static str,
     timeout: Duration,
     respect_exhaustion_latch: bool,
 }
 
 impl AgyCliModel {
+    fn parse_model_and_display(raw_spec: &str) -> HarnessResult<(String, Option<String>, String)> {
+        let trimmed = raw_spec.trim();
+        let raw_after_prefix = trimmed
+            .strip_prefix("agy/")
+            .or_else(|| trimmed.strip_prefix("antigravity/"))
+            .unwrap_or(trimmed)
+            .trim();
+        if raw_after_prefix.is_empty() {
+            return Err(HarnessError::Config("agy model spec cannot be empty".into()));
+        }
+        let (agy_model, agy_effort) = anvil_projects::normalize_agy_model_and_effort(trimmed);
+        let display_name = match &agy_effort {
+            Some(e)
+                if !agy_model
+                    .to_ascii_lowercase()
+                    .ends_with(&format!("-{}", e.to_ascii_lowercase())) =>
+            {
+                format!("agy/{agy_model}:{e}")
+            }
+            _ => format!("agy/{agy_model}"),
+        };
+        Ok((agy_model, agy_effort, display_name))
+    }
+
     pub fn new(raw_spec: &str) -> HarnessResult<Self> {
         let agy_bin = resolve_cli_binary("ANVIL_AGY_BIN", "agy").ok_or_else(|| {
             HarnessError::Config(
                 "`agy` CLI binary not found (set ANVIL_AGY_BIN or install Antigravity CLI)".into(),
             )
         })?;
-        let trimmed = raw_spec.trim();
-        let agy_model = trimmed
-            .strip_prefix("agy/")
-            .unwrap_or(trimmed)
-            .trim()
-            .to_string();
-        if agy_model.is_empty() {
-            return Err(HarnessError::Config("agy model spec cannot be empty".into()));
-        }
-        let display_name = format!("agy/{agy_model}");
+        let (agy_model, agy_effort, display_name) = Self::parse_model_and_display(raw_spec)?;
         let pool = pool_for_model_spec(&display_name).unwrap_or("google-ai-ultra");
         Ok(Self {
             agy_bin,
             display_name,
             agy_model,
+            agy_effort,
             pool,
             timeout: DEFAULT_CLI_TIMEOUT,
             respect_exhaustion_latch: true,
@@ -2143,14 +2160,14 @@ impl AgyCliModel {
 
     #[cfg(test)]
     fn with_binary_for_test(agy_bin: PathBuf, raw_spec: &str) -> Self {
-        let trimmed = raw_spec.trim();
-        let agy_model = trimmed.strip_prefix("agy/").unwrap_or(trimmed).trim().to_string();
-        let display_name = format!("agy/{agy_model}");
+        let (agy_model, agy_effort, display_name) =
+            Self::parse_model_and_display(raw_spec).expect("valid agy test spec");
         let pool = pool_for_model_spec(&display_name).unwrap_or("google-ai-ultra");
         Self {
             agy_bin,
             display_name,
             agy_model,
+            agy_effort,
             pool,
             timeout: Duration::from_secs(30),
             respect_exhaustion_latch: false,
@@ -2178,6 +2195,9 @@ impl AgyCliModel {
             .arg("--disable-slash-commands")
             .arg("--model")
             .arg(&self.agy_model);
+        if let Some(ref effort) = self.agy_effort {
+            cmd.arg("--effort").arg(effort);
+        }
         if let Some(schema_json) = schema_opt {
             cmd.arg("--json-schema").arg(schema_json);
         }
@@ -2481,30 +2501,43 @@ pub struct ClaudeCliModel {
     claude_bin: PathBuf,
     display_name: String,
     claude_model: String,
+    claude_effort: Option<String>,
     timeout: Duration,
     respect_exhaustion_latch: bool,
 }
 
 impl ClaudeCliModel {
-    pub fn new(raw_spec: &str) -> HarnessResult<Self> {
-        let claude_bin = resolve_cli_binary("ANVIL_CLAUDE_BIN", "claude").ok_or_else(|| {
-            HarnessError::Config("`claude` CLI binary not found (set ANVIL_CLAUDE_BIN)".into())
-        })?;
+    fn parse_model_and_display(raw_spec: &str) -> HarnessResult<(String, Option<String>, String)> {
         let trimmed = raw_spec.trim();
-        let claude_model = trimmed
+        let raw_after_prefix = trimmed
             .strip_prefix("claude-cli/")
+            .or_else(|| trimmed.strip_prefix("claude/"))
             .unwrap_or(trimmed)
-            .trim()
-            .to_string();
-        if claude_model.is_empty() {
+            .trim();
+        if raw_after_prefix.is_empty() {
             return Err(HarnessError::Config(
                 "claude-cli model spec cannot be empty".into(),
             ));
         }
+        let (claude_model, claude_effort) =
+            anvil_projects::normalize_claude_model_and_effort(trimmed);
+        let display_name = match &claude_effort {
+            Some(e) => format!("claude-cli/{claude_model}:{e}"),
+            None => format!("claude-cli/{claude_model}"),
+        };
+        Ok((claude_model, claude_effort, display_name))
+    }
+
+    pub fn new(raw_spec: &str) -> HarnessResult<Self> {
+        let claude_bin = resolve_cli_binary("ANVIL_CLAUDE_BIN", "claude").ok_or_else(|| {
+            HarnessError::Config("`claude` CLI binary not found (set ANVIL_CLAUDE_BIN)".into())
+        })?;
+        let (claude_model, claude_effort, display_name) = Self::parse_model_and_display(raw_spec)?;
         Ok(Self {
             claude_bin,
-            display_name: format!("claude-cli/{claude_model}"),
+            display_name,
             claude_model,
+            claude_effort,
             timeout: DEFAULT_CLI_TIMEOUT,
             respect_exhaustion_latch: true,
         })
@@ -2517,16 +2550,13 @@ impl ClaudeCliModel {
 
     #[cfg(test)]
     fn with_binary_for_test(claude_bin: PathBuf, raw_spec: &str) -> Self {
-        let trimmed = raw_spec.trim();
-        let claude_model = trimmed
-            .strip_prefix("claude-cli/")
-            .unwrap_or(trimmed)
-            .trim()
-            .to_string();
+        let (claude_model, claude_effort, display_name) =
+            Self::parse_model_and_display(raw_spec).expect("valid claude-cli test spec");
         Self {
             claude_bin,
-            display_name: format!("claude-cli/{claude_model}"),
+            display_name,
             claude_model,
+            claude_effort,
             timeout: Duration::from_secs(30),
             respect_exhaustion_latch: false,
         }
@@ -2550,6 +2580,9 @@ impl ClaudeCliModel {
             .arg("--strict-mcp-config")
             .arg("--model")
             .arg(&self.claude_model);
+        if let Some(ref effort) = self.claude_effort {
+            cmd.arg("--effort").arg(effort);
+        }
         if let Some(sid) = resume_session_id
             && !sid.trim().is_empty()
         {
@@ -4060,5 +4093,70 @@ fi
             parts[pos + 1].to_string()
         };
         assert_eq!(extract_sid(pturns[0]), extract_sid(pturns[1]));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_and_agy_cli_models_split_effort_into_flag_instead_of_model_arg() {
+        let tmp = TempSessionDirGuard::create("anvil-test-cli-effort").unwrap();
+
+        // 1. ClaudeCliModel: `claude-cli/claude-sonnet-5-5:high` -> `--model claude-sonnet-5-5 --effort high`
+        let claude_log = tmp.path().join("claude-effort.log");
+        let claude_script = format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+cat >/dev/null
+printf '%s\n' "$*" > "{log}"
+echo '{{"session_id":"c-eff","is_error":false,"result":"ok_claude","usage":{{"input_tokens":10,"output_tokens":4}}}}'
+"#,
+            log = claude_log.display(),
+        );
+        let claude_bin = write_mock_cli_script(tmp.path(), "mock-claude-eff", &claude_script);
+        let claude =
+            ClaudeCliModel::with_binary_for_test(claude_bin, "claude-cli/claude-sonnet-5-5:high");
+        let hc = harness::prelude::Harness::builder(claude)
+            .max_turns(2)
+            .build()
+            .unwrap();
+        let out_c = hc.run("ping").await.unwrap();
+        assert_eq!(out_c.final_message.content, "ok_claude");
+        let cargs = std::fs::read_to_string(&claude_log).unwrap();
+        assert!(
+            cargs.contains("--model claude-sonnet-5-5") && cargs.contains("--effort high"),
+            "expected split --model and --effort for ClaudeCliModel, got: {cargs}"
+        );
+        assert!(
+            !cargs.contains("claude-sonnet-5-5:high"),
+            "effort suffix must not be passed inside --model: {cargs}"
+        );
+
+        // 2. AgyCliModel: `agy/gemini-4-neon-high:low` -> `--model gemini-4-neon-low --effort low`
+        let agy_log = tmp.path().join("agy-effort.log");
+        let agy_script = format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+cat >/dev/null
+printf '%s\n' "$*" > "{log}"
+echo '{{"event":"result","result":{{"status":"SUCCESS","response":"ok_agy","usage":{{"input_tokens":10,"output_tokens":4}}}}}}'
+"#,
+            log = agy_log.display(),
+        );
+        let agy_bin = write_mock_cli_script(tmp.path(), "mock-agy-eff", &agy_script);
+        let agy = AgyCliModel::with_binary_for_test(agy_bin, "agy/gemini-4-neon-high:low");
+        let ha = harness::prelude::Harness::builder(agy)
+            .max_turns(2)
+            .build()
+            .unwrap();
+        let out_a = ha.run("ping").await.unwrap();
+        assert_eq!(out_a.final_message.content, "ok_agy");
+        let aargs = std::fs::read_to_string(&agy_log).unwrap();
+        assert!(
+            aargs.contains("--model gemini-4-neon-low") && aargs.contains("--effort low"),
+            "expected normalized --model and --effort for AgyCliModel, got: {aargs}"
+        );
+        assert!(
+            !aargs.contains(":low"),
+            "effort suffix must not be passed inside --model: {aargs}"
+        );
     }
 }

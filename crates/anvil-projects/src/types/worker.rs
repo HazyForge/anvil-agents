@@ -8,6 +8,8 @@ use super::id::{ProjectId, WorkItemId};
 
 pub const LOCAL_WORKER_ID: &str = "local";
 pub const DEFAULT_BUILDER_MODEL: &str = "google-ai-ultra/gemini-4-neon";
+pub const DEFAULT_CLAUDE_MODEL: &str = "claude-opus-5-5";
+pub const DEFAULT_AGY_MODEL: &str = "gemini-4-neon-high";
 pub const DEFAULT_MASTER_PAIR_SPEC: &str = "agy:gemini-4-neon-high -> codex:gpt-6.3-astra";
 pub const DEFAULT_DESIRED_WORKTREE_LIMIT: u8 = 3;
 
@@ -97,7 +99,7 @@ impl HarnessKind {
         match raw.trim().to_ascii_lowercase().as_str() {
             "pi" | "pi.dev" | "pi-dev" => Some(Self::Pi),
             "codex" | "codex-cli" => Some(Self::Codex),
-            "claude" | "claude-code" | "claude-opus" | "opus" => Some(Self::Claude),
+            "claude" | "claude-cli" | "claude-code" | "claude-opus" | "opus" => Some(Self::Claude),
             "agy" | "antigravity" | "antigravity-cli" => Some(Self::Agy),
             "opencode" | "open-code" => Some(Self::OpenCode),
             "master" | "paired" | "driver" | "master-driver" | "master_driver" => {
@@ -247,7 +249,19 @@ impl MasterHarnessSpec {
     /// - Explicit `"<master_harness>[:<master_model>] -> <sub_harness>[:<sub_model>][ | supervisor|rw|ro]"`
     ///   (also accepts `=>`, `→`, or `drives` as separator)
     pub fn parse(raw: &str) -> std::result::Result<Self, String> {
-        let trimmed = raw.trim();
+        let mut trimmed = raw.trim();
+        if let Some((head, rest)) = trimmed.split_once('/')
+            && HarnessKind::parse_loose(head) == Some(HarnessKind::Master)
+            && !rest.trim().is_empty()
+        {
+            trimmed = rest.trim();
+        } else if let Some((head, rest)) = trimmed.split_once(':')
+            && HarnessKind::parse_loose(head) == Some(HarnessKind::Master)
+            && !rest.trim().is_empty()
+            && !is_valid_reasoning_effort(rest)
+        {
+            trimmed = rest.trim();
+        }
         if trimmed.is_empty()
             || matches!(
                 trimmed.to_ascii_lowercase().as_str(),
@@ -399,8 +413,24 @@ fn parse_pair_endpoint(raw: &str, is_master: bool) -> std::result::Result<(Harne
         ));
     }
     // Split `<harness>:<model>` only when the prefix before `:` is a known HarnessKind
-    // (preserving `provider/model:effort` when someone omits harness prefix).
+    // and the suffix is not a bare reasoning-effort token (preserving `opus:high` and
+    // `provider/model:effort` when someone omits harness prefix).
     if let Some((prefix, rest)) = trimmed.split_once(':')
+        && let Some(harness) = HarnessKind::parse_loose(prefix)
+        && !is_valid_reasoning_effort(rest)
+    {
+        let model = rest.trim();
+        let resolved_model = if model.is_empty() {
+            default_pair_model_for_harness(harness).to_string()
+        } else {
+            model.to_string()
+        };
+        return Ok((harness, resolved_model));
+    }
+
+    // Split canonical `<harness>/<model>` prefixes (`agy/...`, `claude/...`, `claude-cli/...`,
+    // `codex/...`, `pi/...`) BEFORE the generic provider/model `Pi` fallback.
+    if let Some((prefix, rest)) = trimmed.split_once('/')
         && let Some(harness) = HarnessKind::parse_loose(prefix)
     {
         let model = rest.trim();
@@ -496,6 +526,153 @@ pub fn split_model_and_effort(raw: &str) -> (String, Option<String>) {
         );
     }
     (trimmed.to_string(), None)
+}
+
+/// Split a Claude model string (e.g. `claude-cli/claude-opus-5-5:xhigh`, `haiku 5.5`) into
+/// `(exact_claude_model_id, optional_cli_effort)`.
+pub fn normalize_claude_model_and_effort(raw: &str) -> (String, Option<String>) {
+    let (without_effort, explicit_effort) = split_model_and_effort(raw);
+    let mut trimmed = without_effort.trim();
+    if let Some((prefix, rest)) = trimmed.split_once(':')
+        && HarnessKind::parse_loose(prefix) == Some(HarnessKind::Claude)
+        && !rest.trim().is_empty()
+    {
+        trimmed = rest.trim();
+    }
+    if trimmed.is_empty() {
+        return (DEFAULT_CLAUDE_MODEL.to_string(), explicit_effort);
+    }
+    let bare = trimmed
+        .split_once('/')
+        .map(|(_, right)| right.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed);
+    let lower = bare.to_ascii_lowercase();
+    let normalized = match lower.as_str() {
+        "opus" | "claude-opus" | "opus-5-5" | "opus 5.5" | "claude opus 5.5" | "claude-opus-5.5" => {
+            DEFAULT_CLAUDE_MODEL.to_string()
+        }
+        "sonnet"
+        | "claude-sonnet"
+        | "sonnet-5-5"
+        | "sonnet 5.5"
+        | "claude sonnet 5.5"
+        | "claude-sonnet-5.5" => "claude-sonnet-5-5".to_string(),
+        "haiku"
+        | "claude-haiku"
+        | "haiku-5-5"
+        | "haiku 5.5"
+        | "claude haiku 5.5"
+        | "claude-haiku-5.5" => "claude-haiku-5-5".to_string(),
+        _ => bare.to_string(),
+    };
+    (normalized, explicit_effort)
+}
+
+/// Split an Antigravity CLI model string into `(exact_agy_model_slug, optional_cli_effort)`.
+///
+/// When an explicit `:<effort>` override is present (e.g. `gemini-4-neon-high:low` or
+/// `claude-sonnet-5-5-high:low`), any conflicting trailing `-(low|medium|high|xhigh)` suffix
+/// on the base slug is stripped before remapping to the target effort tier.
+pub fn normalize_agy_model_and_effort(raw: &str) -> (String, Option<String>) {
+    let (without_effort, explicit_effort) = split_model_and_effort(raw);
+    let mut trimmed = without_effort.trim();
+    if let Some((prefix, rest)) = trimmed.split_once(':')
+        && HarnessKind::parse_loose(prefix) == Some(HarnessKind::Agy)
+        && !rest.trim().is_empty()
+    {
+        trimmed = rest.trim();
+    }
+    if trimmed.is_empty() {
+        return (
+            DEFAULT_AGY_MODEL.to_string(),
+            explicit_effort.or_else(|| Some("high".to_string())),
+        );
+    }
+    let bare = trimmed
+        .split_once('/')
+        .map(|(_, right)| right.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed);
+    let lower = bare.to_ascii_lowercase();
+    let lower_for_match = if explicit_effort.is_some() {
+        lower
+            .strip_suffix("-xhigh")
+            .or_else(|| lower.strip_suffix("-high"))
+            .or_else(|| lower.strip_suffix("-medium"))
+            .or_else(|| lower.strip_suffix("-low"))
+            .filter(|s| !s.is_empty())
+            .unwrap_or(lower.as_str())
+    } else {
+        lower.as_str()
+    };
+    let slug = match (lower_for_match, explicit_effort.as_deref()) {
+        ("neon" | "gemini-4-neon" | "gemini 4 neon", Some("xhigh" | "max")) => {
+            "gemini-4-neon-xhigh".to_string()
+        }
+        ("neon" | "gemini-4-neon" | "gemini 4 neon", Some("medium")) => {
+            "gemini-4-neon-medium".to_string()
+        }
+        ("neon" | "gemini-4-neon" | "gemini 4 neon", Some("low")) => {
+            "gemini-4-neon-low".to_string()
+        }
+        ("neon" | "neon-high" | "gemini-4-neon" | "gemini 4 neon", _) => {
+            DEFAULT_AGY_MODEL.to_string()
+        }
+        ("neon-xhigh" | "gemini 4 neon xhigh", _) => "gemini-4-neon-xhigh".to_string(),
+        ("neon-medium" | "gemini 4 neon medium", _) => "gemini-4-neon-medium".to_string(),
+        ("neon-low" | "gemini 4 neon low", _) => "gemini-4-neon-low".to_string(),
+        ("carbon" | "gemini-4-carbon" | "gemini 4 carbon", Some("medium")) => {
+            "gemini-4-carbon-medium".to_string()
+        }
+        ("carbon" | "gemini-4-carbon" | "gemini 4 carbon", Some("low")) => {
+            "gemini-4-carbon-low".to_string()
+        }
+        ("carbon" | "carbon-high" | "gemini-4-carbon" | "gemini 4 carbon", _) => {
+            "gemini-4-carbon-high".to_string()
+        }
+        ("hydrogen" | "gemini-4-hydrogen" | "gemini 4 hydrogen", Some("xhigh" | "max")) => {
+            "gemini-4-hydrogen-xhigh".to_string()
+        }
+        ("hydrogen" | "gemini-4-hydrogen" | "gemini 4 hydrogen", Some("medium")) => {
+            "gemini-4-hydrogen-medium".to_string()
+        }
+        ("hydrogen" | "gemini-4-hydrogen" | "gemini 4 hydrogen", Some("low")) => {
+            "gemini-4-hydrogen-low".to_string()
+        }
+        ("hydrogen" | "hydrogen-high" | "gemini-4-hydrogen" | "gemini 4 hydrogen", _) => {
+            "gemini-4-hydrogen-high".to_string()
+        }
+        ("claude-sonnet-5-5" | "claude sonnet 5.5" | "sonnet", Some("low")) => {
+            "claude-sonnet-5-5-low".to_string()
+        }
+        ("claude-sonnet-5-5" | "claude sonnet 5.5" | "sonnet", Some("medium")) => {
+            "claude-sonnet-5-5-medium".to_string()
+        }
+        ("claude-sonnet-5-5" | "claude sonnet 5.5" | "sonnet", _) => {
+            "claude-sonnet-5-5-high".to_string()
+        }
+        ("claude-opus-5-5" | "claude opus 5.5" | "opus", Some("low")) => {
+            "claude-opus-5-5-low".to_string()
+        }
+        ("claude-opus-5-5" | "claude opus 5.5" | "opus", Some("medium")) => {
+            "claude-opus-5-5-medium".to_string()
+        }
+        ("claude-opus-5-5" | "claude opus 5.5" | "opus", _) => {
+            "claude-opus-5-5-high".to_string()
+        }
+        _ => bare.to_string(),
+    };
+    let inferred_effort = explicit_effort.or_else(|| {
+        let sl = slug.to_ascii_lowercase();
+        for lvl in ["xhigh", "high", "medium", "low"] {
+            if sl.ends_with(&format!("-{lvl}")) {
+                return Some(lvl.to_string());
+            }
+        }
+        None
+    });
+    (slug, inferred_effort)
 }
 
 /// Live dual-harness telemetry attached to a `HarnessKind::Master` thread snapshot so Iso Studio

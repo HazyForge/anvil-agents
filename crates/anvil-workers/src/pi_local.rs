@@ -24,10 +24,12 @@ use crate::pi_sessions::{
     default_pi_sessions_root, discover_pi_external_sessions, extract_message_text, truncate_line,
 };
 use crate::ports::WorkerHarnessAdapter;
-use crate::runtime::{HarnessCapabilities, ManagedRuntimeState};
+use crate::runtime::{
+    HarnessCapabilities, ManagedRuntimeState, run_ephemeral_streaming_process,
+};
 use crate::skills::{
     BuilderLaunchScope, apply_launch_scope_extra_env, resolve_skill_sources,
-    stage_pi_isolated_agent_dir, stage_pi_isolated_agent_dir_with_mcp,
+    stage_pi_ephemeral_run_agent_dir, stage_pi_isolated_agent_dir_with_mcp,
 };
 use crate::types::{
     BuilderQuestionItem, BuilderQuestionOption, BuilderUserInputResolution, CanonicalThreadEvent,
@@ -189,6 +191,7 @@ pub struct PiLocalAdapter {
     raw_events_tx: broadcast::Sender<RawHarnessEmit>,
     processes: RwLock<HashMap<ProjectId, Arc<ManagedPiProcess>>>,
     launch_scopes: RwLock<HashMap<ProjectId, BuilderLaunchScope>>,
+    ephemeral_min_timeout_secs: u64,
 }
 
 impl PiLocalAdapter {
@@ -204,11 +207,17 @@ impl PiLocalAdapter {
             raw_events_tx,
             processes: RwLock::new(HashMap::new()),
             launch_scopes: RwLock::new(HashMap::new()),
+            ephemeral_min_timeout_secs: 30,
         }
     }
 
     pub fn with_pi_binary(mut self, path: impl Into<PathBuf>) -> Self {
         self.pi_binary = path.into();
+        self
+    }
+
+    pub fn with_ephemeral_min_timeout_secs(mut self, min_secs: u64) -> Self {
+        self.ephemeral_min_timeout_secs = min_secs.clamp(1, 900);
         self
     }
 
@@ -333,6 +342,12 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
         }
         let desired_model = normalize_pi_model(model);
         let (provider_opt, model_id) = split_provider_model(&desired_model);
+        let (_staged_agent_dir, _) =
+            stage_pi_ephemeral_run_agent_dir(&self.managed_sessions_root, None).map_err(|e| {
+                WorkerError::Process(format!(
+                    "failed to stage isolated ephemeral PI_CODING_AGENT_DIR (refusing unisolated fallback): {e}"
+                ))
+            })?;
 
         let mut cmd = Command::new(&self.pi_binary);
         cmd.arg("--mode")
@@ -344,20 +359,17 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
             .arg("--no-extensions")
             .arg("--no-prompt-templates")
             .arg("--tools")
-            .arg("read,grep,find,ls");
-        if let Ok(agent_dir) =
-            stage_pi_isolated_agent_dir(&self.managed_sessions_root, "_side_consult")
-        {
-            cmd.arg("--agent-dir").arg(agent_dir);
-        }
+            .arg("read,grep,find,ls")
+            .arg("--agent-dir")
+            .arg(_staged_agent_dir.path());
         if let Some(provider) = provider_opt {
             cmd.arg("--provider").arg(provider);
         }
         cmd.arg("--model")
             .arg(model_id)
-            .arg(question)
+            .arg("-p")
             .current_dir(&ws_path)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         anvil_cli_runtime::configure_process_group(&mut cmd);
@@ -368,78 +380,55 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
                 self.pi_binary.display()
             ))
         })?;
-        let mut pg_guard = anvil_cli_runtime::ProcessGroupKillGuard::new(child.id());
-        let output = match tokio::time::timeout(Duration::from_secs(45), child.wait_with_output()).await {
-            Ok(res) => {
-                pg_guard.disarm();
-                res.map_err(|e| WorkerError::Process(format!("pi side consultation I/O failed: {e}")))?
-            }
-            Err(_) => {
-                drop(pg_guard);
-                return Err(WorkerError::Process(
-                    "read-only side consultation timed out after 45s".into(),
-                ));
-            }
-        };
+        let mut acc = PiJsonStreamAccumulator::default();
+        let summary = run_ephemeral_streaming_process(
+            child,
+            Some(question.as_bytes().to_vec()),
+            Duration::from_secs(45),
+            |line| acc.push_line(line),
+        )
+        .await?;
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let mut last_assistant: Option<String> = None;
-        for line in stdout.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-                continue;
-            };
-            match val.get("type").and_then(|v| v.as_str()) {
-                Some("message_end") => {
-                    if let Some(msg) = val.get("message")
-                        && msg.get("role").and_then(|v| v.as_str()) == Some("assistant")
-                    {
-                        let text = extract_message_text(msg);
-                        if !text.is_empty() {
-                            last_assistant = Some(text);
-                        }
-                    }
-                }
-                Some("agent_end") => {
-                    if let Some(msgs) = val.get("messages").and_then(|v| v.as_array()) {
-                        for msg in msgs.iter().rev() {
-                            if msg.get("role").and_then(|v| v.as_str()) == Some("assistant") {
-                                let text = extract_message_text(msg);
-                                if !text.is_empty() {
-                                    last_assistant = Some(text);
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
+        if let Some(err) = acc.assistant_err {
+            let _ = anvil_cli_runtime::record_builder_quota_signal(
+                "pi",
+                Some(&desired_model),
+                &err,
+                Some(1),
+                Some(1),
+            );
+            return Err(WorkerError::Process(format!(
+                "read-only side consultation failed: {}",
+                truncate_line(&err, 240)
+            )));
         }
-
-        if let Some(answer) = last_assistant {
+        if summary.timed_out && !acc.saw_agent_end {
+            return Err(WorkerError::Process(
+                "read-only side consultation timed out after 45s".into(),
+            ));
+        }
+        if let Some(answer) = acc.last_final_assistant {
             return Ok(answer);
         }
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let detail = if stderr.trim().is_empty() {
-                truncate_line(&stdout, 240)
+        if summary.exit_status.is_some_and(|s| !s.success()) || !summary.stderr.trim().is_empty() {
+            let detail = summary.failure_detail(
+                acc.last_any_assistant.as_deref(),
+                "an agent_end event",
+            );
+            let signal_text = if !summary.stderr.trim().is_empty() {
+                summary.stderr.as_str()
             } else {
-                truncate_line(&stderr, 240)
+                detail.as_str()
             };
             let _ = anvil_cli_runtime::record_builder_quota_signal(
                 "pi",
                 Some(&desired_model),
-                &detail,
-                None,
-                None,
+                signal_text,
+                Some(1),
+                Some(1),
             );
             return Err(WorkerError::Process(format!(
-                "read-only side consultation failed ({}): {}",
-                output.status, detail
+                "read-only side consultation failed: {detail}"
             )));
         }
         Ok("(side consultation completed with no assistant text)".to_string())
@@ -462,16 +451,16 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
         } else {
             None
         };
-        let bucket = format!(
-            "_ephemeral_spec_{}_{}",
-            if spec.allow_web_research { "web" } else { "local" },
-            if browseros_endpoint.is_some() {
-                "brw"
-            } else {
-                "nobrw"
-            }
-        );
-        let mut browseros_mcp_loaded = false;
+        let (_staged_agent_dir, browseros_mcp_loaded) = stage_pi_ephemeral_run_agent_dir(
+            &self.managed_sessions_root,
+            browseros_endpoint.as_ref(),
+        )
+        .map_err(|e| {
+            WorkerError::Process(format!(
+                "failed to stage isolated ephemeral PI_CODING_AGENT_DIR (refusing unisolated fallback): {e}"
+            ))
+        })?;
+
         let mut cmd = Command::new(&self.pi_binary);
         cmd.arg("--mode")
             .arg("json")
@@ -479,17 +468,9 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
             .arg("--no-context-files")
             .arg("--no-skills")
             .arg("--no-extensions")
-            .arg("--no-prompt-templates");
-        if let Ok((agent_dir, mcp_written)) =
-            crate::skills::stage_pi_isolated_agent_dir_with_mcp(
-                &self.managed_sessions_root,
-                &bucket,
-                browseros_endpoint.as_ref(),
-            )
-        {
-            cmd.arg("--agent-dir").arg(agent_dir);
-            browseros_mcp_loaded = mcp_written;
-        }
+            .arg("--no-prompt-templates")
+            .arg("--agent-dir")
+            .arg(_staged_agent_dir.path());
         if browseros_mcp_loaded {
             cmd.arg("--extension").arg("builtin:mcp");
         } else {
@@ -514,181 +495,106 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
         if let Some(provider) = provider_opt {
             cmd.arg("--provider").arg(provider);
         }
+        // Pipe prompt via stdin (`pi -p ...`) so >128 KiB prompts never hit E2BIG and prompts
+        // starting with `-` are never parsed as CLI flags.
         cmd.arg("--model")
             .arg(model_id)
-            .arg(&spec.prompt)
+            .arg("-p")
             .current_dir(&ws_path)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         anvil_cli_runtime::configure_process_group(&mut cmd);
 
-        let timeout_secs = spec.timeout_secs.clamp(30, 900);
+        let timeout_secs = spec
+            .timeout_secs
+            .clamp(self.ephemeral_min_timeout_secs, 900);
         let child = cmd.spawn().map_err(|e| {
             WorkerError::Process(format!(
                 "failed to spawn pi ephemeral specialist ({}): {e}",
                 self.pi_binary.display()
             ))
         })?;
-        let mut pg_guard = anvil_cli_runtime::ProcessGroupKillGuard::new(child.id());
-        let output = match tokio::time::timeout(
+
+        let mut acc = PiJsonStreamAccumulator::default();
+        let summary = run_ephemeral_streaming_process(
+            child,
+            Some(spec.prompt.as_bytes().to_vec()),
             Duration::from_secs(timeout_secs),
-            child.wait_with_output(),
+            |line| acc.push_line(line),
         )
-        .await
-        {
-            Ok(res) => {
-                pg_guard.disarm();
-                res.map_err(|e| {
-                    WorkerError::Process(format!("pi ephemeral specialist I/O failed: {e}"))
-                })?
-            }
-            Err(_) => {
-                drop(pg_guard);
-                return Err(WorkerError::Process(format!(
-                    "pi ephemeral specialist timed out after {timeout_secs}s"
-                )));
-            }
-        };
+        .await?;
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let mut last_final_assistant: Option<String> = None;
-        let mut assistant_err: Option<String> = None;
-        let (mut in_tok, mut out_tok, mut cached_tok) = (0u64, 0u64, 0u64);
-        let is_non_final_pi_assistant = |msg: &Value| -> bool {
-            let stop_non_final = matches!(
-                msg.get("stopReason").and_then(|v| v.as_str()),
-                Some("toolUse" | "tool_use" | "error" | "aborted")
-            );
-            let has_tool_call = msg
-                .get("content")
-                .and_then(|v| v.as_array())
-                .is_some_and(|blocks| {
-                    blocks.iter().any(|b| {
-                        matches!(
-                            b.get("type").and_then(|v| v.as_str()),
-                            Some("toolCall" | "tool_use")
-                        )
-                    })
-                });
-            stop_non_final || has_tool_call
-        };
-        let extract_pi_assistant_error = |msg: &Value| -> Option<String> {
-            let stop = msg.get("stopReason").and_then(|v| v.as_str()).unwrap_or("");
-            let err_msg = msg
-                .get("errorMessage")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            if matches!(stop, "error" | "aborted") || err_msg.is_some() {
-                Some(
-                    err_msg
-                        .map(str::to_string)
-                        .unwrap_or_else(|| format!("pi assistant stopped with stopReason={stop}")),
-                )
-            } else {
-                None
-            }
-        };
-        for line in stdout.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-                continue;
-            };
-            if let Some((di, do_, dc)) = extract_pi_message_usage(&val) {
-                in_tok = in_tok.saturating_add(di);
-                out_tok = out_tok.saturating_add(do_);
-                cached_tok = cached_tok.saturating_add(dc);
-            }
-            match val.get("type").and_then(|v| v.as_str()) {
-                Some("message_end") => {
-                    if let Some(msg) = val.get("message")
-                        && msg.get("role").and_then(|v| v.as_str()) == Some("assistant")
-                    {
-                        if let Some(err) = extract_pi_assistant_error(msg) {
-                            assistant_err = Some(err);
-                            last_final_assistant = None;
-                        } else if is_non_final_pi_assistant(msg) {
-                            last_final_assistant = None;
-                        } else {
-                            let text = extract_message_text(msg);
-                            if !text.is_empty() {
-                                last_final_assistant = Some(text);
-                            }
-                        }
-                    }
-                }
-                Some("agent_end") => {
-                    if let Some(msgs) = val.get("messages").and_then(|v| v.as_array()) {
-                        for msg in msgs.iter().rev() {
-                            if msg.get("role").and_then(|v| v.as_str()) == Some("assistant") {
-                                if let Some(err) = extract_pi_assistant_error(msg) {
-                                    assistant_err = Some(err);
-                                    last_final_assistant = None;
-                                } else if is_non_final_pi_assistant(msg) {
-                                    last_final_assistant = None;
-                                } else {
-                                    let text = extract_message_text(msg);
-                                    if !text.is_empty() {
-                                        last_final_assistant = Some(text);
-                                    }
-                                }
-                                break;
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        if let Some(err) = assistant_err {
+        if let Some(err) = acc.assistant_err {
             let _ = anvil_cli_runtime::record_builder_quota_signal(
                 "pi",
                 Some(&normalized_model),
                 &err,
-                None,
-                None,
+                Some(1),
+                Some(1),
             );
             return Err(WorkerError::Process(format!(
                 "pi ephemeral specialist failed: {}",
                 truncate_line(&err, 240)
             )));
         }
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let detail = if stderr.trim().is_empty() {
-                truncate_line(&stdout, 240)
-            } else {
-                truncate_line(&stderr, 240)
-            };
-            let _ = anvil_cli_runtime::record_builder_quota_signal(
-                "pi",
-                Some(&normalized_model),
-                &detail,
-                None,
-                None,
-            );
+        if summary.timed_out && !acc.saw_agent_end {
+            let last_hint = acc
+                .last_any_assistant
+                .as_deref()
+                .map(|t| format!(" (last assistant text before timeout: {})", truncate_line(t, 160)))
+                .unwrap_or_default();
             return Err(WorkerError::Process(format!(
-                "pi ephemeral specialist failed ({}): {}",
-                output.status, detail
+                "pi ephemeral specialist timed out after {timeout_secs}s before agent_end{last_hint}"
             )));
         }
-        if let Some(answer) = last_final_assistant {
+        if !acc.saw_agent_end {
+            let detail = summary.failure_detail(
+                acc.last_any_assistant.as_deref(),
+                "an agent_end event",
+            );
+            if !summary.stderr.trim().is_empty()
+                || summary.exit_status.is_some_and(|s| !s.success())
+            {
+                let signal_text = if !summary.stderr.trim().is_empty() {
+                    summary.stderr.as_str()
+                } else {
+                    detail.as_str()
+                };
+                let _ = anvil_cli_runtime::record_builder_quota_signal(
+                    "pi",
+                    Some(&normalized_model),
+                    signal_text,
+                    Some(1),
+                    Some(1),
+                );
+            }
+            return Err(WorkerError::Process(format!(
+                "pi ephemeral specialist incomplete: {detail}"
+            )));
+        }
+        if let Some(answer) = acc.last_final_assistant {
             return Ok(crate::types::EphemeralHarnessRunOutput {
                 final_text: answer,
                 resolved_model: Some(normalized_model),
-                input_tokens: in_tok,
-                output_tokens: out_tok,
-                cached_input_tokens: cached_tok,
+                input_tokens: acc.in_tok,
+                output_tokens: acc.out_tok,
+                cached_input_tokens: acc.cached_tok,
             });
         }
-        Err(WorkerError::Process(
-            "pi ephemeral specialist completed with no final assistant text".to_string(),
-        ))
+        let pre_tool_hint = acc
+            .last_any_assistant
+            .as_deref()
+            .map(|t| format!(" (last pre-tool narration: {})", truncate_line(t, 160)))
+            .unwrap_or_default();
+        let stderr_hint = if !summary.stderr.trim().is_empty() {
+            format!(" (stderr: {})", truncate_line(&summary.stderr, 240))
+        } else {
+            String::new()
+        };
+        Err(WorkerError::Process(format!(
+            "pi ephemeral specialist completed with no final assistant text{pre_tool_hint}{stderr_hint}"
+        )))
     }
 
     async fn discover_external_sessions(
@@ -2154,11 +2060,164 @@ fn summarize_tool_args(args: Option<&Value>) -> String {
     truncate_line(&v.to_string(), 90)
 }
 
+/// Incremental JSONL accumulator for `pi --mode json -p` streams.
+#[derive(Debug, Default)]
+struct PiJsonStreamAccumulator {
+    last_final_assistant: Option<String>,
+    last_any_assistant: Option<String>,
+    assistant_err: Option<String>,
+    saw_agent_end: bool,
+    in_tok: u64,
+    out_tok: u64,
+    cached_tok: u64,
+}
+
+impl PiJsonStreamAccumulator {
+    fn is_non_final_assistant(msg: &Value) -> bool {
+        let stop_non_final = matches!(
+            msg.get("stopReason").and_then(|v| v.as_str()),
+            Some("toolUse" | "tool_use" | "error" | "aborted")
+        );
+        let has_tool_call = msg
+            .get("content")
+            .and_then(|v| v.as_array())
+            .is_some_and(|blocks| {
+                blocks.iter().any(|b| {
+                    matches!(
+                        b.get("type").and_then(|v| v.as_str()),
+                        Some("toolCall" | "tool_use")
+                    )
+                })
+            });
+        stop_non_final || has_tool_call
+    }
+
+    fn extract_assistant_error(msg: &Value) -> Option<String> {
+        let stop = msg.get("stopReason").and_then(|v| v.as_str()).unwrap_or("");
+        let err_msg = msg
+            .get("errorMessage")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if matches!(stop, "error" | "aborted") || err_msg.is_some() {
+            Some(
+                err_msg
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("pi assistant stopped with stopReason={stop}")),
+            )
+        } else {
+            None
+        }
+    }
+
+    /// Feed one trimmed JSONL stdout line; returns `true` once `agent_end` arrives so callers
+    /// can terminate promptly without stalling on grandchildren holding stdout/stderr FDs.
+    fn push_line(&mut self, line: &str) -> bool {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            return false;
+        };
+        if let Some((di, do_, dc)) = extract_pi_message_usage(&val) {
+            self.in_tok = self.in_tok.saturating_add(di);
+            self.out_tok = self.out_tok.saturating_add(do_);
+            self.cached_tok = self.cached_tok.saturating_add(dc);
+        }
+        match val.get("type").and_then(|v| v.as_str()) {
+            Some("tool_execution_start" | "tool_execution_update" | "tool_execution_end") => {
+                // Tool execution invalidates any pre-tool narration.
+                self.last_final_assistant = None;
+                false
+            }
+            Some("message_end") => {
+                if let Some(msg) = val.get("message") {
+                    match msg.get("role").and_then(|v| v.as_str()) {
+                        Some("assistant") => {
+                            let text = extract_message_text(msg);
+                            if !text.is_empty() {
+                                self.last_any_assistant = Some(text.clone());
+                            }
+                            if let Some(err) = Self::extract_assistant_error(msg) {
+                                self.assistant_err = Some(err);
+                                self.last_final_assistant = None;
+                            } else if Self::is_non_final_assistant(msg) {
+                                self.last_final_assistant = None;
+                            } else if !text.is_empty() {
+                                self.last_final_assistant = Some(text);
+                                self.assistant_err = None;
+                            }
+                        }
+                        Some("toolResult" | "tool") => {
+                            self.last_final_assistant = None;
+                        }
+                        _ => {}
+                    }
+                }
+                false
+            }
+            Some("agent_end") => {
+                self.saw_agent_end = true;
+                let mut saw_assistant_in_end = false;
+                if let Some(msgs) = val.get("messages").and_then(|v| v.as_array()) {
+                    for msg in msgs.iter().rev() {
+                        match msg.get("role").and_then(|v| v.as_str()) {
+                            Some("toolResult" | "tool") => {
+                                self.last_final_assistant = None;
+                                saw_assistant_in_end = true;
+                                break;
+                            }
+                            Some("assistant") => {
+                                saw_assistant_in_end = true;
+                                let text = extract_message_text(msg);
+                                if !text.is_empty() {
+                                    self.last_any_assistant = Some(text.clone());
+                                }
+                                if let Some(err) = Self::extract_assistant_error(msg) {
+                                    self.assistant_err = Some(err);
+                                    self.last_final_assistant = None;
+                                } else if Self::is_non_final_assistant(msg) {
+                                    self.last_final_assistant = None;
+                                } else {
+                                    // Clean final assistant message clears any prior transient
+                                    // retryable `stopReason: "error"`.
+                                    self.assistant_err = None;
+                                    if !text.is_empty() {
+                                        self.last_final_assistant = Some(text);
+                                    }
+                                }
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if !saw_assistant_in_end && self.last_final_assistant.is_some() {
+                    self.assistant_err = None;
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Normalize a Pi model string, routing bare Google AI Ultra Gemini pilot slugs
 /// (`gemini-4-neon`, `gemini-4-hydrogen`, `gemini-4-carbon`, `gemini-3.5-flash-lite`, plus
 /// optional `:<thinking>` suffixes) explicitly to the `google-ai-ultra` subscription provider.
 pub fn normalize_pi_model(raw: &str) -> String {
-    let trimmed = raw.trim();
+    let mut trimmed = raw.trim();
+    if let Some((head, rest)) = trimmed.split_once('/')
+        && head.eq_ignore_ascii_case("pi")
+    {
+        trimmed = rest.trim();
+    } else if let Some((head, rest)) = trimmed.split_once(':')
+        && head.eq_ignore_ascii_case("pi")
+        && !anvil_projects::is_valid_reasoning_effort(rest)
+    {
+        trimmed = rest.trim();
+    }
     if trimmed.is_empty() {
         return DEFAULT_PI_MODEL.to_string();
     }
@@ -2189,7 +2248,13 @@ pub fn normalize_pi_model(raw: &str) -> String {
 }
 
 pub fn split_provider_model(raw: &str) -> (Option<&str>, &str) {
-    let trimmed = raw.trim();
+    let mut trimmed = raw.trim();
+    if let Some((head, rest)) = trimmed.split_once('/')
+        && head.eq_ignore_ascii_case("pi")
+        && !rest.trim().is_empty()
+    {
+        trimmed = rest.trim();
+    }
     if let Some((prov, id)) = trimmed.split_once('/')
         && !prov.is_empty()
         && !id.is_empty()

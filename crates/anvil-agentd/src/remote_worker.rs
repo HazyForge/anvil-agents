@@ -1195,6 +1195,7 @@ mod tests {
             prompt: "audit".into(),
             allow_web_research: false,
             allow_browseros: false,
+            allow_shell: false,
             timeout_secs: 180,
         };
         let req_default = PeerWorkerRpcRequest::RunEphemeralSpecialist {
@@ -1212,6 +1213,7 @@ mod tests {
             prompt: "audit".into(),
             allow_web_research: false,
             allow_browseros: false,
+            allow_shell: false,
             timeout_secs: 900,
         };
         let req_max = PeerWorkerRpcRequest::RunEphemeralSpecialist {

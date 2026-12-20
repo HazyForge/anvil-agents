@@ -802,6 +802,7 @@ print(json.dumps({{
                 prompt: trier_prompt.to_string(),
                 allow_web_research: false,
                 allow_browseros: true,
+                allow_shell: true,
                 timeout_secs: 60,
             },
         )
@@ -1197,6 +1198,7 @@ elif "MODE=empty_result_after_narration" in prompt:
         prompt: format!("MODE={mode}"),
         allow_web_research: false,
         allow_browseros: true,
+        allow_shell: false,
         timeout_secs: 60,
     };
 
@@ -1260,6 +1262,307 @@ elif "MODE=empty_result_after_narration" in prompt:
     assert!(
         empty_err.contains("without a final assistant answer"),
         "expected empty-final-answer error, got: {empty_err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_ephemeral_specialist_hardening_c1_h2_h4_h5_m2() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "anvil-claude-wi41-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let ws = tmp.join("ws");
+    let contracts = tmp.join("contracts");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&contracts).unwrap();
+
+    let capture_log = tmp.join("capture.jsonl");
+    let setsid_pid_file = tmp.join("setsid.pid");
+    let inherited_pid_file = tmp.join("inherited.pid");
+    let exhaustion_file = tmp.join("provider-exhaustion.json");
+
+    let mock_bin = tmp.join("mock-claude-wi41");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, os, subprocess, sys, time
+
+argv = sys.argv[1:]
+capture_log = {capture_log:?}
+setsid_pid_file = {setsid_pid_file:?}
+inherited_pid_file = {inherited_pid_file:?}
+
+# Check argv first so stall mode does NOT read stdin (reproducing >64 KiB pipe deadlock!).
+if any("stall-model" in a for a in argv):
+    time.sleep(30)
+    sys.exit(0)
+
+prompt = sys.stdin.read()
+with open(capture_log, "a", encoding="utf-8") as f:
+    f.write(json.dumps({{"argv": argv, "stdin_len": len(prompt), "stdin_head": prompt[:32]}}) + "\n")
+
+if "MODE=large_leading_dash" in prompt:
+    print(json.dumps({{
+        "type": "result",
+        "subtype": "success",
+        "is_error": False,
+        "result": f"ok:len={{len(prompt)}}:head={{prompt[:16]}}"
+    }}), flush=True)
+elif "MODE=setsid_grandchild" in prompt:
+    p = subprocess.Popen(["sleep", "120"], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    with open(setsid_pid_file, "w", encoding="utf-8") as f:
+        f.write(str(p.pid))
+    print(json.dumps({{
+        "type": "result",
+        "subtype": "success",
+        "is_error": False,
+        "result": "setsid_ok"
+    }}), flush=True)
+    # Keep root alive briefly so parent kills pgid + /proc descendants BEFORE root exits.
+    time.sleep(10)
+elif "MODE=inherited_early_exit" in prompt:
+    p = subprocess.Popen(["sleep", "120"])
+    with open(inherited_pid_file, "w", encoding="utf-8") as f:
+        f.write(str(p.pid))
+    sys.stderr.write("early crash while grandchild holds stdout/stderr\n")
+    sys.stderr.flush()
+    os._exit(2)
+elif "MODE=non_utf8" in prompt:
+    sys.stdout.buffer.write(b"\xff\xfe invalid utf8 noise\n")
+    sys.stdout.buffer.write((json.dumps({{
+        "type": "result",
+        "subtype": "success",
+        "is_error": False,
+        "result": "utf8_resilient_ok"
+    }}) + "\n").encode("utf-8"))
+    sys.stdout.buffer.flush()
+elif "MODE=stderr_429" in prompt:
+    sys.stderr.write("Error: HTTP 429 Too Many Requests from Anthropic\n")
+    sys.stderr.flush()
+    sys.exit(1)
+"#,
+        capture_log = capture_log.to_string_lossy(),
+        setsid_pid_file = setsid_pid_file.to_string_lossy(),
+        inherited_pid_file = inherited_pid_file.to_string_lossy(),
+    );
+    std::fs::write(&mock_bin, script).unwrap();
+    std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let adapter = ClaudeLocalAdapter::new(contracts)
+        .with_claude_binary(&mock_bin)
+        .with_ephemeral_min_timeout_secs(1);
+    let binding = WorkspaceBinding::local(ws.to_string_lossy().to_string());
+
+    // 1. C1 + H2: >128 KiB prompt with leading `-` for read-only web-research + browseros
+    //    (allow_shell = false) MUST succeed and NEVER grant Bash.
+    let big_prompt = format!("--model-not-a-flag MODE=large_leading_dash\n{}", "X".repeat(160 * 1024));
+    let out = adapter
+        .run_ephemeral_specialist(
+            &binding,
+            &anvil_workers::EphemeralHarnessRunSpec {
+                model: "claude-sonnet-5-5:medium".into(),
+                prompt: big_prompt.clone(),
+                allow_web_research: true,
+                allow_browseros: true,
+                allow_shell: false,
+                timeout_secs: 15,
+            },
+        )
+        .await
+        .expect("large leading-dash prompt must succeed over stdin");
+    assert_eq!(
+        out.final_text,
+        format!("ok:len={}:head=--model-not-a-fl", big_prompt.len())
+    );
+    let cap_lines: Vec<serde_json::Value> = std::fs::read_to_string(&capture_log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let argv: Vec<&str> = cap_lines[0]["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let flag_val = |f: &str| -> &str {
+        let idx = argv.iter().position(|a| *a == f).unwrap();
+        argv[idx + 1]
+    };
+    assert!(
+        !flag_val("--tools").split(',').any(|t| t == "Bash"),
+        "C1: read-only web-research specialist must never add Bash to --tools: {argv:?}"
+    );
+    assert!(
+        !flag_val("--allowedTools").split(',').any(|t| t == "Bash"),
+        "C1: read-only web-research specialist must never add Bash to --allowedTools: {argv:?}"
+    );
+    assert!(
+        flag_val("--disallowedTools").split(',').any(|t| t == "Bash"),
+        "C1: read-only web-research specialist must keep Bash in --disallowedTools: {argv:?}"
+    );
+
+    // 2. H2: >128 KiB stdin + stalled child that never reads stdin MUST time out promptly under
+    //    outer timeout (zero pre-timeout stdin pipe deadlock!).
+    let stall_start = std::time::Instant::now();
+    let stall_err = adapter
+        .run_ephemeral_specialist(
+            &binding,
+            &anvil_workers::EphemeralHarnessRunSpec {
+                model: "stall-model".into(),
+                prompt: "Y".repeat(160 * 1024),
+                allow_web_research: false,
+                allow_browseros: false,
+                allow_shell: false,
+                timeout_secs: 2,
+            },
+        )
+        .await
+        .expect_err("stalled child with >128 KiB stdin must time out");
+    assert!(
+        stall_err.to_string().contains("timed out"),
+        "expected timeout error, got: {stall_err}"
+    );
+    assert!(
+        stall_start.elapsed() < Duration::from_secs(8),
+        "H2: stalled stdin write must not deadlock past timeout (took {:?})",
+        stall_start.elapsed()
+    );
+
+    // 3. H4: `setsid()` grandchild MUST be reaped when process group is torn down BEFORE child reap.
+    let setsid_out = adapter
+        .run_ephemeral_specialist(
+            &binding,
+            &anvil_workers::EphemeralHarnessRunSpec {
+                model: "claude-sonnet-5-5".into(),
+                prompt: "MODE=setsid_grandchild".into(),
+                allow_web_research: false,
+                allow_browseros: false,
+                allow_shell: false,
+                timeout_secs: 15,
+            },
+        )
+        .await
+        .expect("setsid grandchild run must succeed");
+    assert_eq!(setsid_out.final_text, "setsid_ok");
+    let setsid_pid: u32 = std::fs::read_to_string(&setsid_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let mut setsid_dead = false;
+    for _ in 0..40 {
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &setsid_pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !alive {
+            setsid_dead = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        setsid_dead,
+        "H4: setsid() grandchild pid {setsid_pid} survived Claude ephemeral completion"
+    );
+
+    // 4. H4: Early child exit while grandchild inherits stdout/stderr MUST finish promptly (<3s).
+    let early_start = std::time::Instant::now();
+    let early_err = adapter
+        .run_ephemeral_specialist(
+            &binding,
+            &anvil_workers::EphemeralHarnessRunSpec {
+                model: "claude-sonnet-5-5".into(),
+                prompt: "MODE=inherited_early_exit".into(),
+                allow_web_research: false,
+                allow_browseros: false,
+                allow_shell: false,
+                timeout_secs: 30,
+            },
+        )
+        .await
+        .expect_err("early crash must return Err");
+    assert!(
+        early_start.elapsed() < Duration::from_secs(4),
+        "H4: inherited-FD early exit stalled until timeout (took {:?})",
+        early_start.elapsed()
+    );
+    assert!(
+        early_err.to_string().contains("early crash"),
+        "expected stderr detail, got: {early_err}"
+    );
+    let inh_pid: u32 = std::fs::read_to_string(&inherited_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let inh_alive = std::process::Command::new("kill")
+        .args(["-0", &inh_pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(!inh_alive, "H4: inherited-FD grandchild pid {inh_pid} must be killed");
+
+    // 5. H5: Non-UTF-8 stdout line before valid `result` MUST not truncate the stream.
+    let utf8_out = adapter
+        .run_ephemeral_specialist(
+            &binding,
+            &anvil_workers::EphemeralHarnessRunSpec {
+                model: "claude-sonnet-5-5".into(),
+                prompt: "MODE=non_utf8".into(),
+                allow_web_research: false,
+                allow_browseros: false,
+                allow_shell: false,
+                timeout_secs: 15,
+            },
+        )
+        .await
+        .expect("non-UTF-8 stdout line must not break stream");
+    assert_eq!(utf8_out.final_text, "utf8_resilient_ok");
+
+    // 6. M2: Non-zero stderr 429 before any JSON `result` MUST record `anthropic-claude` quota latch.
+    let prev_env = std::env::var_os("ANVIL_PROVIDER_EXHAUSTION_FILE");
+    unsafe {
+        std::env::set_var("ANVIL_PROVIDER_EXHAUSTION_FILE", &exhaustion_file);
+    }
+    let quota_err = adapter
+        .run_ephemeral_specialist(
+            &binding,
+            &anvil_workers::EphemeralHarnessRunSpec {
+                model: "claude-sonnet-5-5".into(),
+                prompt: "MODE=stderr_429".into(),
+                allow_web_research: false,
+                allow_browseros: false,
+                allow_shell: false,
+                timeout_secs: 15,
+            },
+        )
+        .await
+        .expect_err("stderr 429 must return Err");
+    assert!(quota_err.to_string().contains("429"));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let rec = anvil_cli_runtime::get_provider_quota_exhausted_at(
+        Some(&exhaustion_file),
+        "anthropic-claude",
+        now,
+    );
+    match prev_env {
+        Some(v) => unsafe { std::env::set_var("ANVIL_PROVIDER_EXHAUSTION_FILE", v) },
+        None => unsafe { std::env::remove_var("ANVIL_PROVIDER_EXHAUSTION_FILE") },
+    }
+    assert!(
+        rec.is_some(),
+        "M2: non-result stderr 429 must latch `anthropic-claude` quota signal"
     );
 
     let _ = std::fs::remove_dir_all(&tmp);

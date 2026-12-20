@@ -21,7 +21,9 @@ use crate::claude_sessions::{default_claude_projects_root, discover_claude_exter
 use crate::error::{Result, WorkerError};
 use crate::pi_sessions::truncate_line;
 use crate::ports::WorkerHarnessAdapter;
-use crate::runtime::{AbortOnDrop, HarnessCapabilities, ManagedRuntimeState};
+use crate::runtime::{
+    HarnessCapabilities, ManagedRuntimeState, run_ephemeral_streaming_process,
+};
 use crate::skills::{BuilderLaunchScope, apply_launch_scope_extra_env};
 use crate::types::{
     BuilderQuestionItem, BuilderQuestionOption, BuilderUserInputResolution, CanonicalThreadEvent,
@@ -148,6 +150,7 @@ pub struct ClaudeLocalAdapter {
     processes: RwLock<HashMap<ProjectId, Arc<ManagedClaudeProcess>>>,
     launch_scopes: RwLock<HashMap<ProjectId, BuilderLaunchScope>>,
     last_session_ids: Arc<RwLock<HashMap<ProjectId, (String, String)>>>,
+    ephemeral_min_timeout_secs: u64,
 }
 
 impl ClaudeLocalAdapter {
@@ -170,11 +173,17 @@ impl ClaudeLocalAdapter {
             processes: RwLock::new(HashMap::new()),
             launch_scopes: RwLock::new(HashMap::new()),
             last_session_ids: Arc::new(RwLock::new(HashMap::new())),
+            ephemeral_min_timeout_secs: 30,
         }
     }
 
     pub fn with_claude_binary(mut self, path: impl Into<PathBuf>) -> Self {
         self.claude_binary = path.into();
+        self
+    }
+
+    pub fn with_ephemeral_min_timeout_secs(mut self, min_secs: u64) -> Self {
+        self.ephemeral_min_timeout_secs = min_secs.clamp(1, 900);
         self
     }
 
@@ -314,26 +323,19 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
             .stderr(Stdio::piped());
         anvil_cli_runtime::configure_process_group(&mut cmd);
 
-        let mut child = cmd.spawn().map_err(|e| {
+        let child = cmd.spawn().map_err(|e| {
             WorkerError::Process(format!("failed to spawn claude side consultation: {e}"))
         })?;
-        let _pgid_guard = crate::agy_local::ProcessGroupKillGuard::new(child.id());
+        let mut acc = ClaudeStreamAccumulator::default();
+        let summary = run_ephemeral_streaming_process(
+            child,
+            Some(question.as_bytes().to_vec()),
+            Duration::from_secs(60),
+            |line| acc.push_line(line),
+        )
+        .await?;
 
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(question.as_bytes()).await;
-            let _ = stdin.shutdown().await;
-        }
-        let output = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output())
-            .await
-            .map_err(|_| {
-                WorkerError::Process("claude read-only side consultation timed out after 60s".into())
-            })?
-            .map_err(|e| {
-                WorkerError::Process(format!("failed to await claude side consultation: {e}"))
-            })?;
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let outcome = parse_claude_stream_outcome(&stdout);
+        let outcome = acc.finish();
         if outcome.result_is_error {
             let subtype = outcome.result_subtype.as_deref().unwrap_or("error");
             let detail = outcome
@@ -344,35 +346,54 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
                 "claude",
                 None,
                 detail,
-                None,
-                None,
+                Some(1),
+                Some(1),
             );
             return Err(WorkerError::Process(format!(
                 "claude side consultation failed ({subtype}): {}",
                 truncate_line(detail, 240)
             )));
         }
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let detail = if stderr.trim().is_empty() {
-                truncate_line(&stdout, 240)
+        if summary.timed_out && !outcome.saw_result {
+            return Err(WorkerError::Process(
+                "claude read-only side consultation timed out after 60s".into(),
+            ));
+        }
+        if let Some(answer) = outcome.final_answer() {
+            return Ok(answer.to_string());
+        }
+        if !outcome.saw_result
+            && (summary.exit_status.is_some_and(|s| !s.success())
+                || !summary.stderr.trim().is_empty())
+        {
+            let detail = summary.failure_detail(
+                outcome.last_any_assistant_text.as_deref(),
+                "a final result event",
+            );
+            let signal_text = if !summary.stderr.trim().is_empty() {
+                summary.stderr.as_str()
             } else {
-                truncate_line(&stderr, 240)
+                detail.as_str()
             };
             let _ = anvil_cli_runtime::record_builder_quota_signal(
                 "claude",
                 None,
-                &detail,
-                None,
-                None,
+                signal_text,
+                Some(1),
+                Some(1),
             );
             return Err(WorkerError::Process(format!(
-                "claude side consultation failed ({}): {}",
-                output.status, detail
+                "claude side consultation failed: {detail}"
             )));
         }
-        if let Some(answer) = outcome.final_answer() {
-            return Ok(answer.to_string());
+        if summary.stdin_write_err.is_some() || summary.stdout_read_err.is_some() {
+            let detail = summary.failure_detail(
+                outcome.last_any_assistant_text.as_deref(),
+                "a final result event",
+            );
+            return Err(WorkerError::Process(format!(
+                "claude side consultation failed: {detail}"
+            )));
         }
         Err(WorkerError::Process(
             "claude side consultation completed with no final assistant text".to_string(),
@@ -408,80 +429,27 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
             .stderr(Stdio::piped());
         anvil_cli_runtime::configure_process_group(&mut cmd);
 
-        let timeout_secs = spec.timeout_secs.clamp(30, 900);
-        let mut child = cmd.spawn().map_err(|e| {
+        let timeout_secs = spec
+            .timeout_secs
+            .clamp(self.ephemeral_min_timeout_secs, 900);
+        let child = cmd.spawn().map_err(|e| {
             WorkerError::Process(format!(
                 "failed to spawn claude ephemeral specialist ({}): {e}",
                 self.claude_binary.display()
             ))
         })?;
-        let _pgid_guard = crate::agy_local::ProcessGroupKillGuard::new(child.id());
 
-        if let Some(mut stdin) = child.stdin.take() {
-            use tokio::io::AsyncWriteExt;
-            let _ = stdin.write_all(spec.prompt.as_bytes()).await;
-            let _ = stdin.shutdown().await;
-        }
-        let stdout_pipe = child
-            .stdout
-            .take()
-            .ok_or_else(|| WorkerError::Process("claude ephemeral specialist stdout unavailable".into()))?;
-        let stderr_pipe = child.stderr.take();
-        let stderr_task = AbortOnDrop::new(tokio::spawn(async move {
-            let mut buf = Vec::new();
-            if let Some(mut se) = stderr_pipe {
-                let mut tmp = [0u8; 4096];
-                while let Ok(n) = tokio::io::AsyncReadExt::read(&mut se, &mut tmp).await {
-                    if n == 0 {
-                        break;
-                    }
-                    if buf.len() < 32 * 1024 {
-                        let take = (32 * 1024 - buf.len()).min(n);
-                        buf.extend_from_slice(&tmp[..take]);
-                    }
-                }
-            }
-            String::from_utf8_lossy(&buf).into_owned()
-        }));
-
-        let mut lines = BufReader::new(stdout_pipe).lines();
         // Parse the entire stream incrementally without any byte cap so long multi-turn runs
         // (with large file `Read` tool_results exceeding 512 KB) NEVER drop the final `assistant`
         // or `result` frame and regress to stale mid-turn pre-tool narration.
         let mut acc = ClaudeStreamAccumulator::default();
-        let mut diag_stdout_excerpt = String::new();
-
-        let timed_out = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
-            while let Ok(Some(line)) = lines.next_line().await {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if diag_stdout_excerpt.len() < 8 * 1024 {
-                    diag_stdout_excerpt.push_str(trimmed);
-                    diag_stdout_excerpt.push('\n');
-                }
-                if acc.push_line(trimmed) {
-                    break;
-                }
-            }
-        })
-        .await
-        .is_err();
-
-        let status_opt = if !timed_out {
-            match tokio::time::timeout(Duration::from_millis(250), child.wait()).await {
-                Ok(Ok(status)) => Some(status),
-                _ => {
-                    let _ = child.kill().await;
-                    None
-                }
-            }
-        } else {
-            let _ = child.kill().await;
-            None
-        };
-        drop(_pgid_guard);
+        let summary = run_ephemeral_streaming_process(
+            child,
+            Some(spec.prompt.as_bytes().to_vec()),
+            Duration::from_secs(timeout_secs),
+            |line| acc.push_line(line),
+        )
+        .await?;
 
         let outcome = acc.finish();
         let resolved_model = match claude_effort {
@@ -497,15 +465,15 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
                 "claude",
                 Some(&resolved_model),
                 &err_detail,
-                None,
-                None,
+                Some(1),
+                Some(1),
             );
             return Err(WorkerError::Process(format!(
                 "claude ephemeral specialist failed ({subtype}): {}",
                 truncate_line(&err_detail, 320)
             )));
         }
-        if timed_out && !outcome.saw_result {
+        if summary.timed_out && !outcome.saw_result {
             let last_hint = outcome
                 .last_any_assistant_text
                 .as_deref()
@@ -530,33 +498,34 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
                 .as_deref()
                 .map(|t| format!(" (last pre-tool narration: {})", truncate_line(t, 160)))
                 .unwrap_or_default();
+            let stderr_hint = if !summary.stderr.trim().is_empty() {
+                format!(" (stderr: {})", truncate_line(&summary.stderr, 200))
+            } else {
+                String::new()
+            };
             return Err(WorkerError::Process(format!(
-                "claude ephemeral specialist completed without a final assistant answer (empty result and no final non-tool assistant message){last_hint}"
+                "claude ephemeral specialist completed without a final assistant answer (empty result and no final non-tool assistant message){last_hint}{stderr_hint}"
             )));
         }
 
-        let stderr = tokio::time::timeout(Duration::from_millis(500), stderr_task.into_inner())
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .unwrap_or_default();
-        let detail = if !stderr.trim().is_empty() {
-            truncate_line(&stderr, 240)
-        } else if let Some(s) = status_opt.filter(|s| !s.success()) {
-            format!("exited with {s} without emitting a final result event")
-        } else if let Some(ref last) = outcome.last_any_assistant_text {
-            format!(
-                "stream ended without a final result event (last assistant text: {})",
-                truncate_line(last, 160)
-            )
-        } else if !diag_stdout_excerpt.trim().is_empty() {
-            format!(
-                "stream ended without a final result event ({})",
-                truncate_line(&diag_stdout_excerpt, 200)
-            )
-        } else {
-            "exited without emitting a final result event".to_string()
-        };
+        let detail = summary.failure_detail(
+            outcome.last_any_assistant_text.as_deref(),
+            "a final result event",
+        );
+        if !summary.stderr.trim().is_empty() || summary.exit_status.is_some_and(|s| !s.success()) {
+            let signal_text = if !summary.stderr.trim().is_empty() {
+                summary.stderr.as_str()
+            } else {
+                detail.as_str()
+            };
+            let _ = anvil_cli_runtime::record_builder_quota_signal(
+                "claude",
+                Some(&resolved_model),
+                signal_text,
+                Some(1),
+                Some(1),
+            );
+        }
         Err(WorkerError::Process(format!(
             "claude ephemeral specialist incomplete: {detail}"
         )))
@@ -1409,7 +1378,7 @@ fn build_claude_ephemeral_specialist_args(
         tools.push("WebSearch");
         tools.push("WebFetch");
     }
-    if spec.allow_browseros {
+    if spec.allow_shell {
         tools.push("Bash");
     }
 
@@ -1418,7 +1387,7 @@ fn build_claude_ephemeral_specialist_args(
         .iter()
         .map(|t| (*t).to_string())
         .collect();
-    if !spec.allow_browseros {
+    if !spec.allow_shell {
         disallowed_list.push("Bash".to_string());
     }
     if browseros_mcp.is_some() {
@@ -1457,9 +1426,7 @@ fn build_claude_ephemeral_specialist_args(
             ep.to_claude_mcp_config_json(),
         ]);
     } else {
-        if !spec.allow_browseros {
-            args.push("--safe-mode".to_string());
-        }
+        args.push("--safe-mode".to_string());
         args.extend([
             "--mcp-config".to_string(),
             r#"{"mcpServers":{}}"#.to_string(),
@@ -2159,36 +2126,7 @@ fn spawn_claude_stdout_reader(
 /// Split a Claude model string (e.g. `claude-opus-5-5:xhigh`, `haiku 5.5`) into
 /// `(exact_claude_model_id, optional_cli_effort)`.
 pub fn normalize_claude_model_and_effort(raw: &str) -> (String, Option<String>) {
-    let (without_effort, explicit_effort) = anvil_projects::split_model_and_effort(raw);
-    let trimmed = without_effort.trim();
-    if trimmed.is_empty() {
-        return (DEFAULT_CLAUDE_MODEL.to_string(), explicit_effort);
-    }
-    let bare = trimmed
-        .split_once('/')
-        .map(|(_, right)| right.trim())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(trimmed);
-    let lower = bare.to_ascii_lowercase();
-    let normalized = match lower.as_str() {
-        "opus" | "claude-opus" | "opus-5-5" | "opus 5.5" | "claude opus 5.5" | "claude-opus-5.5" => {
-            DEFAULT_CLAUDE_MODEL.to_string()
-        }
-        "sonnet"
-        | "claude-sonnet"
-        | "sonnet-5-5"
-        | "sonnet 5.5"
-        | "claude sonnet 5.5"
-        | "claude-sonnet-5.5" => "claude-sonnet-5-5".to_string(),
-        "haiku"
-        | "claude-haiku"
-        | "haiku-5-5"
-        | "haiku 5.5"
-        | "claude haiku 5.5"
-        | "claude-haiku-5.5" => "claude-haiku-5-5".to_string(),
-        _ => bare.to_string(),
-    };
-    (normalized, explicit_effort)
+    anvil_projects::normalize_claude_model_and_effort(raw)
 }
 
 fn claude_reported_model_matches(requested_base: &str, reported: &str) -> bool {
@@ -2882,6 +2820,7 @@ mod tests {
             prompt: prompt.to_string(),
             allow_web_research: false,
             allow_browseros: true,
+            allow_shell: true,
             timeout_secs: 300,
         };
         let ep = LocalBrowserOsEndpoint::WslStdioBridge {
@@ -2899,7 +2838,7 @@ mod tests {
         );
         assert!(
             !args.iter().any(|a| a == "--safe-mode"),
-            "Human Trier with BrowserOS/Bash must omit --safe-mode: {args:?}"
+            "Human Trier with BrowserOS MCP must omit --safe-mode: {args:?}"
         );
 
         let tools = split_csv(flag_value(&args, "--tools").expect("--tools missing"));
@@ -2938,7 +2877,7 @@ mod tests {
         }
         assert!(
             !disallowed.contains(&"Bash"),
-            "Human Trier must not disallow Bash: {disallowed:?}"
+            "Human Trier with allow_shell=true must not disallow Bash: {disallowed:?}"
         );
 
         let mcp_cfg = flag_value(&args, "--mcp-config").expect("--mcp-config missing");
@@ -2953,18 +2892,22 @@ mod tests {
     }
 
     #[test]
-    fn claude_ephemeral_human_trier_without_browseros_bridge_keeps_bash_and_denies_edits() {
+    fn claude_ephemeral_human_trier_without_browseros_bridge_keeps_safe_mode_and_respects_allow_shell() {
         let spec = EphemeralHarnessRunSpec {
             model: "claude-sonnet-5-5".to_string(),
             prompt: "Verify local health and report BrowserOS bridge status".to_string(),
             allow_web_research: false,
             allow_browseros: true,
+            allow_shell: true,
             timeout_secs: 180,
         };
 
         let args = build_claude_ephemeral_specialist_args(&spec, None);
         assert_eq!(flag_value(&args, "--permission-mode"), Some("dontAsk"));
-        assert!(!args.iter().any(|a| a == "--safe-mode"));
+        assert!(
+            args.iter().any(|a| a == "--safe-mode"),
+            "--safe-mode must remain enabled whenever browseros_mcp is None: {args:?}"
+        );
 
         let allowed = split_csv(flag_value(&args, "--allowedTools").unwrap());
         assert!(allowed.contains(&"Bash"));
@@ -2978,6 +2921,44 @@ mod tests {
     }
 
     #[test]
+    fn claude_ephemeral_browseros_research_without_allow_shell_never_grants_bash() {
+        let spec = EphemeralHarnessRunSpec {
+            model: "claude-sonnet-5-5:medium".to_string(),
+            prompt: "Research public docs using BrowserOS neo only".to_string(),
+            allow_web_research: true,
+            allow_browseros: true,
+            allow_shell: false,
+            timeout_secs: 180,
+        };
+        let ep = LocalBrowserOsEndpoint::WslStdioBridge {
+            node_exe: "/mnt/c/nvm4w/nodejs/node.exe".to_string(),
+            bridge_path: "/home/tester/.local/share/browseros-neo-mcp/windows-bridge.cjs"
+                .to_string(),
+        };
+
+        // With BrowserOS MCP detected: MCP allowed, Bash STILL blocked.
+        let with_mcp = build_claude_ephemeral_specialist_args(&spec, Some(&ep));
+        assert!(!with_mcp.iter().any(|a| a == "--safe-mode"));
+        let tools_mcp = split_csv(flag_value(&with_mcp, "--tools").unwrap());
+        assert!(!tools_mcp.contains(&"Bash"), "Bash must not be in --tools: {tools_mcp:?}");
+        let allowed_mcp = split_csv(flag_value(&with_mcp, "--allowedTools").unwrap());
+        assert!(!allowed_mcp.contains(&"Bash"));
+        assert!(allowed_mcp.contains(&"mcp__browseros-neo__*"));
+        let disallowed_mcp = split_csv(flag_value(&with_mcp, "--disallowedTools").unwrap());
+        assert!(disallowed_mcp.contains(&"Bash"));
+
+        // Without BrowserOS MCP detected: --safe-mode enabled and Bash STILL blocked.
+        let without_mcp = build_claude_ephemeral_specialist_args(&spec, None);
+        assert!(without_mcp.iter().any(|a| a == "--safe-mode"));
+        let tools_no = split_csv(flag_value(&without_mcp, "--tools").unwrap());
+        assert!(!tools_no.contains(&"Bash"));
+        let allowed_no = split_csv(flag_value(&without_mcp, "--allowedTools").unwrap());
+        assert!(!allowed_no.contains(&"Bash"));
+        let disallowed_no = split_csv(flag_value(&without_mcp, "--disallowedTools").unwrap());
+        assert!(disallowed_no.contains(&"Bash"));
+    }
+
+    #[test]
     fn claude_ephemeral_plain_read_only_specialist_uses_non_plan_mode_and_blocks_bash_and_edits() {
         let prompt = "Audit read-only files without running shell commands";
         let spec = EphemeralHarnessRunSpec {
@@ -2985,6 +2966,7 @@ mod tests {
             prompt: prompt.to_string(),
             allow_web_research: true,
             allow_browseros: false,
+            allow_shell: false,
             timeout_secs: 180,
         };
 

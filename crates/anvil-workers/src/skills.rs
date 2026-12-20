@@ -674,9 +674,60 @@ pub fn stage_codex_isolated_home(
     stage_codex_isolated_home_at(&staged, scope, Some(workspace_root))
 }
 
+/// RAII guard for a unique per-run ephemeral staged home directory under
+/// `<managed_root>/_ephemeral_runs/<uuid>`. Removes the entire per-run directory on drop
+/// so concurrent ephemeral runs never race on shared buckets or leak staged directories.
+#[derive(Debug)]
+pub struct StagedEphemeralHome {
+    run_dir: PathBuf,
+    home_dir: PathBuf,
+}
+
+impl StagedEphemeralHome {
+    pub fn path(&self) -> &Path {
+        &self.home_dir
+    }
+
+    pub fn run_dir(&self) -> &Path {
+        &self.run_dir
+    }
+}
+
+impl Drop for StagedEphemeralHome {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.run_dir);
+    }
+}
+
 /// Stage a zero-skill, zero-prompt isolated `CODEX_HOME` for ephemeral read-only side consultations.
 pub fn stage_codex_ephemeral_isolated_home(managed_root: &Path) -> Result<PathBuf> {
     stage_codex_ephemeral_isolated_home_with_options(managed_root, "_side_consult", false, false)
+}
+
+/// Stage a unique per-run isolated `CODEX_HOME` under
+/// `<managed_root>/_ephemeral_runs/<uuid>/codex-home` with automatic RAII cleanup on drop.
+/// Fails closed with `Err` if staging fails rather than allowing unisolated host fallback.
+pub fn stage_codex_ephemeral_run_home(
+    managed_root: &Path,
+    allow_web_search: bool,
+    allow_browseros: bool,
+) -> Result<StagedEphemeralHome> {
+    let run_id = uuid::Uuid::new_v4().simple().to_string();
+    let run_dir = managed_root.join("_ephemeral_runs").join(&run_id);
+    let bucket = format!("_ephemeral_runs/{run_id}");
+    let home_dir = match stage_codex_ephemeral_isolated_home_with_options(
+        managed_root,
+        &bucket,
+        allow_web_search,
+        allow_browseros,
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&run_dir);
+            return Err(e);
+        }
+    };
+    Ok(StagedEphemeralHome { run_dir, home_dir })
 }
 
 /// Stage an isolated ephemeral `CODEX_HOME` for read-only specialist runs with optional live web
@@ -792,6 +843,30 @@ fn stage_codex_isolated_home_at(
 /// `SYSTEM.md`, global npm packages, global extensions, or global skills.
 pub fn stage_pi_isolated_agent_dir(managed_root: &Path, bucket: &str) -> Result<PathBuf> {
     stage_pi_isolated_agent_dir_with_mcp(managed_root, bucket, None).map(|(p, _)| p)
+}
+
+/// Stage a unique per-run isolated `PI_CODING_AGENT_DIR` under
+/// `<managed_root>/_ephemeral_runs/<uuid>/pi-agent-dir` with automatic RAII cleanup on drop.
+/// Fails closed with `Err` if staging fails rather than allowing unisolated host fallback.
+pub fn stage_pi_ephemeral_run_agent_dir(
+    managed_root: &Path,
+    browseros_endpoint: Option<&crate::browseros::LocalBrowserOsEndpoint>,
+) -> Result<(StagedEphemeralHome, bool)> {
+    let run_id = uuid::Uuid::new_v4().simple().to_string();
+    let run_dir = managed_root.join("_ephemeral_runs").join(&run_id);
+    let bucket = format!("_ephemeral_runs/{run_id}");
+    let (home_dir, mcp_written) = match stage_pi_isolated_agent_dir_with_mcp(
+        managed_root,
+        &bucket,
+        browseros_endpoint,
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&run_dir);
+            return Err(e);
+        }
+    };
+    Ok((StagedEphemeralHome { run_dir, home_dir }, mcp_written))
 }
 
 /// Stage an isolated `PI_CODING_AGENT_DIR` optionally writing an Anvil-vetted `mcp.json` containing

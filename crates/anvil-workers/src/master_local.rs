@@ -1598,15 +1598,45 @@ impl WorkerHarnessAdapter for MasterHarnessAdapter {
             prompt: spec.prompt.clone(),
             allow_web_research: spec.allow_web_research,
             allow_browseros: spec.allow_browseros,
+            allow_shell: spec.allow_shell,
             timeout_secs: spec.timeout_secs,
         };
         let mut out = master.run_ephemeral_specialist(binding, &child_spec).await?;
-        out.resolved_model = Some(format!(
-            "{}:{}",
-            pair.master_harness,
-            out.resolved_model
-                .unwrap_or_else(|| pair.master_model.clone())
-        ));
+        let raw_child = out
+            .resolved_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(pair.master_model.as_str());
+        let mut bare_child = raw_child;
+        // Strip any redundant leading `master:`/`master/` or `<master_harness>:`/`<master_harness>/`
+        // prefix so `resolved_model` is canonically single-prefixed (`<master_harness>/<model>`)
+        // and never becomes `master:agy:...` or `agy:agy:...` when callers add a badge prefix.
+        loop {
+            let stripped = if let Some((head, rest)) = bare_child.split_once(':')
+                && matches!(
+                    HarnessKind::parse_loose(head),
+                    Some(h) if h == pair.master_harness || h == HarnessKind::Master
+                )
+                && !anvil_projects::is_valid_reasoning_effort(rest)
+                && !rest.trim().is_empty()
+            {
+                Some(rest.trim())
+            } else if let Some((head, rest)) = bare_child.split_once('/')
+                && (HarnessKind::parse_loose(head) == Some(pair.master_harness)
+                    || HarnessKind::parse_loose(head) == Some(HarnessKind::Master))
+                && !rest.trim().is_empty()
+            {
+                Some(rest.trim())
+            } else {
+                None
+            };
+            match stripped {
+                Some(next) => bare_child = next,
+                None => break,
+            }
+        }
+        out.resolved_model = Some(format!("{}/{}", pair.master_harness.as_str(), bare_child));
         Ok(out)
     }
 

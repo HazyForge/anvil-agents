@@ -21,7 +21,9 @@ use crate::agy_sessions::{default_agy_summaries_db, discover_agy_external_sessio
 use crate::error::{Result, WorkerError};
 use crate::pi_sessions::truncate_line;
 use crate::ports::WorkerHarnessAdapter;
-use crate::runtime::{AbortOnDrop, HarnessCapabilities, ManagedRuntimeState};
+use crate::runtime::{
+    HarnessCapabilities, ManagedRuntimeState, run_ephemeral_streaming_process,
+};
 use crate::skills::{BuilderLaunchScope, apply_launch_scope_extra_env};
 use crate::types::{
     CanonicalThreadEvent, DispatchMode, ExternalSessionSummary, RawHarnessEmit, ThreadSnapshot,
@@ -157,6 +159,7 @@ pub struct AgyLocalAdapter {
     processes: RwLock<HashMap<ProjectId, Arc<ManagedAgyProcess>>>,
     launch_scopes: RwLock<HashMap<ProjectId, BuilderLaunchScope>>,
     last_session_ids: Arc<RwLock<HashMap<ProjectId, (String, String)>>>,
+    ephemeral_min_timeout_secs: u64,
 }
 
 impl AgyLocalAdapter {
@@ -183,11 +186,17 @@ impl AgyLocalAdapter {
             processes: RwLock::new(HashMap::new()),
             launch_scopes: RwLock::new(HashMap::new()),
             last_session_ids: Arc::new(RwLock::new(HashMap::new())),
+            ephemeral_min_timeout_secs: 30,
         }
     }
 
     pub fn with_agy_binary(mut self, path: impl Into<PathBuf>) -> Self {
         self.agy_binary = path.into();
+        self
+    }
+
+    pub fn with_ephemeral_min_timeout_secs(mut self, min_secs: u64) -> Self {
+        self.ephemeral_min_timeout_secs = min_secs.clamp(1, 900);
         self
     }
 
@@ -319,7 +328,9 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
         if !ws_path.is_dir() {
             return Err(WorkerError::WorkspaceMissing(binding.path.clone()));
         }
-        let mut child = side_consult_command(&self.agy_binary, model)
+        let mut turn = serde_json::to_vec(&agy_user_turn_json(question))?;
+        turn.push(b'\n');
+        let child = side_consult_command(&self.agy_binary, model)
             .current_dir(&ws_path)
             .spawn()
             .map_err(|e| {
@@ -328,223 +339,120 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
                     self.agy_binary.display()
                 ))
             })?;
-        let _pgid_guard = ProcessGroupKillGuard::new(child.id());
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| WorkerError::Process("agy consultation stdin unavailable".into()))?;
-        let mut turn = serde_json::to_vec(&agy_user_turn_json(question))?;
-        turn.push(b'\n');
-        stdin
-            .write_all(&turn)
-            .await
-            .map_err(|e| WorkerError::Process(format!("agy consultation stdin write failed: {e}")))?;
-        drop(stdin);
-        let stdout_pipe = child
-            .stdout
-            .take()
-            .ok_or_else(|| WorkerError::Process("agy consultation stdout unavailable".into()))?;
-        let stderr_pipe = child.stderr.take();
-        let stderr_task = AbortOnDrop::new(tokio::spawn(async move {
-            let mut buf = Vec::new();
-            if let Some(mut se) = stderr_pipe {
-                let mut tmp = [0u8; 4096];
-                while let Ok(n) = tokio::io::AsyncReadExt::read(&mut se, &mut tmp).await {
-                    if n == 0 {
-                        break;
-                    }
-                    if buf.len() < 32 * 1024 {
-                        let take = (32 * 1024 - buf.len()).min(n);
-                        buf.extend_from_slice(&tmp[..take]);
-                    }
-                }
-            }
-            String::from_utf8_lossy(&buf).into_owned()
-        }));
 
-        let mut stdout_pipe = stdout_pipe;
-        let mut pending_stdout: Vec<u8> = Vec::with_capacity(4096);
-        let mut answer: Option<String> = None;
+        let mut result_answer: Option<String> = None;
         let mut result_err: Option<String> = None;
-        let mut agent_chunks: Vec<String> = Vec::new();
-        let mut child_exit_status: Option<std::process::ExitStatus> = None;
-        let process_line = |raw_line: &[u8],
-                            answer: &mut Option<String>,
-                            result_err: &mut Option<String>,
-                            agent_chunks: &mut Vec<String>|
-         -> bool {
-            let line = String::from_utf8_lossy(raw_line);
-            let trimmed = line.trim();
-            if !trimmed.starts_with('{') {
-                return false;
-            }
-            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-                return false;
-            };
-            match val.get("event").and_then(|v| v.as_str()) {
-                Some("step_update") => {
-                    if let Some(su) = val.get("step_update")
-                        && su.get("step_type").and_then(|v| v.as_str()) == Some("agent_response")
-                        && let Some(delta) = su.get("text_delta").and_then(|v| v.as_str())
-                        && !delta.trim().is_empty()
-                    {
-                        agent_chunks.push(delta.to_string());
-                    }
-                    false
+        let mut streamed_text_buf = String::new();
+        let summary = run_ephemeral_streaming_process(
+            child,
+            Some(turn),
+            Duration::from_secs(60),
+            |trimmed| {
+                if !trimmed.starts_with('{') {
+                    return false;
                 }
-                Some("result") => {
-                    let res = val.get("result").unwrap_or(&val);
-                    if res
-                        .get("status")
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|s| !s.eq_ignore_ascii_case("SUCCESS"))
-                    {
-                        *result_err = res
-                            .get("error")
-                            .or_else(|| res.get("message"))
+                let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                    return false;
+                };
+                match val.get("event").and_then(|v| v.as_str()) {
+                    Some("step_update") => {
+                        if let Some(su) = val.get("step_update") {
+                            match su.get("step_type").and_then(|v| v.as_str()) {
+                                Some("agent_response") => {
+                                    if let Some(delta) =
+                                        su.get("text_delta").and_then(|v| v.as_str())
+                                    {
+                                        streamed_text_buf.push_str(delta);
+                                    }
+                                }
+                                Some("thinking" | "reasoning" | "thought") | None => {}
+                                Some(_) => {
+                                    streamed_text_buf.clear();
+                                }
+                            }
+                        }
+                        false
+                    }
+                    Some("result") => {
+                        let res = val.get("result").unwrap_or(&val);
+                        if res
+                            .get("status")
                             .and_then(|v| v.as_str())
-                            .map(str::to_string);
-                    } else if let Some(txt) = res
-                        .get("response")
-                        .or_else(|| res.get("text"))
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        *answer = Some(txt.to_string());
-                    }
-                    true
-                }
-                _ => false,
-            }
-        };
-
-        let read_res = tokio::time::timeout(Duration::from_secs(60), async {
-            use tokio::io::AsyncReadExt;
-            let mut saw_result = false;
-            loop {
-                while let Some(nl) = pending_stdout.iter().position(|&b| b == b'\n') {
-                    let line_bytes: Vec<u8> = pending_stdout.drain(..=nl).collect();
-                    if process_line(&line_bytes, &mut answer, &mut result_err, &mut agent_chunks) {
-                        saw_result = true;
-                        break;
-                    }
-                }
-                if saw_result {
-                    break;
-                }
-                tokio::select! {
-                    biased;
-                    read_n = stdout_pipe.read_buf(&mut pending_stdout) => {
-                        match read_n {
-                            Ok(0) => {
-                                if !pending_stdout.is_empty() {
-                                    let tail = std::mem::take(&mut pending_stdout);
-                                    let _ = process_line(&tail, &mut answer, &mut result_err, &mut agent_chunks);
-                                }
-                                break;
-                            }
-                            Ok(_) => {}
-                            Err(_) => break,
+                            .is_some_and(|s| !s.eq_ignore_ascii_case("SUCCESS"))
+                        {
+                            result_err = Some(
+                                res.get("error")
+                                    .or_else(|| res.get("message"))
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| "agy returned non-SUCCESS status".into()),
+                            );
+                        } else if let Some(txt) = res
+                            .get("response")
+                            .or_else(|| res.get("text"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            result_answer = Some(txt.to_string());
                         }
+                        true
                     }
-                    wait_res = child.wait(), if child_exit_status.is_none() => {
-                        if let Ok(st) = wait_res {
-                            child_exit_status = Some(st);
-                        }
-                        // Direct child exited! Drain any buffered stdout briefly without hanging
-                        // if a background grandchild inherited stdout/stderr FDs.
-                        let _ = tokio::time::timeout(Duration::from_millis(200), async {
-                            loop {
-                                while let Some(nl) = pending_stdout.iter().position(|&b| b == b'\n') {
-                                    let line_bytes: Vec<u8> = pending_stdout.drain(..=nl).collect();
-                                    if process_line(&line_bytes, &mut answer, &mut result_err, &mut agent_chunks) {
-                                        return;
-                                    }
-                                }
-                                match stdout_pipe.read_buf(&mut pending_stdout).await {
-                                    Ok(0) | Err(_) => {
-                                        if !pending_stdout.is_empty() {
-                                            let tail = std::mem::take(&mut pending_stdout);
-                                            let _ = process_line(&tail, &mut answer, &mut result_err, &mut agent_chunks);
-                                        }
-                                        return;
-                                    }
-                                    Ok(_) => {}
-                                }
-                            }
-                        })
-                        .await;
-                        break;
-                    }
+                    _ => false,
                 }
-            }
-        })
-        .await;
-
-        let status_opt = if let Some(st) = child_exit_status {
-            Some(st)
-        } else if read_res.is_ok() {
-            match tokio::time::timeout(Duration::from_millis(250), child.wait()).await {
-                Ok(Ok(status)) => Some(status),
-                _ => {
-                    let _ = child.kill().await;
-                    None
-                }
-            }
-        } else {
-            let _ = child.kill().await;
-            None
-        };
-        // Kill the entire process group BEFORE awaiting stderr_task so a grandchild holding stderr
-        // open can never deadlock consult_side_thread.
-        drop(_pgid_guard);
+            },
+        )
+        .await?;
 
         if let Some(err_msg) = result_err {
             let _ = anvil_cli_runtime::record_builder_quota_signal(
                 "agy",
                 Some(model),
                 &err_msg,
-                None,
-                None,
+                Some(1),
+                Some(1),
             );
             return Err(WorkerError::Process(format!(
                 "agy side consultation error: {}",
                 truncate_line(&err_msg, 240)
             )));
         }
-        if let Some(ans) = answer {
+        if let Some(ans) = result_answer {
             return Ok(ans);
         }
-        let joined = agent_chunks.join("").trim().to_string();
+        let joined = streamed_text_buf.trim().to_string();
         if !joined.is_empty() {
             return Ok(joined);
         }
-        if read_res.is_err() {
+        if summary.timed_out {
             return Err(WorkerError::Process(
                 "agy read-only side consultation timed out after 60s".into(),
             ));
         }
-        let stderr = tokio::time::timeout(Duration::from_millis(500), stderr_task.into_inner())
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .unwrap_or_default();
-        if status_opt.is_some_and(|s| !s.success()) || !stderr.trim().is_empty() {
-            let detail = if stderr.trim().is_empty() {
-                status_opt
-                    .map(|s| format!("exited with {s}"))
-                    .unwrap_or_else(|| "unknown error".into())
-            } else {
-                truncate_line(&stderr, 240)
-            };
-            let _ = anvil_cli_runtime::record_builder_quota_signal(
-                "agy",
-                Some(model),
-                &detail,
-                None,
-                None,
-            );
+        if summary.exit_status.is_some_and(|s| !s.success())
+            || !summary.stderr.trim().is_empty()
+            || summary.stdin_write_err.is_some()
+            || summary.stdout_read_err.is_some()
+        {
+            let detail = summary.failure_detail(None, "a final result event");
+            if !summary.stderr.trim().is_empty()
+                || summary.exit_status.is_some_and(|s| !s.success())
+            {
+                let signal_text = if !summary.stderr.trim().is_empty() {
+                    summary.stderr.as_str()
+                } else {
+                    detail.as_str()
+                };
+                let _ = anvil_cli_runtime::record_builder_quota_signal(
+                    "agy",
+                    Some(model),
+                    signal_text,
+                    Some(1),
+                    Some(1),
+                );
+            }
             return Err(WorkerError::Process(format!(
                 "agy side consultation failed: {detail}"
             )));
@@ -562,29 +470,40 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
             return Err(WorkerError::WorkspaceMissing(binding.path.clone()));
         }
         let (agy_model, agy_effort) = normalize_agy_model_and_effort(&spec.model);
-        let timeout_secs = spec.timeout_secs.clamp(30, 900);
-        // Reserve ~35s inside `--print-timeout` so `agy` wraps up cleanly BEFORE our outer hard
-        // timeout fires, and inject explicit budget + server-cleanup guidance.
-        let inner_timeout_secs = timeout_secs.saturating_sub(35).max(30);
-        let effective_prompt = format_ephemeral_budget_prompt(&spec.prompt, inner_timeout_secs);
+        let timeout_secs = spec
+            .timeout_secs
+            .clamp(self.ephemeral_min_timeout_secs, 900);
+        // Reserve grace headroom inside `--print-timeout` (even at timeout_secs == 30 -> 24s)
+        // so `agy` wraps up cleanly BEFORE our outer hard timeout fires.
+        let inner_timeout_secs = compute_agy_inner_timeout_secs(timeout_secs);
+        let effective_prompt = format_ephemeral_budget_prompt(
+            &spec.prompt,
+            inner_timeout_secs,
+            spec.allow_browseros || spec.allow_shell,
+        );
 
         let mut cmd = Command::new(&self.agy_binary);
-        // NOTE: Do NOT pass `--mode plan` here — `agy` expands `/plan` in plan mode, which
-        // causes it to skip executing MCP/browser/web tools, write an `implementation_plan.md`,
-        // and stall asking for human approval. Instead run `--mode auto --sandbox` with
-        // `--dangerously-skip-permissions`, piping the prompt over `--input-format stream-json`
-        // inside an isolated UNIX process group (`process_group(0)`) so all temporary child servers
-        // (`serve-dist.py`, `next dev`, MCP bridges) are guaranteed to be cleaned up on exit/timeout.
         cmd.arg("--input-format")
             .arg("stream-json")
             .arg("--output-format")
-            .arg("stream-json")
-            .arg("--mode")
-            .arg("auto")
-            .arg("--sandbox")
-            .arg("--dangerously-skip-permissions")
-            .arg("--disable-slash-commands")
-            .arg("--print-timeout")
+            .arg("stream-json");
+        if spec.allow_shell {
+            // Explicitly opted-in shell/preview runs remain inside `--sandbox` while allowing
+            // non-interactive command execution when permitted by adapter configuration.
+            cmd.arg("--mode")
+                .arg("auto")
+                .arg("--sandbox")
+                .arg("--disable-slash-commands");
+            if self.skip_permissions {
+                cmd.arg("--dangerously-skip-permissions");
+            }
+        } else {
+            // Read-only ephemeral specialist runs MUST enforce `--mode plan --sandbox` without
+            // `--dangerously-skip-permissions` (matching `ensure_managed_thread` for `ReadOnly`,
+            // and omitting `--disable-slash-commands` which causes `agy` to ignore `--mode plan`).
+            cmd.arg("--mode").arg("plan").arg("--sandbox");
+        }
+        cmd.arg("--print-timeout")
             .arg(format!("{inner_timeout_secs}s"))
             .arg("--model")
             .arg(&agy_model);
@@ -597,67 +516,39 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
             .stderr(Stdio::piped());
         anvil_cli_runtime::configure_process_group(&mut cmd);
 
-        let mut child = cmd.spawn().map_err(|e| {
+        let mut turn_line = serde_json::to_string(&agy_user_turn_json(&effective_prompt))
+            .map_err(|e| {
+                WorkerError::Process(format!("failed encoding agy specialist turn: {e}"))
+            })?;
+        turn_line.push('\n');
+
+        let child = cmd.spawn().map_err(|e| {
             WorkerError::Process(format!(
                 "failed to spawn agy ephemeral specialist ({}): {e}",
                 self.agy_binary.display()
             ))
         })?;
-        // RAII guard kills the entire process group (-pgid) whenever this run finishes, errors,
-        // or is cancelled — eliminating leaked dev servers and inherited pipe hangs!
-        let _pgid_guard = ProcessGroupKillGuard::new(child.id());
 
-        if let Some(mut stdin) = child.stdin.take() {
-            let mut turn_line = serde_json::to_string(&agy_user_turn_json(&effective_prompt))
-                .map_err(|e| {
-                    WorkerError::Process(format!("failed encoding agy specialist turn: {e}"))
-                })?;
-            turn_line.push('\n');
-            let _ = stdin.write_all(turn_line.as_bytes()).await;
-            let _ = stdin.shutdown().await;
-        }
-
-        let stdout_pipe = child
-            .stdout
-            .take()
-            .ok_or_else(|| WorkerError::Process("agy ephemeral specialist stdout unavailable".into()))?;
-        let stderr_pipe = child.stderr.take();
-        let stderr_task = AbortOnDrop::new(tokio::spawn(async move {
-            let mut buf = Vec::new();
-            if let Some(mut se) = stderr_pipe {
-                let mut tmp = [0u8; 4096];
-                while let Ok(n) = tokio::io::AsyncReadExt::read(&mut se, &mut tmp).await {
-                    if n == 0 {
-                        break;
-                    }
-                    if buf.len() < 32 * 1024 {
-                        let take = (32 * 1024 - buf.len()).min(n);
-                        buf.extend_from_slice(&tmp[..take]);
-                    }
-                }
-            }
-            String::from_utf8_lossy(&buf).into_owned()
-        }));
-
-        let mut lines = BufReader::new(stdout_pipe).lines();
         let (mut in_tok, mut out_tok, mut cached_tok) = (0u64, 0u64, 0u64);
         let mut saw_result_usage = false;
         let mut step_in_tok = 0u64;
         let mut step_out_tok = 0u64;
         let mut step_cached_tok = 0u64;
-        let mut last_answer: Option<String> = None;
+        let mut result_answer: Option<String> = None;
         let mut streamed_text_buf = String::new();
         let mut result_err: Option<String> = None;
         let mut saw_result_frame = false;
 
-        let timed_out = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
-            while let Ok(Some(line)) = lines.next_line().await {
-                let trimmed = line.trim();
+        let summary = run_ephemeral_streaming_process(
+            child,
+            Some(turn_line.into_bytes()),
+            Duration::from_secs(timeout_secs),
+            |trimmed| {
                 if !trimmed.starts_with('{') {
-                    continue;
+                    return false;
                 }
                 let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-                    continue;
+                    return false;
                 };
                 if let Some((di, do_, dc)) = extract_agy_result_usage(&val) {
                     in_tok = in_tok.saturating_add(di);
@@ -696,11 +587,11 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
                                     .map(str::to_string)
                             })
                         {
-                            last_answer = Some(text);
+                            result_answer = Some(text);
                         }
                         // Return immediately once the canonical result frame arrives — NEVER wait
                         // for background child processes holding inherited stdout FDs!
-                        break;
+                        true
                     }
                     Some("step_update") => {
                         if let Some(su) = val.get("step_update") {
@@ -711,38 +602,29 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
                                 step_out_tok = step_out_tok.saturating_add(so);
                                 step_cached_tok = step_cached_tok.saturating_add(sc);
                             }
-                            if su.get("step_type").and_then(|v| v.as_str()) == Some("agent_response")
-                                && let Some(delta) = su.get("text_delta").and_then(|v| v.as_str())
-                                && !delta.trim().is_empty()
-                            {
-                                if !streamed_text_buf.is_empty() {
-                                    streamed_text_buf.push('\n');
+                            match su.get("step_type").and_then(|v| v.as_str()) {
+                                Some("agent_response") => {
+                                    if let Some(delta) =
+                                        su.get("text_delta").and_then(|v| v.as_str())
+                                    {
+                                        streamed_text_buf.push_str(delta);
+                                    }
                                 }
-                                streamed_text_buf.push_str(delta.trim());
-                                last_answer = Some(delta.trim().to_string());
+                                Some("thinking" | "reasoning" | "thought") | None => {}
+                                Some(_) => {
+                                    // Non-response tool/command step invalidates prior pre-tool
+                                    // narration so only post-tool final text survives.
+                                    streamed_text_buf.clear();
+                                }
                             }
                         }
+                        false
                     }
-                    _ => {}
+                    _ => false,
                 }
-            }
-        })
-        .await
-        .is_err();
-
-        let status_opt = if !timed_out {
-            match tokio::time::timeout(Duration::from_millis(250), child.wait()).await {
-                Ok(Ok(status)) => Some(status),
-                _ => {
-                    let _ = child.kill().await;
-                    None
-                }
-            }
-        } else {
-            let _ = child.kill().await;
-            None
-        };
-        drop(_pgid_guard);
+            },
+        )
+        .await?;
 
         if !saw_result_usage {
             in_tok = step_in_tok;
@@ -750,89 +632,86 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
             cached_tok = step_cached_tok;
         }
         let resolved_model = match agy_effort {
-            Some(ref e) => format!("{agy_model}:{e}"),
-            None => agy_model,
+            Some(ref e)
+                if !agy_model
+                    .to_ascii_lowercase()
+                    .ends_with(&format!("-{}", e.to_ascii_lowercase())) =>
+            {
+                format!("{agy_model}:{e}")
+            }
+            _ => agy_model,
         };
 
         if let Some(err_msg) = result_err {
+            let _ = anvil_cli_runtime::record_builder_quota_signal(
+                "agy",
+                Some(&resolved_model),
+                &err_msg,
+                Some(1),
+                Some(1),
+            );
             return Err(WorkerError::Process(format!(
                 "agy ephemeral specialist error: {}",
                 truncate_line(&err_msg, 240)
             )));
         }
-        if timed_out && !saw_result_frame {
-            let last_hint = last_answer
-                .as_deref()
+        let streamed_trimmed = streamed_text_buf.trim();
+        let streamed_hint = (!streamed_trimmed.is_empty()).then_some(streamed_trimmed);
+        if summary.timed_out && !saw_result_frame {
+            let last_hint = streamed_hint
                 .map(|t| format!(" (last streamed text before timeout: {})", truncate_line(t, 160)))
                 .unwrap_or_default();
             return Err(WorkerError::Process(format!(
                 "agy ephemeral specialist timed out after {timeout_secs}s before emitting a final result{last_hint}"
             )));
         }
-        if !saw_result_frame && status_opt.is_some_and(|s| !s.success()) {
-            let stderr = tokio::time::timeout(Duration::from_millis(500), stderr_task.into_inner())
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-                .unwrap_or_default();
-            let detail = if stderr.trim().is_empty() {
-                status_opt
-                    .map(|s| format!("exited with {s} without emitting a final result"))
-                    .unwrap_or_else(|| "exited without emitting a final result".into())
-            } else {
-                truncate_line(&stderr, 240)
-            };
-            let _ = anvil_cli_runtime::record_builder_quota_signal(
-                "agy",
-                Some(&resolved_model),
-                &detail,
-                None,
-                None,
-            );
+        if !saw_result_frame {
+            let detail = summary.failure_detail(streamed_hint, "a final result event");
+            if !summary.stderr.trim().is_empty()
+                || summary.exit_status.is_some_and(|s| !s.success())
+            {
+                let signal_text = if !summary.stderr.trim().is_empty() {
+                    summary.stderr.as_str()
+                } else {
+                    detail.as_str()
+                };
+                let _ = anvil_cli_runtime::record_builder_quota_signal(
+                    "agy",
+                    Some(&resolved_model),
+                    signal_text,
+                    Some(1),
+                    Some(1),
+                );
+            }
             return Err(WorkerError::Process(format!(
-                "agy ephemeral specialist failed: {detail}"
+                "agy ephemeral specialist incomplete: {detail}"
             )));
         }
-        if saw_result_frame {
-            if let Some(answer) = last_answer {
-                return Ok(crate::types::EphemeralHarnessRunOutput {
-                    final_text: answer,
-                    resolved_model: Some(resolved_model),
-                    input_tokens: in_tok,
-                    output_tokens: out_tok,
-                    cached_input_tokens: cached_tok,
-                });
-            }
-            if !streamed_text_buf.trim().is_empty() {
-                return Ok(crate::types::EphemeralHarnessRunOutput {
-                    final_text: streamed_text_buf.trim().to_string(),
-                    resolved_model: Some(resolved_model),
-                    input_tokens: in_tok,
-                    output_tokens: out_tok,
-                    cached_input_tokens: cached_tok,
-                });
-            }
-            return Err(WorkerError::Process(
-                "agy ephemeral specialist completed with empty final result".to_string(),
-            ));
+        if let Some(answer) = result_answer {
+            return Ok(crate::types::EphemeralHarnessRunOutput {
+                final_text: answer,
+                resolved_model: Some(resolved_model),
+                input_tokens: in_tok,
+                output_tokens: out_tok,
+                cached_input_tokens: cached_tok,
+            });
         }
-        let stderr = tokio::time::timeout(Duration::from_millis(500), stderr_task.into_inner())
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .unwrap_or_default();
-        let detail = if !stderr.trim().is_empty() {
-            truncate_line(&stderr, 240)
-        } else if let Some(ref last) = last_answer {
-            format!(
-                "stream ended without a final result event (last streamed text: {})",
-                truncate_line(last, 160)
-            )
+        if let Some(streamed) = streamed_hint {
+            return Ok(crate::types::EphemeralHarnessRunOutput {
+                final_text: streamed.to_string(),
+                resolved_model: Some(resolved_model),
+                input_tokens: in_tok,
+                output_tokens: out_tok,
+                cached_input_tokens: cached_tok,
+            });
+        }
+        let stderr_hint = if !summary.stderr.trim().is_empty() {
+            format!(" (stderr: {})", truncate_line(&summary.stderr, 200))
         } else {
-            "stream ended without a final result event".to_string()
+            String::new()
         };
         Err(WorkerError::Process(format!(
-            "agy ephemeral specialist incomplete: {detail}"
+            "agy ephemeral specialist completed with empty final result{stderr_hint}"
         )))
     }
 
@@ -1848,87 +1727,7 @@ fn extract_agy_conversation_id(val: &Value) -> Option<&str> {
 
 /// Split an Antigravity CLI model string into `(exact_agy_model_slug, optional_cli_effort)`.
 pub fn normalize_agy_model_and_effort(raw: &str) -> (String, Option<String>) {
-    let (without_effort, explicit_effort) = anvil_projects::split_model_and_effort(raw);
-    let trimmed = without_effort.trim();
-    if trimmed.is_empty() {
-        return (
-            DEFAULT_AGY_MODEL.to_string(),
-            explicit_effort.or_else(|| Some("high".to_string())),
-        );
-    }
-    let bare = trimmed
-        .split_once('/')
-        .map(|(_, right)| right.trim())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(trimmed);
-    let lower = bare.to_ascii_lowercase();
-    let slug = match (lower.as_str(), explicit_effort.as_deref()) {
-        ("neon" | "gemini-4-neon" | "gemini 4 neon", Some("xhigh" | "max")) => {
-            "gemini-4-neon-xhigh".to_string()
-        }
-        ("neon" | "gemini-4-neon" | "gemini 4 neon", Some("medium")) => {
-            "gemini-4-neon-medium".to_string()
-        }
-        ("neon" | "gemini-4-neon" | "gemini 4 neon", Some("low")) => {
-            "gemini-4-neon-low".to_string()
-        }
-        ("neon" | "neon-high" | "gemini-4-neon" | "gemini 4 neon", _) => {
-            DEFAULT_AGY_MODEL.to_string()
-        }
-        ("neon-xhigh" | "gemini 4 neon xhigh", _) => "gemini-4-neon-xhigh".to_string(),
-        ("neon-medium" | "gemini 4 neon medium", _) => "gemini-4-neon-medium".to_string(),
-        ("neon-low" | "gemini 4 neon low", _) => "gemini-4-neon-low".to_string(),
-        ("carbon" | "gemini-4-carbon" | "gemini 4 carbon", Some("medium")) => {
-            "gemini-4-carbon-medium".to_string()
-        }
-        ("carbon" | "gemini-4-carbon" | "gemini 4 carbon", Some("low")) => {
-            "gemini-4-carbon-low".to_string()
-        }
-        ("carbon" | "carbon-high" | "gemini-4-carbon" | "gemini 4 carbon", _) => {
-            "gemini-4-carbon-high".to_string()
-        }
-        ("hydrogen" | "gemini-4-hydrogen" | "gemini 4 hydrogen", Some("xhigh" | "max")) => {
-            "gemini-4-hydrogen-xhigh".to_string()
-        }
-        ("hydrogen" | "gemini-4-hydrogen" | "gemini 4 hydrogen", Some("medium")) => {
-            "gemini-4-hydrogen-medium".to_string()
-        }
-        ("hydrogen" | "gemini-4-hydrogen" | "gemini 4 hydrogen", Some("low")) => {
-            "gemini-4-hydrogen-low".to_string()
-        }
-        ("hydrogen" | "hydrogen-high" | "gemini-4-hydrogen" | "gemini 4 hydrogen", _) => {
-            "gemini-4-hydrogen-high".to_string()
-        }
-        ("claude-sonnet-5-5" | "claude sonnet 5.5" | "sonnet", Some("low")) => {
-            "claude-sonnet-5-5-low".to_string()
-        }
-        ("claude-sonnet-5-5" | "claude sonnet 5.5" | "sonnet", Some("medium")) => {
-            "claude-sonnet-5-5-medium".to_string()
-        }
-        ("claude-sonnet-5-5" | "claude sonnet 5.5" | "sonnet", _) => {
-            "claude-sonnet-5-5-high".to_string()
-        }
-        ("claude-opus-5-5" | "claude opus 5.5" | "opus", Some("low")) => {
-            "claude-opus-5-5-low".to_string()
-        }
-        ("claude-opus-5-5" | "claude opus 5.5" | "opus", Some("medium")) => {
-            "claude-opus-5-5-medium".to_string()
-        }
-        ("claude-opus-5-5" | "claude opus 5.5" | "opus", _) => {
-            "claude-opus-5-5-high".to_string()
-        }
-        _ => bare.to_string(),
-    };
-    let inferred_effort = explicit_effort.or_else(|| {
-        let sl = slug.to_ascii_lowercase();
-        for lvl in ["xhigh", "high", "medium", "low"] {
-            if sl.ends_with(&format!("-{lvl}")) {
-                return Some(lvl.to_string());
-            }
-        }
-        None
-    });
-    (slug, inferred_effort)
+    anvil_projects::normalize_agy_model_and_effort(raw)
 }
 
 /// Normalize an Antigravity CLI model string into an exact `agy models` slug (defaults to `gemini-4-neon-high`).
@@ -1951,14 +1750,33 @@ pub fn normalize_agy_tool_name(raw: &str) -> String {
     }
 }
 
-pub(crate) use anvil_cli_runtime::ProcessGroupKillGuard;
+fn compute_agy_inner_timeout_secs(timeout_secs: u64) -> u64 {
+    if timeout_secs >= 15 {
+        let grace_secs = (timeout_secs / 5).clamp(5, 35);
+        timeout_secs.saturating_sub(grace_secs).max(10)
+    } else {
+        timeout_secs.saturating_sub(1).max(1)
+    }
+}
 
-fn format_ephemeral_budget_prompt(raw_prompt: &str, budget_secs: u64) -> String {
-    let mins = (budget_secs / 60).max(1);
+fn format_ephemeral_budget_prompt(
+    raw_prompt: &str,
+    budget_secs: u64,
+    include_dev_server_cleanup: bool,
+) -> String {
+    let budget_label = if budget_secs >= 60 {
+        format!("~{} minutes ({budget_secs}s)", budget_secs / 60)
+    } else {
+        format!("{budget_secs}s")
+    };
+    let cleanup_bullet = if include_dev_server_cleanup {
+        "\n- If you start any temporary local dev server during testing, stop it before your final response."
+    } else {
+        ""
+    };
     format!(
         "## Execution Time Budget & Cleanup\n\
-         - Hard time budget: ~{mins} minutes ({budget_secs}s). Pace yourself (aim for <= 16-20 focused tool calls), wrap up early, and ALWAYS emit your final structured report BEFORE hitting the timeout.\n\
-         - If you start any temporary local dev server during testing, stop it before your final response.\n\n\
+         - Hard time budget: {budget_label}. Pace yourself (aim for <= 16-20 focused tool calls), wrap up early, and ALWAYS emit your final structured report BEFORE hitting the timeout.{cleanup_bullet}\n\n\
          {raw_prompt}"
     )
 }

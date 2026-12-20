@@ -31,6 +31,298 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
+/// Summary of an ephemeral subprocess execution driven by [`run_ephemeral_streaming_process`].
+#[derive(Debug)]
+pub(crate) struct EphemeralProcessRunSummary {
+    pub timed_out: bool,
+    pub exit_status: Option<std::process::ExitStatus>,
+    pub stderr: String,
+    pub diag_stdout_excerpt: String,
+    pub stdout_read_err: Option<String>,
+    pub stdin_write_err: Option<String>,
+}
+
+impl EphemeralProcessRunSummary {
+    /// Combine non-empty diagnostic signals (`stderr`, `stdin_write_err`, `stdout_read_err`,
+    /// non-zero exit status, optional last-text hint, or stdout excerpt) into one concise string.
+    pub(crate) fn failure_detail(
+        &self,
+        last_text_hint: Option<&str>,
+        missing_frame_label: &str,
+    ) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if !self.stderr.trim().is_empty() {
+            parts.push(truncate_line(&self.stderr, 240));
+        }
+        if let Some(ref e) = self.stdin_write_err {
+            parts.push(truncate_line(e, 160));
+        }
+        if let Some(ref e) = self.stdout_read_err {
+            parts.push(truncate_line(e, 160));
+        }
+        if parts.is_empty() {
+            if let Some(s) = self.exit_status.filter(|s| !s.success()) {
+                parts.push(format!("exited with {s} without {missing_frame_label}"));
+            } else if let Some(last) = last_text_hint.filter(|s| !s.trim().is_empty()) {
+                parts.push(format!(
+                    "stream ended without {missing_frame_label} (last text: {})",
+                    truncate_line(last, 160)
+                ));
+            } else if !self.diag_stdout_excerpt.trim().is_empty() {
+                parts.push(format!(
+                    "stream ended without {missing_frame_label} ({})",
+                    truncate_line(&self.diag_stdout_excerpt, 200)
+                ));
+            } else {
+                parts.push(format!("exited without {missing_frame_label}"));
+            }
+        }
+        parts.join("; ")
+    }
+}
+
+/// Drive an ephemeral CLI subprocess (spawned with `configure_process_group`, piped stdout/stderr,
+/// and piped stdin when `stdin_payload.is_some()`):
+///
+/// 1. Keeps [`anvil_cli_runtime::ProcessGroupKillGuard`] armed for the entire run and ALWAYS tears
+///    down the process group + Linux `/proc` descendants BEFORE `child.kill()` / `child.wait()` so
+///    `setsid()` grandchildren are discovered while `root_pid` is still alive.
+/// 2. Spawns bounded stderr draining BEFORE writing stdin, and executes stdin `write_all` +
+///    `shutdown` concurrently inside the outer `timeout` alongside stdout reading so >64 KiB
+///    prompts never deadlock before the timeout starts.
+/// 3. Reads stdout with `BufReader::read_until(b'\n', &mut buf)` + `String::from_utf8_lossy` inside
+///    `tokio::select!` against `child.wait()` so non-UTF-8 bytes never truncate the stream and
+///    inherited stdout/stderr FDs never stall until `timeout` after the child exits.
+/// 4. Captures non-`BrokenPipe` stdin write errors and real stdout I/O errors into diagnostics.
+pub(crate) async fn run_ephemeral_streaming_process<F>(
+    mut child: tokio::process::Child,
+    stdin_payload: Option<Vec<u8>>,
+    timeout: std::time::Duration,
+    mut on_line: F,
+) -> crate::error::Result<EphemeralProcessRunSummary>
+where
+    F: FnMut(&str) -> bool,
+{
+    use std::sync::{Arc, Mutex as StdMutex};
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let pgid_guard = anvil_cli_runtime::ProcessGroupKillGuard::new(child.id());
+
+    let stdout_pipe = child.stdout.take().ok_or_else(|| {
+        crate::error::WorkerError::Process("ephemeral subprocess stdout unavailable".into())
+    })?;
+    let stderr_pipe = child.stderr.take();
+
+    // 1. Spawn bounded stderr reader FIRST so stderr output during stdin writes can never block.
+    let stderr_task = AbortOnDrop::new(tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut se) = stderr_pipe {
+            let mut tmp = [0u8; 4096];
+            while let Ok(n) = se.read(&mut tmp).await {
+                if n == 0 {
+                    break;
+                }
+                if buf.len() < 32 * 1024 {
+                    let take = (32 * 1024 - buf.len()).min(n);
+                    buf.extend_from_slice(&tmp[..take]);
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }));
+
+    // 2. Write stdin concurrently (inside the outer timeout lifecycle) instead of blocking
+    //    synchronously before the timeout starts; record non-BrokenPipe write errors.
+    let stdin_err_slot: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
+    let stdin_pipe = child.stdin.take();
+    let stdin_task = match (stdin_pipe, stdin_payload) {
+        (Some(mut stdin), Some(payload)) => {
+            let slot = Arc::clone(&stdin_err_slot);
+            Some(AbortOnDrop::new(tokio::spawn(async move {
+                if let Err(e) = stdin.write_all(&payload).await {
+                    if e.kind() != std::io::ErrorKind::BrokenPipe {
+                        *slot.lock().unwrap_or_else(|p| p.into_inner()) =
+                            Some(format!("stdin write failed: {e}"));
+                    }
+                    return;
+                }
+                if let Err(e) = stdin.shutdown().await
+                    && e.kind() != std::io::ErrorKind::BrokenPipe
+                {
+                    *slot.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some(format!("stdin shutdown failed: {e}"));
+                }
+            })))
+        }
+        (Some(stdin), None) => {
+            drop(stdin);
+            None
+        }
+        (None, _) => None,
+    };
+
+    // 3. Stream stdout line-by-line via `BufReader::read_until(b'\n', &mut line_buf)` +
+    //    `String::from_utf8_lossy` multiplexed with `child.wait()` under `timeout`.
+    let mut reader = BufReader::new(stdout_pipe);
+    let mut line_buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut diag_stdout_excerpt = String::new();
+    let mut stdout_read_err: Option<String> = None;
+    let mut child_exit_status: Option<std::process::ExitStatus> = None;
+    let mut saw_terminal = false;
+
+    let mut handle_line_bytes = |bytes: &[u8]| -> bool {
+        let decoded = String::from_utf8_lossy(bytes);
+        let trimmed = decoded.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if diag_stdout_excerpt.len() < 8 * 1024usize {
+            let remaining = (8 * 1024usize).saturating_sub(diag_stdout_excerpt.len());
+            if trimmed.len() <= remaining {
+                diag_stdout_excerpt.push_str(trimmed);
+                diag_stdout_excerpt.push('\n');
+            } else {
+                let mut cut = remaining;
+                while cut > 0 && !trimmed.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                diag_stdout_excerpt.push_str(&trimmed[..cut]);
+                diag_stdout_excerpt.push('\n');
+            }
+        }
+        on_line(trimmed)
+    };
+
+    let timed_out = tokio::time::timeout(timeout, async {
+        loop {
+            tokio::select! {
+                biased;
+                read_res = reader.read_until(b'\n', &mut line_buf) => {
+                    match read_res {
+                        Ok(0) => {
+                            if !line_buf.is_empty() {
+                                let tail = std::mem::take(&mut line_buf);
+                                if handle_line_bytes(&tail) {
+                                    saw_terminal = true;
+                                }
+                            }
+                            break;
+                        }
+                        Ok(_) => {
+                            let is_done = handle_line_bytes(&line_buf);
+                            line_buf.clear();
+                            if is_done {
+                                saw_terminal = true;
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            if !line_buf.is_empty() {
+                                let tail = std::mem::take(&mut line_buf);
+                                if handle_line_bytes(&tail) {
+                                    saw_terminal = true;
+                                }
+                            }
+                            stdout_read_err = Some(format!("stdout read failed: {e}"));
+                            break;
+                        }
+                    }
+                }
+                wait_res = child.wait(), if child_exit_status.is_none() => {
+                    if let Ok(st) = wait_res {
+                        child_exit_status = Some(st);
+                    }
+                    // Direct child exited! Drain any already-buffered stdout briefly without
+                    // hanging if a background grandchild inherited stdout/stderr FDs.
+                    let _ = tokio::time::timeout(Duration::from_millis(200), async {
+                        loop {
+                            match reader.read_until(b'\n', &mut line_buf).await {
+                                Ok(0) => {
+                                    if !line_buf.is_empty() {
+                                        let tail = std::mem::take(&mut line_buf);
+                                        if handle_line_bytes(&tail) {
+                                            saw_terminal = true;
+                                        }
+                                    }
+                                    break;
+                                }
+                                Ok(_) => {
+                                    let is_done = handle_line_bytes(&line_buf);
+                                    line_buf.clear();
+                                    if is_done {
+                                        saw_terminal = true;
+                                        break;
+                                    }
+                                }
+                                Err(e) => {
+                                    stdout_read_err = Some(format!("stdout read failed: {e}"));
+                                    break;
+                                }
+                            }
+                        }
+                    })
+                    .await;
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .is_err();
+
+    // 4. Only wait briefly for natural exit status if stdout hit clean EOF without a terminal
+    //    frame (e.g. process printed error and closed stdout right before exit).
+    //    NEVER call `child.kill()` before `pgid_guard` drops!
+    if child_exit_status.is_none()
+        && !timed_out
+        && !saw_terminal
+        && let Ok(Ok(st)) = tokio::time::timeout(Duration::from_millis(150), child.wait()).await
+    {
+        child_exit_status = Some(st);
+    }
+
+    // 5. ALWAYS tear down the entire process group AND Linux `/proc` descendant tree BEFORE
+    //    calling `child.kill()` / `child.wait()` so `setsid()` grandchildren are discovered while
+    //    `root_pid` is still their parent. Never disarm `pgid_guard` on ephemeral runs.
+    drop(pgid_guard);
+
+    if child_exit_status.is_none() {
+        let _ = child.kill().await;
+        if let Ok(Ok(st)) = tokio::time::timeout(Duration::from_millis(500), child.wait()).await {
+            child_exit_status = Some(st);
+        }
+    }
+
+    // 6. Collect any non-BrokenPipe stdin write error (when no terminal frame arrived) and stderr.
+    if let Some(task) = stdin_task {
+        if !saw_terminal {
+            let _ = tokio::time::timeout(Duration::from_millis(100), task.into_inner()).await;
+        } else {
+            drop(task);
+        }
+    }
+    let stdin_write_err = stdin_err_slot
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+
+    let stderr = tokio::time::timeout(Duration::from_millis(500), stderr_task.into_inner())
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or_default();
+
+    Ok(EphemeralProcessRunSummary {
+        timed_out,
+        exit_status: child_exit_status,
+        stderr,
+        diag_stdout_excerpt,
+        stdout_read_err,
+        stdin_write_err,
+    })
+}
+
 const MAX_ROLLING_LINES: usize = 36;
 const MAX_DELTA_LINES: usize = 48;
 

@@ -949,16 +949,24 @@ impl AgentProfile {
     }
 
     /// Resolve the concrete model slug to pass to `harness` (explicit `self.model` when set,
-    /// stripping any redundant leading `<harness>:` prefix for non-Master harnesses; otherwise
-    /// a fast, quota-friendly default for that harness).
+    /// stripping any redundant leading `<harness>:` or `<harness>/` prefix for non-Master
+    /// harnesses; otherwise a fast, quota-friendly default for that harness).
     pub fn effective_model_for_harness(&self, harness: HarnessKind) -> String {
         if let Some(m) = self.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            if harness != HarnessKind::Master
-                && let Some((prefix, rest)) = m.split_once(':')
-                && HarnessKind::parse_loose(prefix) == Some(harness)
-                && !rest.trim().is_empty()
-            {
-                return rest.trim().to_string();
+            if harness != HarnessKind::Master {
+                if let Some((prefix, rest)) = m.split_once(':')
+                    && HarnessKind::parse_loose(prefix) == Some(harness)
+                    && !rest.trim().is_empty()
+                    && !super::worker::is_valid_reasoning_effort(rest)
+                {
+                    return rest.trim().to_string();
+                }
+                if let Some((prefix, rest)) = m.split_once('/')
+                    && HarnessKind::parse_loose(prefix) == Some(harness)
+                    && !rest.trim().is_empty()
+                {
+                    return rest.trim().to_string();
+                }
             }
             return m.to_string();
         }
@@ -1188,7 +1196,15 @@ pub fn infer_specialist_harness_from_model(model: Option<&str>) -> Option<Harnes
         return Some(HarnessKind::Master);
     }
     let lower = raw.to_ascii_lowercase();
-    if let Some((prefix, _)) = lower.split_once(':')
+    if let Some((prefix, rest)) = lower.split_once(':')
+        && !rest.trim().is_empty()
+        && !super::worker::is_valid_reasoning_effort(rest)
+        && let Some(h) = HarnessKind::parse_loose(prefix)
+    {
+        return Some(h);
+    }
+    if let Some((prefix, rest)) = lower.split_once('/')
+        && !rest.trim().is_empty()
         && let Some(h) = HarnessKind::parse_loose(prefix)
     {
         return Some(h);
@@ -1247,4 +1263,152 @@ pub fn builtin_agent_hall_profiles() -> Vec<AgentProfile> {
             "Use via `invoke_agent(profile_id=\"videographer\", task=..., work_id=..., target_url=..., launch_hint=..., requested_by_user=true)` whenever the user asks for a video, walkthrough, product demo, or crafted media artifact for this project. NEVER delegate creative recording to `consult_system_ops` — use System Ops ONLY to unblock missing host/env prerequisites (app server, Chromium, Playwright, FFmpeg, `hazy-media`), then hand recording back here. Delivers verified MP4s into this project's Artifact Store (shareable via `share_artifact`) and auto-debriefs `hazy-media-suite`.",
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::worker::{
+        MasterHarnessSpec, normalize_agy_model_and_effort, normalize_claude_model_and_effort,
+    };
+
+    #[test]
+    fn canonical_slash_qualified_model_specs_route_to_owning_harness_and_strip_prefix() {
+        let cases = [
+            (
+                "agy/gemini-4-neon-high",
+                Some(HarnessKind::Agy),
+                "gemini-4-neon-high",
+            ),
+            (
+                "agy/claude-sonnet-5-5-low",
+                Some(HarnessKind::Agy),
+                "claude-sonnet-5-5-low",
+            ),
+            (
+                "antigravity/gemini-4-neon-low",
+                Some(HarnessKind::Agy),
+                "gemini-4-neon-low",
+            ),
+            (
+                "claude/claude-sonnet-5-5:high",
+                Some(HarnessKind::Claude),
+                "claude-sonnet-5-5:high",
+            ),
+            (
+                "claude-cli/claude-opus-5-5:xhigh",
+                Some(HarnessKind::Claude),
+                "claude-opus-5-5:xhigh",
+            ),
+            (
+                "codex/gpt-6.3-astra:xhigh",
+                Some(HarnessKind::Codex),
+                "gpt-6.3-astra:xhigh",
+            ),
+            (
+                "codex-cli/astra-xhigh",
+                Some(HarnessKind::Codex),
+                "astra-xhigh",
+            ),
+            (
+                "pi/google-ai-ultra/gemini-4-neon:xhigh",
+                Some(HarnessKind::Pi),
+                "google-ai-ultra/gemini-4-neon:xhigh",
+            ),
+            (
+                "google-ai-ultra/gemini-3.5-flash-lite",
+                Some(HarnessKind::Pi),
+                "google-ai-ultra/gemini-3.5-flash-lite",
+            ),
+            (
+                "openai-codex/gpt-6.3-astra:xhigh",
+                Some(HarnessKind::Pi),
+                "openai-codex/gpt-6.3-astra:xhigh",
+            ),
+            (
+                "claude:claude-sonnet-5-5:medium",
+                Some(HarnessKind::Claude),
+                "claude-sonnet-5-5:medium",
+            ),
+            (
+                "agy:gemini-4-neon:low",
+                Some(HarnessKind::Agy),
+                "gemini-4-neon:low",
+            ),
+            (
+                "opus:high",
+                Some(HarnessKind::Claude),
+                "opus:high",
+            ),
+        ];
+
+        for (raw_model, expected_harness, expected_effective) in cases {
+            assert_eq!(
+                infer_specialist_harness_from_model(Some(raw_model)),
+                expected_harness,
+                "harness inference mismatch for `{raw_model}`"
+            );
+            let profile = AgentProfile::new_global("p", "P", "desc", "prompt").with_model(raw_model);
+            let h = expected_harness.expect("expected Some harness");
+            assert_eq!(
+                profile.effective_model_for_harness(h),
+                expected_effective,
+                "effective_model_for_harness mismatch for `{raw_model}` on {h}"
+            );
+        }
+
+        assert_eq!(
+            infer_specialist_harness_from_model(Some("master/agy:neon -> codex:astra")),
+            Some(HarnessKind::Master)
+        );
+        assert_eq!(
+            infer_specialist_harness_from_model(Some("master/agy:neon")),
+            Some(HarnessKind::Master)
+        );
+        assert_eq!(infer_specialist_harness_from_model(Some("gpt-6-luna")), None);
+    }
+
+    #[test]
+    fn canonical_agy_claude_and_master_model_normalization_handles_explicit_efforts() {
+        assert_eq!(
+            normalize_agy_model_and_effort("gemini-4-neon-high:low"),
+            ("gemini-4-neon-low".to_string(), Some("low".to_string()))
+        );
+        assert_eq!(
+            normalize_agy_model_and_effort("agy/gemini-4-neon-low:xhigh"),
+            ("gemini-4-neon-xhigh".to_string(), Some("xhigh".to_string()))
+        );
+        assert_eq!(
+            normalize_agy_model_and_effort("claude-sonnet-5-5-high:low"),
+            ("claude-sonnet-5-5-low".to_string(), Some("low".to_string()))
+        );
+        assert_eq!(
+            normalize_agy_model_and_effort("claude-opus-5-5-low:high"),
+            ("claude-opus-5-5-high".to_string(), Some("high".to_string()))
+        );
+        assert_eq!(
+            normalize_claude_model_and_effort("claude-cli/claude-sonnet-5-5:high"),
+            ("claude-sonnet-5-5".to_string(), Some("high".to_string()))
+        );
+        assert_eq!(
+            normalize_claude_model_and_effort("claude:opus:xhigh"),
+            ("claude-opus-5-5".to_string(), Some("xhigh".to_string()))
+        );
+
+        let slash_pair =
+            MasterHarnessSpec::parse("agy/gemini-4-neon:xhigh -> codex/gpt-6.3-astra:xhigh")
+                .expect("slash-qualified master pair spec should parse");
+        assert_eq!(slash_pair.master_harness, HarnessKind::Agy);
+        assert_eq!(slash_pair.master_model, "gemini-4-neon:xhigh");
+        assert_eq!(slash_pair.subordinate_harness, HarnessKind::Codex);
+        assert_eq!(slash_pair.subordinate_model, "gpt-6.3-astra:xhigh");
+
+        let prefixed_pair =
+            MasterHarnessSpec::parse("master/claude-cli/claude-opus-5-5:high -> codex/astra-xhigh")
+                .expect("master/-prefixed pair spec should parse");
+        assert_eq!(prefixed_pair.master_harness, HarnessKind::Claude);
+        assert_eq!(prefixed_pair.master_model, "claude-opus-5-5:high");
+        assert_eq!(prefixed_pair.subordinate_harness, HarnessKind::Codex);
+        assert_eq!(prefixed_pair.subordinate_model, "astra-xhigh");
+    }
 }

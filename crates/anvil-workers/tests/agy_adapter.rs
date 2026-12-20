@@ -711,15 +711,15 @@ async fn agy_side_consult_avoids_grandchild_stderr_deadlock_and_specialist_surfa
     let grandchild_pid_file = tmp.join("grandchild.pid");
 
     // Mock `agy` script that:
-    // - In plan mode (side consult): spawns a long-lived grandchild inheriting stderr, prints stderr,
-    //   and exits non-zero without emitting a result frame. Previously this deadlocked forever on
-    //   `stderr_task.await` because `_pgid_guard` hadn't dropped yet!
-    // - In specialist mode (non-plan): streams partial agent_response text and THEN emits
-    //   `result.status == "ERROR"`. Previously this was masked as `Ok(partial_text)`!
+    // - On side consult (`--disable-slash-commands` without `--sandbox`): spawns a long-lived
+    //   grandchild inheriting stderr, prints stderr, and exits non-zero without emitting a result
+    //   frame. Previously this deadlocked forever on `stderr_task.await`!
+    // - On specialist mode (`--mode plan --sandbox`): streams partial agent_response text and THEN
+    //   emits `result.status == "ERROR"`. Previously this was masked as `Ok(partial_text)`!
     let mock_bin = tmp.join("mock-agy.sh");
     let script = format!(
         r#"#!/bin/sh
-if echo "$*" | grep -q -- "--mode plan"; then
+if ! echo "$*" | grep -q -- "--sandbox"; then
   read -r _line
   sleep 30 &
   echo $! > "{pid_file}"
@@ -770,6 +770,7 @@ exit 0
         prompt: "inspect repo".into(),
         allow_web_research: false,
         allow_browseros: false,
+        allow_shell: false,
         timeout_secs: 30,
     };
     let spec_res = adapter.run_ephemeral_specialist(&binding, &spec).await;
@@ -844,6 +845,305 @@ done
     assert!(
         !alive,
         "shutdown_project must kill managed agy grandchild pid {gpid} via process group"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agy_ephemeral_specialist_hardening_c1_h2_h4_h5_m1_m2_l1() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "anvil-agy-wi41-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let ws = tmp.join("ws");
+    let contracts = tmp.join("contracts");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&contracts).unwrap();
+
+    let capture_log = tmp.join("capture.jsonl");
+    let setsid_pid_file = tmp.join("setsid.pid");
+    let inherited_pid_file = tmp.join("inherited.pid");
+    let exhaustion_file = tmp.join("provider-exhaustion.json");
+
+    let mock_bin = tmp.join("mock-agy-wi41");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, os, subprocess, sys, time
+
+argv = sys.argv[1:]
+capture_log = {capture_log:?}
+setsid_pid_file = {setsid_pid_file:?}
+inherited_pid_file = {inherited_pid_file:?}
+
+# Check argv first so stall mode does NOT read stdin (>64 KiB pipe deadlock test).
+if any("stall-model" in a for a in argv):
+    time.sleep(30)
+    sys.exit(0)
+
+raw_line = sys.stdin.readline()
+msg = json.loads(raw_line)
+prompt = msg.get("message", {{}}).get("content", "")
+with open(capture_log, "a", encoding="utf-8") as f:
+    f.write(json.dumps({{"argv": argv, "prompt_len": len(prompt), "has_dev_server_hint": "temporary local dev server" in prompt}}) + "\n")
+
+if "MODE=multichunk_pretool_utf8" in prompt:
+    # Pre-tool narration, then tool step (must clear pre-tool narration!), then invalid UTF-8,
+    # then multi-chunk text_delta without response in result frame -> must reassemble cleanly.
+    print(json.dumps({{"event":"step_update","step_update":{{"step_type":"agent_response","text_delta":"STALE PRE-TOOL NARRATION"}}}}), flush=True)
+    print(json.dumps({{"event":"step_update","step_update":{{"step_type":"tool","tool_name":"read_file","state":"DONE"}}}}), flush=True)
+    sys.stdout.buffer.write(b"\xff\xfe non-utf8 diagnostic noise\n")
+    sys.stdout.buffer.flush()
+    print(json.dumps({{"event":"step_update","step_update":{{"step_type":"agent_response","text_delta":"Hello"}}}}), flush=True)
+    print(json.dumps({{"event":"step_update","step_update":{{"step_type":"agent_response","text_delta":" world"}}}}), flush=True)
+    print(json.dumps({{"event":"step_update","step_update":{{"step_type":"agent_response","text_delta":"!"}}}}), flush=True)
+    print(json.dumps({{"event":"result","result":{{"status":"SUCCESS","usage":{{"input_tokens":40,"output_tokens":12,"cache_read_tokens":10}}}}}}), flush=True)
+elif "MODE=large_leading_dash" in prompt:
+    print(json.dumps({{"event":"result","result":{{"status":"SUCCESS","response":f"len={{len(prompt)}}"}}}}), flush=True)
+elif "MODE=setsid_grandchild" in prompt:
+    p = subprocess.Popen(["sleep", "120"], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    with open(setsid_pid_file, "w", encoding="utf-8") as f:
+        f.write(str(p.pid))
+    print(json.dumps({{"event":"result","result":{{"status":"SUCCESS","response":"setsid_ok"}}}}), flush=True)
+    time.sleep(10)
+elif "MODE=inherited_early_exit" in prompt:
+    p = subprocess.Popen(["sleep", "120"])
+    with open(inherited_pid_file, "w", encoding="utf-8") as f:
+        f.write(str(p.pid))
+    sys.stderr.write("agy child crashed early\n")
+    sys.stderr.flush()
+    os._exit(2)
+elif "MODE=result_error_quota" in prompt:
+    print(json.dumps({{"event":"result","result":{{"status":"ERROR","error":"HTTP 429 Too Many Requests: quota exceeded"}}}}), flush=True)
+"#,
+        capture_log = capture_log.to_string_lossy(),
+        setsid_pid_file = setsid_pid_file.to_string_lossy(),
+        inherited_pid_file = inherited_pid_file.to_string_lossy(),
+    );
+    std::fs::write(&mock_bin, script).unwrap();
+    std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let adapter = AgyLocalAdapter::new(contracts)
+        .with_agy_binary(&mock_bin)
+        .with_ephemeral_min_timeout_secs(1);
+    let binding = WorkspaceBinding::local(ws.to_string_lossy().to_string());
+
+    // 1. C1 + H5 + M1 + L1: Read-only run with timeout_secs=30 and explicit effort override
+    //    `gemini-4-neon-high:low` -> `--mode plan --sandbox`, NO `--dangerously-skip-permissions`,
+    //    inner `--print-timeout 24s` (< 30s grace headroom), no dev-server prompt, clean
+    //    multi-chunk text_delta reassembly with pre-tool clearing + non-UTF-8 resilience, and
+    //    no double effort suffix on resolved_model!
+    let out = adapter
+        .run_ephemeral_specialist(
+            &binding,
+            &anvil_workers::EphemeralHarnessRunSpec {
+                model: "gemini-4-neon-high:low".into(),
+                prompt: "MODE=multichunk_pretool_utf8".into(),
+                allow_web_research: false,
+                allow_browseros: false,
+                allow_shell: false,
+                timeout_secs: 30,
+            },
+        )
+        .await
+        .expect("multi-chunk + non-UTF-8 + pre-tool clearing must succeed");
+    assert_eq!(out.final_text, "Hello world!");
+    assert_eq!(
+        out.resolved_model.as_deref(),
+        Some("gemini-4-neon-low"),
+        "M1: resolved_model must remap explicit effort without double-suffixing"
+    );
+    let cap_lines: Vec<serde_json::Value> = std::fs::read_to_string(&capture_log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let argv: Vec<&str> = cap_lines[0]["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let flag_val = |f: &str| -> &str {
+        let idx = argv.iter().position(|a| *a == f).unwrap();
+        argv[idx + 1]
+    };
+    assert_eq!(flag_val("--mode"), "plan", "C1: read-only agy must use --mode plan: {argv:?}");
+    assert!(argv.contains(&"--sandbox"), "C1: read-only agy must use --sandbox: {argv:?}");
+    assert!(
+        !argv.contains(&"--dangerously-skip-permissions"),
+        "C1: read-only agy must NOT pass --dangerously-skip-permissions: {argv:?}"
+    );
+    assert_eq!(flag_val("--model"), "gemini-4-neon-low");
+    assert_eq!(flag_val("--effort"), "low");
+    assert_eq!(
+        flag_val("--print-timeout"),
+        "24s",
+        "L1: timeout_secs=30 must keep inner-timeout grace headroom"
+    );
+    assert_eq!(
+        cap_lines[0]["has_dev_server_hint"],
+        serde_json::json!(false),
+        "L1: pure read-only specialist must omit dev-server cleanup guidance"
+    );
+
+    // 2. H2 + L1: >128 KiB prompt with leading `-` and allow_browseros=true includes dev-server hint.
+    let big_prompt = format!("--model bogus MODE=large_leading_dash\n{}", "A".repeat(160 * 1024));
+    let big_out = adapter
+        .run_ephemeral_specialist(
+            &binding,
+            &anvil_workers::EphemeralHarnessRunSpec {
+                model: "gemini-4-neon-high".into(),
+                prompt: big_prompt.clone(),
+                allow_web_research: false,
+                allow_browseros: true,
+                allow_shell: false,
+                timeout_secs: 30,
+            },
+        )
+        .await
+        .expect("large agy prompt must succeed over stdin");
+    assert!(big_out.final_text.starts_with("len="));
+    assert_eq!(
+        big_out.resolved_model.as_deref(),
+        Some("gemini-4-neon-high"),
+        "M1: gemini-4-neon-high must not double-suffix as gemini-4-neon-high:high"
+    );
+    let cap_lines: Vec<serde_json::Value> = std::fs::read_to_string(&capture_log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(cap_lines[1]["has_dev_server_hint"], serde_json::json!(true));
+
+    // 3. H2: >128 KiB stdin + stalled child times out promptly at 2s (no pre-timeout stdin deadlock).
+    let stall_start = std::time::Instant::now();
+    let stall_err = adapter
+        .run_ephemeral_specialist(
+            &binding,
+            &anvil_workers::EphemeralHarnessRunSpec {
+                model: "stall-model".into(),
+                prompt: "B".repeat(160 * 1024),
+                allow_web_research: false,
+                allow_browseros: false,
+                allow_shell: false,
+                timeout_secs: 2,
+            },
+        )
+        .await
+        .expect_err("stalled agy child with >128 KiB stdin must time out");
+    assert!(stall_err.to_string().contains("timed out"));
+    assert!(stall_start.elapsed() < Duration::from_secs(8));
+
+    // 4. H4: `setsid()` grandchild reaped on completion.
+    let setsid_out = adapter
+        .run_ephemeral_specialist(
+            &binding,
+            &anvil_workers::EphemeralHarnessRunSpec {
+                model: "gemini-4-neon-high".into(),
+                prompt: "MODE=setsid_grandchild".into(),
+                allow_web_research: false,
+                allow_browseros: false,
+                allow_shell: false,
+                timeout_secs: 15,
+            },
+        )
+        .await
+        .expect("setsid run ok");
+    assert_eq!(setsid_out.final_text, "setsid_ok");
+    let setsid_pid: u32 = std::fs::read_to_string(&setsid_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let mut setsid_dead = false;
+    for _ in 0..40 {
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &setsid_pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !alive {
+            setsid_dead = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        setsid_dead,
+        "H4: setsid() grandchild pid {setsid_pid} survived Agy ephemeral completion"
+    );
+
+    // 5. H4: Inherited-FD early exit finishes promptly without waiting for timeout.
+    let early_start = std::time::Instant::now();
+    let early_err = adapter
+        .run_ephemeral_specialist(
+            &binding,
+            &anvil_workers::EphemeralHarnessRunSpec {
+                model: "gemini-4-neon-high".into(),
+                prompt: "MODE=inherited_early_exit".into(),
+                allow_web_research: false,
+                allow_browseros: false,
+                allow_shell: false,
+                timeout_secs: 30,
+            },
+        )
+        .await
+        .expect_err("early exit must return Err");
+    assert!(early_start.elapsed() < Duration::from_secs(4));
+    assert!(early_err.to_string().contains("agy child crashed early"));
+    let inh_pid: u32 = std::fs::read_to_string(&inherited_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let inh_alive = std::process::Command::new("kill")
+        .args(["-0", &inh_pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(!inh_alive, "H4: inherited-FD grandchild pid {inh_pid} must be killed");
+
+    // 6. M2: `result.status == "ERROR"` records quota signal for `google-ai-ultra`.
+    let prev_env = std::env::var_os("ANVIL_PROVIDER_EXHAUSTION_FILE");
+    unsafe {
+        std::env::set_var("ANVIL_PROVIDER_EXHAUSTION_FILE", &exhaustion_file);
+    }
+    let q_err = adapter
+        .run_ephemeral_specialist(
+            &binding,
+            &anvil_workers::EphemeralHarnessRunSpec {
+                model: "gemini-4-neon-high".into(),
+                prompt: "MODE=result_error_quota".into(),
+                allow_web_research: false,
+                allow_browseros: false,
+                allow_shell: false,
+                timeout_secs: 15,
+            },
+        )
+        .await
+        .expect_err("result.status=ERROR must return Err");
+    assert!(q_err.to_string().contains("quota exceeded"));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let rec = anvil_cli_runtime::get_provider_quota_exhausted_at(
+        Some(&exhaustion_file),
+        "google-ai-ultra",
+        now,
+    );
+    match prev_env {
+        Some(v) => unsafe { std::env::set_var("ANVIL_PROVIDER_EXHAUSTION_FILE", v) },
+        None => unsafe { std::env::remove_var("ANVIL_PROVIDER_EXHAUSTION_FILE") },
+    }
+    assert!(
+        rec.is_some(),
+        "M2: result.status=ERROR must latch `google-ai-ultra` quota signal"
     );
 
     let _ = std::fs::remove_dir_all(&tmp);

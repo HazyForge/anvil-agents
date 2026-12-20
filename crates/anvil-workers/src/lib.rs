@@ -85,10 +85,11 @@ pub use registry::{REMOTE_SCRATCH_PREFIX, WorkerHostEntry, WorkerRegistry};
 pub use runtime::{HarnessCapabilities, ManagedRuntimeState, parse_provider_backoff_stderr_line};
 pub use skills::{
     AvailableSkillInfo, BuilderLaunchScope, MAX_SKILL_VIEW_CHARS, ResolvedSkill, SkillContent,
-    SkillLookupError, apply_launch_scope_extra_env, describe_harness_isolation,
-    discover_available_skills, read_available_skill_content, read_project_root_instructions,
-    render_composed_skills_markdown, resolve_skill_sources, stage_codex_ephemeral_isolated_home,
-    stage_codex_ephemeral_isolated_home_with_options, stage_codex_isolated_home,
+    SkillLookupError, StagedEphemeralHome, apply_launch_scope_extra_env,
+    describe_harness_isolation, discover_available_skills, read_available_skill_content,
+    read_project_root_instructions, render_composed_skills_markdown, resolve_skill_sources,
+    stage_codex_ephemeral_isolated_home, stage_codex_ephemeral_isolated_home_with_options,
+    stage_codex_ephemeral_run_home, stage_codex_isolated_home, stage_pi_ephemeral_run_agent_dir,
     stage_pi_isolated_agent_dir, stage_pi_isolated_agent_dir_with_mcp, validate_skill_name,
 };
 pub use types::{

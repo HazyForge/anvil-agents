@@ -40,13 +40,14 @@ pub use work_item::{
     is_human_trier_agent,
 };
 pub use worker::{
-    BUILTIN_MASTER_PAIR_PRESETS, ContextPolicy, DEFAULT_BUILDER_MODEL,
-    DEFAULT_DESIRED_WORKTREE_LIMIT, DEFAULT_MASTER_PAIR_SPEC, EffectiveLaunchPermissions,
-    HarnessEventRecord, HarnessKind, LOCAL_WORKER_ID, LeaseAccess, LeaseConflict, LeaseState,
-    MasterAccessMode, MasterHarnessSpec, MasterPairPreset, NewHarnessEvent, PairedHarnessState,
-    ProjectAgentTuning, ProjectProperties, PropertyState, ProviderBackoffState,
-    ResolvedAgentInvocation, StackLease, TemporaryModelOverride, ThreadOwnership, ThreadStatus,
-    TrackedThread, WorkerId,
-    WorkspaceBinding, WorkspaceReplica, is_valid_reasoning_effort, lease_scope_paths_overlap,
-    normalize_lease_scope_path, resolve_project_agent_tuning, split_model_and_effort,
+    BUILTIN_MASTER_PAIR_PRESETS, ContextPolicy, DEFAULT_AGY_MODEL, DEFAULT_BUILDER_MODEL,
+    DEFAULT_CLAUDE_MODEL, DEFAULT_DESIRED_WORKTREE_LIMIT, DEFAULT_MASTER_PAIR_SPEC,
+    EffectiveLaunchPermissions, HarnessEventRecord, HarnessKind, LOCAL_WORKER_ID, LeaseAccess,
+    LeaseConflict, LeaseState, MasterAccessMode, MasterHarnessSpec, MasterPairPreset,
+    NewHarnessEvent, PairedHarnessState, ProjectAgentTuning, ProjectProperties, PropertyState,
+    ProviderBackoffState, ResolvedAgentInvocation, StackLease, TemporaryModelOverride,
+    ThreadOwnership, ThreadStatus, TrackedThread, WorkerId, WorkspaceBinding, WorkspaceReplica,
+    is_valid_reasoning_effort, lease_scope_paths_overlap, normalize_agy_model_and_effort,
+    normalize_claude_model_and_effort, normalize_lease_scope_path, resolve_project_agent_tuning,
+    split_model_and_effort,
 };

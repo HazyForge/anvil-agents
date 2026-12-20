@@ -1716,6 +1716,7 @@ async fn run_specialist_via_worker_harness(
         prompt: full_prompt,
         allow_web_research: has_web_tools || wants_browser_mcp,
         allow_browseros: wants_browser_mcp,
+        allow_shell: false,
         timeout_secs: if has_web_tools || wants_browser_mcp {
             600
         } else {
