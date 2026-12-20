@@ -12,6 +12,7 @@ pub mod autonomy;
 pub mod browser;
 pub mod capabilities;
 pub mod chat_aside;
+pub mod diagnostics;
 pub mod efficiency_architect;
 pub mod error;
 pub mod event_log;
@@ -61,6 +62,13 @@ pub use capabilities::{
 };
 pub use chat_aside::{
     HarnessChatAsideAgent, clear_chat_aside_thread, list_chat_aside_threads, send_chat_aside_turn,
+};
+pub use diagnostics::{
+    DEFAULT_LIMBO_LEASE_GRACE_SECS, DEFAULT_LIMBO_WATCHDOG_INTERVAL_SECS,
+    DEFAULT_PM_HOURLY_SETTLEMENT_INTERVAL_SECS, LimboReconciliationReport, LiveBuilderSummary,
+    ProjectLiveDiagnostics, collect_cluster_limbo_audit, collect_live_busy_builders,
+    collect_project_live_diagnostics, query_runtime_database_view, reconcile_limbo_projects_once,
+    run_hourly_pm_settlement_sweep,
 };
 pub use efficiency_architect::{
     EfficiencyArchitectOutput, EfficiencyArchitectRequest, HarnessEfficiencyArchitectAgent,

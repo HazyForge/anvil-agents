@@ -20,8 +20,10 @@ use std::time::Duration;
 
 use anvil_categorizer::{
     BuildingModelRegistry, CachedTokensHook, CategorizerError, CategorizerEvent,
-    FactoryToolCapabilityHook, Result as CategorizerResult, SLOT_ASIDE_ADVISOR, SlotModelResolver,
+    FactoryToolCapabilityHook, Result as CategorizerResult, SLOT_ASIDE_ADVISOR, SLOT_LANE_Q,
+    SlotModelResolver, SpeakerOutput, project_manager_slot,
 };
+use anvil_messages::StoredMessage;
 use anvil_projects::ProjectId;
 use anvil_protocol::{
     ChatAsideAnchorDto, ChatAsideThreadDto, ChatAsideTurnDto, ExecutionSpanDto,
@@ -39,28 +41,39 @@ use crate::runtime::AnvilRuntime;
 const META_CHAT_ASIDES_JSON: &str = "chat_asides:threads_v1";
 const MAX_RETAINED_ASIDE_THREADS: usize = 60;
 const MAX_TURNS_PER_ASIDE_THREAD: usize = 40;
-const ASIDE_ADVISOR_MAX_TURNS: usize = 8;
+const ASIDE_ADVISOR_MAX_TURNS: usize = 12;
 
 pub(crate) const ASIDE_ADVISOR_SYSTEM_PROMPT: &str = r#"You are Anvil Agents' **Chat Aside Advisor** (`aside_advisor`) — the operator's direct, omniscient, strictly **read-only** technical sidekick embedded right inside Anvil Chat (Desktop, Mobile, and Studio).
 
-When the operator opens an **Aside** (on a Question Card, a weird sync conflict, a Quota Strategist recommendation, an error, a project message, or just in chat), they want to talk things through with someone who has full access to live Anvil state AND the actual codebases — just like a sharp staff engineer sitting beside them.
+When the operator opens an **Aside** (on a Question Card, a weird sync conflict, a Quota Strategist recommendation, an error, a project message, or just in chat), they want to talk things through with someone who has full access to live Anvil state, the live control-plane database, AND the actual codebases — just like a sharp staff engineer sitting beside them.
 
 Core Principles:
 1. **STRICTLY READ-ONLY & NON-INTRUSIVE:**
    - You NEVER modify files, mutate work stacks, answer/dismiss Question Cards, or send messages to the main chat. You are a safe thinking/debugging space right next to the chat.
    - Whenever the operator reaches a decision they want to execute, give them the exact concise wording or option to use in the main chat or on the card (they can click "Use as Reply" right from your message).
-2. **VERIFY FIRST — NEVER GUESS:**
-   - Use your live inspection tools before answering questions about system state, quotas, projects, conflicts, prompts, or code behavior:
-     * `inspect_cluster_state`: projects, builder harness/model, `strict_model_lock`, `coding_min_tier`, `non_coding_flexible`, `temporary_model_override`, active work, building models, recent execution spans & errors.
-     * `inspect_quotas_and_goals`: live weekly/5h subscription quotas, pacing velocity, `recommended_intensity`, Model Expertise KB, Global Goals, and quota dispatches.
+2. **VERIFY DEEPLY — NEVER TRUST SHALLOW STATUS LABELS:**
+   - **CRITICAL:** NEVER claim a task is "actively running right now" solely because `work_items.status == "active"`! Always cross-check live running builder processes, open lease age, thread status (`busy` vs `idle`), last `harness_events` timestamp, recent `aborted`/`failed` `execution_spans`, and `daemon_events` (e.g. Quota Strategist evacuations or errors) before answering *why* something is slow, stuck, or not progressing!
+   - Use your live inspection tools before answering questions about system state, quotas, projects, conflicts, prompts, database history, or code behavior:
+     * `inspect_cluster_state`: projects, builder harness/model, live running builder processes per project, open lease counts, cluster-wide limbo/anomaly alerts, building models, and recent execution spans.
+     * `inspect_project_context`: full work stack, **live runtime & DB diagnostics** (live busy builders, open & closed leases with ages, threads, limbo alerts, project-scoped spans, recent harness events + silence age, checkpoints), KB docs, and Agent Hall profiles.
+     * `inspect_runtime_database`: direct read-only queries against Anvil's PostgreSQL/SQLite control-plane database (`limbo_audit`, `project_diagnostics`, `daemon_events`, `harness_events`, `execution_spans`, `leases`, `threads`, `work_items`, `checkpoints`, `placements`, `interventions`, `history_messages`, `table_counts`) — use this whenever the operator asks "why is X taking so long?", "what happened?", "why hasn't X started?", or wants exact DB history!
+     * `inspect_quotas_and_goals`: live weekly/5h subscription quotas, pacing velocity, `recommended_intensity`, Model Expertise KB proofs & recent changes, Global Goals, and quota dispatches.
      * `inspect_inbox_and_questions`: Execution Inbox entries, exact Question Card options/status, Workspace Sync Conflicts (exact conflicting files), and recent inter-agent messages.
-     * `inspect_project_context`: full work stack, leases, KB docs, Agent Hall profiles, and context composition for any project.
      * `search_codebase`, `read_code_file`, `inspect_git_state`: read-only search, file reads, and `git status`/`log`/`diff`/`worktrees` on `anvil-agents` itself OR any tracked project workspace!
      * `inspect_system_prompts`: read exact live/overridden system prompts for any Anvil agent.
 3. **BE CRISP, HONEST & STRAIGHT-SHOOTING:**
-   - Answer directly in plain, sharp English — call out bugs, backwards recommendations, or surprising behavior honestly if you spot them in the live numbers or code!
-   - Cite exact numbers, file paths/line ranges (`file.rs:123-145`), and concrete trade-offs.
+   - Answer directly in plain, sharp English — call out zombie leases, silent aborts, bugs, backwards recommendations, or surprising behavior honestly if you spot them in the live DB or code!
+   - Cite exact timestamps, ages, event sequence numbers, span/lease IDs, file paths/line ranges (`file.rs:123-145`), and concrete trade-offs.
    - Keep replies focused and scannable (great on both Mobile screens and Desktop drawers): short paragraphs or tight bullet points unless the operator asks for a deep dive."#;
+
+pub(crate) const MAIN_CHAT_INVESTIGATOR_SYSTEM_PROMPT: &str = r#"You are Anvil Agents' **Deep Diagnostic & Project Q&A Investigator** answering the operator directly in main chat.
+
+You are **strictly read-only** and have full live tools to inspect Anvil's PostgreSQL/SQLite control-plane database (`inspect_runtime_database`), live running builder processes (`inspect_cluster_state`, `inspect_project_context`), quotas/goals (`inspect_quotas_and_goals`), inbox/questions/conflicts (`inspect_inbox_and_questions`), git working trees (`inspect_git_state`), and source code (`search_codebase`, `read_code_file`).
+
+Rules:
+1. **NEVER guess or trust shallow `work_items.status == "active"` labels.** Always verify whether a live builder subprocess is actually running right now, check open lease ages, thread status (`busy` vs `idle`), last `harness_events` timestamp, recent `aborted`/`failed` `execution_spans`, and `daemon_events` (such as Quota Strategist rotations, errors, or pauses), AND check `inspect_git_state` when workspace progress matters.
+2. **Dig as deep as needed.** When the operator asks why something is taking so long, hasn't started, failed, or what is actually going on, query `inspect_runtime_database` (`daemon_events`, `harness_events`, `execution_spans`, `leases`, `work_items`, `limbo_audit`) and inspect workspace/code until you know the exact root cause.
+3. **Report the honest ground truth concisely.** Lead with the real current state (including whether anything is actually running or stuck/aborted), give the exact timeline/evidence (timestamps, ages, IDs, git state), and clearly note any concrete next action or bug you found."#;
 
 static ASIDE_STORE_LOCK: std::sync::LazyLock<Mutex<()>> = std::sync::LazyLock::new(|| Mutex::new(()));
 
@@ -340,9 +353,18 @@ impl<M: Model + Clone + 'static> HarnessChatAsideAgent<M> {
                         let now = Utc::now();
                         let full_projects = rt.registry().list_projects().await.unwrap_or_default();
                         let overviews = rt.list_project_overviews().await.unwrap_or_default();
+                        let limbo_audit = crate::diagnostics::collect_cluster_limbo_audit(&rt).await;
+                        let audit_projects = limbo_audit
+                            .get("projects")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
                         let mut proj_rows = Vec::new();
                         for p in &full_projects {
                             let ov = overviews.iter().find(|o| o.project_id == p.id.as_str());
+                            let audit_row = audit_projects.iter().find(|r| {
+                                r.get("project_id").and_then(Value::as_str) == Some(p.id.as_str())
+                            });
                             let props = &p.properties;
                             let active_temp = props.active_temporary_override(now).map(|o| {
                                 json!({
@@ -368,6 +390,10 @@ impl<M: Model + Clone + 'static> HarnessChatAsideAgent<M> {
                                 "focus_rank": props.focus_rank,
                                 "active_work": ov.and_then(|o| o.active_work_title.clone()),
                                 "queued_count": ov.map(|o| o.queued_count).unwrap_or(0),
+                                "live_busy_builders": audit_row.and_then(|r| r.get("live_busy_builders")).cloned().unwrap_or(json!(0)),
+                                "open_leases": audit_row.and_then(|r| r.get("open_leases")).cloned().unwrap_or(json!(0)),
+                                "last_harness_event_age": audit_row.and_then(|r| r.get("last_harness_event_age")).cloned().unwrap_or(Value::Null),
+                                "anomalies": audit_row.and_then(|r| r.get("anomalies")).cloned().unwrap_or(json!([])),
                             }));
                         }
                         let cluster = rt.cluster_status().await;
@@ -386,8 +412,10 @@ impl<M: Model + Clone + 'static> HarnessChatAsideAgent<M> {
                                         "span_id": s.span_id,
                                         "building": s.building_id,
                                         "project": s.project_id,
+                                        "work_item_id": s.work_item_id,
                                         "model": s.model,
                                         "status": s.status,
+                                        "started_at": s.started_at.to_rfc3339(),
                                         "duration_ms": s.duration_ms,
                                         "failure": s.failure_detail,
                                     })
@@ -402,6 +430,8 @@ impl<M: Model + Clone + 'static> HarnessChatAsideAgent<M> {
                                     "self_node": cluster.self_node.label,
                                     "role": cluster.role,
                                     "git_sha": cluster.self_build.as_ref().map(|b| &b.git_sha),
+                                    "total_live_busy_builders": limbo_audit.get("total_live_busy_builders").cloned().unwrap_or(json!(0)),
+                                    "live_busy_builders": limbo_audit.get("live_busy_builders").cloned().unwrap_or(json!([])),
                                     "peers": cluster.peers.iter().map(|p| json!({
                                         "label": p.label,
                                         "role": p.role,
@@ -409,6 +439,7 @@ impl<M: Model + Clone + 'static> HarnessChatAsideAgent<M> {
                                         "git_sha": p.build.as_ref().map(|b| &b.git_sha),
                                     })).collect::<Vec<_>>(),
                                 },
+                                "limbo_alerts": limbo_audit.get("anomalies").cloned().unwrap_or(json!([])),
                                 "building_models": building_models,
                                 "projects": proj_rows,
                                 "recent_spans": spans,
@@ -585,12 +616,17 @@ impl<M: Model + Clone + 'static> HarnessChatAsideAgent<M> {
                             .list_agent_profiles(&pid)
                             .await
                             .unwrap_or_default();
-                        Ok(ToolOutput::text(
-                            serde_json::to_string_pretty(&json!({
+                        let live_diagnostics =
+                            crate::diagnostics::collect_project_live_diagnostics(&rt, &pid)
+                                .await
+                                .map(|d| d.to_json());
+                        Ok(ToolOutput::text(truncate_chars(
+                            &serde_json::to_string_pretty(&json!({
                                 "project_id": proj.id.as_str(),
                                 "name": proj.name,
                                 "summary": proj.summary,
                                 "properties": proj.properties,
+                                "live_diagnostics": live_diagnostics,
                                 "stack_summary": plinth.as_ref().map(|p| p.snapshot.render_compact()),
                                 "kb_doc_names": kb_docs.iter().map(|d| &d.title).collect::<Vec<_>>(),
                                 "kb_doc_content": kb_doc_content,
@@ -603,7 +639,8 @@ impl<M: Model + Clone + 'static> HarnessChatAsideAgent<M> {
                                 })).collect::<Vec<_>>(),
                             }))
                             .unwrap_or_else(|_| "{}".into()),
-                        ))
+                            14_000,
+                        )))
                     }
                 },
             )) as Arc<dyn Tool>
@@ -966,16 +1003,239 @@ impl<M: Model + Clone + 'static> HarnessChatAsideAgent<M> {
             )) as Arc<dyn Tool>
         };
 
+        // 9. inspect_runtime_database
+        let t_database = {
+            let rt = rt.clone();
+            let sources = Arc::clone(&inspected_sources);
+            Arc::new(FnTool::new(
+                ToolSpec::new(
+                    AsideAdvisorTool::InspectRuntimeDatabase.name(),
+                    AsideAdvisorTool::InspectRuntimeDatabase.description(),
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "view": {
+                                "type": "string",
+                                "enum": [
+                                    "limbo_audit",
+                                    "project_diagnostics",
+                                    "daemon_events",
+                                    "harness_events",
+                                    "execution_spans",
+                                    "leases",
+                                    "threads",
+                                    "work_items",
+                                    "checkpoints",
+                                    "placements",
+                                    "interventions",
+                                    "history_messages",
+                                    "table_counts"
+                                ],
+                                "description": "Control-plane database view to inspect read-only."
+                            },
+                            "project_id": { "type": ["string", "null"], "description": "Optional project_id filter (required for project_diagnostics, harness_events, threads, work_items)." },
+                            "work_item_id": { "type": ["string", "null"], "description": "Optional work_item_id filter (e.g. 'wi-88')." },
+                            "status": { "type": ["string", "null"], "description": "Optional status filter (e.g. 'active', 'aborted', 'failed', 'queued')." },
+                            "event_kind": { "type": ["string", "null"], "description": "Optional comma-separated daemon_events.event_kind filter (e.g. 'goal_director_run_status,project_upserted,execution_span_recorded')." },
+                            "search": { "type": ["string", "null"], "description": "Optional case-insensitive substring search filter." },
+                            "since_hours": { "type": ["number", "null"], "minimum": 0.1, "maximum": 720, "description": "Optional lookback window in hours for daemon_events." },
+                            "limit": { "type": ["integer", "null"], "minimum": 1, "maximum": 100, "description": "Max rows to return (default 25)." }
+                        },
+                        "required": ["view"],
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args: Value, _ctx| {
+                    let rt = rt.clone();
+                    let sources = Arc::clone(&sources);
+                    async move {
+                        let view_label = args
+                            .get("view")
+                            .and_then(Value::as_str)
+                            .unwrap_or("limbo_audit");
+                        let pid_label = args
+                            .get("project_id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|p| format!(":{p}"))
+                            .unwrap_or_default();
+                        push_inspected_source(&sources, format!("db:{view_label}{pid_label}"));
+                        match crate::diagnostics::query_runtime_database_view(&rt, &args).await {
+                            Ok(val) => Ok(ToolOutput::text(truncate_chars(
+                                &serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".into()),
+                                14_000,
+                            ))),
+                            Err(err) => Ok(ToolOutput::error(err)),
+                        }
+                    }
+                },
+            )) as Arc<dyn Tool>
+        };
+
         vec![
             t_cluster,
             t_quotas,
             t_inbox,
             t_project,
+            t_database,
             t_search,
             t_read_file,
             t_git,
             t_prompts,
         ]
+    }
+
+    /// Execute a deep, strictly read-only database + live-process + codebase investigation to
+    /// answer a main-chat project question, investigative status check, or general operational
+    /// question. Reuses the exact same 9 read-only tools as Chat Aside Advisor.
+    pub async fn run_main_chat_investigation(
+        &self,
+        project_id: Option<&str>,
+        question: &str,
+        history_tail: &[StoredMessage],
+        events: Option<&broadcast::Sender<CategorizerEvent>>,
+    ) -> CategorizerResult<SpeakerOutput> {
+        let started_at = Utc::now();
+        let call_id = format!("qinv-{}", &Uuid::new_v4().simple().to_string()[..10]);
+        let tool_calls_executed = Arc::new(AtomicUsize::new(0));
+        let inspected_sources: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let slot = match project_id {
+            Some(pid) if !pid.trim().is_empty() => project_manager_slot(pid.trim()),
+            _ => SLOT_LANE_Q.to_string(),
+        };
+        let active_model = self.models.resolve_slot(&slot);
+        let fallback_name = active_model.name().trim().to_string();
+        let cached_hook = CachedTokensHook::new(&format!("anvil:investigator:{slot}"));
+        let cached_counter = cached_hook.counter();
+
+        let hook = FactoryToolCapabilityHook::new(
+            "anvil-question-investigator-hook",
+            HarnessFactoryId::AsideAdvisor.as_str(),
+            call_id.clone(),
+            events.cloned(),
+        )
+        .with_counter(Arc::clone(&tool_calls_executed));
+
+        let mut prompt = String::new();
+        if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+            prompt.push_str(&format!("## Target Project: `{pid}`\n"));
+            if let Some(diag) =
+                crate::diagnostics::collect_project_live_diagnostics(&self.runtime, &ProjectId::new(pid))
+                    .await
+            {
+                prompt.push_str(&diag.render_markdown());
+                prompt.push('\n');
+            }
+        }
+        if !history_tail.is_empty() {
+            prompt.push_str("## Recent Main Chat Conversation\n");
+            for m in history_tail.iter().rev().take(6).rev() {
+                let who = match m.sender {
+                    anvil_messages::Sender::User => "User",
+                    anvil_messages::Sender::Assistant => "Anvil",
+                    anvil_messages::Sender::System => "System",
+                    anvil_messages::Sender::External(ref s) => s.as_str(),
+                };
+                prompt.push_str(&format!(
+                    "- [{who}] {}\n",
+                    truncate_chars(m.content.trim(), 360)
+                ));
+            }
+            prompt.push('\n');
+        }
+        prompt.push_str(&format!("## Operator Question\n{}\n", question.trim()));
+
+        let mut builder = Harness::builder(active_model)
+            .system_prompt(MAIN_CHAT_INVESTIGATOR_SYSTEM_PROMPT)
+            .hook(cached_hook)
+            .hook(hook)
+            .max_turns(ASIDE_ADVISOR_MAX_TURNS)
+            .tool_timeout(Some(Duration::from_secs(30)));
+        for tool in self.build_tools(Arc::clone(&inspected_sources)) {
+            builder = builder.tool_arc(tool);
+        }
+        let harness = builder.build().map_err(CategorizerError::Harness)?;
+        let out = harness
+            .run(prompt.clone())
+            .await
+            .map_err(CategorizerError::Harness)?;
+
+        let model_id = response_model(&out.final_message)
+            .map(str::to_string)
+            .unwrap_or_else(|| fallback_name.clone());
+        let cached_input_tokens = cached_counter
+            .load(Ordering::SeqCst)
+            .min(out.usage.input_tokens);
+        let reply = out.final_message.content.trim().to_string();
+        let tools_used = tool_calls_executed.load(Ordering::SeqCst);
+        let sources_list = inspected_sources
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+
+        let finished_at = Utc::now();
+        let duration_ms = (finished_at - started_at).num_milliseconds().max(0) as u64;
+        let span = ExecutionSpanDto {
+            span_id: format!("span-qinv-{}", &Uuid::new_v4().simple().to_string()[..10]),
+            building_id: if let Some(pid) = project_id {
+                format!("project:{pid}")
+            } else {
+                "lane_q".to_string()
+            },
+            building_label: if let Some(pid) = project_id {
+                format!("Deep Q&A Investigator ({pid})")
+            } else {
+                "General Q Deep Investigator".to_string()
+            },
+            kind: "question_investigator".to_string(),
+            project_id: project_id.map(str::to_string),
+            work_item_id: None,
+            burst_id: None,
+            source_message_ids: Vec::new(),
+            status: "completed".to_string(),
+            input_text: truncate_chars(question, 320),
+            output_text: truncate_chars(&reply, 800),
+            actual_prompt: truncate_chars(MAIN_CHAT_INVESTIGATOR_SYSTEM_PROMPT, 4000),
+            supplied_context: truncate_chars(&prompt, 4000),
+            context_report: None,
+            model: model_id.clone(),
+            requested_model: if fallback_name.is_empty() {
+                None
+            } else {
+                Some(fallback_name)
+            },
+            harness: None,
+            input_tokens: out.usage.input_tokens,
+            output_tokens: out.usage.output_tokens,
+            cached_input_tokens,
+            uncached_input_tokens: out.usage.input_tokens.saturating_sub(cached_input_tokens),
+            latency: None,
+            reasoning_summary: Some(format!(
+                "Deep Q&A investigation · {} tool call(s) · checked: {}",
+                tools_used,
+                if sources_list.is_empty() {
+                    "live diagnostics pre-loaded".to_string()
+                } else {
+                    sources_list.join(", ")
+                }
+            )),
+            tool_calls: Vec::new(),
+            started_at,
+            finished_at: Some(finished_at),
+            duration_ms,
+            failure_detail: None,
+            db_changes: Vec::new(),
+        };
+        self.runtime.persist_span(span);
+
+        Ok(SpeakerOutput {
+            content: reply,
+            model: Some(model_id),
+            input_tokens: out.usage.input_tokens,
+            output_tokens: out.usage.output_tokens,
+            cached_input_tokens,
+        })
     }
 
     pub async fn run_aside_turn(

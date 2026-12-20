@@ -7516,14 +7516,13 @@ impl AnvilRuntime {
                         .set_preferred_builder(&pid, h, Some(new_model.clone()))
                         .await
                         .map_err(|e| RuntimeError::Storage(e.to_string()))?;
-                    let _ = self.workers().shutdown_all_for_project(&pid).await;
-                    // ANV-21: Release old worker's open leases so PM actually restarts with the new model!
-                    let released = self
-                        .release_open_project_leases(
+                    let (released, requeued) = self
+                        .handoff_interrupted_project_builders(
                             &pid,
-                            None,
-                            None,
                             &format!("Model switched to {h}:{new_model}"),
+                            "operator_model_switch",
+                            true,
+                            false,
                         )
                         .await;
                     let _ = self.floor_tx().send(ProjectFloorTrigger::OutsideStackChanged {
@@ -7539,7 +7538,8 @@ impl AnvilRuntime {
                             .map(|b| b.worker_id.to_string()),
                         InterventionAckStatus::Delivered,
                         format!(
-                            "Switched {project_id} builder to {h} model `{new_model}`, cleared {released} lease(s), and triggered worker restart."
+                            "Switched {project_id} builder to {h} model `{new_model}`, cleared {released} lease(s), re-queued {} active item(s), and triggered worker restart.",
+                            requeued.len()
                         ),
                         None,
                         cp_id,

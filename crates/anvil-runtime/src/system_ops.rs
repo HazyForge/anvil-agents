@@ -377,6 +377,47 @@ impl ClusterContextProvider for RuntimeClusterContextProvider {
     async fn quota_summary(&self) -> Option<String> {
         self.runtime.cached_quota_summary_line().await
     }
+
+    async fn project_live_diagnostics(&self, project_id: &str) -> Option<String> {
+        let diag = crate::diagnostics::collect_project_live_diagnostics(
+            &self.runtime,
+            &ProjectId::new(project_id),
+        )
+        .await?;
+        Some(diag.render_markdown())
+    }
+
+    async fn investigate_project_question(
+        &self,
+        project_id: &str,
+        question: &str,
+        history_tail: &[anvil_messages::StoredMessage],
+    ) -> Option<anvil_categorizer::SpeakerOutput> {
+        let bm = self.runtime.building_models_registry()?;
+        let slot = anvil_categorizer::project_manager_slot(project_id);
+        let model = bm.resolve_model_for_slot(&slot);
+        let agent = crate::chat_aside::HarnessChatAsideAgent::new(model, self.runtime.clone())
+            .with_building_models(bm);
+        agent
+            .run_main_chat_investigation(Some(project_id), question, history_tail, None)
+            .await
+            .ok()
+    }
+
+    async fn investigate_general_question(
+        &self,
+        question: &str,
+        history_tail: &[anvil_messages::StoredMessage],
+    ) -> Option<anvil_categorizer::SpeakerOutput> {
+        let bm = self.runtime.building_models_registry()?;
+        let model = bm.resolve_model_for_slot(anvil_categorizer::SLOT_LANE_Q);
+        let agent = crate::chat_aside::HarnessChatAsideAgent::new(model, self.runtime.clone())
+            .with_building_models(bm);
+        agent
+            .run_main_chat_investigation(None, question, history_tail, None)
+            .await
+            .ok()
+    }
 }
 
 /// Real tool-calling System Ops & Cluster agent built directly on bare [`harness::Harness`].

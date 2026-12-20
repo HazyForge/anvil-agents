@@ -33,6 +33,18 @@ use crate::sql_backend::{
     db_params as params, params_from_iter,
 };
 
+/// Lightweight raw row from `daemon_events` for fast filtered diagnostic inspection.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct StoredDaemonEventRow {
+    pub seq: u64,
+    pub term: u64,
+    pub topic: String,
+    pub destination: String,
+    pub event_kind: String,
+    pub created_at: String,
+    pub envelope_json: String,
+}
+
 /// Result of a paginated durable event query (`ANV-08`).
 #[derive(Debug, Clone)]
 pub struct EventsPageResult {
@@ -1564,6 +1576,135 @@ impl DaemonStore {
             }
             out.reverse();
             Ok(out)
+        })
+    }
+
+    /// Filtered read-only query of `daemon_events` (works identically on SQLite and PostgreSQL),
+    /// returning newest-first lightweight rows so diagnostic tools never have to deserialize
+    /// oversized KB blobs just to inspect project timelines or Quota Strategist actions.
+    pub fn query_daemon_events_filtered(
+        &self,
+        project_id: Option<&str>,
+        event_kinds: &[String],
+        exclude_kinds: &[String],
+        search: Option<&str>,
+        since_iso: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<StoredDaemonEventRow>> {
+        let cap = limit.clamp(1, 200) as i64;
+        let mut clauses: Vec<String> = Vec::new();
+        let mut values: Vec<DbValue> = Vec::new();
+
+        if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let pat = format!("%{}%", pid.to_ascii_lowercase());
+            let idx = values.len() + 1;
+            clauses.push(format!(
+                "(LOWER(destination) LIKE ?{idx} OR LOWER(envelope_json) LIKE ?{idx})"
+            ));
+            values.push(DbValue::Text(pat));
+        }
+
+        if !event_kinds.is_empty() {
+            let mut phs = Vec::with_capacity(event_kinds.len());
+            for k in event_kinds {
+                let idx = values.len() + 1;
+                phs.push(format!("?{idx}"));
+                values.push(DbValue::Text(k.trim().to_string()));
+            }
+            clauses.push(format!("event_kind IN ({})", phs.join(", ")));
+        }
+
+        if !exclude_kinds.is_empty() {
+            let mut phs = Vec::with_capacity(exclude_kinds.len());
+            for k in exclude_kinds {
+                let idx = values.len() + 1;
+                phs.push(format!("?{idx}"));
+                values.push(DbValue::Text(k.trim().to_string()));
+            }
+            clauses.push(format!("event_kind NOT IN ({})", phs.join(", ")));
+        }
+
+        if let Some(q) = search.map(str::trim).filter(|s| !s.is_empty()) {
+            let pat = format!("%{}%", q.to_ascii_lowercase());
+            let idx = values.len() + 1;
+            clauses.push(format!(
+                "(LOWER(event_kind) LIKE ?{idx} OR LOWER(topic) LIKE ?{idx} OR LOWER(destination) LIKE ?{idx} OR LOWER(envelope_json) LIKE ?{idx})"
+            ));
+            values.push(DbValue::Text(pat));
+        }
+
+        if let Some(since) = since_iso.map(str::trim).filter(|s| !s.is_empty()) {
+            let idx = values.len() + 1;
+            clauses.push(format!("created_at >= ?{idx}"));
+            values.push(DbValue::Text(since.to_string()));
+        }
+
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
+        };
+        let limit_idx = values.len() + 1;
+        values.push(DbValue::Int(cap));
+        let sql = format!(
+            "SELECT seq, term, topic, destination, event_kind, created_at, envelope_json
+             FROM daemon_events
+             {where_sql}
+             ORDER BY seq DESC
+             LIMIT ?{limit_idx}"
+        );
+
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(params_from_iter(values.iter()), |r| {
+                    Ok(StoredDaemonEventRow {
+                        seq: r.get::<_, i64>(0)?.max(0) as u64,
+                        term: r.get::<_, i64>(1)?.max(0) as u64,
+                        topic: r.get::<_, String>(2)?,
+                        destination: r.get::<_, String>(3).unwrap_or_default(),
+                        event_kind: r.get::<_, String>(4)?,
+                        created_at: r.get::<_, String>(5)?,
+                        envelope_json: r.get::<_, String>(6)?,
+                    })
+                })
+                .map_err(sqlite_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(sqlite_err)?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Return row counts across the canonical control-plane tables in `DaemonStore`.
+    pub fn query_table_row_counts(&self) -> Result<BTreeMap<String, i64>> {
+        const TABLES: &[&str] = &[
+            "daemon_events",
+            "execution_spans",
+            "execution_checkpoints",
+            "interventions",
+            "placement_decisions",
+            "question_prompts",
+            "pending_replies",
+            "global_goals",
+            "goal_dispatches",
+            "workspace_sync_conflicts",
+            "watcher_cooldowns",
+            "inbox_curation_decisions",
+            "specialist_report_handoffs",
+            "burst_traces",
+            "paired_devices",
+        ];
+        self.with_conn(|conn| {
+            let mut counts = BTreeMap::new();
+            for &table in TABLES {
+                let sql = format!("SELECT COUNT(*) FROM {table}");
+                if let Ok(cnt) = conn.query_row(&sql, [], |r| r.get::<_, i64>(0)) {
+                    counts.insert(table.to_string(), cnt);
+                }
+            }
+            Ok(counts)
         })
     }
 

@@ -1405,9 +1405,239 @@ impl AnvilRuntime {
             .await
             .map_err(|e| RuntimeError::InvalidArgument(e.to_string()))?;
         if effective_target_changed {
-            self.workers().shutdown_all_for_project(&pid).await;
+            let (new_harness, new_model) = saved.properties.effective_coding_builder(Utc::now());
+            let handoff_reason = format!(
+                "Builder target switched ({prev_harness}/{} -> {new_harness}/{new_model}); interrupted work re-queued for clean continuation",
+                prev_model.as_deref().unwrap_or("default")
+            );
+            let _ = self
+                .handoff_interrupted_project_builders(
+                    &pid,
+                    &handoff_reason,
+                    "builder_target_switched",
+                    false,
+                    !saved.properties.builder_paused,
+                )
+                .await;
         }
         Ok((self.project_overview(&saved).await, prev_harness, prev_model))
+    }
+
+    /// Stop running builder subprocesses on `pid`, cleanly release any interrupted open leases,
+    /// transition stale `Busy` threads back to `Idle`, capture a recovery checkpoint, re-queue
+    /// interrupted `Active` work items preserving progress/steering notes, and optionally dock a
+    /// PM wake signal so work continues immediately on the new target without ever sitting in limbo.
+    pub(crate) async fn handoff_interrupted_project_builders(
+        &self,
+        pid: &ProjectId,
+        reason: &str,
+        checkpoint_label: &str,
+        release_waiting_leases: bool,
+        wake_pm: bool,
+    ) -> (usize, Vec<WorkItemId>) {
+        // Snapshot open leases BEFORE shutting down workers so we capture exact thread IDs and
+        // claimed work items even if async `AgentSettled { aborted: true }` events race behind us.
+        let open_leases = self
+            .registry()
+            .list_active_leases(pid)
+            .await
+            .unwrap_or_default();
+
+        self.workers().shutdown_all_for_project(pid).await;
+
+        let mut released_leases = 0usize;
+        let mut had_unscoped_lease = false;
+        let mut candidate_work_ids: Vec<WorkItemId> = Vec::new();
+        let mut preserved_work_ids: HashSet<WorkItemId> = HashSet::new();
+        let mut released_harnesses: HashSet<HarnessKind> = HashSet::new();
+
+        for mut lease in open_leases {
+            if !release_waiting_leases && lease.state == LeaseState::WaitingForUser {
+                for wid in &lease.claimed_work_ids {
+                    preserved_work_ids.insert(wid.clone());
+                }
+                continue;
+            }
+            if lease.claimed_work_ids.is_empty() {
+                had_unscoped_lease = true;
+            } else {
+                for wid in &lease.claimed_work_ids {
+                    if !candidate_work_ids.contains(wid) {
+                        candidate_work_ids.push(wid.clone());
+                    }
+                }
+            }
+            released_harnesses.insert(lease.harness_kind);
+            let tid_opt = if lease.thread_id.trim().is_empty() {
+                None
+            } else {
+                Some(lease.thread_id.clone())
+            };
+            lease.state = LeaseState::Released;
+            lease.note = Some(reason.to_string());
+            lease.updated_at = Utc::now();
+            if self.registry().upsert_lease(lease).await.is_ok() {
+                released_leases += 1;
+            }
+            let _ = self
+                .capture_execution_checkpoint(pid.as_str(), tid_opt.as_deref(), checkpoint_label)
+                .await;
+        }
+
+        // Close any open in-flight builder span cleanly (idempotent if AgentSettled already took it).
+        for hk in &released_harnesses {
+            self.finish_builder_span(
+                pid.as_str(),
+                hk.as_str(),
+                "",
+                None,
+                "aborted",
+                String::new(),
+                Some(reason.to_string()),
+            );
+        }
+
+        // Clear any stale Busy threads back to Idle so live views & watchdogs match reality.
+        if let Ok(threads) = self.registry().list_threads(pid).await {
+            for mut t in threads {
+                if t.status.is_active_turn() {
+                    t.status = ThreadStatus::Idle;
+                    t.active_tool = None;
+                    t.active_turn_id = None;
+                    t.provider_backoff = None;
+                    t.updated_at = Utc::now();
+                    let _ = self.registry().upsert_thread(t).await;
+                }
+            }
+        }
+
+        if released_leases > 0 {
+            self.prune_pending_builder_questions(pid, None).await;
+        }
+
+        if released_leases > 0 || had_unscoped_lease {
+            if let Ok(all_items) = self.registry().store().list_work_items(pid).await {
+                for wi in all_items {
+                    if wi.status == WorkItemStatus::Active
+                        && !preserved_work_ids.contains(&wi.id)
+                        && !candidate_work_ids.contains(&wi.id)
+                    {
+                        candidate_work_ids.push(wi.id);
+                    }
+                }
+            }
+        }
+
+        let mut requeued_work_ids: Vec<WorkItemId> = Vec::new();
+        for wid in candidate_work_ids {
+            if preserved_work_ids.contains(&wid) {
+                continue;
+            }
+            if self
+                .requeue_interrupted_active_work_item(
+                    pid,
+                    &wid,
+                    "requeued_handoff",
+                    checkpoint_label,
+                    reason,
+                )
+                .await
+            {
+                requeued_work_ids.push(wid);
+            }
+        }
+
+        if wake_pm
+            && self.leadership.is_writable_leader()
+            && (released_leases > 0 || !requeued_work_ids.is_empty())
+        {
+            let ids_csv = if requeued_work_ids.is_empty() {
+                "(no active work item IDs)".to_string()
+            } else {
+                requeued_work_ids
+                    .iter()
+                    .map(WorkItemId::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let body = format!(
+                "Interrupted builder handoff on `{pid}` ({checkpoint_label}):\n\
+                 - Reason: {reason}\n\
+                 - Released open lease(s): {released_leases}\n\
+                 - Re-queued interrupted work item(s): {ids_csv}\n\n\
+                 Inspect the workspace (`inspect_workspace_diff` / existing progress notes & steering notes) and either settle already-completed edits or immediately resume/dispatch the re-queued work on the project's updated builder target. Do NOT leave this work in limbo."
+            );
+            let packet = ProjectSignalPacket::new(
+                format!(
+                    "handoff-{}-{}",
+                    pid.as_str(),
+                    &uuid::Uuid::new_v4().simple().to_string()[..8]
+                ),
+                pid.clone(),
+                ProjectSignalSourceKind::Timer,
+                "builder_handoff".to_string(),
+                format!("Builder Handoff Recovery ({})", pid.as_str()),
+                checkpoint_label.to_string(),
+                body,
+            );
+            self.dock_project_signal(packet);
+        }
+
+        (released_leases, requeued_work_ids)
+    }
+
+    /// Safely return one interrupted/orphaned `Active` work item back to `Queued`, preserving
+    /// its existing `progress_note` & `steering_notes`, bumping `stack_revision`, and emitting
+    /// `DaemonEvent::WorkItemChanged`. Returns `true` if the item was transitioned.
+    pub(crate) async fn requeue_interrupted_active_work_item(
+        &self,
+        pid: &ProjectId,
+        wid: &WorkItemId,
+        lifecycle_event: &str,
+        actor: &str,
+        reason: &str,
+    ) -> bool {
+        let Ok(Some(mut wi)) = self.registry().get_work_item(pid, wid).await else {
+            return false;
+        };
+        if wi.status != WorkItemStatus::Active {
+            return false;
+        }
+        wi.status = WorkItemStatus::Queued;
+        wi.assigned_machine = None;
+        wi.assigned_thread_id = None;
+        wi.updated_at = Utc::now();
+        let note = match wi.progress_note.take() {
+            Some(prev) if !prev.trim().is_empty() => format!("{prev} [{reason}]"),
+            _ => reason.to_string(),
+        };
+        wi.progress_note = Some(note.clone());
+        wi.push_lifecycle(lifecycle_event, actor, note, None);
+        if self.registry().store().upsert_work_item(&wi).await.is_err() {
+            return false;
+        }
+        let mut rev = self.project_revision(pid).await;
+        if let Ok(Some(mut p_ref)) = self.registry().store().get_project(pid).await {
+            p_ref.stack_revision = p_ref.stack_revision.saturating_add(1);
+            p_ref.updated_at = Utc::now();
+            rev = p_ref.stack_revision;
+            let _ = self.registry().store().upsert_project(&p_ref).await;
+        }
+        let wi_json = serde_json::to_value(&wi).ok();
+        let _ = self.emit_event(DaemonEvent::WorkItemChanged {
+            project_id: pid.to_string(),
+            work_item_id: wi.id.to_string(),
+            title: wi.title,
+            status: wi.status.as_str().to_string(),
+            priority: wi.priority,
+            summary: wi.progress_note.unwrap_or_default(),
+            stack_revision: rev,
+            prompt: Some(wi.prompt),
+            agent_name: wi.agent_name,
+            origin: wi.origin,
+            work_item_json: wi_json,
+        });
+        true
     }
 
     /// Compare-and-clear a project's `TemporaryModelOverride` only when the persisted override still
@@ -3198,6 +3428,26 @@ impl AnvilRuntime {
 
     pub fn peer_ops(&self) -> Option<Arc<dyn PeerOpsPort>> {
         self.peer_ops.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn node_id(&self) -> &NodeId {
+        &self.identity.node_id
+    }
+
+    pub fn is_writable_leader(&self) -> bool {
+        self.leadership.is_writable_leader()
+    }
+
+    pub fn cached_cluster_peers(&self) -> Vec<anvil_protocol::PeerInfo> {
+        self.leadership.peers_snapshot()
+    }
+
+    pub(crate) async fn has_pending_builder_question_for_project(&self, pid: &ProjectId) -> bool {
+        self.pending_builder_questions
+            .lock()
+            .await
+            .values()
+            .any(|q| &q.project_id == pid)
     }
 
     /// Build the canonical [`ProjectSystemOpsPort`] bridge connecting a Project Manager
@@ -5026,11 +5276,23 @@ impl AnvilRuntime {
 
     /// Snapshot of whether the cluster is currently idle (`cluster_idle`, `idle_secs`, `active_builders_count`).
     pub async fn cluster_idle_snapshot(&self) -> (bool, u64, usize) {
-        let projects = self.list_project_overviews().await.unwrap_or_default();
-        let active_work = projects
-            .iter()
-            .filter(|p| p.active_work_title.is_some())
-            .count();
+        let now = Utc::now();
+        let projects = self.registry().list_projects().await.unwrap_or_default();
+        // Only count freshly-updated Active work items (within the startup/dispatch grace window)
+        // as fallback active-builder signals so zombie/orphaned Active work items never permanently
+        // poison idle detection or fool Quota Strategist into thinking dead builders are running.
+        let mut fresh_active_work = 0usize;
+        for proj in &projects {
+            if let Ok(items) = self.registry().store().list_work_items(&proj.id).await
+                && items.iter().any(|w| {
+                    w.status == WorkItemStatus::Active
+                        && now.signed_duration_since(w.updated_at).num_seconds()
+                            < crate::diagnostics::DEFAULT_LIMBO_LEASE_GRACE_SECS
+                })
+            {
+                fresh_active_work += 1;
+            }
+        }
         let (local_builders, _, _) = self
             .collect_active_builders_for_node(self.identity.node_id.as_str(), &self.identity.label)
             .await;
@@ -5068,7 +5330,7 @@ impl AnvilRuntime {
             };
             remote_builders += cnt;
         }
-        let active_builders = (local_builders + remote_builders).max(active_work);
+        let active_builders = (local_builders + remote_builders).max(fresh_active_work);
         let last_user = self
             .last_user_activity_at
             .read()
@@ -10229,7 +10491,12 @@ impl AnvilRuntime {
                 .iter()
                 .rev()
                 .take(4)
-                .any(|ev| ev.kind == "requeued_failover")
+                .any(|ev| {
+                    matches!(
+                        ev.kind.as_str(),
+                        "requeued_failover" | "requeued_handoff" | "requeued_limbo_watchdog"
+                    )
+                })
                 || top
                     .progress_note
                     .as_deref()
@@ -19841,6 +20108,79 @@ impl AnvilRuntime {
 
         // 5g. Steward-Gated Direct APNs Inbox Push Watcher (Leader-only):
         tasks.push(crate::push::spawn_inbox_push_loop(self.clone()));
+
+        // 5h. Zero-LLM Periodic Limbo Watchdog (Leader-only):
+        //     Reconciles dead/orphaned `Active` leases and stranded `Active` work items whose
+        //     executing host positively confirms no live busy builder past the grace window,
+        //     capturing a recovery checkpoint, re-queuing the work, and waking the PM immediately.
+        {
+            let rt = self.clone();
+            tasks.push(tokio::spawn(async move {
+                let interval_dur = Duration::from_secs(
+                    crate::diagnostics::DEFAULT_LIMBO_WATCHDOG_INTERVAL_SECS,
+                );
+                let mut ticker = tokio::time::interval(interval_dur);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    if !rt.leadership.is_writable_leader() {
+                        continue;
+                    }
+                    let report = crate::diagnostics::reconcile_limbo_projects_once(
+                        &rt,
+                        crate::diagnostics::DEFAULT_LIMBO_LEASE_GRACE_SECS,
+                    )
+                    .await;
+                    if report.leases_released > 0
+                        || report.work_items_requeued > 0
+                        || report.stale_threads_cleared > 0
+                    {
+                        tracing::warn!(
+                            leases_released = report.leases_released,
+                            work_items_requeued = report.work_items_requeued,
+                            stale_threads_cleared = report.stale_threads_cleared,
+                            pms_woken = ?report.pms_woken,
+                            "limbo watchdog recovered stranded project execution state"
+                        );
+                    }
+                }
+            }));
+        }
+
+        // 5i. Hourly Project Manager Settlement & Health-Check Watchdog (Leader-only):
+        //     Tracks durable 1-hour per-project cooldowns in `watcher_cooldowns` and wakes each
+        //     non-paused project's PM with a ground-truth live + DB diagnostic snapshot whenever
+        //     any active work, queued work, open lease, live builder, sync conflict, or anomaly
+        //     exists so nothing can ever sit unsettled for hours.
+        if self.enable_live_llm {
+            let rt = self.clone();
+            tasks.push(tokio::spawn(async move {
+                let poll_dur = Duration::from_secs(
+                    crate::diagnostics::DEFAULT_PM_HOURLY_POLL_INTERVAL_SECS,
+                );
+                let mut ticker = tokio::time::interval(poll_dur);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    if !rt.leadership.is_writable_leader() {
+                        continue;
+                    }
+                    let woken = crate::diagnostics::run_hourly_pm_settlement_sweep(
+                        &rt,
+                        crate::diagnostics::DEFAULT_PM_HOURLY_SETTLEMENT_INTERVAL_SECS,
+                    )
+                    .await;
+                    if woken > 0 {
+                        tracing::info!(
+                            projects_woken = woken,
+                            "hourly PM settlement & health-check sweep woke project manager(s)"
+                        );
+                    }
+                }
+            }));
+        }
 
         // 5e. Dynamic Quota-Aware Goal Director Evaluation Loop (Leader-only):
         //     Runs a lightweight 0-LLM pre-gate (enabled, active Global Goals, idle cluster,

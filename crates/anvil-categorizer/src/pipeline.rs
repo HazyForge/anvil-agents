@@ -1024,8 +1024,52 @@ impl BurstPipeline {
                     project_id,
                     question,
                 } => {
-                    let answer = if let Some(speaker) = &self.responder {
-                        let plinth_text = match self.registry.project_plinth(project_id, 1500, 3).await {
+                    let deep_out = if let Some(provider) = &self.cluster_context_provider {
+                        let _ = self.events.send(CategorizerEvent::ResponderStarted {
+                            call_id: call_id.clone(),
+                            burst_id: burst_id.clone(),
+                            lane: "project".to_string(),
+                            project_id: Some(project_id.to_string()),
+                            model: self
+                                .responder
+                                .as_ref()
+                                .and_then(|s| s.resolved_model_name(&project_manager_slot(project_id.as_str()))),
+                            uses_global_context: false,
+                            input_preview: question.clone(),
+                            context_preview: format!(
+                                "Deep read-only DB & live diagnostics investigation for `{project_id}`"
+                            ),
+                        });
+                        provider
+                            .investigate_project_question(project_id.as_str(), question, history_tail)
+                            .await
+                    } else {
+                        None
+                    };
+                    let answer = if let Some(out) = deep_out {
+                        let cached = out.cached_input_tokens.min(out.input_tokens);
+                        let _ = self.events.send(CategorizerEvent::ContextMeasured {
+                            call_id: call_id.clone(),
+                            lane: "project".to_string(),
+                            project_id: Some(project_id.to_string()),
+                            cached_input_tokens: cached,
+                            uncached_input_tokens: out.input_tokens.saturating_sub(cached),
+                            context_report_json: None,
+                            latency_json: None,
+                        });
+                        let _ = self.events.send(CategorizerEvent::ResponderCompleted {
+                            call_id: call_id.clone(),
+                            burst_id: burst_id.clone(),
+                            lane: "project".to_string(),
+                            project_id: Some(project_id.to_string()),
+                            model: out.model,
+                            input_tokens: out.input_tokens,
+                            output_tokens: out.output_tokens,
+                            output_preview: out.content.clone(),
+                        });
+                        out.content
+                    } else if let Some(speaker) = &self.responder {
+                        let mut plinth_text = match self.registry.project_plinth(project_id, 1500, 3).await {
                             Ok(plinth) => {
                                 let mut s = plinth.snapshot.render_compact();
                                 if !plinth.kb_summary.trim().is_empty() {
@@ -1036,6 +1080,13 @@ impl BurstPipeline {
                             }
                             Err(_) => format!("Project `{project_id}` (no KB loaded)"),
                         };
+                        if let Some(provider) = &self.cluster_context_provider
+                            && let Some(live_diag) = provider.project_live_diagnostics(project_id.as_str()).await
+                            && !live_diag.trim().is_empty()
+                        {
+                            plinth_text.push_str("\n\n");
+                            plinth_text.push_str(live_diag.trim());
+                        }
                         let configured_model =
                             speaker.resolved_model_name(&project_manager_slot(project_id.as_str()));
                         let _ = self.events.send(CategorizerEvent::ResponderStarted {
@@ -1394,7 +1445,51 @@ impl BurstPipeline {
                 }
                 RouteAction::RoutedGeneral { question } => {
                     let ctx_dump = global_context.render_for_prompt();
-                    let answer = if let Some(speaker) = &self.responder {
+                    let deep_general = if looks_like_deep_runtime_question(question)
+                        && let Some(provider) = &self.cluster_context_provider
+                    {
+                        let _ = self.events.send(CategorizerEvent::ResponderStarted {
+                            call_id: call_id.clone(),
+                            burst_id: burst_id.clone(),
+                            lane: "general".to_string(),
+                            project_id: None,
+                            model: self
+                                .responder
+                                .as_ref()
+                                .and_then(|s| s.resolved_model_name(SLOT_LANE_Q)),
+                            uses_global_context: true,
+                            input_preview: question.clone(),
+                            context_preview: "Deep read-only DB & live cluster investigation".to_string(),
+                        });
+                        provider
+                            .investigate_general_question(question, history_tail)
+                            .await
+                    } else {
+                        None
+                    };
+                    let answer = if let Some(out) = deep_general {
+                        let cached = out.cached_input_tokens.min(out.input_tokens);
+                        let _ = self.events.send(CategorizerEvent::ContextMeasured {
+                            call_id: call_id.clone(),
+                            lane: "general".to_string(),
+                            project_id: None,
+                            cached_input_tokens: cached,
+                            uncached_input_tokens: out.input_tokens.saturating_sub(cached),
+                            context_report_json: None,
+                            latency_json: None,
+                        });
+                        let _ = self.events.send(CategorizerEvent::ResponderCompleted {
+                            call_id: call_id.clone(),
+                            burst_id: burst_id.clone(),
+                            lane: "general".to_string(),
+                            project_id: None,
+                            model: out.model,
+                            input_tokens: out.input_tokens,
+                            output_tokens: out.output_tokens,
+                            output_preview: out.content.clone(),
+                        });
+                        out.content
+                    } else if let Some(speaker) = &self.responder {
                         let configured_model = speaker.resolved_model_name(SLOT_LANE_Q);
                         let _ = self.events.send(CategorizerEvent::ResponderStarted {
                             call_id: call_id.clone(),
@@ -2269,17 +2364,45 @@ impl BurstPipeline {
                     }
 
                     ClauseIntent::StatusCheck => {
-                        let snap = self.registry.project_snapshot(&project.id).await?;
-                        let summary = snap
-                            .map(|s| s.render_compact())
-                            .unwrap_or_else(|| format!("project '{}' idle", project.id));
-                        Ok(vec![(
-                            RouteAction::StatusAnswered {
-                                project_id: project.id,
-                                summary,
-                            },
-                            false,
-                        )])
+                        let live_diag = if let Some(provider) = &self.cluster_context_provider {
+                            provider.project_live_diagnostics(project.id.as_str()).await
+                        } else {
+                            None
+                        };
+                        let has_limbo_alert = live_diag
+                            .as_deref()
+                            .is_some_and(|d| d.contains("[ALERT]") || d.contains("LIMBO / ANOMALY"));
+                        let investigative = is_investigative_status_question(&clause.directive)
+                            || is_investigative_status_question(&clause.title);
+                        if (investigative || has_limbo_alert)
+                            && self.cluster_context_provider.is_some()
+                        {
+                            Ok(vec![(
+                                RouteAction::RoutedProjectQuestion {
+                                    project_id: project.id,
+                                    question: clause.directive.clone(),
+                                },
+                                false,
+                            )])
+                        } else {
+                            let snap = self.registry.project_snapshot(&project.id).await?;
+                            let mut summary = snap
+                                .map(|s| s.render_compact())
+                                .unwrap_or_else(|| format!("project '{}' idle", project.id));
+                            if let Some(diag) = live_diag
+                                && !diag.trim().is_empty()
+                            {
+                                summary.push_str("\n\n");
+                                summary.push_str(diag.trim());
+                            }
+                            Ok(vec![(
+                                RouteAction::StatusAnswered {
+                                    project_id: project.id,
+                                    summary,
+                                },
+                                false,
+                            )])
+                        }
                     }
 
                     ClauseIntent::Question => Ok(vec![(
@@ -2300,6 +2423,118 @@ impl BurstPipeline {
             }
         }
     }
+}
+
+/// Returns `true` when a `StatusCheck` clause is really asking *why* something is slow, stuck,
+/// aborted, or not running — so we route it through the deep read-only database & live-process
+/// investigator instead of a shallow stack-summary dump.
+pub(crate) fn is_investigative_status_question(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.iter().any(|w| {
+        matches!(
+            *w,
+            "why"
+                | "stuck"
+                | "stalled"
+                | "frozen"
+                | "limbo"
+                | "aborted"
+                | "crashed"
+                | "investigate"
+                | "diagnose"
+                | "debug"
+                | "database"
+                | "postgres"
+                | "sqlite"
+                | "logs"
+                | "events"
+                | "lease"
+                | "leases"
+        )
+    }) {
+        return true;
+    }
+    let normalized = words.join(" ");
+    [
+        "taking so long",
+        "taking long",
+        "so slow",
+        "not working",
+        "not running",
+        "not started",
+        "hasn't started",
+        "has not started",
+        "hasn't been working",
+        "not been working",
+        "already been working",
+        "what happened",
+        "what is going on",
+        "what's going on",
+        "whats going on",
+        "why did it",
+        "why isn't",
+        "why is it",
+        "why has",
+        "why hasn't",
+        "why haven't",
+        "stopped working",
+        "went silent",
+        "no progress",
+    ]
+    .iter()
+    .any(|phrase| normalized.contains(phrase))
+}
+
+/// Returns `true` when a general `Q` question in main chat asks about live Anvil runtime,
+/// project progress, cluster health, builders, quotas, or database state so the deep read-only
+/// DB + cluster investigator runs instead of a tool-less prompt.
+pub(crate) fn looks_like_deep_runtime_question(text: &str) -> bool {
+    if is_investigative_status_question(text) {
+        return true;
+    }
+    let lower = text.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+        .filter(|w| !w.is_empty())
+        .collect();
+    words.iter().any(|w| {
+        matches!(
+            *w,
+            "builder"
+                | "builders"
+                | "queue"
+                | "queued"
+                | "quota"
+                | "quotas"
+                | "cluster"
+                | "daemon"
+                | "spans"
+                | "span"
+                | "checkpoint"
+                | "checkpoints"
+                | "watchdog"
+                | "project"
+                | "projects"
+                | "inbox"
+                | "worktree"
+                | "worktrees"
+                | "strategist"
+                | "status"
+                | "progress"
+                | "running"
+                | "idle"
+        )
+    })
 }
 
 fn format_discovery_confirmation_message(
@@ -3275,5 +3510,242 @@ mod placement_isolation_tests {
         assert!(prompt_str.contains("reply_to(project=anvil-agents"));
         assert!(prompt_str.contains("Deploy Target"));
         assert!(prompt_str.contains("Storage Backend"));
+    }
+
+    #[tokio::test]
+    async fn status_check_routes_investigative_or_limbo_questions_to_deep_investigator() {
+        use crate::SpeakerOutput;
+        use anvil_messages::InMemoryHistoryStore;
+        use anvil_projects::{
+            InMemoryKnowledgeBase, InMemoryProjectStore, LocalGitLogReader, Project,
+            ProjectRegistry,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FixedCategorizer(Vec<CutClause>);
+        #[async_trait::async_trait]
+        impl BurstCategorizer for FixedCategorizer {
+            async fn categorize(
+                &self,
+                burst: &MessageBurst,
+                _history_tail: &[StoredMessage],
+                _global_context: &GlobalProjectContext,
+            ) -> crate::error::Result<CutBurst> {
+                Ok(CutBurst {
+                    burst_id: burst.id.clone(),
+                    clauses: self.0.clone(),
+                    model: "test-cat".into(),
+                    input_tokens: 1,
+                    output_tokens: 1,
+                    cached_input_tokens: 0,
+                })
+            }
+        }
+
+        struct FakeDiagProvider {
+            diag_text: String,
+            proj_inv_calls: Arc<AtomicUsize>,
+            gen_inv_calls: Arc<AtomicUsize>,
+        }
+        #[async_trait::async_trait]
+        impl ClusterContextProvider for FakeDiagProvider {
+            async fn cluster_nodes(&self) -> Vec<anvil_projects::ClusterNodeSummary> {
+                Vec::new()
+            }
+            async fn project_live_diagnostics(&self, _project_id: &str) -> Option<String> {
+                Some(self.diag_text.clone())
+            }
+            async fn investigate_project_question(
+                &self,
+                project_id: &str,
+                question: &str,
+                _history_tail: &[StoredMessage],
+            ) -> Option<SpeakerOutput> {
+                self.proj_inv_calls.fetch_add(1, Ordering::SeqCst);
+                Some(SpeakerOutput {
+                    content: format!("DEEP_PROJ_DIAG({project_id}): {question}"),
+                    model: Some("test-inv".into()),
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    cached_input_tokens: 0,
+                })
+            }
+            async fn investigate_general_question(
+                &self,
+                question: &str,
+                _history_tail: &[StoredMessage],
+            ) -> Option<SpeakerOutput> {
+                self.gen_inv_calls.fetch_add(1, Ordering::SeqCst);
+                Some(SpeakerOutput {
+                    content: format!("DEEP_GENERAL_DIAG: {question}"),
+                    model: Some("test-inv".into()),
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    cached_input_tokens: 0,
+                })
+            }
+        }
+
+        let store = Arc::new(InMemoryProjectStore::new());
+        let kb = Arc::new(InMemoryKnowledgeBase::new());
+        let registry = ProjectRegistry::new(store, kb, Arc::new(LocalGitLogReader));
+        registry
+            .register_project(Project::new("world-economy", "World Economy"))
+            .await
+            .unwrap();
+        let history = Arc::new(InMemoryHistoryStore::new());
+
+        let make_burst = |text: &str| {
+            let now = chrono::Utc::now();
+            MessageBurst {
+                id: BurstId::generate(),
+                flush_reason: FlushReason::QuietWindow,
+                messages: vec![StoredMessage {
+                    seq: 1,
+                    id: MessageId::new("m-1"),
+                    sender: Sender::User,
+                    content: text.to_string(),
+                    created_at: now,
+                    metadata: BTreeMap::new(),
+                }],
+                started_at: now,
+                flushed_at: now,
+            }
+        };
+
+        // Case 1: Investigative StatusCheck ("why has this not been working on?") routes to deep investigator!
+        let proj_calls = Arc::new(AtomicUsize::new(0));
+        let gen_calls = Arc::new(AtomicUsize::new(0));
+        let provider = Arc::new(FakeDiagProvider {
+            diag_text: "- **Live running builder processes:** 1 (healthy)".to_string(),
+            proj_inv_calls: Arc::clone(&proj_calls),
+            gen_inv_calls: Arc::clone(&gen_calls),
+        });
+        let clause_why = CutClause {
+            index: 0,
+            subject: ClauseSubject::Project {
+                label: "world-economy".into(),
+            },
+            intent: ClauseIntent::StatusCheck,
+            confidence: ClauseConfidence::Clear,
+            title: "Check why world-economy has not started".into(),
+            directive: "Explain why world-economy has not been working on".into(),
+            priority: 0,
+            target_work_id: None,
+            source_message_ids: vec!["m-1".into()],
+            reasoning: "test".into(),
+            clarification_question: None,
+        };
+        let pipe = BurstPipeline::new(
+            Arc::new(FixedCategorizer(vec![clause_why])),
+            Arc::clone(&history) as Arc<dyn anvil_messages::HistoryStore>,
+            registry.clone(),
+        )
+        .with_cluster_context_provider(provider);
+        let outcome = pipe
+            .process_burst(&make_burst("why has this not been working on?"))
+            .await
+            .unwrap();
+        assert_eq!(proj_calls.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            &outcome.actions[0],
+            RouteAction::RoutedProjectQuestion { project_id, .. } if project_id.as_str() == "world-economy"
+        ));
+
+        // Case 2: Routine StatusCheck ("How is world-economy coming along?") WITH a limbo [ALERT]
+        // ALSO escalates automatically to deep investigator!
+        let proj_calls_2 = Arc::new(AtomicUsize::new(0));
+        let provider_alert = Arc::new(FakeDiagProvider {
+            diag_text: "**LIMBO / ANOMALY ALERTS:**\n- [ALERT] ORPHANED_ACTIVE_LEASE".to_string(),
+            proj_inv_calls: Arc::clone(&proj_calls_2),
+            gen_inv_calls: Arc::new(AtomicUsize::new(0)),
+        });
+        let clause_how = CutClause {
+            index: 0,
+            subject: ClauseSubject::Project {
+                label: "world-economy".into(),
+            },
+            intent: ClauseIntent::StatusCheck,
+            confidence: ClauseConfidence::Clear,
+            title: "World-economy status".into(),
+            directive: "Provide a progress update on world-economy".into(),
+            priority: 0,
+            target_work_id: None,
+            source_message_ids: vec!["m-1".into()],
+            reasoning: "test".into(),
+            clarification_question: None,
+        };
+        let pipe_alert = BurstPipeline::new(
+            Arc::new(FixedCategorizer(vec![clause_how.clone()])),
+            Arc::clone(&history) as Arc<dyn anvil_messages::HistoryStore>,
+            registry.clone(),
+        )
+        .with_cluster_context_provider(provider_alert);
+        let outcome_alert = pipe_alert
+            .process_burst(&make_burst("How is world-economy coming along?"))
+            .await
+            .unwrap();
+        assert_eq!(proj_calls_2.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            &outcome_alert.actions[0],
+            RouteAction::RoutedProjectQuestion { .. }
+        ));
+
+        // Case 3: Routine healthy StatusCheck enriches StatusAnswered with live diagnostics!
+        let proj_calls_3 = Arc::new(AtomicUsize::new(0));
+        let provider_ok = Arc::new(FakeDiagProvider {
+            diag_text: "Live running builder processes: 1 (codex busy)".to_string(),
+            proj_inv_calls: Arc::clone(&proj_calls_3),
+            gen_inv_calls: Arc::new(AtomicUsize::new(0)),
+        });
+        let pipe_ok = BurstPipeline::new(
+            Arc::new(FixedCategorizer(vec![clause_how])),
+            Arc::clone(&history) as Arc<dyn anvil_messages::HistoryStore>,
+            registry.clone(),
+        )
+        .with_cluster_context_provider(provider_ok);
+        let outcome_ok = pipe_ok
+            .process_burst(&make_burst("How is world-economy coming along?"))
+            .await
+            .unwrap();
+        assert_eq!(proj_calls_3.load(Ordering::SeqCst), 0);
+        match &outcome_ok.actions[0] {
+            RouteAction::StatusAnswered { summary, .. } => {
+                assert!(summary.contains("Live running builder processes: 1"));
+            }
+            other => panic!("expected StatusAnswered, got {other:?}"),
+        }
+
+        // Case 4: General operational question routes to deep general investigator!
+        let gen_calls_4 = Arc::new(AtomicUsize::new(0));
+        let provider_gen = Arc::new(FakeDiagProvider {
+            diag_text: String::new(),
+            proj_inv_calls: Arc::new(AtomicUsize::new(0)),
+            gen_inv_calls: Arc::clone(&gen_calls_4),
+        });
+        let clause_gen = CutClause {
+            index: 0,
+            subject: ClauseSubject::General,
+            intent: ClauseIntent::Question,
+            confidence: ClauseConfidence::Clear,
+            title: "Check stuck builders".into(),
+            directive: "Why are builders stuck in the database?".into(),
+            priority: 0,
+            target_work_id: None,
+            source_message_ids: vec!["m-1".into()],
+            reasoning: "test".into(),
+            clarification_question: None,
+        };
+        let pipe_gen = BurstPipeline::new(
+            Arc::new(FixedCategorizer(vec![clause_gen])),
+            history as Arc<dyn anvil_messages::HistoryStore>,
+            registry,
+        )
+        .with_cluster_context_provider(provider_gen);
+        let _ = pipe_gen
+            .process_burst(&make_burst("Why are builders stuck in the database?"))
+            .await
+            .unwrap();
+        assert_eq!(gen_calls_4.load(Ordering::SeqCst), 1);
     }
 }

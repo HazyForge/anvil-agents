@@ -1513,6 +1513,14 @@ impl LeadershipController {
         worker_id.is_local() || worker_id.as_str() == self.self_node.node_id.as_str()
     }
 
+    /// Fast zero-IO snapshot of known cluster peers from in-memory leadership state.
+    pub fn peers_snapshot(&self) -> Vec<PeerInfo> {
+        let guard = self.state.read().expect("leadership lock");
+        let mut peers: Vec<PeerInfo> = guard.peers_by_id.values().cloned().collect();
+        peers.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+        peers
+    }
+
     /// Snapshot full [`ClusterStatus`] for `GET /v1/cluster` and `GetClusterStatus`.
     pub fn cluster_status(
         &self,

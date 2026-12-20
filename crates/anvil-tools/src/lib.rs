@@ -1725,6 +1725,19 @@ pub enum AsideAdvisorTool {
         desc = "Read the live canonical or overridden system prompt text for any Anvil agent/building so you can explain exact agent instructions verbatim."
     )]
     InspectSystemPrompts,
+
+    // Row 2 — Deep Read-Only Runtime Database & Limbo Diagnostics
+    #[tool(
+        name = "inspect_runtime_database",
+        label = "rtdb",
+        group = Inspect,
+        target = RuntimeConfig,
+        row = 2,
+        col = 0,
+        mutates_stack = false,
+        desc = "Deep read-only inspection of Anvil's live PostgreSQL/SQLite control-plane database (`limbo_audit`, `project_diagnostics`, `daemon_events`, `harness_events`, `execution_spans`, `leases`, `threads`, `work_items`, `checkpoints`, `placements`, `interventions`, `history_messages`, `table_counts`) cross-referenced with live running builder processes."
+    )]
+    InspectRuntimeDatabase,
 }
 
 #[cfg(test)]
@@ -1950,5 +1963,29 @@ mod tests {
         assert!(InboxStewardTool::AutoApproveReviewWork.mutates_stack());
         assert!(InboxStewardTool::DismissStaleEntry.mutates_stack());
         assert!(InboxStewardTool::PublishOperatorBrief.mutates_stack());
+    }
+
+    #[test]
+    fn aside_advisor_catalog_has_nine_readonly_tools_and_valid_slots() {
+        assert_eq!(AsideAdvisorTool::ALL.len(), AsideAdvisorTool::CATALOG.len());
+        assert_eq!(AsideAdvisorTool::ALL.len(), 9);
+        assert_catalog_well_formed(AsideAdvisorTool::CATALOG);
+        assert_eq!(
+            HarnessFactoryId::parse("aside_advisor"),
+            Some(HarnessFactoryId::AsideAdvisor)
+        );
+        assert_eq!(HarnessFactoryId::AsideAdvisor.catalog().len(), 9);
+        for tool in AsideAdvisorTool::ALL {
+            assert_eq!(tool.kind(), CapabilityKind::Tool);
+            assert_eq!(AsideAdvisorTool::from_name(tool.name()), Some(*tool));
+            assert!(
+                !tool.mutates_stack(),
+                "AsideAdvisorTool::{tool:?} must remain strictly read-only"
+            );
+        }
+        assert_eq!(
+            AsideAdvisorTool::InspectRuntimeDatabase.name(),
+            "inspect_runtime_database"
+        );
     }
 }

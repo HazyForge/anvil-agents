@@ -183,4 +183,34 @@ pub trait ClusterContextProvider: Send + Sync {
     async fn quota_summary(&self) -> Option<String> {
         None
     }
+
+    /// Optional live runtime & database diagnostic summary for one tracked project (live busy
+    /// builder process count, open leases & ages, last harness event age, recent aborted/failed
+    /// spans, and explicit limbo/anomaly alerts) so `StatusCheck` and project Q&A never rely
+    /// blindly on `work_items.status`.
+    async fn project_live_diagnostics(&self, _project_id: &str) -> Option<String> {
+        None
+    }
+
+    /// Optional deep read-only tool-calling investigation for a project-targeted question or
+    /// troubleshooting status check (inspects live DB tables, builder processes, git state, and
+    /// codebases before answering).
+    async fn investigate_project_question(
+        &self,
+        _project_id: &str,
+        _question: &str,
+        _history_tail: &[StoredMessage],
+    ) -> Option<SpeakerOutput> {
+        None
+    }
+
+    /// Optional deep read-only tool-calling investigation for a general operational/database/
+    /// cross-project question in main chat.
+    async fn investigate_general_question(
+        &self,
+        _question: &str,
+        _history_tail: &[StoredMessage],
+    ) -> Option<SpeakerOutput> {
+        None
+    }
 }
