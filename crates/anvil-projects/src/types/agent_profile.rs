@@ -949,24 +949,22 @@ impl AgentProfile {
     }
 
     /// Resolve the concrete model slug to pass to `harness` (explicit `self.model` when set,
-    /// stripping any redundant leading `<harness>:` or `<harness>/` prefix for non-Master
-    /// harnesses; otherwise a fast, quota-friendly default for that harness).
+    /// stripping any redundant leading `<harness>:` or `<harness>/` prefix matching `harness`;
+    /// otherwise a fast, quota-friendly default for that harness).
     pub fn effective_model_for_harness(&self, harness: HarnessKind) -> String {
         if let Some(m) = self.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            if harness != HarnessKind::Master {
-                if let Some((prefix, rest)) = m.split_once(':')
-                    && HarnessKind::parse_loose(prefix) == Some(harness)
-                    && !rest.trim().is_empty()
-                    && !super::worker::is_valid_reasoning_effort(rest)
-                {
-                    return rest.trim().to_string();
-                }
-                if let Some((prefix, rest)) = m.split_once('/')
-                    && HarnessKind::parse_loose(prefix) == Some(harness)
-                    && !rest.trim().is_empty()
-                {
-                    return rest.trim().to_string();
-                }
+            if let Some((prefix, rest)) = m.split_once(':')
+                && HarnessKind::parse_loose(prefix) == Some(harness)
+                && !rest.trim().is_empty()
+                && !super::worker::is_valid_reasoning_effort(rest)
+            {
+                return rest.trim().to_string();
+            }
+            if let Some((prefix, rest)) = m.split_once('/')
+                && HarnessKind::parse_loose(prefix) == Some(harness)
+                && !rest.trim().is_empty()
+            {
+                return rest.trim().to_string();
             }
             return m.to_string();
         }
@@ -1360,6 +1358,18 @@ mod tests {
         assert_eq!(
             infer_specialist_harness_from_model(Some("master/agy:neon -> codex:astra")),
             Some(HarnessKind::Master)
+        );
+        assert_eq!(
+            AgentProfile::new_global("p", "P", "desc", "prompt")
+                .with_model("master/agy:neon -> codex:astra")
+                .effective_model_for_harness(HarnessKind::Master),
+            "agy:neon -> codex:astra"
+        );
+        assert_eq!(
+            AgentProfile::new_global("p", "P", "desc", "prompt")
+                .with_model("agy:neon -> codex:astra")
+                .effective_model_for_harness(HarnessKind::Master),
+            "agy:neon -> codex:astra"
         );
         assert_eq!(
             infer_specialist_harness_from_model(Some("master/agy:neon")),

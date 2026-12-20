@@ -348,6 +348,86 @@ impl Drop for ScheduleInFlightGuard {
     }
 }
 
+/// Tracks detached Agent Hall background tasks (Agent Hall wakes, `InvokeAgentProfile` manual
+/// dispatches, async Human Trier and Artifact Producer runs) so daemon shutdown and leadership
+/// demotion cleanly abort in-flight tasks and trigger RAII subprocess process-group teardown.
+#[derive(Clone, Default)]
+struct AgentHallTaskTracker {
+    next_id: Arc<std::sync::atomic::AtomicU64>,
+    handles: Arc<std::sync::Mutex<HashMap<u64, JoinHandle<()>>>>,
+}
+
+impl AgentHallTaskTracker {
+    fn spawn<F>(&self, fut: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let id = self
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .wrapping_add(1);
+        let handles = Arc::clone(&self.handles);
+        let mut guard = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+        let handle = tokio::spawn(async move {
+            struct RemoveOnDrop {
+                id: u64,
+                handles: Arc<std::sync::Mutex<HashMap<u64, JoinHandle<()>>>>,
+            }
+            impl Drop for RemoveOnDrop {
+                fn drop(&mut self) {
+                    self.handles
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&self.id);
+                }
+            }
+            let _remove = RemoveOnDrop { id, handles };
+            fut.await;
+        });
+        guard.insert(id, handle);
+    }
+
+    fn abort_all(&self) -> usize {
+        let drained: Vec<JoinHandle<()>> = {
+            let mut guard = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+            guard.drain().map(|(_, h)| h).collect()
+        };
+        let count = drained.len();
+        for handle in drained {
+            handle.abort();
+        }
+        count
+    }
+
+    fn active_count(&self) -> usize {
+        self.handles.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+/// Aborts an auxiliary child task (such as an event-forwarding loop) if the owning Agent Hall
+/// task is cancelled before awaiting `finish()`.
+struct AbortOnDropHandle(Option<JoinHandle<()>>);
+
+impl AbortOnDropHandle {
+    fn new(handle: JoinHandle<()>) -> Self {
+        Self(Some(handle))
+    }
+
+    async fn finish(mut self) {
+        if let Some(handle) = self.0.take() {
+            let _ = handle.await;
+        }
+    }
+}
+
+impl Drop for AbortOnDropHandle {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 /// Canonical headless Anvil Agents runtime engine.
 #[derive(Clone)]
 pub struct AnvilRuntime {
@@ -378,6 +458,7 @@ pub struct AnvilRuntime {
     llm_status: LlmProviderStatus,
     building_models_fallback: Arc<std::sync::RwLock<BTreeMap<String, String>>>,
     tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    agent_hall_tasks: AgentHallTaskTracker,
     host_status_cache: Arc<Mutex<HashMap<ProjectId, WorkspaceHostStatus>>>,
     stack_drained_watermarks: Arc<Mutex<HashMap<(ProjectId, String), String>>>,
     timer_last_fired: Arc<Mutex<HashMap<(ProjectId, String), std::time::Instant>>>,
@@ -770,6 +851,7 @@ impl AnvilRuntime {
             llm_status: llm_status.clone(),
             building_models_fallback,
             tasks: Arc::new(Mutex::new(Vec::new())),
+            agent_hall_tasks: AgentHallTaskTracker::default(),
             host_status_cache: Arc::new(Mutex::new(HashMap::new())),
             stack_drained_watermarks: Arc::new(Mutex::new(HashMap::new())),
             timer_last_fired: Arc::new(Mutex::new(HashMap::new())),
@@ -6574,8 +6656,10 @@ impl AnvilRuntime {
                         .as_ref()
                         .map(|p| p.skills.clone())
                         .unwrap_or_default(),
-                    target_url: profile_meta.as_ref().and_then(|p| p.target_url.clone()),
-                    launch_hint: profile_meta.as_ref().and_then(|p| p.launch_hint.clone()),
+                    // Leave target_url/launch_hint unset so execution layers apply canonical
+                    // precedence: call override -> per-project tuning -> project defaults -> profile default.
+                    target_url: None,
+                    launch_hint: None,
                     target_node: None,
                 };
                 let _ = self.agent_wake_tx().send(wake_req);
@@ -10396,12 +10480,24 @@ impl AnvilRuntime {
     }
 
     /// Emit `LeadershipChanged`, reconcile active worker processes on takeover (AA-003),
+    /// abort tracked detached Agent Hall tasks if demoted from writable leader,
     /// and refresh project host statuses after an election or role step-down.
     pub async fn notify_leadership_changed(&self) {
         let role = self.leadership.role();
         let term = self.leadership.current_term();
         let leader_id = self.leadership.leader_id();
         let leader_addr = self.leadership.leader_addr();
+        if !self.leadership.is_writable_leader() {
+            let aborted_hall = self.agent_hall_tasks.abort_all();
+            if aborted_hall > 0 {
+                tracing::info!(
+                    aborted_hall,
+                    term,
+                    role = ?role,
+                    "aborted tracked Agent Hall tasks after leadership demotion"
+                );
+            }
+        }
         let _ = self.emit_event(DaemonEvent::LeadershipChanged {
             term,
             role,
@@ -10413,6 +10509,25 @@ impl AnvilRuntime {
             self.reconcile_stale_pending_replies_and_emit();
         }
         self.refresh_workspace_host_statuses().await;
+    }
+
+    /// Spawn a detached Agent Hall background task tracked for clean cancellation on daemon
+    /// shutdown or leadership demotion.
+    pub(crate) fn spawn_tracked_agent_hall_task<F>(&self, fut: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        self.agent_hall_tasks.spawn(fut);
+    }
+
+    /// Abort all currently tracked Agent Hall background tasks and return how many were aborted.
+    pub fn cancel_agent_hall_tasks(&self) -> usize {
+        self.agent_hall_tasks.abort_all()
+    }
+
+    /// Number of tracked detached Agent Hall background tasks currently running.
+    pub fn active_agent_hall_task_count(&self) -> usize {
+        self.agent_hall_tasks.active_count()
     }
 
     /// Heal any legacy/orphaned `pending_replies` rows still marked `resolved = 0` whose paired
@@ -13798,18 +13913,33 @@ impl AnvilRuntime {
                             format!("Run `{}` on `{}`.", profile.name, pid)
                         }
                     });
-                let eff_harness = harness_override
+                // Preserve explicit per-call overrides ONLY (never pre-fill `profile.*` defaults
+                // here, which would shadow per-project tuning in execution layers — H1).
+                let explicit_harness = harness_override
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-                    .or_else(|| profile.harness.map(|h| h.as_str().to_string()));
-                let eff_model = model_override
+                    .map(ToString::to_string);
+                let explicit_model = model_override
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-                    .or_else(|| profile.model.clone());
+                    .map(ToString::to_string);
+                let explicit_url = target_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let explicit_hint = launch_hint
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let explicit_node = target_node
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
 
                 let target_project_record = match self.registry().get_project(&pid).await {
                     Ok(Some(proj)) => proj,
@@ -13844,6 +13974,30 @@ impl AnvilRuntime {
                         ),
                     );
                 }
+                let proj_tuning = target_project_record
+                    .properties
+                    .tuning_for_agent(&profile.id);
+                let explicit_switched_harness = explicit_harness.as_deref().is_some_and(|eh| {
+                    let prev_h = proj_tuning
+                        .and_then(|t| t.harness_override.as_deref())
+                        .or_else(|| profile.harness.map(|h| h.as_str()))
+                        .unwrap_or("native");
+                    !eh.eq_ignore_ascii_case(prev_h)
+                });
+                let display_harness = explicit_harness
+                    .clone()
+                    .or_else(|| proj_tuning.and_then(|t| t.harness_override.clone()))
+                    .or_else(|| profile.harness.map(|h| h.as_str().to_string()))
+                    .unwrap_or_else(|| "native".to_string());
+                let display_model = if explicit_model.is_some() {
+                    explicit_model.clone()
+                } else if explicit_switched_harness {
+                    None
+                } else {
+                    proj_tuning
+                        .and_then(|t| t.model_override.clone())
+                        .or_else(|| profile.model.clone())
+                };
 
                 if profile.is_human_trier() {
                     let Some(trier_agent) = self.resolve_human_trier_agent() else {
@@ -13865,27 +14019,15 @@ impl AnvilRuntime {
                     let prof_clone = profile.clone();
                     // Pass only explicit per-call overrides so `HarnessHumanTrierAgent` applies
                     // canonical precedence: call override -> per-project tuning -> project preview_url/launch_hint -> profile default.
-                    let eff_url = target_url
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToString::to_string);
-                    let eff_hint = launch_hint
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToString::to_string);
-                    let eff_node = target_node
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToString::to_string);
-                    let eff_h_bg = eff_harness.clone();
-                    let eff_m_bg = eff_model.clone();
-                    tokio::spawn(async move {
+                    let eff_url = explicit_url;
+                    let eff_hint = explicit_hint;
+                    let eff_node = explicit_node;
+                    let eff_h_bg = explicit_harness;
+                    let eff_m_bg = explicit_model;
+                    self.spawn_tracked_agent_hall_task(async move {
                         let (ev_tx, mut ev_rx) = broadcast::channel::<CategorizerEvent>(128);
                         let rt_fwd = rt.clone();
-                        let fwd_task = tokio::spawn(async move {
+                        let fwd_task = AbortOnDropHandle::new(tokio::spawn(async move {
                             loop {
                                 match ev_rx.recv().await {
                                     Ok(ev) => rt_fwd.forward_categorizer_event(ev),
@@ -13895,7 +14037,7 @@ impl AnvilRuntime {
                                     Err(broadcast::error::RecvError::Closed) => break,
                                 }
                             }
-                        });
+                        }));
                         // Strictly scope Human Trier context to the target project only (zero cross-project bleed!).
                         let mut scoped_context =
                             rt.registry().global_context().await.unwrap_or_default();
@@ -13944,7 +14086,7 @@ impl AnvilRuntime {
                             });
                         }
                         drop(ev_tx);
-                        let _ = fwd_task.await;
+                        fwd_task.finish().await;
                     });
                     DaemonWireFrame::ok(
                         req_id,
@@ -13955,8 +14097,8 @@ impl AnvilRuntime {
                             "origin": profile.origin.as_str(),
                             "project_id": pid.as_str(),
                             "profile_id": profile.id,
-                            "harness": eff_harness.unwrap_or_else(|| "native".to_string()),
-                            "model": eff_model,
+                            "harness": display_harness,
+                            "model": display_model,
                         })),
                     )
                 } else if profile.is_artifact_producer() {
@@ -13989,27 +14131,15 @@ impl AnvilRuntime {
                     let bm = self.ai_components.building_models.clone();
                     // Pass only explicit per-call overrides so `run_artifact_producer_once` applies
                     // canonical precedence: call override -> per-project tuning -> project preview_url/launch_hint -> profile default.
-                    let eff_url = target_url
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToString::to_string);
-                    let eff_hint = launch_hint
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToString::to_string);
-                    let eff_node = target_node
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToString::to_string);
-                    let eff_h_bg = eff_harness.clone();
-                    let eff_m_bg = eff_model.clone();
-                    tokio::spawn(async move {
+                    let eff_url = explicit_url;
+                    let eff_hint = explicit_hint;
+                    let eff_node = explicit_node;
+                    let eff_h_bg = explicit_harness;
+                    let eff_m_bg = explicit_model;
+                    self.spawn_tracked_agent_hall_task(async move {
                         let (ev_tx, mut ev_rx) = broadcast::channel::<CategorizerEvent>(128);
                         let rt_fwd = rt.clone();
-                        let fwd_task = tokio::spawn(async move {
+                        let fwd_task = AbortOnDropHandle::new(tokio::spawn(async move {
                             loop {
                                 match ev_rx.recv().await {
                                     Ok(ev) => rt_fwd.forward_categorizer_event(ev),
@@ -14019,7 +14149,7 @@ impl AnvilRuntime {
                                     Err(broadcast::error::RecvError::Closed) => break,
                                 }
                             }
-                        });
+                        }));
                         let req = ProjectArtifactProducerRequest {
                             project_id: pid_bg.clone(),
                             profile_id: prof_clone.id.clone(),
@@ -14062,7 +14192,7 @@ impl AnvilRuntime {
                             });
                         }
                         drop(ev_tx);
-                        let _ = fwd_task.await;
+                        fwd_task.finish().await;
                     });
                     DaemonWireFrame::ok(
                         req_id,
@@ -14074,8 +14204,8 @@ impl AnvilRuntime {
                             "backing_project_id": profile.backing_project_id,
                             "project_id": pid.as_str(),
                             "profile_id": profile.id,
-                            "harness": eff_harness.unwrap_or_else(|| "native".to_string()),
-                            "model": eff_model,
+                            "harness": display_harness,
+                            "model": display_model,
                         })),
                     )
                 } else {
@@ -14097,26 +14227,12 @@ impl AnvilRuntime {
                         trigger_reason: "operator_manual_run".to_string(),
                         context_prompt: effective_directive,
                         completed_work_ids: Vec::new(),
-                        required_harness: eff_harness.clone(),
-                        required_model: eff_model.clone(),
+                        required_harness: explicit_harness,
+                        required_model: explicit_model,
                         skills: profile.skills.clone(),
-                        target_url: target_url
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(ToString::to_string)
-                            .or_else(|| profile.target_url.clone()),
-                        launch_hint: launch_hint
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(ToString::to_string)
-                            .or_else(|| profile.launch_hint.clone()),
-                        target_node: target_node
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(ToString::to_string),
+                        target_url: explicit_url,
+                        launch_hint: explicit_hint,
+                        target_node: explicit_node,
                     });
                     DaemonWireFrame::ok(
                         req_id,
@@ -14127,8 +14243,8 @@ impl AnvilRuntime {
                             "origin": profile.origin.as_str(),
                             "project_id": pid.as_str(),
                             "profile_id": profile.id,
-                            "harness": eff_harness.unwrap_or_else(|| "native".to_string()),
-                            "model": eff_model,
+                            "harness": display_harness,
+                            "model": display_model,
                         })),
                     )
                 }
@@ -17562,8 +17678,12 @@ impl AnvilRuntime {
         Ok(true)
     }
 
-    /// Gracefully stop background loops, local builder subprocesses, and drain ingress.
+    /// Gracefully stop background loops, tracked Agent Hall tasks, local builder subprocesses, and drain ingress.
     pub async fn shutdown(&self) {
+        let aborted_hall = self.agent_hall_tasks.abort_all();
+        if aborted_hall > 0 {
+            tracing::info!(aborted_hall, "aborted tracked Agent Hall tasks on shutdown");
+        }
         self.workers().shutdown_all_local_projects().await;
         let _ = self.ingress().shutdown().await;
         let mut tasks = self.tasks.lock().await;
@@ -17688,9 +17808,10 @@ impl AnvilRuntime {
                         continue;
                     }
                     let org = org.clone();
+                    let rt_track = rt.clone();
                     let rt = rt.clone();
                     let ev_tx = ev_tx.clone();
-                    tokio::spawn(async move {
+                    rt_track.spawn_tracked_agent_hall_task(async move {
                         let _sched_guard = _sched_guard;
                         let pid = wake_req.project_id.clone();
                         let quota_dispatch_id = if wake_req.source_kind
@@ -17700,22 +17821,54 @@ impl AnvilRuntime {
                         } else {
                             None
                         };
+                        let proj_opt = rt
+                            .registry()
+                            .get_project(&pid)
+                            .await
+                            .ok()
+                            .flatten();
                         let profile_opt = rt
                             .registry()
                             .get_agent_profile(&pid, &wake_req.profile_id)
                             .await
                             .ok()
                             .flatten();
+                        let can_run_on_project = proj_opt.as_ref().is_some_and(|proj| {
+                            !proj.properties.builder_paused
+                                && !proj.properties.is_agent_disabled(&wake_req.profile_id)
+                        });
 
-                        if let Some(profile) = profile_opt.as_ref().filter(|p| p.enabled && p.is_human_trier()) {
+                        if can_run_on_project
+                            && let Some(profile) = profile_opt
+                                .as_ref()
+                                .filter(|p| p.enabled && p.is_human_trier())
+                        {
                             if let Some(trier_agent) = rt.resolve_human_trier_agent() {
-                                let eff_h = wake_req
+                                // Pass ONLY explicit per-wake overrides (never pre-fill `profile.*`
+                                // defaults here so `HarnessHumanTrierAgent` applies canonical
+                                // `call override > project tuning > profile default` — H1).
+                                let explicit_h = wake_req
                                     .required_harness
-                                    .clone()
-                                    .or_else(|| profile.harness.map(|h| h.as_str().to_string()));
-                                let eff_m = wake_req
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToString::to_string);
+                                let explicit_m = wake_req
                                     .required_model
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToString::to_string);
+                                let proj_tuning = proj_opt
+                                    .as_ref()
+                                    .and_then(|p| p.properties.tuning_for_agent(&profile.id));
+                                let ping_h = explicit_h
                                     .clone()
+                                    .or_else(|| proj_tuning.and_then(|t| t.harness_override.clone()))
+                                    .or_else(|| profile.harness.map(|h| h.as_str().to_string()));
+                                let ping_m = explicit_m
+                                    .clone()
+                                    .or_else(|| proj_tuning.and_then(|t| t.model_override.clone()))
                                     .or_else(|| profile.model.clone());
                                 let mut scoped_context =
                                     rt.registry().global_context().await.unwrap_or_default();
@@ -17734,8 +17887,8 @@ impl AnvilRuntime {
                                     profile_id: profile.id.clone(),
                                     trigger_reason: wake_req.trigger_reason.clone(),
                                     summary: wake_req.context_prompt.clone(),
-                                    required_harness: eff_h.clone(),
-                                    required_model: eff_m.clone(),
+                                    required_harness: ping_h,
+                                    required_model: ping_m,
                                 });
                                 let req = HumanTrierRequest {
                                     call_id: wake_req.wake_id.clone(),
@@ -17750,8 +17903,8 @@ impl AnvilRuntime {
                                     focus_areas: Vec::new(),
                                     question: None,
                                     work_ids: wake_req.completed_work_ids.clone(),
-                                    harness_override: eff_h,
-                                    model_override: eff_m,
+                                    harness_override: explicit_h,
+                                    model_override: explicit_m,
                                     profile_id: Some(profile.id.clone()),
                                     persona_name: Some(profile.name.clone()),
                                     persona_instructions: Some(profile.job_instructions.clone()),
@@ -17817,21 +17970,72 @@ impl AnvilRuntime {
                                         });
                                     }
                                 }
+                            } else {
+                                // M4: Never silently return and strand a linked GoalDispatch in `Dispatched`
+                                // when Human Trier is unavailable on this daemon.
+                                let reason = format!(
+                                    "Human Trier agent is not configured on this daemon (cannot run `{}` on `{pid}`)",
+                                    profile.id
+                                );
+                                tracing::warn!(
+                                    project_id = %pid,
+                                    profile_id = %profile.id,
+                                    wake_id = %wake_req.wake_id,
+                                    "{reason}"
+                                );
+                                if let Some(ref did) = quota_dispatch_id {
+                                    rt.reconcile_goal_dispatch_from_agent_wake(
+                                        did,
+                                        false,
+                                        "human_trier_unavailable",
+                                        &reason,
+                                    )
+                                    .await;
+                                }
+                                let signal = ProjectSignalPacket::new(
+                                    wake_req.wake_id.clone(),
+                                    pid.clone(),
+                                    ProjectSignalSourceKind::HumanTrier,
+                                    profile.id.clone(),
+                                    format!("{} (unavailable)", profile.name),
+                                    "human_trier:unavailable",
+                                    reason,
+                                );
+                                let _ = rt.floor_tx().send(ProjectFloorTrigger::InternalSignal {
+                                    project_id: pid.clone(),
+                                    signal: Box::new(signal),
+                                });
                             }
                             return;
                         }
 
-                        if let Some(profile) = profile_opt
-                            .as_ref()
-                            .filter(|p| p.enabled && p.is_artifact_producer())
+                        if can_run_on_project
+                            && let Some(profile) = profile_opt
+                                .as_ref()
+                                .filter(|p| p.enabled && p.is_artifact_producer())
                         {
-                            let eff_h = wake_req
+                            let explicit_h = wake_req
                                 .required_harness
-                                .clone()
-                                .or_else(|| profile.harness.map(|h| h.as_str().to_string()));
-                            let eff_m = wake_req
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string);
+                            let explicit_m = wake_req
                                 .required_model
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string);
+                            let proj_tuning = proj_opt
+                                .as_ref()
+                                .and_then(|p| p.properties.tuning_for_agent(&profile.id));
+                            let ping_h = explicit_h
                                 .clone()
+                                .or_else(|| proj_tuning.and_then(|t| t.harness_override.clone()))
+                                .or_else(|| profile.harness.map(|h| h.as_str().to_string()));
+                            let ping_m = explicit_m
+                                .clone()
+                                .or_else(|| proj_tuning.and_then(|t| t.model_override.clone()))
                                 .or_else(|| profile.model.clone());
                             let _ = ev_tx.send(CategorizerEvent::SchedulerPingedAgent {
                                 wake_id: wake_req.wake_id.clone(),
@@ -17842,8 +18046,8 @@ impl AnvilRuntime {
                                 profile_id: profile.id.clone(),
                                 trigger_reason: wake_req.trigger_reason.clone(),
                                 summary: wake_req.context_prompt.clone(),
-                                required_harness: eff_h.clone(),
-                                required_model: eff_m.clone(),
+                                required_harness: ping_h,
+                                required_model: ping_m,
                             });
                             let prod_req = ProjectArtifactProducerRequest {
                                 project_id: pid.clone(),
@@ -17854,11 +18058,11 @@ impl AnvilRuntime {
                                 target_node: wake_req.target_node.clone(),
                                 work_ids: wake_req.completed_work_ids.clone(),
                                 requested_by_user: false,
-                                harness_override: eff_h,
-                                model_override: eff_m,
+                                harness_override: explicit_h,
+                                model_override: explicit_m,
                                 delivery_mode: "async_packet".to_string(),
                             };
-                            if let Err(err) = crate::artifact_producer::run_artifact_producer_once(
+                            match crate::artifact_producer::run_artifact_producer_once(
                                 rt.clone(),
                                 rt.ai_components.building_models.clone(),
                                 profile.clone(),
@@ -17869,38 +18073,62 @@ impl AnvilRuntime {
                             )
                             .await
                             {
-                                if let Some(ref did) = quota_dispatch_id {
-                                    rt.reconcile_goal_dispatch_from_agent_wake(
-                                        did,
-                                        false,
-                                        "artifact_producer_failed",
-                                        &err,
-                                    )
-                                    .await;
+                                Ok(rep) => {
+                                    if let Some(ref did) = quota_dispatch_id {
+                                        let ok = rep.status == "delivered";
+                                        let label = if ok {
+                                            "artifact_producer_completed"
+                                        } else {
+                                            "artifact_producer_blocked"
+                                        };
+                                        rt.reconcile_goal_dispatch_from_agent_wake(
+                                            did,
+                                            ok,
+                                            label,
+                                            &rep.summary,
+                                        )
+                                        .await;
+                                    }
                                 }
-                                let signal = ProjectSignalPacket::new(
-                                    wake_req.wake_id.clone(),
-                                    pid.clone(),
-                                    ProjectSignalSourceKind::ArtifactProducer,
-                                    profile.id.clone(),
-                                    format!("{} (failed)", profile.name),
-                                    "artifact_producer:failed",
-                                    format!(
-                                        "Scheduled Artifact Producer `{}` failed: {err}",
-                                        profile.id
-                                    ),
-                                );
-                                let _ = rt.floor_tx().send(ProjectFloorTrigger::InternalSignal {
-                                    project_id: pid.clone(),
-                                    signal: Box::new(signal),
-                                });
+                                Err(err) => {
+                                    if let Some(ref did) = quota_dispatch_id {
+                                        rt.reconcile_goal_dispatch_from_agent_wake(
+                                            did,
+                                            false,
+                                            "artifact_producer_failed",
+                                            &err,
+                                        )
+                                        .await;
+                                    }
+                                    let signal = ProjectSignalPacket::new(
+                                        wake_req.wake_id.clone(),
+                                        pid.clone(),
+                                        ProjectSignalSourceKind::ArtifactProducer,
+                                        profile.id.clone(),
+                                        format!("{} (failed)", profile.name),
+                                        "artifact_producer:failed",
+                                        format!(
+                                            "Scheduled Artifact Producer `{}` failed: {err}",
+                                            profile.id
+                                        ),
+                                    );
+                                    let _ = rt.floor_tx().send(ProjectFloorTrigger::InternalSignal {
+                                        project_id: pid.clone(),
+                                        signal: Box::new(signal),
+                                    });
+                                }
                             }
                             return;
                         }
 
-                        let outcome = org.wake_shared_agent(wake_req, &rt.registry(), &ev_tx).await;
+                        let wake_id_for_err = wake_req.wake_id.clone();
+                        let profile_id_for_err = wake_req.profile_id.clone();
+                        let source_label_for_err = wake_req.source_label.clone();
+                        let outcome = org
+                            .wake_shared_agent_outcome(wake_req, &rt.registry(), &ev_tx)
+                            .await;
                         match outcome {
-                            Ok(Some(mut agent_msg)) => {
+                            Ok(anvil_categorizer::WakeOutcome::Packet(mut agent_msg)) => {
                                 agent_msg.signal_id = agent_msg.signal_id.trim().to_owned();
                                 if agent_msg.signal_id.is_empty() {
                                     agent_msg.signal_id =
@@ -17939,7 +18167,7 @@ impl AnvilRuntime {
                                     }
                                 }
                             }
-                            Ok(None) => {
+                            Ok(anvil_categorizer::WakeOutcome::QuietNoop) => {
                                 if let Some(ref did) = quota_dispatch_id {
                                     rt.reconcile_goal_dispatch_from_agent_wake(
                                         did,
@@ -17950,16 +18178,51 @@ impl AnvilRuntime {
                                     .await;
                                 }
                             }
+                            Ok(anvil_categorizer::WakeOutcome::Skipped(reason)) => {
+                                tracing::info!(
+                                    project_id = %pid,
+                                    profile_id = %profile_id_for_err,
+                                    wake_id = %wake_id_for_err,
+                                    reason = %reason,
+                                    "shared agent wake skipped"
+                                );
+                                if let Some(ref did) = quota_dispatch_id {
+                                    rt.reconcile_goal_dispatch_from_agent_wake(
+                                        did,
+                                        false,
+                                        "agent_wake_skipped",
+                                        &reason,
+                                    )
+                                    .await;
+                                }
+                            }
                             Err(err) => {
+                                let err_str = err.to_string();
                                 if let Some(ref did) = quota_dispatch_id {
                                     rt.reconcile_goal_dispatch_from_agent_wake(
                                         did,
                                         false,
                                         "specialist_failed",
-                                        &err.to_string(),
+                                        &err_str,
                                     )
                                     .await;
                                 }
+                                // M4: Dock an error signal packet to the PM (consistent with Human
+                                // Trier and Artifact Producer) so Quota Strategist / scheduled /
+                                // manual specialist failures are surfaced in the PM inbox.
+                                let signal = ProjectSignalPacket::new(
+                                    wake_id_for_err,
+                                    pid.clone(),
+                                    ProjectSignalSourceKind::Agent,
+                                    profile_id_for_err.clone(),
+                                    format!("{} (error)", source_label_for_err),
+                                    "specialist:error",
+                                    format!("Specialist `{profile_id_for_err}` failed: {err_str}"),
+                                );
+                                let _ = rt.floor_tx().send(ProjectFloorTrigger::InternalSignal {
+                                    project_id: pid.clone(),
+                                    signal: Box::new(signal),
+                                });
                             }
                         }
                     });
@@ -19858,8 +20121,8 @@ impl AnvilRuntime {
                                 required_harness: None,
                                 required_model: None,
                                 skills: profile.skills.clone(),
-                                target_url: profile.target_url.clone(),
-                                launch_hint: profile.launch_hint.clone(),
+                                target_url: None,
+                                launch_hint: None,
                                 target_node: None,
                             });
                         }
@@ -22292,8 +22555,8 @@ impl AnvilRuntime {
                 required_harness: None,
                 required_model: None,
                 skills: profile.skills.clone(),
-                target_url: profile.target_url.clone(),
-                launch_hint: profile.launch_hint.clone(),
+                target_url: None,
+                launch_hint: None,
                 target_node: None,
             });
         }

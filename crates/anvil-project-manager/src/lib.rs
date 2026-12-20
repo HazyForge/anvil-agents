@@ -11,6 +11,7 @@ pub mod specialist;
 
 pub use anvil_categorizer::{
     ProjectFloorTrigger, ProjectOrganizeRequest, ProjectOrganizerOutput, ProjectStackOrganizer,
+    WakeOutcome,
 };
 pub use loop_guard::{
     AutoDispatchLoopGuard, LoopGuardConfig, LoopGuardDecision, LoopGuardTrip,
@@ -39,5 +40,6 @@ pub use process_context::{
 pub use specialist::{
     SPECIALIST_BASE_SYSTEM_PROMPT_TEMPLATE, SPECIALIST_BROWSEROS_RULES,
     SPECIALIST_WEB_RESEARCH_RULES, SpecialistBrowserMcpPort, SpecialistBrowserMcpSession,
-    SpecialistRuntimeDeps, format_specialist_base_system_prompt, run_specialist_agent,
+    SpecialistHarnessOverride, SpecialistRuntimeDeps, format_specialist_base_system_prompt,
+    run_specialist_agent,
 };

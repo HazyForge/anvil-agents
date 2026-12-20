@@ -2409,7 +2409,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             ));
                         }
 
-                        let Some(mut profile) = reg
+                        let Some(profile) = reg
                             .get_agent_profile(&pid, &profile_id)
                             .await
                             .ok()
@@ -2456,47 +2456,37 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 profile.id
                             )));
                         }
+                        // Extract ONLY explicit per-call arguments here (never pre-filling from
+                        // `profile.*`) so downstream executors (`HarnessHumanTrierAgent::handle`,
+                        // `run_artifact_producer_once`, `run_specialist_agent`) enforce canonical
+                        // precedence: per-call override > per-project tuning > project preview/launch
+                        // default > global profile default (H1).
                         let agent_tuning = project_props.tuning_for_agent(&profile.id).cloned();
-                        let harness_override = args["harness_override"]
+                        let call_harness_override = args["harness_override"]
                             .as_str()
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
-                            .map(ToString::to_string)
-                            .or_else(|| {
-                                agent_tuning
-                                    .as_ref()
-                                    .and_then(|t| t.harness_override.clone())
-                            });
-                        let model_override = args["model_override"]
+                            .map(ToString::to_string);
+                        let call_model_override = args["model_override"]
                             .as_str()
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
-                            .map(ToString::to_string)
-                            .or_else(|| {
-                                agent_tuning
-                                    .as_ref()
-                                    .and_then(|t| t.model_override.clone())
-                            });
-                        let arg_target_url = args["target_url"]
+                            .map(ToString::to_string);
+                        let call_target_url = args["target_url"]
                             .as_str()
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
-                            .map(ToString::to_string)
-                            .or_else(|| agent_tuning.as_ref().and_then(|t| t.target_url.clone()))
-                            .or_else(|| project_props.preview_url.clone());
-                        let arg_launch_hint = args["launch_hint"]
+                            .map(ToString::to_string);
+                        let call_launch_hint = args["launch_hint"]
                             .as_str()
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
-                            .map(ToString::to_string)
-                            .or_else(|| agent_tuning.as_ref().and_then(|t| t.launch_hint.clone()))
-                            .or_else(|| project_props.launch_hint.clone());
-                        let arg_target_node = args["target_node"]
+                            .map(ToString::to_string);
+                        let call_target_node = args["target_node"]
                             .as_str()
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
-                            .map(ToString::to_string)
-                            .or_else(|| agent_tuning.as_ref().and_then(|t| t.target_node.clone()));
+                            .map(ToString::to_string);
                         let focus_areas: Vec<String> = args["focus_areas"]
                             .as_array()
                             .map(|arr| {
@@ -2563,14 +2553,13 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 project_id: pid.clone(),
                                 profile_id: profile.id.clone(),
                                 directive: task,
-                                target_url: arg_target_url.or_else(|| profile.target_url.clone()),
-                                launch_hint: arg_launch_hint.or_else(|| profile.launch_hint.clone()),
-                                target_node: arg_target_node,
+                                target_url: call_target_url,
+                                launch_hint: call_launch_hint,
+                                target_node: call_target_node,
                                 work_ids: linked_work_ids,
                                 requested_by_user,
-                                harness_override: harness_override
-                                    .or_else(|| profile.harness.map(|h| h.as_str().to_string())),
-                                model_override: model_override.or_else(|| profile.model.clone()),
+                                harness_override: call_harness_override,
+                                model_override: call_model_override,
                                 delivery_mode,
                             };
                             return match port.dispatch_artifact_producer(req, &ev_tx).await {
@@ -2661,15 +2650,14 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             let req = ProjectHumanTrierRequest {
                                 project_id: pid.clone(),
                                 goal: task,
-                                target_url: arg_target_url.or_else(|| profile.target_url.clone()),
-                                launch_hint: arg_launch_hint.or_else(|| profile.launch_hint.clone()),
-                                target_node: arg_target_node.clone(),
+                                target_url: call_target_url,
+                                launch_hint: call_launch_hint,
+                                target_node: call_target_node.clone(),
                                 focus_areas,
                                 question,
                                 work_ids: linked_work_ids.clone(),
-                                harness_override: harness_override
-                                    .or_else(|| profile.harness.map(|h| h.as_str().to_string())),
-                                model_override: model_override.or_else(|| profile.model.clone()),
+                                harness_override: call_harness_override,
+                                model_override: call_model_override,
                                 profile_id: Some(profile.id.clone()),
                                 persona_name: Some(profile.name.clone()),
                                 persona_instructions: Some(profile.job_instructions.clone()),
@@ -2693,7 +2681,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                         } else {
                                             json!("Linked coding work item(s) have no delivered file changes yet; Human Trier records QA observation evidence only and will leave them OPEN until a coding builder delivers and verifies the required changes (ANV-31).")
                                         },
-                                        "target_node": arg_target_node,
+                                        "target_node": call_target_node,
                                         "model": report.model,
                                         "tool_calls_executed": report.tool_calls_executed,
                                         "summary": report.summary,
@@ -2721,16 +2709,13 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             };
                         }
 
-                        if let Some(ref ho) = harness_override {
-                            if ho.eq_ignore_ascii_case("native") {
-                                profile.harness = None;
-                            } else if let Some(parsed) = HarnessKind::parse_loose(ho) {
-                                profile.harness = Some(parsed);
-                            }
-                        }
-                        if let Some(ref mo) = model_override {
-                            profile.model = Some(mo.clone());
-                        }
+                        // Pass per-call Specialist overrides via `SpecialistRuntimeDeps` instead of
+                        // mutating `profile.harness`/`profile.model` so `run_specialist_agent`
+                        // strictly enforces `call override > project tuning > profile default` and
+                        // supports explicit `"native"` overrides (H1).
+                        let parsed_call_harness = call_harness_override
+                            .as_deref()
+                            .and_then(crate::specialist::SpecialistHarnessOverride::parse_loose);
                         let target_harness = args["target_harness"]
                             .as_str()
                             .and_then(HarnessKind::parse_loose);
@@ -2750,9 +2735,17 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 .as_acquired()
                                 .map(|b| b.path.clone());
                         }
+                        let native_model_hint = call_model_override
+                            .as_deref()
+                            .or_else(|| {
+                                agent_tuning
+                                    .as_ref()
+                                    .and_then(|t| t.model_override.as_deref())
+                            })
+                            .or(profile.model.as_deref());
                         let spec_model = match &spec_building_models {
                             Some(bm) => DynamicModel::from_model(bm.resolve_model_for_override(
-                                profile.model.as_deref(),
+                                native_model_hint,
                                 &project_manager_slot(pid.as_str()),
                             )),
                             None => DynamicModel::from_model(spec_fallback_model),
@@ -2770,12 +2763,18 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                     .with_workers(w_opt.clone())
                                     .with_history(hist_opt.clone())
                                     .with_active_destination(Some(spec_dest.clone()))
-                                    .with_browser_mcp(browser_mcp_opt.clone()),
+                                    .with_browser_mcp(browser_mcp_opt.clone())
+                                    .with_harness_override(parsed_call_harness)
+                                    .with_model_override(call_model_override),
                             ),
                             &ev_tx,
                         )
                         .await;
-                        Ok(ToolOutput::text(report.render_for_pm()))
+                        if report.outcome == "error" {
+                            Ok(ToolOutput::error(report.render_for_pm()))
+                        } else {
+                            Ok(ToolOutput::text(report.render_for_pm()))
+                        }
                     }
                 },
             );
@@ -7731,6 +7730,9 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                         };
                         let harness_str = checkpoint_harness.to_string();
                         for profile in profiles {
+                            if proj.properties.is_agent_disabled(&profile.id) {
+                                continue;
+                            }
                             if !profile.matches_agent_settled(
                                 &harness_str,
                                 &changed_files,
@@ -8612,84 +8614,101 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
         registry: &ProjectRegistry,
         events: &broadcast::Sender<CategorizerEvent>,
     ) -> Result<Option<ProjectSignalPacket>> {
+        self.wake_shared_agent_outcome(req, registry, events)
+            .await
+            .map(anvil_categorizer::WakeOutcome::into_packet)
+    }
+
+    async fn wake_shared_agent_outcome(
+        &self,
+        req: AgentWakeRequest,
+        registry: &ProjectRegistry,
+        events: &broadcast::Sender<CategorizerEvent>,
+    ) -> Result<anvil_categorizer::WakeOutcome> {
         let Some(proj) = registry.get_project(&req.project_id).await? else {
-            return Ok(None);
+            return Ok(anvil_categorizer::WakeOutcome::Skipped(format!(
+                "project `{}` is not registered",
+                req.project_id
+            )));
         };
         if proj.properties.builder_paused {
-            return Ok(None);
+            return Ok(anvil_categorizer::WakeOutcome::Skipped(format!(
+                "project `{}` is paused",
+                req.project_id
+            )));
         }
         let Some(profile) = registry
             .get_agent_profile(&req.project_id, &req.profile_id)
             .await?
         else {
-            return Ok(None);
+            return Ok(anvil_categorizer::WakeOutcome::Skipped(format!(
+                "agent profile `{}` not found for project `{}`",
+                req.profile_id, req.project_id
+            )));
         };
-        if !profile.enabled {
-            return Ok(None);
+        if !profile.enabled || proj.properties.is_agent_disabled(&profile.id) {
+            return Ok(anvil_categorizer::WakeOutcome::Skipped(format!(
+                "agent profile `{}` is disabled for project `{}`",
+                profile.id, req.project_id
+            )));
         }
 
-        // Route each Shared Agent Hall profile cleanly to its owning execution engine:
-        // - `AgentKind::HumanTrier` -> black-box Human Trier engine
-        // - `AgentKind::ArtifactProducer` -> repo-backed Artifact Producer engine
-        // - `AgentKind::Specialist` -> read-only Specialist runner below
+        // Route each Shared Agent Hall profile cleanly to its owning execution engine without
+        // pre-filling `profile.*` defaults into per-call override fields (H1).
         if profile.is_human_trier() {
-            if let Some(ref port) = self.human_trier {
-                let trier_req = ProjectHumanTrierRequest {
-                    project_id: req.project_id.clone(),
-                    goal: req.context_prompt.clone(),
-                    target_url: req.target_url.clone().or_else(|| profile.target_url.clone()),
-                    launch_hint: req.launch_hint.clone().or_else(|| profile.launch_hint.clone()),
-                    target_node: req.target_node.clone(),
-                    focus_areas: Vec::new(),
-                    question: None,
-                    work_ids: req.completed_work_ids.clone(),
-                    harness_override: req
-                        .required_harness
-                        .clone()
-                        .or_else(|| profile.harness.map(|h| h.as_str().to_string())),
-                    model_override: req
-                        .required_model
-                        .clone()
-                        .or_else(|| profile.model.clone()),
-                    profile_id: Some(profile.id.clone()),
-                    persona_name: Some(profile.name.clone()),
-                    persona_instructions: Some(profile.job_instructions.clone()),
-                    origin: Some(profile.origin.as_str().to_string()),
-                    delivery_mode: "async_packet".to_string(),
-                };
-                port.dispatch_human_trier(trier_req, events)
-                    .await
-                    .map_err(anvil_categorizer::CategorizerError::Other)?;
-            }
-            return Ok(None);
+            let Some(ref port) = self.human_trier else {
+                return Ok(anvil_categorizer::WakeOutcome::Skipped(format!(
+                    "Human Trier bridge is not attached for `{}`",
+                    profile.id
+                )));
+            };
+            let trier_req = ProjectHumanTrierRequest {
+                project_id: req.project_id.clone(),
+                goal: req.context_prompt.clone(),
+                target_url: req.target_url.clone(),
+                launch_hint: req.launch_hint.clone(),
+                target_node: req.target_node.clone(),
+                focus_areas: Vec::new(),
+                question: None,
+                work_ids: req.completed_work_ids.clone(),
+                harness_override: req.required_harness.clone(),
+                model_override: req.required_model.clone(),
+                profile_id: Some(profile.id.clone()),
+                persona_name: Some(profile.name.clone()),
+                persona_instructions: Some(profile.job_instructions.clone()),
+                origin: Some(profile.origin.as_str().to_string()),
+                delivery_mode: "async_packet".to_string(),
+            };
+            port.dispatch_human_trier(trier_req, events)
+                .await
+                .map_err(anvil_categorizer::CategorizerError::Other)?;
+            return Ok(anvil_categorizer::WakeOutcome::QuietNoop);
         }
 
         if profile.is_artifact_producer() {
-            if let Some(ref port) = self.artifact_producer {
-                let prod_req = ProjectArtifactProducerRequest {
-                    project_id: req.project_id.clone(),
-                    profile_id: profile.id.clone(),
-                    directive: req.context_prompt.clone(),
-                    target_url: req.target_url.clone().or_else(|| profile.target_url.clone()),
-                    launch_hint: req.launch_hint.clone().or_else(|| profile.launch_hint.clone()),
-                    target_node: req.target_node.clone(),
-                    work_ids: req.completed_work_ids.clone(),
-                    requested_by_user: false,
-                    harness_override: req
-                        .required_harness
-                        .clone()
-                        .or_else(|| profile.harness.map(|h| h.as_str().to_string())),
-                    model_override: req
-                        .required_model
-                        .clone()
-                        .or_else(|| profile.model.clone()),
-                    delivery_mode: "async_packet".to_string(),
-                };
-                port.dispatch_artifact_producer(prod_req, events)
-                    .await
-                    .map_err(anvil_categorizer::CategorizerError::Other)?;
-            }
-            return Ok(None);
+            let Some(ref port) = self.artifact_producer else {
+                return Ok(anvil_categorizer::WakeOutcome::Skipped(format!(
+                    "Artifact Producer bridge is not attached for `{}`",
+                    profile.id
+                )));
+            };
+            let prod_req = ProjectArtifactProducerRequest {
+                project_id: req.project_id.clone(),
+                profile_id: profile.id.clone(),
+                directive: req.context_prompt.clone(),
+                target_url: req.target_url.clone(),
+                launch_hint: req.launch_hint.clone(),
+                target_node: req.target_node.clone(),
+                work_ids: req.completed_work_ids.clone(),
+                requested_by_user: false,
+                harness_override: req.required_harness.clone(),
+                model_override: req.required_model.clone(),
+                delivery_mode: "async_packet".to_string(),
+            };
+            port.dispatch_artifact_producer(prod_req, events)
+                .await
+                .map_err(anvil_categorizer::CategorizerError::Other)?;
+            return Ok(anvil_categorizer::WakeOutcome::QuietNoop);
         }
 
         // 1. Global Scheduler (or Hook) pings the Shared Agent Hall directly with context & references!
@@ -8791,21 +8810,31 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
         } else {
             None
         };
-        // For Quota Strategist wakes, `required_harness` / `required_model` explicitly pin the
-        // expiring subscription pool that this specialist run ITSELF must execute on. For normal
-        // scheduler wakes, those fields carry PM follow-up builder obligations while the specialist
-        // runs on its own configured profile harness/model.
+        // For Quota Strategist wakes AND manual `InvokeAgentProfile` Specialist runs
+        // (`source_kind == "agent"` / `trigger_reason == "operator_manual_run"`),
+        // `required_harness` / `required_model` explicitly override the specialist execution
+        // target itself (including explicit `"native"`). For normal scheduler wakes, those
+        // fields carry PM follow-up builder obligations while the specialist obeys its own
+        // per-project tuning and global profile defaults (H1).
         let is_quota_strategist_wake =
             req.source_kind == ProjectSignalSourceKind::QuotaStrategist.as_str();
-        let wake_harness_override = if is_quota_strategist_wake {
+        let is_manual_operator_wake =
+            req.source_kind == ProjectSignalSourceKind::Agent.as_str()
+                || req.trigger_reason == "operator_manual_run";
+        let honor_wake_overrides = is_quota_strategist_wake || is_manual_operator_wake;
+        let wake_harness_override = if honor_wake_overrides {
             req.required_harness
                 .as_deref()
-                .and_then(HarnessKind::parse_loose)
+                .and_then(crate::specialist::SpecialistHarnessOverride::parse_loose)
         } else {
             None
         };
-        let wake_model_override = if is_quota_strategist_wake {
-            req.required_model.clone()
+        let wake_model_override = if honor_wake_overrides {
+            req.required_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
         } else {
             None
         };
@@ -8816,7 +8845,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
             .with_active_destination(Some(self.active_destination_for(&req.project_id)))
             .with_browser_mcp(self.browser_mcp.clone())
             .with_harness_override(wake_harness_override)
-            .with_model_override(wake_model_override);
+            .with_model_override(wake_model_override.clone());
 
         let spec_ctx = format!(
             "Wake Ping From Global Scheduler / Hook: source=`{}` ({}) | reason=`{}`\n\
@@ -8855,13 +8884,16 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
             }
         );
 
-        // 2. Run the read-only Specialist Agent on the Shared Agent Hall (honoring Quota Strategist
-        //    pinned harness/model overrides via `runtime_deps`).
-        let effective_model_hint = if is_quota_strategist_wake {
-            req.required_model.as_deref().or(profile.model.as_deref())
-        } else {
-            profile.model.as_deref()
-        };
+        // 2. Run the read-only Specialist Agent on the Shared Agent Hall (honoring explicit
+        //    per-wake overrides > per-project tuning > profile default).
+        let effective_model_hint = wake_model_override
+            .as_deref()
+            .or_else(|| {
+                proj.properties
+                    .tuning_for_agent(&profile.id)
+                    .and_then(|t| t.model_override.as_deref())
+            })
+            .or(profile.model.as_deref());
         let report = run_specialist_agent(
             self.active_specialist_model(&req.project_id, effective_model_hint),
             &req.project_id,
@@ -8869,7 +8901,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
             ws_path.as_deref().map(Path::new),
             &req.trigger_reason,
             &spec_ctx,
-            if is_quota_strategist_wake {
+            if honor_wake_overrides {
                 req.required_harness.clone()
             } else {
                 None
@@ -8902,7 +8934,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
             }
         }
         if is_quiet_noop {
-            return Ok(None);
+            return Ok(anvil_categorizer::WakeOutcome::QuietNoop);
         }
 
         // 3. Build the Agent's outgoing message packet to deliver back to the Project Manager's Docking Pad!
@@ -8931,7 +8963,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
         pkt.required_harness = req.required_harness;
         pkt.required_model = req.required_model;
         pkt.proposed_work_items = report.proposed_work_items;
-        Ok(Some(pkt))
+        Ok(anvil_categorizer::WakeOutcome::Packet(pkt))
     }
 }
 

@@ -163,6 +163,29 @@ pub struct ProjectOrganizerOutput {
     pub context_report_json: Option<serde_json::Value>,
 }
 
+/// Structured outcome returned by [`ProjectStackOrganizer::wake_shared_agent_outcome`],
+/// distinguishing genuine quiet no-ops (agent ran and intentionally stayed quiet) from skipped
+/// wakes (project missing/paused, profile missing/disabled, or required port unattached) so
+/// linked `GoalDispatch` records are never falsely marked completed on skipped wakes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WakeOutcome {
+    /// The agent ran and produced a signal packet to dock at the Project Manager.
+    Packet(ProjectSignalPacket),
+    /// The agent genuinely ran (or dispatched asynchronously) and intentionally stayed quiet.
+    QuietNoop,
+    /// The wake was skipped before execution (missing/paused project, missing/disabled profile, etc.).
+    Skipped(String),
+}
+
+impl WakeOutcome {
+    pub fn into_packet(self) -> Option<ProjectSignalPacket> {
+        match self {
+            Self::Packet(pkt) => Some(pkt),
+            Self::QuietNoop | Self::Skipped(_) => None,
+        }
+    }
+}
+
 /// Pluggable Project Floor Agent port that organizes the Outside Stack, checks properties, and
 /// coordinates the builder thread while emitting real lifecycle hooks.
 ///
@@ -212,5 +235,18 @@ pub trait ProjectStackOrganizer: Send + Sync {
     ) -> Result<Option<ProjectSignalPacket>> {
         let _ = (req, registry, events);
         Ok(None)
+    }
+
+    /// Detailed wake outcome distinguishing genuine quiet no-ops from skipped wakes.
+    async fn wake_shared_agent_outcome(
+        &self,
+        req: AgentWakeRequest,
+        registry: &ProjectRegistry,
+        events: &broadcast::Sender<CategorizerEvent>,
+    ) -> Result<WakeOutcome> {
+        match self.wake_shared_agent(req, registry, events).await? {
+            Some(pkt) => Ok(WakeOutcome::Packet(pkt)),
+            None => Ok(WakeOutcome::QuietNoop),
+        }
     }
 }

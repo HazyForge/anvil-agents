@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 anvil-categorizer = { path = "../anvil-categorizer" }
+anvil-cli-runtime = { path = "../anvil-cli-runtime" }
 anvil-client = { path = "../anvil-client" }
 anvil-messages = { path = "../anvil-messages" }
 anvil-projects = { path = "../anvil-projects" }

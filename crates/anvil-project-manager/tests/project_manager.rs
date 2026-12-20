@@ -6575,10 +6575,9 @@ async fn pm_protects_operator_profiles_stamps_pm_origin_and_routes_human_trier_p
         dispatches[0].persona_name.as_deref(),
         Some("World Economy Curious User")
     );
-    assert_eq!(
-        dispatches[0].target_url.as_deref(),
-        Some("http://127.0.0.1:8080/")
-    );
+    // `invoke_agent` must NOT pre-fill `profile.target_url` into the per-call request (H1),
+    // leaving `HarnessHumanTrierAgent` to apply `call override > project tuning > profile default`.
+    assert_eq!(dispatches[0].target_url.as_deref(), None);
     assert_eq!(dispatches[0].harness_override.as_deref(), Some("claude"));
     assert_eq!(
         dispatches[0].model_override.as_deref(),
@@ -9089,4 +9088,906 @@ async fn pm_sync_work_status_reopens_terminal_work_only_with_reason() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn phase2_specialist_override_precedence_and_native_override() {
+    use anvil_projects::ProjectAgentTuning;
+    use anvil_workers::{
+        BuilderLaunchScope, CanonicalThreadEvent, DispatchMode, EphemeralHarnessRunOutput,
+        EphemeralHarnessRunSpec, ExternalSessionSummary, HarnessCapabilities, RawHarnessEmit,
+        ThreadSnapshot, WorkerHarnessAdapter, WorkspaceCheckResult, WorkspaceEvidence,
+    };
+    use async_trait::async_trait;
+    use harness::types::{ModelRequest, ModelResponse, Role, ToolCall};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    struct RecordingAdapter {
+        harness: HarnessKind,
+        calls: Arc<Mutex<Vec<(HarnessKind, EphemeralHarnessRunSpec)>>>,
+        reply_text: String,
+    }
+
+    #[async_trait]
+    impl WorkerHarnessAdapter for RecordingAdapter {
+        fn worker_id(&self) -> &WorkerId {
+            static LOCAL: std::sync::OnceLock<WorkerId> = std::sync::OnceLock::new();
+            LOCAL.get_or_init(WorkerId::local)
+        }
+        fn harness_kind(&self) -> HarnessKind {
+            self.harness
+        }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                harness_kind: self.harness,
+                transport: "test".into(),
+                contract_injection: "test".into(),
+                native_follow_up_queue: false,
+                supports_mid_turn_steer: false,
+                native_plan_stream: false,
+                side_thread_strategy: "test".into(),
+                default_model: format!("{}-default", self.harness.as_str()),
+                persist_external_sessions: None,
+            }
+        }
+        fn subscribe(&self) -> broadcast::Receiver<CanonicalThreadEvent> {
+            broadcast::channel(8).1
+        }
+        fn subscribe_raw(&self) -> broadcast::Receiver<RawHarnessEmit> {
+            broadcast::channel(8).1
+        }
+        async fn verify_workspace(&self, _: &str) -> anvil_workers::Result<WorkspaceCheckResult> {
+            Ok(WorkspaceCheckResult {
+                exists: true,
+                is_git_repo: true,
+                default_branch: Some("master".into()),
+                git_remote: None,
+            })
+        }
+        async fn inspect_workspace_diff(&self, path: &str) -> anvil_workers::Result<WorkspaceEvidence> {
+            Ok(WorkspaceEvidence {
+                workspace_path: path.into(),
+                exists: true,
+                is_git_repo: true,
+                branch: Some("master".into()),
+                head_commit: Some("abc".into()),
+                status_short: String::new(),
+                diff_stat: String::new(),
+                changed_files: vec![],
+                recent_commits: vec![],
+                worktrees: vec![],
+            })
+        }
+        async fn init_git_workspace(&self, path: &str) -> anvil_workers::Result<WorkspaceBinding> {
+            Ok(WorkspaceBinding::local(path.to_string()))
+        }
+        async fn sync_stack_contract(&self, _: &ProjectId, _: &str) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn configure_launch_scope(&self, _: &ProjectId, _: BuilderLaunchScope) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn consult_side_thread(&self, _: &WorkspaceBinding, _: &str, _: &str) -> anvil_workers::Result<String> {
+            Ok("ok".into())
+        }
+        async fn run_ephemeral_specialist(
+            &self,
+            _: &WorkspaceBinding,
+            spec: &EphemeralHarnessRunSpec,
+        ) -> anvil_workers::Result<EphemeralHarnessRunOutput> {
+            self.calls.lock().unwrap().push((self.harness, spec.clone()));
+            Ok(EphemeralHarnessRunOutput {
+                final_text: self.reply_text.clone(),
+                resolved_model: Some(spec.model.clone()),
+                input_tokens: 100,
+                output_tokens: 40,
+                cached_input_tokens: 0,
+            })
+        }
+        async fn discover_external_sessions(&self, _: &ProjectId, _: &WorkspaceBinding, _: usize) -> anvil_workers::Result<Vec<ExternalSessionSummary>> {
+            Ok(vec![])
+        }
+        async fn ensure_managed_thread(&self, _: &ProjectId, _: &WorkspaceBinding, _: &str) -> anvil_workers::Result<anvil_projects::TrackedThread> {
+            unreachable!()
+        }
+        async fn dispatch(&self, _: &ProjectId, _: DispatchMode, _: &str) -> anvil_workers::Result<String> {
+            unreachable!()
+        }
+        async fn abort(&self, _: &ProjectId) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn clear_queue(&self, _: &ProjectId) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+        async fn thread_snapshot(&self, _: &ProjectId) -> anvil_workers::Result<Option<ThreadSnapshot>> {
+            Ok(None)
+        }
+        async fn take_delta_since_last_check(&self, _: &ProjectId) -> anvil_workers::Result<Option<(String, ThreadSnapshot)>> {
+            Ok(None)
+        }
+        async fn shutdown_project(&self, _: &ProjectId) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[derive(Clone)]
+    struct DualRoleTestModel {
+        native_specialist_calls: Arc<AtomicUsize>,
+        pm_calls: Arc<Mutex<Vec<ToolCall>>>,
+    }
+
+    #[async_trait]
+    impl harness::Model for DualRoleTestModel {
+        fn name(&self) -> &str {
+            "dual-role-native"
+        }
+        async fn complete(
+            &self,
+            req: ModelRequest,
+            _ctx: &harness::RunContext,
+        ) -> harness::Result<ModelResponse> {
+            let is_specialist_turn = req.tools.iter().any(|t| t.name == "submit_report");
+            if is_specialist_turn {
+                let already_submitted = req.messages.iter().any(|m| m.role == Role::Tool);
+                if !already_submitted {
+                    let n = self.native_specialist_calls.fetch_add(1, Ordering::SeqCst);
+                    return Ok(ModelResponse::tool_calls(
+                        "",
+                        vec![ToolCall {
+                            id: format!("tc-sub-{n}"),
+                            name: "submit_report".into(),
+                            arguments: json!({
+                                "outcome": "pass",
+                                "summary": "native specialist report",
+                                "findings": []
+                            }),
+                        }],
+                    ));
+                }
+                return Ok(ModelResponse::text("Native specialist done."));
+            }
+
+            let mut queued = self.pm_calls.lock().unwrap();
+            if !queued.is_empty() {
+                let next = queued.remove(0);
+                return Ok(ModelResponse::tool_calls("", vec![next]));
+            }
+            Ok(ModelResponse::text("PM done."))
+        }
+    }
+
+    let tmp = std::env::temp_dir().join(format!("anvil-p2-prec-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    let pid = ProjectId::new("prec-proj");
+    registry
+        .register_project(
+            Project::new("prec-proj", "Precedence Project").with_workspace(
+                WorkspaceBinding::local(tmp.to_string_lossy().to_string()).with_git_verified(true),
+            ),
+        )
+        .await
+        .unwrap();
+
+    let mut profile =
+        AgentProfile::new_global("code-auditor", "Code Auditor", "Code audit", "Audit code.");
+    profile.harness = Some(HarnessKind::Codex);
+    profile.model = Some("codex/gpt-5.4".into());
+    profile.allowed_tools = vec!["read_file".into()];
+    registry.upsert_agent_profile(profile).await.unwrap();
+
+    let ext_calls = Arc::new(Mutex::new(Vec::new()));
+    let json_reply = json!({
+        "outcome": "pass",
+        "summary": "external specialist ok",
+        "findings": [],
+        "proposed_work_items": []
+    })
+    .to_string();
+    let workers = anvil_workers::WorkerRegistry::new(tmp.join("scratch"));
+    for h in [HarnessKind::Codex, HarnessKind::Claude, HarnessKind::Agy] {
+        workers
+            .register(Arc::new(RecordingAdapter {
+                harness: h,
+                calls: Arc::clone(&ext_calls),
+                reply_text: json_reply.clone(),
+            }))
+            .await;
+    }
+
+    let native_calls = Arc::new(AtomicUsize::new(0));
+    let (ev_tx, _) = broadcast::channel(64);
+    let make_org = |pm_tool_calls: Vec<ToolCall>| {
+        HarnessProjectOrganizer::new(DualRoleTestModel {
+            native_specialist_calls: Arc::clone(&native_calls),
+            pm_calls: Arc::new(Mutex::new(pm_tool_calls)),
+        })
+        .with_workers(workers.clone())
+    };
+
+    // 1. No project tuning + no call override => profile default (`Codex`, `gpt-5.4`).
+    {
+        let org = make_org(vec![]);
+        let wake = anvil_categorizer::AgentWakeRequest {
+            wake_id: "w-default".into(),
+            source_kind: "agent".into(),
+            source_id: "code-auditor".into(),
+            source_label: "Code Auditor".into(),
+            project_id: pid.clone(),
+            profile_id: "code-auditor".into(),
+            trigger_reason: "operator_manual_run".into(),
+            context_prompt: "audit default".into(),
+            completed_work_ids: vec![],
+            required_harness: None,
+            required_model: None,
+            skills: vec![],
+            target_url: None,
+            launch_hint: None,
+            target_node: None,
+        };
+        let _ = org.wake_shared_agent_outcome(wake, &registry, &ev_tx).await.unwrap();
+        let calls = ext_calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, HarnessKind::Codex);
+        assert_eq!(calls[0].1.model, "gpt-5.4");
+    }
+
+    // 2. Add per-project tuning (`Claude`, `claude/sonnet`) => beats profile default (`Codex`).
+    {
+        let mut proj = registry.get_project(&pid).await.unwrap().unwrap();
+        proj.properties.agent_tunings.insert(
+            "code-auditor".into(),
+            ProjectAgentTuning {
+                harness_override: Some("claude".into()),
+                model_override: Some("claude/sonnet".into()),
+                ..Default::default()
+            },
+        );
+        registry.store().upsert_project(&proj).await.unwrap();
+
+        let org = make_org(vec![]);
+        let wake = anvil_categorizer::AgentWakeRequest {
+            wake_id: "w-tuning".into(),
+            source_kind: "agent".into(),
+            source_id: "code-auditor".into(),
+            source_label: "Code Auditor".into(),
+            project_id: pid.clone(),
+            profile_id: "code-auditor".into(),
+            trigger_reason: "operator_manual_run".into(),
+            context_prompt: "audit tuning".into(),
+            completed_work_ids: vec![],
+            required_harness: None,
+            required_model: None,
+            skills: vec![],
+            target_url: None,
+            launch_hint: None,
+            target_node: None,
+        };
+        let _ = org.wake_shared_agent_outcome(wake, &registry, &ev_tx).await.unwrap();
+        let calls = ext_calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].0, HarnessKind::Claude);
+        assert_eq!(calls[1].1.model, "sonnet");
+    }
+
+    // 3. Manual `InvokeAgentProfile` wake with explicit override (`agy` / `agy/gemini-4-neon:high`)
+    //    beats BOTH project tuning (`claude`) and profile default (`codex`).
+    {
+        let org = make_org(vec![]);
+        let wake = anvil_categorizer::AgentWakeRequest {
+            wake_id: "w-manual-agy".into(),
+            source_kind: "agent".into(),
+            source_id: "code-auditor".into(),
+            source_label: "Code Auditor".into(),
+            project_id: pid.clone(),
+            profile_id: "code-auditor".into(),
+            trigger_reason: "operator_manual_run".into(),
+            context_prompt: "audit manual agy".into(),
+            completed_work_ids: vec![],
+            required_harness: Some("agy".into()),
+            required_model: Some("agy/gemini-4-neon:high".into()),
+            skills: vec![],
+            target_url: None,
+            launch_hint: None,
+            target_node: None,
+        };
+        let _ = org.wake_shared_agent_outcome(wake, &registry, &ev_tx).await.unwrap();
+        let calls = ext_calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[2].0, HarnessKind::Agy);
+        assert_eq!(calls[2].1.model, "gemini-4-neon:high");
+    }
+
+    // 4. Manual wake with explicit `"native"` overrides BOTH project tuning (`claude`) and profile (`codex`)!
+    {
+        let before_ext = ext_calls.lock().unwrap().len();
+        let before_native = native_calls.load(Ordering::SeqCst);
+        let org = make_org(vec![]);
+        let wake = anvil_categorizer::AgentWakeRequest {
+            wake_id: "w-manual-native".into(),
+            source_kind: "agent".into(),
+            source_id: "code-auditor".into(),
+            source_label: "Code Auditor".into(),
+            project_id: pid.clone(),
+            profile_id: "code-auditor".into(),
+            trigger_reason: "operator_manual_run".into(),
+            context_prompt: "audit manual native".into(),
+            completed_work_ids: vec![],
+            required_harness: Some("native".into()),
+            required_model: None,
+            skills: vec![],
+            target_url: None,
+            launch_hint: None,
+            target_node: None,
+        };
+        let _ = org.wake_shared_agent_outcome(wake, &registry, &ev_tx).await.unwrap();
+        assert_eq!(
+            ext_calls.lock().unwrap().len(),
+            before_ext,
+            "explicit native must NOT invoke external harness"
+        );
+        assert!(
+            native_calls.load(Ordering::SeqCst) > before_native,
+            "explicit native must execute native specialist model"
+        );
+    }
+
+    // 5. PM `invoke_agent` explicit override (`agy`) AND explicit `"native"` override BOTH win over
+    //    per-project tuning (`claude`) without mutating the stored profile.
+    {
+        let before_native = native_calls.load(Ordering::SeqCst);
+        let org = make_org(vec![
+            ToolCall {
+                id: "tc-inv-agy".into(),
+                name: "invoke_agent".into(),
+                arguments: json!({
+                    "profile_id": "code-auditor",
+                    "task": "audit via agy",
+                    "harness_override": "agy",
+                    "model_override": "agy/gemini-4-neon"
+                }),
+            },
+            ToolCall {
+                id: "tc-inv-native".into(),
+                name: "invoke_agent".into(),
+                arguments: json!({
+                    "profile_id": "code-auditor",
+                    "task": "audit natively",
+                    "harness_override": "native"
+                }),
+            },
+        ]);
+        org.organize(
+            ProjectOrganizeRequest {
+                call_id: "org-prec".into(),
+                burst_id: BurstId::generate(),
+                project_id: pid.clone(),
+                intent: ClauseIntent::Steer,
+                title: "Test invoke_agent precedence".into(),
+                directive: "Run specialist with overrides.".into(),
+                priority: 5,
+                target_work_id: None,
+                source_message_ids: vec![],
+                history_tail: vec![],
+                project_context: String::new(),
+                global_context: anvil_projects::GlobalProjectContext::default(),
+            },
+            &registry,
+            &ev_tx,
+        )
+        .await
+        .unwrap();
+        let calls = ext_calls.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            4,
+            "only agy call should hit external adapter; native call runs in-process"
+        );
+        assert_eq!(calls[3].0, HarnessKind::Agy);
+        assert_eq!(calls[3].1.model, "gemini-4-neon");
+        assert!(native_calls.load(Ordering::SeqCst) > before_native);
+
+        let stored = registry
+            .get_agent_profile(&pid, "code-auditor")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.harness, Some(HarnessKind::Codex));
+        assert_eq!(stored.model.as_deref(), Some("codex/gpt-5.4"));
+    }
+
+    // 6. Quota Strategist wake with explicit override (`codex`) wins over project tuning (`claude`).
+    {
+        let org = make_org(vec![]);
+        let wake = anvil_categorizer::AgentWakeRequest {
+            wake_id: "w-quota".into(),
+            source_kind: ProjectSignalSourceKind::QuotaStrategist.as_str().into(),
+            source_id: "gd-1".into(),
+            source_label: "Quota Strategist".into(),
+            project_id: pid.clone(),
+            profile_id: "code-auditor".into(),
+            trigger_reason: "quota_strategist".into(),
+            context_prompt: "audit quota".into(),
+            completed_work_ids: vec![],
+            required_harness: Some("codex".into()),
+            required_model: Some("codex/gpt-5.4:xhigh".into()),
+            skills: vec![],
+            target_url: None,
+            launch_hint: None,
+            target_node: None,
+        };
+        let _ = org.wake_shared_agent_outcome(wake, &registry, &ev_tx).await.unwrap();
+        let calls = ext_calls.lock().unwrap();
+        assert_eq!(calls.len(), 5);
+        assert_eq!(calls[4].0, HarnessKind::Codex);
+        assert_eq!(calls[4].1.model, "gpt-5.4:xhigh");
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn phase2_specialist_capability_isolation_decouples_web_browser_and_shell() {
+    use anvil_workers::{
+        BuilderLaunchScope, CanonicalThreadEvent, DispatchMode, EphemeralHarnessRunOutput,
+        EphemeralHarnessRunSpec, ExternalSessionSummary, HarnessCapabilities, RawHarnessEmit,
+        ThreadSnapshot, WorkerHarnessAdapter, WorkspaceCheckResult, WorkspaceEvidence,
+    };
+    use async_trait::async_trait;
+    use std::sync::Mutex;
+
+    struct SpecCaptureAdapter {
+        calls: Arc<Mutex<Vec<EphemeralHarnessRunSpec>>>,
+    }
+    #[async_trait]
+    impl WorkerHarnessAdapter for SpecCaptureAdapter {
+        fn worker_id(&self) -> &WorkerId {
+            static LOCAL: std::sync::OnceLock<WorkerId> = std::sync::OnceLock::new();
+            LOCAL.get_or_init(WorkerId::local)
+        }
+        fn harness_kind(&self) -> HarnessKind {
+            HarnessKind::Claude
+        }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                harness_kind: HarnessKind::Claude,
+                transport: "test".into(),
+                contract_injection: "test".into(),
+                native_follow_up_queue: false,
+                supports_mid_turn_steer: false,
+                native_plan_stream: false,
+                side_thread_strategy: "test".into(),
+                default_model: "sonnet".into(),
+                persist_external_sessions: None,
+            }
+        }
+        fn subscribe(&self) -> broadcast::Receiver<CanonicalThreadEvent> {
+            broadcast::channel(8).1
+        }
+        fn subscribe_raw(&self) -> broadcast::Receiver<RawHarnessEmit> {
+            broadcast::channel(8).1
+        }
+        async fn verify_workspace(&self, _: &str) -> anvil_workers::Result<WorkspaceCheckResult> {
+            Ok(WorkspaceCheckResult { exists: true, is_git_repo: true, default_branch: Some("master".into()), git_remote: None })
+        }
+        async fn inspect_workspace_diff(&self, path: &str) -> anvil_workers::Result<WorkspaceEvidence> {
+            Ok(WorkspaceEvidence { workspace_path: path.into(), exists: true, is_git_repo: true, branch: Some("master".into()), head_commit: Some("abc".into()), status_short: String::new(), diff_stat: String::new(), changed_files: vec![], recent_commits: vec![], worktrees: vec![] })
+        }
+        async fn init_git_workspace(&self, path: &str) -> anvil_workers::Result<WorkspaceBinding> {
+            Ok(WorkspaceBinding::local(path.to_string()))
+        }
+        async fn sync_stack_contract(&self, _: &ProjectId, _: &str) -> anvil_workers::Result<()> { Ok(()) }
+        async fn configure_launch_scope(&self, _: &ProjectId, _: BuilderLaunchScope) -> anvil_workers::Result<()> { Ok(()) }
+        async fn consult_side_thread(&self, _: &WorkspaceBinding, _: &str, _: &str) -> anvil_workers::Result<String> { Ok("ok".into()) }
+        async fn run_ephemeral_specialist(&self, _: &WorkspaceBinding, spec: &EphemeralHarnessRunSpec) -> anvil_workers::Result<EphemeralHarnessRunOutput> {
+            self.calls.lock().unwrap().push(spec.clone());
+            Ok(EphemeralHarnessRunOutput {
+                final_text: json!({"outcome":"pass","summary":"ok","findings":[],"proposed_work_items":[]}).to_string(),
+                resolved_model: Some(spec.model.clone()),
+                input_tokens: 10,
+                output_tokens: 10,
+                cached_input_tokens: 0,
+            })
+        }
+        async fn discover_external_sessions(&self, _: &ProjectId, _: &WorkspaceBinding, _: usize) -> anvil_workers::Result<Vec<ExternalSessionSummary>> { Ok(vec![]) }
+        async fn ensure_managed_thread(&self, _: &ProjectId, _: &WorkspaceBinding, _: &str) -> anvil_workers::Result<anvil_projects::TrackedThread> { unreachable!() }
+        async fn dispatch(&self, _: &ProjectId, _: DispatchMode, _: &str) -> anvil_workers::Result<String> { unreachable!() }
+        async fn abort(&self, _: &ProjectId) -> anvil_workers::Result<()> { Ok(()) }
+        async fn clear_queue(&self, _: &ProjectId) -> anvil_workers::Result<()> { Ok(()) }
+        async fn thread_snapshot(&self, _: &ProjectId) -> anvil_workers::Result<Option<ThreadSnapshot>> { Ok(None) }
+        async fn take_delta_since_last_check(&self, _: &ProjectId) -> anvil_workers::Result<Option<(String, ThreadSnapshot)>> { Ok(None) }
+        async fn shutdown_project(&self, _: &ProjectId) -> anvil_workers::Result<()> { Ok(()) }
+    }
+
+    let tmp = std::env::temp_dir().join(format!("anvil-p2-cap-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    let pid = ProjectId::new("cap-proj");
+    registry
+        .register_project(
+            Project::new("cap-proj", "Cap Project").with_workspace(
+                WorkspaceBinding::local(tmp.to_string_lossy().to_string()).with_git_verified(true),
+            ),
+        )
+        .await
+        .unwrap();
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let workers = anvil_workers::WorkerRegistry::new(tmp.join("scratch"));
+    workers
+        .register(Arc::new(SpecCaptureAdapter {
+            calls: Arc::clone(&calls),
+        }))
+        .await;
+    let (ev_tx, _) = broadcast::channel(64);
+
+    let cases = [
+        ("web-only", vec!["web_search".to_string()], true, false),
+        ("browser-only", vec!["browseros".to_string()], false, true),
+        (
+            "web-and-browser",
+            vec!["web_fetch".to_string(), "browseros_neo".to_string()],
+            true,
+            true,
+        ),
+        ("code-only", vec!["read_file".to_string()], false, false),
+    ];
+    for (id, tools, expect_web, expect_browser) in cases {
+        let mut prof = AgentProfile::new_global(id, id, "Audit", "Read-only audit.");
+        prof.harness = Some(HarnessKind::Claude);
+        prof.model = Some("claude/sonnet".into());
+        prof.allowed_tools = tools;
+        let deps = anvil_project_manager::SpecialistRuntimeDeps::new(registry.clone())
+            .with_workers(Some(workers.clone()));
+        let rep = anvil_project_manager::run_specialist_agent(
+            MockModel::new().with_text("unused"),
+            &pid,
+            &prof,
+            Some(tmp.as_path()),
+            "test",
+            "audit",
+            None,
+            Some(deps),
+            &ev_tx,
+        )
+        .await;
+        assert_eq!(rep.outcome, "pass");
+        let spec = calls.lock().unwrap().last().cloned().expect("spec recorded");
+        assert_eq!(
+            spec.allow_web_research, expect_web,
+            "case {id}: allow_web_research"
+        );
+        assert_eq!(
+            spec.allow_browseros, expect_browser,
+            "case {id}: allow_browseros"
+        );
+        assert!(
+            !spec.allow_shell,
+            "case {id}: read-only specialist must keep allow_shell=false"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn phase2_pm_invoke_agent_returns_tool_error_when_specialist_errors() {
+    use anvil_workers::{
+        BuilderLaunchScope, CanonicalThreadEvent, DispatchMode, EphemeralHarnessRunOutput,
+        EphemeralHarnessRunSpec, ExternalSessionSummary, HarnessCapabilities, RawHarnessEmit,
+        ThreadSnapshot, WorkerError, WorkerHarnessAdapter, WorkspaceCheckResult, WorkspaceEvidence,
+    };
+    use async_trait::async_trait;
+    use harness::types::{ModelRequest, ModelResponse, Role, ToolCall};
+    use std::sync::Mutex;
+
+    struct FailingAdapter;
+    #[async_trait]
+    impl WorkerHarnessAdapter for FailingAdapter {
+        fn worker_id(&self) -> &WorkerId {
+            static LOCAL: std::sync::OnceLock<WorkerId> = std::sync::OnceLock::new();
+            LOCAL.get_or_init(WorkerId::local)
+        }
+        fn harness_kind(&self) -> HarnessKind { HarnessKind::Codex }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                harness_kind: HarnessKind::Codex,
+                transport: "test".into(),
+                contract_injection: "test".into(),
+                native_follow_up_queue: false,
+                supports_mid_turn_steer: false,
+                native_plan_stream: false,
+                side_thread_strategy: "test".into(),
+                default_model: "gpt-5.4".into(),
+                persist_external_sessions: None,
+            }
+        }
+        fn subscribe(&self) -> broadcast::Receiver<CanonicalThreadEvent> { broadcast::channel(8).1 }
+        fn subscribe_raw(&self) -> broadcast::Receiver<RawHarnessEmit> { broadcast::channel(8).1 }
+        async fn verify_workspace(&self, _: &str) -> anvil_workers::Result<WorkspaceCheckResult> {
+            Ok(WorkspaceCheckResult { exists: true, is_git_repo: true, default_branch: Some("master".into()), git_remote: None })
+        }
+        async fn inspect_workspace_diff(&self, path: &str) -> anvil_workers::Result<WorkspaceEvidence> {
+            Ok(WorkspaceEvidence { workspace_path: path.into(), exists: true, is_git_repo: true, branch: Some("master".into()), head_commit: Some("abc".into()), status_short: String::new(), diff_stat: String::new(), changed_files: vec![], recent_commits: vec![], worktrees: vec![] })
+        }
+        async fn init_git_workspace(&self, path: &str) -> anvil_workers::Result<WorkspaceBinding> { Ok(WorkspaceBinding::local(path.to_string())) }
+        async fn sync_stack_contract(&self, _: &ProjectId, _: &str) -> anvil_workers::Result<()> { Ok(()) }
+        async fn configure_launch_scope(&self, _: &ProjectId, _: BuilderLaunchScope) -> anvil_workers::Result<()> { Ok(()) }
+        async fn consult_side_thread(&self, _: &WorkspaceBinding, _: &str, _: &str) -> anvil_workers::Result<String> { Ok("ok".into()) }
+        async fn run_ephemeral_specialist(&self, _: &WorkspaceBinding, _: &EphemeralHarnessRunSpec) -> anvil_workers::Result<EphemeralHarnessRunOutput> {
+            Err(WorkerError::Process("simulated subprocess crash".into()))
+        }
+        async fn discover_external_sessions(&self, _: &ProjectId, _: &WorkspaceBinding, _: usize) -> anvil_workers::Result<Vec<ExternalSessionSummary>> { Ok(vec![]) }
+        async fn ensure_managed_thread(&self, _: &ProjectId, _: &WorkspaceBinding, _: &str) -> anvil_workers::Result<anvil_projects::TrackedThread> { unreachable!() }
+        async fn dispatch(&self, _: &ProjectId, _: DispatchMode, _: &str) -> anvil_workers::Result<String> { unreachable!() }
+        async fn abort(&self, _: &ProjectId) -> anvil_workers::Result<()> { Ok(()) }
+        async fn clear_queue(&self, _: &ProjectId) -> anvil_workers::Result<()> { Ok(()) }
+        async fn thread_snapshot(&self, _: &ProjectId) -> anvil_workers::Result<Option<ThreadSnapshot>> { Ok(None) }
+        async fn take_delta_since_last_check(&self, _: &ProjectId) -> anvil_workers::Result<Option<(String, ThreadSnapshot)>> { Ok(None) }
+        async fn shutdown_project(&self, _: &ProjectId) -> anvil_workers::Result<()> { Ok(()) }
+    }
+
+    #[derive(Clone)]
+    struct InspectToolErrorModel {
+        step: Arc<Mutex<usize>>,
+        saw_error_flag: Arc<Mutex<Option<bool>>>,
+    }
+    #[async_trait]
+    impl harness::Model for InspectToolErrorModel {
+        fn name(&self) -> &str { "inspect-pm" }
+        async fn complete(
+            &self,
+            req: ModelRequest,
+            _ctx: &harness::RunContext,
+        ) -> harness::Result<ModelResponse> {
+            let mut s = self.step.lock().unwrap();
+            *s += 1;
+            if *s == 1 {
+                Ok(ModelResponse::tool_calls(
+                    "",
+                    vec![ToolCall {
+                        id: "tc-err".into(),
+                        name: "invoke_agent".into(),
+                        arguments: json!({
+                            "profile_id": "broken-spec",
+                            "task": "run failing audit"
+                        }),
+                    }],
+                ))
+            } else {
+                for msg in &req.messages {
+                    if msg.role == Role::Tool && msg.tool_call_id.as_deref() == Some("tc-err") {
+                        *self.saw_error_flag.lock().unwrap() = Some(msg.is_error);
+                    }
+                }
+                Ok(ModelResponse::text("Observed error."))
+            }
+        }
+    }
+
+    let tmp = std::env::temp_dir().join(format!("anvil-p2-err-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    let pid = ProjectId::new("err-proj");
+    registry
+        .register_project(
+            Project::new("err-proj", "Err Project").with_workspace(
+                WorkspaceBinding::local(tmp.to_string_lossy().to_string()).with_git_verified(true),
+            ),
+        )
+        .await
+        .unwrap();
+    let mut prof = AgentProfile::new_global("broken-spec", "Broken Spec", "Audit", "Audit.");
+    prof.harness = Some(HarnessKind::Codex);
+    prof.model = Some("codex/gpt-5.4".into());
+    registry.upsert_agent_profile(prof).await.unwrap();
+
+    let workers = anvil_workers::WorkerRegistry::new(tmp.join("scratch"));
+    workers.register(Arc::new(FailingAdapter)).await;
+    let saw_error = Arc::new(Mutex::new(None));
+    let org = HarnessProjectOrganizer::new(InspectToolErrorModel {
+        step: Arc::new(Mutex::new(0)),
+        saw_error_flag: Arc::clone(&saw_error),
+    })
+    .with_workers(workers);
+    let (ev_tx, _) = broadcast::channel(32);
+    org.organize(
+        ProjectOrganizeRequest {
+            call_id: "org-err".into(),
+            burst_id: BurstId::generate(),
+            project_id: pid,
+            intent: ClauseIntent::Steer,
+            title: "Invoke failing specialist".into(),
+            directive: "Run broken-spec.".into(),
+            priority: 5,
+            target_work_id: None,
+            source_message_ids: vec![],
+            history_tail: vec![],
+            project_context: String::new(),
+            global_context: anvil_projects::GlobalProjectContext::default(),
+        },
+        &registry,
+        &ev_tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        *saw_error.lock().unwrap(),
+        Some(true),
+        "PM invoke_agent MUST return ToolOutput::error when specialist finishes with outcome=error"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn phase2_wake_outcome_skipped_vs_quiet_noop_and_is_agent_disabled_enforced() {
+    use anvil_categorizer::WakeOutcome;
+    use anvil_projects::{AgentTrigger, ProjectAgentTuning};
+
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    let pid = ProjectId::new("skip-proj");
+    registry
+        .register_project(Project::new("skip-proj", "Skip Project"))
+        .await
+        .unwrap();
+    let mut prof = AgentProfile::new_global("watcher", "Watcher", "Watch", "Watch stack.");
+    prof.triggers = vec![AgentTrigger::OnAgentSettled {
+        harnesses: vec![],
+        path_globs: vec![],
+    }];
+    registry.upsert_agent_profile(prof).await.unwrap();
+
+    let noop_model = MockModel::new()
+        .with_tool_call(
+            "tc-noop",
+            "submit_report",
+            json!({"outcome": "noop", "summary": "nothing actionable", "findings": []}),
+        )
+        .with_text("Quiet.")
+        .with_text("PM settled ack.");
+    let org = HarnessProjectOrganizer::new(noop_model);
+    let (ev_tx, _) = broadcast::channel(32);
+
+    let make_wake = |project_id: &str, profile_id: &str| anvil_categorizer::AgentWakeRequest {
+        wake_id: "w-1".into(),
+        source_kind: "quota_strategist".into(),
+        source_id: "gd-1".into(),
+        source_label: "Quota".into(),
+        project_id: ProjectId::new(project_id),
+        profile_id: profile_id.into(),
+        trigger_reason: "test".into(),
+        context_prompt: "check".into(),
+        completed_work_ids: vec![],
+        required_harness: None,
+        required_model: None,
+        skills: vec![],
+        target_url: None,
+        launch_hint: None,
+        target_node: None,
+    };
+
+    // Missing project => Skipped.
+    let r = org.wake_shared_agent_outcome(make_wake("nope", "watcher"), &registry, &ev_tx).await.unwrap();
+    assert!(matches!(r, WakeOutcome::Skipped(_)), "got {r:?}");
+
+    // Missing profile => Skipped.
+    let r = org.wake_shared_agent_outcome(make_wake("skip-proj", "missing"), &registry, &ev_tx).await.unwrap();
+    assert!(matches!(r, WakeOutcome::Skipped(_)), "got {r:?}");
+
+    // Genuine quiet noop => QuietNoop (NOT Skipped!).
+    let r = org.wake_shared_agent_outcome(make_wake("skip-proj", "watcher"), &registry, &ev_tx).await.unwrap();
+    assert!(matches!(r, WakeOutcome::QuietNoop), "got {r:?}");
+
+    // Paused project => Skipped.
+    let mut proj = registry.get_project(&pid).await.unwrap().unwrap();
+    proj.properties.builder_paused = true;
+    registry.store().upsert_project(&proj).await.unwrap();
+    let r = org.wake_shared_agent_outcome(make_wake("skip-proj", "watcher"), &registry, &ev_tx).await.unwrap();
+    assert!(matches!(r, WakeOutcome::Skipped(_)), "paused project must return Skipped, got {r:?}");
+
+    // Unpause, disable via per-project tuning (`is_agent_disabled`) => Skipped AND skipped by `on_agent_settled`.
+    proj.properties.builder_paused = false;
+    proj.properties.agent_tunings.insert(
+        "watcher".into(),
+        ProjectAgentTuning {
+            disabled: true,
+            ..Default::default()
+        },
+    );
+    registry.store().upsert_project(&proj).await.unwrap();
+    let r = org.wake_shared_agent_outcome(make_wake("skip-proj", "watcher"), &registry, &ev_tx).await.unwrap();
+    assert!(matches!(r, WakeOutcome::Skipped(_)), "project-disabled profile must return Skipped, got {r:?}");
+
+    let (ev_tx2, mut ev_rx2) = broadcast::channel(32);
+    let _ = org
+        .handle_trigger(
+            ProjectFloorTrigger::ThreadCheckpoint {
+                project_id: pid.clone(),
+                reason: "agent_settled:codex".into(),
+                delta_text: "settled delta".into(),
+            },
+            &registry,
+            &ev_tx2,
+        )
+        .await
+        .unwrap();
+    while let Ok(ev) = ev_rx2.try_recv() {
+        if let CategorizerEvent::SpecialistAgentUpdated { profile_id, .. } = ev {
+            assert_ne!(
+                profile_id, "watcher",
+                "on_agent_settled must skip profiles with is_agent_disabled == true"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn phase2_native_specialist_emits_unique_call_id_per_run() {
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    let pid = ProjectId::new("cid-proj");
+    registry
+        .register_project(Project::new("cid-proj", "CallId Project"))
+        .await
+        .unwrap();
+    let prof = AgentProfile::new_global("spec-cid", "Spec CallId", "Check", "Run check.");
+
+    let mut run_call_ids = Vec::new();
+    for _ in 0..2 {
+        let (ev_tx, mut ev_rx) = broadcast::channel(64);
+        let mock = MockModel::new()
+            .with_tool_call(
+                "tc-s",
+                "submit_report",
+                json!({"outcome": "pass", "summary": "ok", "findings": []}),
+            )
+            .with_text("Done.");
+        let deps = anvil_project_manager::SpecialistRuntimeDeps::new(registry.clone());
+        let _ = anvil_project_manager::run_specialist_agent(
+            mock,
+            &pid,
+            &prof,
+            None,
+            "manual",
+            "check",
+            None,
+            Some(deps),
+            &ev_tx,
+        )
+        .await;
+        let mut found = Vec::new();
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let CategorizerEvent::SpecialistAgentUpdated { call_id, .. } = ev {
+                assert!(call_id.is_some(), "native specialist MUST emit a non-None call_id");
+                found.push(call_id.unwrap());
+            }
+        }
+        assert!(found.len() >= 2, "expected running + terminal SpecialistAgentUpdated events");
+        assert!(found.iter().all(|c| c == &found[0]), "all spans within a single run share one call_id");
+        run_call_ids.push(found[0].clone());
+    }
+    assert_ne!(
+        run_call_ids[0], run_call_ids[1],
+        "concurrent/repeated native specialist runs MUST have unique call_ids"
+    );
 }

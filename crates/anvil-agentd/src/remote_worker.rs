@@ -135,6 +135,7 @@ impl PeerWorkerRpcRequest {
                 | Self::InitGitWorkspace { .. }
                 | Self::SyncStackContract { .. }
                 | Self::ConfigureLaunchScope { .. }
+                | Self::RunEphemeralSpecialist { .. }
                 | Self::EnsureManagedThread { .. }
                 | Self::Dispatch { .. }
                 | Self::RespondToUserInput { .. }
@@ -1035,12 +1036,25 @@ impl WorkerHarnessAdapter for RemotePeerWorkerAdapter {
         binding: &WorkspaceBinding,
         spec: &anvil_workers::EphemeralHarnessRunSpec,
     ) -> WorkerResult<anvil_workers::EphemeralHarnessRunOutput> {
-        self.call_rpc(PeerWorkerRpcRequest::RunEphemeralSpecialist {
-            harness: self.harness_kind,
-            binding: binding.clone(),
-            spec: spec.clone(),
-        })
-        .await
+        let res = self
+            .call_rpc(PeerWorkerRpcRequest::RunEphemeralSpecialist {
+                harness: self.harness_kind,
+                binding: binding.clone(),
+                spec: spec.clone(),
+            })
+            .await;
+        if let Err(ref err) = res {
+            // M2: Classify remote peer ephemeral-run failures on the Leader side so quota/rate-limit/auth
+            // exhaustion recorded on remote followers updates the Leader's quota exhaustion latch too.
+            let _ = anvil_cli_runtime::record_builder_quota_signal(
+                self.harness_kind.as_str(),
+                Some(&spec.model),
+                &err.to_string(),
+                Some(1),
+                Some(1),
+            );
+        }
+        res
     }
 
     async fn discover_external_sessions(
@@ -1230,5 +1244,400 @@ mod tests {
             question: "hi".into(),
         };
         assert_eq!(peer_worker_rpc_timeout(&consult), Duration::from_secs(90));
+    }
+
+    #[test]
+    fn phase2_run_ephemeral_specialist_is_mutating_exec_and_allow_shell_wire_compat() {
+        let spec_false = anvil_workers::EphemeralHarnessRunSpec {
+            model: "sonnet".into(),
+            prompt: "audit".into(),
+            allow_web_research: true,
+            allow_browseros: false,
+            allow_shell: false,
+            timeout_secs: 60,
+        };
+        let req = PeerWorkerRpcRequest::RunEphemeralSpecialist {
+            harness: HarnessKind::Claude,
+            binding: WorkspaceBinding::local("/tmp/ws"),
+            spec: spec_false.clone(),
+        };
+        assert!(
+            req.is_mutating_exec(),
+            "RunEphemeralSpecialist MUST be leader-fenced via is_mutating_exec()"
+        );
+
+        // Wire round-trip preserves allow_shell=true and defaults missing allow_shell to false.
+        let mut spec_true = spec_false;
+        spec_true.allow_shell = true;
+        let wire_true = serde_json::to_string(&PeerWorkerRpcRequest::RunEphemeralSpecialist {
+            harness: HarnessKind::Claude,
+            binding: WorkspaceBinding::local("/tmp/ws"),
+            spec: spec_true,
+        })
+        .unwrap();
+        let decoded_true: PeerWorkerRpcRequest = serde_json::from_str(&wire_true).unwrap();
+        match decoded_true {
+            PeerWorkerRpcRequest::RunEphemeralSpecialist { spec, .. } => {
+                assert!(spec.allow_shell);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        let legacy_json = serde_json::json!({
+            "op": "run_ephemeral_specialist",
+            "harness": "claude",
+            "binding": WorkspaceBinding::local("/tmp/ws"),
+            "spec": {
+                "model": "sonnet",
+                "prompt": "legacy prompt",
+                "allow_web_research": false,
+                "allow_browseros": false,
+                "timeout_secs": 60
+            }
+        });
+        let decoded_legacy: PeerWorkerRpcRequest = serde_json::from_value(legacy_json).unwrap();
+        match decoded_legacy {
+            PeerWorkerRpcRequest::RunEphemeralSpecialist { spec, .. } => {
+                assert!(
+                    !spec.allow_shell,
+                    "omitted allow_shell in legacy wire JSON must default to false"
+                );
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn phase2_remote_ephemeral_specialist_fences_stale_leader_and_demoted_caller() {
+        use anvil_protocol::{EventCursor, NodeId, NodePlatform, PeerHeartbeatRequest};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "anvil-remote-fence-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let token = "fence-secret-token".to_string();
+        let mut cfg = crate::DaemonConfig::default();
+        cfg.data_dir = Some(tmp.join("data"));
+        cfg.socket_path = Some(tmp.join("daemon.sock"));
+        cfg.http_bind = Some(format!("127.0.0.1:{port}").parse().unwrap());
+        cfg.node_id = Some("peer-target".into());
+        cfg.node_label = Some("peer-target".into());
+        cfg.cluster_token = Some(token.clone());
+        cfg.enable_live_llm = false;
+
+        let daemon = crate::DaemonServer::start(cfg).await.expect("start daemon");
+        // Advance target node's local term to 5 via higher-term heartbeat from `real-leader`.
+        let (_hb, _) = daemon.runtime.leadership().handle_heartbeat(
+            PeerHeartbeatRequest {
+                term: 5,
+                leader_id: NodeId::new("real-leader"),
+                leader_label: "real-leader".into(),
+                leader_addr: "http://127.0.0.1:19992".into(),
+                head_cursor: EventCursor::new(5, 10),
+                known_peers: Vec::new(),
+                leader_harnesses: Vec::new(),
+                mesh_provider: None,
+                leader_platform: NodePlatform::default(),
+                state_epoch: 0,
+                quorum_size: 1,
+                lease_duration_ms: 4000,
+                leader_build: None,
+                staged_releases: Vec::new(),
+                auto_update_enabled: None,
+            },
+            daemon.runtime.head_cursor(),
+            None,
+        );
+        assert_eq!(daemon.runtime.leadership().current_term(), 5);
+
+        let spec = anvil_workers::EphemeralHarnessRunSpec {
+            model: "sonnet".into(),
+            prompt: "audit".into(),
+            allow_web_research: false,
+            allow_browseros: false,
+            allow_shell: false,
+            timeout_secs: 60,
+        };
+        let req_body = PeerWorkerRpcRequest::RunEphemeralSpecialist {
+            harness: HarnessKind::Claude,
+            binding: WorkspaceBinding::local(tmp.to_string_lossy().to_string()),
+            spec: spec.clone(),
+        };
+
+        // 1. Server-side leader fencing rejects stale term (term 1 < local term 5) with HTTP 409!
+        let http = reqwest::Client::new();
+        let resp = http
+            .post(format!("http://127.0.0.1:{port}/v1/peer/worker/rpc"))
+            .header(CLUSTER_TOKEN_HEADER, &token)
+            .header(LEADER_TERM_HEADER, "1")
+            .header(LEADER_ID_HEADER, "stale-leader")
+            .json(&req_body)
+            .send()
+            .await
+            .expect("send stale-term rpc");
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::CONFLICT,
+            "stale leader term MUST be fenced with HTTP 409 for RunEphemeralSpecialist"
+        );
+        let body_text = resp.text().await.unwrap_or_default();
+        assert!(
+            body_text.contains("fenced obsolete leader"),
+            "unexpected fence error body: {body_text}"
+        );
+
+        // 2. Client-side fencing on RemotePeerWorkerAdapter refuses locally when caller is demoted!
+        let demoted_adapter = RemotePeerWorkerAdapter::new_with_fencing(
+            WorkerId::new("peer-target"),
+            HarnessKind::Claude,
+            format!("http://127.0.0.1:{port}"),
+            Some(token),
+            None,
+            Some(Arc::clone(daemon.runtime.leadership())),
+            Some("peer-target".to_string()),
+        );
+        let local_err = demoted_adapter
+            .run_ephemeral_specialist(
+                &WorkspaceBinding::local(tmp.to_string_lossy().to_string()),
+                &spec,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            local_err.to_string().contains("no longer writable leader"),
+            "demoted caller must refuse RunEphemeralSpecialist locally: {local_err}"
+        );
+
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn phase2_remote_ephemeral_specialist_records_leader_quota_signal_on_failure() {
+        use axum::routing::post;
+        use axum::{Json, Router};
+
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        struct EnvGuard {
+            prev: Option<String>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    if let Some(ref v) = self.prev {
+                        std::env::set_var("ANVIL_PROVIDER_EXHAUSTION_FILE", v);
+                    } else {
+                        std::env::remove_var("ANVIL_PROVIDER_EXHAUSTION_FILE");
+                    }
+                }
+            }
+        }
+
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!(
+            "anvil-remote-quota-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let exhaustion_path = tmp.join("provider-exhaustion.json");
+        let _env_guard = EnvGuard {
+            prev: std::env::var("ANVIL_PROVIDER_EXHAUSTION_FILE").ok(),
+        };
+        unsafe {
+            std::env::set_var("ANVIL_PROVIDER_EXHAUSTION_FILE", &exhaustion_path);
+        }
+
+        let app = Router::new().route(
+            "/v1/peer/worker/rpc",
+            post(|| async {
+                Json(PeerWorkerRpcResponse::err(
+                    "HTTP 429 rate limit exceeded: anthropic-claude quota exhausted",
+                ))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let adapter = RemotePeerWorkerAdapter::new_with_fencing(
+            WorkerId::new("peer-quota"),
+            HarnessKind::Claude,
+            format!("http://{addr}"),
+            None,
+            None,
+            None,
+            None,
+        );
+        let spec = anvil_workers::EphemeralHarnessRunSpec {
+            model: "claude-sonnet-4-6".into(),
+            prompt: "audit".into(),
+            allow_web_research: false,
+            allow_browseros: false,
+            allow_shell: false,
+            timeout_secs: 60,
+        };
+        let err = adapter
+            .run_ephemeral_specialist(&WorkspaceBinding::local("/tmp/ws"), &spec)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("429"));
+
+        let recorded = anvil_cli_runtime::get_provider_quota_exhausted("anthropic-claude");
+        assert!(
+            recorded.is_some(),
+            "Leader-side RemotePeerWorkerAdapter MUST record quota/429 exhaustion signal for anthropic-claude"
+        );
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn phase2_remote_ephemeral_specialist_cancellation_reaps_subprocess_group() {
+        use axum::extract::State;
+        use axum::routing::post;
+        use axum::{Json, Router};
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "anvil-remote-cancel-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let ws = tmp.join("ws");
+        let contracts = tmp.join("contracts");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&contracts).unwrap();
+
+        let pid_file = tmp.join("grandchild.pid");
+        let mock_bin = tmp.join("mock-claude.sh");
+        let script = format!(
+            "#!/usr/bin/env bash\n\
+             set -euo pipefail\n\
+             cat >/dev/null &\n\
+             python3 -c 'import os, time; os.setsid(); open({pid_path:?}, \"w\").write(str(os.getpid())); time.sleep(60)' &\n\
+             sleep 60\n",
+            pid_path = pid_file.to_string_lossy()
+        );
+        std::fs::write(&mock_bin, script).unwrap();
+        let mut perms = std::fs::metadata(&mock_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&mock_bin, perms).unwrap();
+
+        let rt = anvil_runtime::AnvilRuntime::start(anvil_runtime::AnvilRuntimeConfig {
+            data_dir: Some(tmp.join("data")),
+            enable_live_llm: false,
+            ..anvil_runtime::AnvilRuntimeConfig::default()
+        })
+        .await
+        .expect("start runtime");
+
+        let local_claude = Arc::new(
+            anvil_workers::ClaudeLocalAdapter::new(contracts)
+                .with_claude_binary(mock_bin)
+                .with_ephemeral_min_timeout_secs(5),
+        );
+        rt.workers().register(local_claude).await;
+
+        let app = Router::new()
+            .route(
+                "/v1/peer/worker/rpc",
+                post(
+                    |State(rt): State<anvil_runtime::AnvilRuntime>,
+                     Json(req): Json<PeerWorkerRpcRequest>| async move {
+                        Json(execute_peer_worker_rpc(&rt, req).await)
+                    },
+                ),
+            )
+            .with_state(rt.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let remote_adapter = RemotePeerWorkerAdapter::new_with_fencing(
+            WorkerId::new("peer-cancel"),
+            HarnessKind::Claude,
+            format!("http://{addr}"),
+            None,
+            None,
+            None,
+            None,
+        );
+        let binding = WorkspaceBinding::local(ws.to_string_lossy().to_string());
+        let spec = anvil_workers::EphemeralHarnessRunSpec {
+            model: "sonnet".into(),
+            prompt: "audit".into(),
+            allow_web_research: false,
+            allow_browseros: false,
+            allow_shell: false,
+            timeout_secs: 60,
+        };
+
+        let call_task = tokio::spawn(async move {
+            let _ = remote_adapter.run_ephemeral_specialist(&binding, &spec).await;
+        });
+
+        let mut gpid: Option<u32> = None;
+        for _ in 0..80 {
+            if let Ok(raw) = std::fs::read_to_string(&pid_file)
+                && let Ok(p) = raw.trim().parse::<u32>()
+            {
+                gpid = Some(p);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let gpid = gpid.expect("remote setsid() grandchild should start and write pid");
+
+        let is_alive = |pid: u32| -> bool {
+            let stat_path = format!("/proc/{pid}/stat");
+            if let Ok(stat) = std::fs::read_to_string(&stat_path) {
+                if let Some(after_comm) = stat.rsplit_once(')') {
+                    let state = after_comm.1.trim_start().chars().next();
+                    return state != Some('Z');
+                }
+                return true;
+            }
+            std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        assert!(is_alive(gpid), "grandchild pid {gpid} must be alive before cancellation");
+
+        // Abort/drop the client HTTP request mid-flight!
+        call_task.abort();
+        let _ = call_task.await;
+
+        let mut dead = false;
+        for _ in 0..80 {
+            if !is_alive(gpid) {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if !dead {
+            let _ = std::process::Command::new("kill")
+                .args(["-9", &gpid.to_string()])
+                .status();
+        }
+        srv.abort();
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(
+            dead,
+            "aborting/dropping an in-flight RunEphemeralSpecialist HTTP request MUST tear down remote subprocess group & setsid grandchild {gpid}"
+        );
     }
 }

@@ -89,7 +89,7 @@ pub use ports::{
 };
 pub use project_organizer::{
     AgentWakeRequest, ProjectFloorTrigger, ProjectOrganizeRequest, ProjectOrganizerOutput,
-    ProjectStackOrganizer,
+    ProjectStackOrganizer, WakeOutcome,
 };
 pub use prompt::{CATEGORIZER_SYSTEM_PROMPT, build_categorizer_user_prompt};
 pub use prompt_registry::LivePromptRegistry;

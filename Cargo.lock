@@ -28,6 +28,7 @@ name = "anvil-agentd"
 version = "0.1.0"
 dependencies = [
  "anvil-categorizer",
+ "anvil-cli-runtime",
  "anvil-client",
  "anvil-messages",
  "anvil-project-manager",

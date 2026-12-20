@@ -197,10 +197,23 @@ impl ProjectArtifactProducerPort for RuntimeProjectArtifactProducerBridge {
             let pkt_id = packet_id.clone();
             let prof = profile.clone();
             let backing_label = backing_pid.clone();
-            let model_hint = req.model_override.clone().or_else(|| profile.model.clone());
+            let model_hint = req
+                .model_override
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| {
+                    client_proj
+                        .properties
+                        .tuning_for_agent(&profile.id)
+                        .and_then(|t| t.model_override.clone())
+                })
+                .or_else(|| profile.model.clone());
             let client_pid_display = req.project_id.to_string();
 
-            tokio::spawn(async move {
+            let runtime_track = self.runtime.clone();
+            runtime_track.spawn_tracked_agent_hall_task(async move {
                 let outcome = run_artifact_producer_once(
                     runtime.clone(),
                     building_models,
@@ -494,15 +507,16 @@ pub async fn run_artifact_producer_once(
         context_preview: truncate_chars(&dual_context, 2400),
     });
     let _ = events.send(CategorizerEvent::SpecialistAgentUpdated {
-        call_id: None,
-        requested_model: None,
+        call_id: Some(call_id.clone()),
+        requested_model: effective_model_override.clone(),
         project_id: client_pid.to_string(),
         profile_id: profile.id.clone(),
         profile_name: profile.name.clone(),
         trigger: "artifact_producer".to_string(),
         access: "read_only".to_string(),
         status: "running".to_string(),
-        target_harness: req.harness_override.clone(),
+        // Artifact Producer currently executes natively in-process (no external worker harness).
+        target_harness: None,
         skills: profile.skills.clone(),
         summary: format!("Producing artifact for `{}`", client_pid),
         findings: Vec::new(),
@@ -805,7 +819,7 @@ pub async fn run_artifact_producer_once(
         latency_json: None,
     });
     let _ = events.send(CategorizerEvent::ResponderCompleted {
-        call_id,
+        call_id: call_id.clone(),
         burst_id,
         lane: "artifact_producer".to_string(),
         project_id: Some(client_pid.to_string()),
@@ -820,15 +834,16 @@ pub async fn run_artifact_producer_once(
         _ => "error",
     };
     let _ = events.send(CategorizerEvent::SpecialistAgentUpdated {
-        call_id: None,
-        requested_model: None,
+        call_id: Some(call_id),
+        requested_model: effective_model_override,
         project_id: client_pid.to_string(),
         profile_id: profile.id.clone(),
         profile_name: profile.name.clone(),
         trigger: format!("artifact_producer:{status}"),
         access: "read_only".to_string(),
         status: bay_status.to_string(),
-        target_harness: req.harness_override.clone(),
+        // Artifact Producer currently executes natively in-process (no external worker harness).
+        target_harness: None,
         skills: profile.skills.clone(),
         summary: summary.clone(),
         findings: artifacts_snap
@@ -3150,6 +3165,139 @@ mod tests {
             "unexpected err: {stale_err}"
         );
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn phase2_artifact_producer_native_stamps_target_harness_none() {
+        use anvil_categorizer::CategorizerEvent;
+        use anvil_projects::{AgentKind, AgentOrigin, HarnessKind, Project, WorkspaceBinding};
+        use harness::types::{ModelRequest, ModelResponse, Role, ToolCall};
+        use harness::Model;
+
+        struct DoneModel;
+        #[async_trait]
+        impl Model for DoneModel {
+            fn name(&self) -> &str {
+                "done-producer-model"
+            }
+            async fn complete(
+                &self,
+                req: ModelRequest,
+                _ctx: &RunContext,
+            ) -> harness::Result<ModelResponse> {
+                let already_called = req.messages.iter().any(|m| m.role == Role::Tool);
+                if !already_called {
+                    Ok(ModelResponse::tool_calls(
+                        "",
+                        vec![ToolCall {
+                            id: "tc_done".into(),
+                            name: "submit_production_result".into(),
+                            arguments: json!({
+                                "status": "delivered",
+                                "summary": "Native producer delivered.",
+                                "technique_used": "native",
+                                "what_worked_well": [],
+                                "friction_and_improvements": []
+                            }),
+                        }],
+                    ))
+                } else {
+                    Ok(ModelResponse::text("Done."))
+                }
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "anvil-ap-native-harness-{}",
+            Uuid::new_v4().simple()
+        ));
+        let ws = tmp.join("client-ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let runtime = AnvilRuntime::start_with_overrides(
+            crate::runtime::AnvilRuntimeConfig {
+                data_dir: Some(tmp.join("data")),
+                enable_live_llm: false,
+                ..crate::runtime::AnvilRuntimeConfig::default()
+            },
+            crate::runtime::AnvilRuntimeOverrides::default(),
+        )
+        .await
+        .unwrap();
+        let pid = ProjectId::new("ap-native-proj");
+        runtime
+            .registry()
+            .register_project(
+                Project::new(pid.clone(), "AP Native").with_workspace(
+                    WorkspaceBinding::local(ws.to_string_lossy().to_string())
+                        .with_git_verified(true),
+                ),
+            )
+            .await
+            .unwrap();
+
+        let mut producer = AgentProfile::new_global(
+            "videographer",
+            "Videographer",
+            "Artifact producer",
+            "Record demo.",
+        )
+        .with_origin(AgentOrigin::Builtin, None)
+        .with_agent_kind(AgentKind::ArtifactProducer);
+        // Even if profile.harness or req.harness_override is populated, native Artifact Producer
+        // runs in-process and MUST stamp `target_harness: None` on SpecialistAgentUpdated (L1).
+        producer.harness = Some(HarnessKind::Claude);
+
+        let fallback =
+            FallbackModel::new(vec![FallbackTier::new("mock", Arc::new(DoneModel))]).unwrap();
+        let model_reg = BuildingModelRegistry::new(fallback, "mock-model");
+        let (ev_tx, mut ev_rx) = broadcast::channel(64);
+
+        let report = run_artifact_producer_once(
+            runtime.clone(),
+            Some(model_reg),
+            producer,
+            ProjectArtifactProducerRequest {
+                project_id: pid,
+                profile_id: "videographer".into(),
+                directive: "Record demo.".into(),
+                target_url: None,
+                launch_hint: None,
+                target_node: None,
+                work_ids: Vec::new(),
+                requested_by_user: true,
+                harness_override: Some("codex".into()),
+                model_override: None,
+                delivery_mode: "sync".into(),
+            },
+            "pkt-native-harness".into(),
+            false,
+            ev_tx,
+        )
+        .await
+        .expect("producer run succeeds");
+        assert_eq!(report.status, "delivered");
+
+        let mut saw_updates = 0usize;
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let CategorizerEvent::SpecialistAgentUpdated {
+                target_harness,
+                call_id,
+                ..
+            } = ev
+            {
+                saw_updates += 1;
+                assert!(
+                    target_harness.is_none(),
+                    "native Artifact Producer MUST NOT stamp target_harness, got: {target_harness:?}"
+                );
+                assert!(call_id.is_some());
+            }
+        }
+        assert!(saw_updates >= 2, "expected running + terminal SpecialistAgentUpdated events");
+
+        runtime.shutdown().await;
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -133,6 +133,34 @@ impl Hook for ArcHookAdapter {
     }
 }
 
+/// Explicit per-call harness override for Specialist execution, capable of overriding an
+/// external-harness profile or project tuning back to in-process native execution (`Native`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpecialistHarnessOverride {
+    Native,
+    External(HarnessKind),
+}
+
+impl SpecialistHarnessOverride {
+    pub fn parse_loose(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.eq_ignore_ascii_case("native") || trimmed.eq_ignore_ascii_case("default") {
+            return Some(Self::Native);
+        }
+        HarnessKind::parse_loose(trimmed).map(Self::External)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::External(h) => h.as_str(),
+        }
+    }
+}
+
 /// Runtime dependencies passed to [`run_specialist_agent`] so attached reusable Process Contexts
 /// (`"project-stacks"`, `"pm-confer"`, `"schedule-self-tune"`, `"chat-archive"`, ...) can inject
 /// live project state / archived chat index and auto-register tools (`ask_project_manager`,
@@ -145,11 +173,12 @@ pub struct SpecialistRuntimeDeps {
     pub history: Option<Arc<dyn HistoryStore>>,
     pub active_destination: Option<String>,
     pub browser_mcp: Option<Arc<dyn SpecialistBrowserMcpPort>>,
-    /// Optional per-wake worker harness override (e.g. from Quota Strategist pinning an
-    /// expiring subscription pool like `agy`, `claude`, `codex`, or `pi`). Takes precedence
-    /// over both the Agent Hall profile default and project-level tuning.
-    pub harness_override: Option<HarnessKind>,
-    /// Optional per-wake model slug override paired with `harness_override`.
+    /// Optional per-call / per-wake worker harness override (e.g. from PM `invoke_agent`,
+    /// `InvokeAgentProfile`, or Quota Strategist pinning an expiring pool — including explicit
+    /// `SpecialistHarnessOverride::Native`). Takes highest precedence over per-project tuning
+    /// and global profile defaults.
+    pub harness_override: Option<SpecialistHarnessOverride>,
+    /// Optional per-call / per-wake model slug override paired with `harness_override`.
     pub model_override: Option<String>,
 }
 
@@ -195,7 +224,10 @@ impl SpecialistRuntimeDeps {
         self
     }
 
-    pub fn with_harness_override(mut self, harness_override: Option<HarnessKind>) -> Self {
+    pub fn with_harness_override(
+        mut self,
+        harness_override: Option<SpecialistHarnessOverride>,
+    ) -> Self {
         self.harness_override = harness_override;
         self
     }
@@ -1619,8 +1651,7 @@ async fn run_specialist_via_worker_harness(
         profile_allows_tool(profile, "web_search") || profile_allows_tool(profile, "web_fetch");
     let wants_browser_mcp = profile_allows_tool(profile, "browseros")
         || profile_allows_tool(profile, "browseros_neo")
-        || profile_allows_tool(profile, "browser")
-        || has_web_tools;
+        || profile_allows_tool(profile, "browser");
 
     let mut full_prompt = format!(
         "You are a focused, strictly READ-ONLY Floor Specialist Agent inside Anvil Agents running on harness `{exec_harness}` (`{requested_model}`).\n\
@@ -1693,11 +1724,7 @@ async fn run_specialist_via_worker_harness(
          Use `outcome=\"noop\"` (with empty `proposed_work_items`) ONLY if nothing actionable changed and the PM should stay quiet.\n",
     );
 
-    let call_id = format!(
-        "spec-{}-{}",
-        profile.id,
-        &Uuid::new_v4().simple().to_string()[..8]
-    );
+    let call_id = span_call_id.clone();
     let factory_id = format!("agent_hall:{}", profile.id);
     let run_inv_id = format!("{call_id}:ephemeral_{exec_harness}");
     let _ = events_tx.send(CategorizerEvent::FactoryCapabilityStarted {
@@ -1714,7 +1741,7 @@ async fn run_specialist_via_worker_harness(
     let run_spec = EphemeralHarnessRunSpec {
         model: requested_model.clone(),
         prompt: full_prompt,
-        allow_web_research: has_web_tools || wants_browser_mcp,
+        allow_web_research: has_web_tools,
         allow_browseros: wants_browser_mcp,
         allow_shell: false,
         timeout_secs: if has_web_tools || wants_browser_mcp {
@@ -1895,6 +1922,14 @@ where
     )
     .await;
 
+    // Unique per-invocation span call_id so concurrent native specialist runs for the same
+    // `(project_id, profile_id)` never collide on Studio/workbench execution spans (L1).
+    let span_call_id = format!(
+        "spec-{}-{}",
+        profile.id,
+        &Uuid::new_v4().simple().to_string()[..8]
+    );
+
     // Apply strictly project-scoped model/harness tuning overrides (if configured for this
     // `(target_project_id, profile.id)` pair) on an ephemeral clone without mutating the global profile.
     let mut effective_profile = profile.clone();
@@ -1907,7 +1942,7 @@ where
                     profile.id
                 );
                 let _ = events_tx.send(CategorizerEvent::SpecialistAgentUpdated {
-                    call_id: None,
+                    call_id: Some(span_call_id.clone()),
                     requested_model: None,
                     project_id: target_project_id.to_string(),
                     profile_id: profile.id.clone(),
@@ -1951,7 +1986,7 @@ where
                     profile.id
                 );
                 let _ = events_tx.send(CategorizerEvent::SpecialistAgentUpdated {
-                    call_id: None,
+                    call_id: Some(span_call_id.clone()),
                     requested_model: None,
                     project_id: target_project_id.to_string(),
                     profile_id: profile.id.clone(),
@@ -1993,29 +2028,93 @@ where
     } else {
         None
     };
+
+    let mut forced_native = false;
     if let Some(ref proj) = project_record
         && let Some(tuning) = proj.properties.tuning_for_agent(&profile.id)
     {
-        if let Some(ref ho) = tuning.harness_override {
-            if ho.eq_ignore_ascii_case("native") {
-                effective_profile.harness = None;
-            } else if let Some(parsed) = HarnessKind::parse_loose(ho) {
-                effective_profile.harness = Some(parsed);
+        let tuning_model = tuning
+            .model_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let tuning_harness = tuning
+            .harness_override
+            .as_deref()
+            .and_then(SpecialistHarnessOverride::parse_loose);
+        if let Some(ho) = tuning_harness {
+            let prev_harness = effective_profile.effective_harness();
+            match ho {
+                SpecialistHarnessOverride::Native => {
+                    effective_profile.harness = None;
+                    forced_native = true;
+                    if tuning_model.is_none() && prev_harness.is_some() {
+                        effective_profile.model = None;
+                    }
+                }
+                SpecialistHarnessOverride::External(h) => {
+                    effective_profile.harness = Some(h);
+                    forced_native = false;
+                    if tuning_model.is_none() && prev_harness != Some(h) {
+                        effective_profile.model = None;
+                    }
+                }
             }
         }
-        if let Some(ref mo) = tuning.model_override {
-            effective_profile.model = Some(mo.clone());
+        if let Some(mo) = tuning_model {
+            if tuning_harness.is_none()
+                && let Some(inferred) =
+                    anvil_projects::infer_specialist_harness_from_model(Some(mo.as_str()))
+            {
+                effective_profile.harness = Some(inferred);
+                forced_native = false;
+            }
+            effective_profile.model = Some(mo);
         }
     }
-    // Per-wake overrides (e.g. Quota Strategist pinning an expiring weekly pool like `agy`)
-    // take highest precedence on this ephemeral clone so the specialist actually runs on the
-    // pinned provider/model instead of falling back to the profile's default model.
+    // Per-call / per-wake overrides (PM `invoke_agent`, `InvokeAgentProfile`, Quota Strategist)
+    // take highest precedence over BOTH per-project tuning and global profile defaults, including
+    // explicit `SpecialistHarnessOverride::Native`.
     if let Some(ref deps) = runtime_deps {
-        if let Some(h) = deps.harness_override {
-            effective_profile.harness = Some(h);
+        let call_model = deps
+            .model_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if let Some(ho) = deps.harness_override {
+            let prev_harness = if forced_native {
+                None
+            } else {
+                effective_profile.effective_harness()
+            };
+            match ho {
+                SpecialistHarnessOverride::Native => {
+                    effective_profile.harness = None;
+                    forced_native = true;
+                    if call_model.is_none() && prev_harness.is_some() {
+                        effective_profile.model = None;
+                    }
+                }
+                SpecialistHarnessOverride::External(h) => {
+                    effective_profile.harness = Some(h);
+                    forced_native = false;
+                    if call_model.is_none() && prev_harness != Some(h) {
+                        effective_profile.model = None;
+                    }
+                }
+            }
         }
-        if let Some(ref m) = deps.model_override {
-            effective_profile.model = Some(m.clone());
+        if let Some(m) = call_model {
+            if deps.harness_override.is_none()
+                && let Some(inferred) =
+                    anvil_projects::infer_specialist_harness_from_model(Some(m.as_str()))
+            {
+                effective_profile.harness = Some(inferred);
+                forced_native = false;
+            }
+            effective_profile.model = Some(m);
         }
     }
     let profile = &effective_profile;
@@ -2032,10 +2131,15 @@ where
     let skills_md = render_composed_skills_markdown(&resolved_skills);
 
     // If this Specialist Agent targets a native worker harness (`claude`, `codex`, `agy`, `pi`,
-    // `master`) — either explicitly via `profile.harness` or inferred from a non-OpenAI model slug —
-    // execute an isolated ephemeral read-only run on that harness so it taps that harness's native
-    // subscription quota pool, web search, and BrowserOS neo MCP without touching active coding leases.
-    if let Some(exec_harness) = profile.effective_harness() {
+    // `master`) — either explicitly via `profile.harness` or inferred from a non-OpenAI model slug,
+    // unless explicitly forced back to `native` — execute an isolated ephemeral read-only run on
+    // that harness.
+    let exec_harness = if forced_native {
+        None
+    } else {
+        profile.effective_harness()
+    };
+    if let Some(exec_harness) = exec_harness {
         return run_specialist_via_worker_harness(
             exec_harness,
             target_project_id,
@@ -2096,8 +2200,8 @@ where
                     ws.display()
                 );
                 let _ = events_tx.send(CategorizerEvent::SpecialistAgentUpdated {
-                    call_id: None,
-                    requested_model: None,
+                    call_id: Some(span_call_id.clone()),
+                    requested_model: profile.model.clone(),
                     project_id: target_project_id.to_string(),
                     profile_id: profile.id.clone(),
                     profile_name: profile.name.clone(),
@@ -2143,8 +2247,8 @@ where
     };
 
     let _ = events_tx.send(CategorizerEvent::SpecialistAgentUpdated {
-        call_id: None,
-        requested_model: None,
+        call_id: Some(span_call_id.clone()),
+        requested_model: profile.model.clone(),
         project_id: target_project_id.to_string(),
         profile_id: profile.id.clone(),
         profile_name: profile.name.clone(),
@@ -2170,8 +2274,7 @@ where
         profile_allows_tool(profile, "web_search") || profile_allows_tool(profile, "web_fetch");
     let wants_browser_mcp = profile_allows_tool(profile, "browseros")
         || profile_allows_tool(profile, "browseros_neo")
-        || profile_allows_tool(profile, "browser")
-        || has_web_tools;
+        || profile_allows_tool(profile, "browser");
 
     let mut attached_browser_session: Option<SpecialistBrowserMcpSession> = None;
     if wants_browser_mcp
@@ -2212,11 +2315,7 @@ where
         system_prompt.push_str(&rendered_process_contexts.directives_markdown);
     }
 
-    let call_id = format!(
-        "spec-{}-{}",
-        profile.id,
-        &Uuid::new_v4().simple().to_string()[..8]
-    );
+    let call_id = span_call_id.clone();
     let factory_id = format!("agent_hall:{}", profile.id);
     let ctx_inv_id = format!("{call_id}:context_read");
     let pc_ids: Vec<&str> = rendered_process_contexts
@@ -3141,8 +3240,8 @@ where
     };
 
     let _ = events_tx.send(CategorizerEvent::SpecialistAgentUpdated {
-        call_id: None,
-        requested_model: None,
+        call_id: Some(span_call_id),
+        requested_model: profile.model.clone(),
         project_id: target_project_id.to_string(),
         profile_id: profile.id.clone(),
         profile_name: profile.name.clone(),

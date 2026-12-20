@@ -1440,6 +1440,8 @@ async fn human_trier_clause_routes_to_trier_agent_with_resolved_project() {
                 output_tokens: 8,
                 cached_input_tokens: 0,
                 tool_calls_executed: 3,
+                incomplete_output: false,
+                completed_work_ids: Vec::new(),
             })
         }
     }

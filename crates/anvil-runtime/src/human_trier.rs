@@ -31,7 +31,7 @@ use anvil_project_manager::{
 use anvil_projects::{
     HarnessKind, Project, ProjectId, ProjectSignalPacket, ProjectSignalSourceKind, PropertyState,
     ScheduleTarget, ScheduledTask, WorkItemId, WorkItemStatus, WorkerId, WorkspaceBinding,
-    default_specialist_model_for_harness, infer_specialist_harness_from_model,
+    infer_specialist_harness_from_model,
 };
 use anvil_protocol::{
     BrowserBackendKind, BrowserHandoffInput, OpsCallerPrincipal, OpsCodeExecRequest,
@@ -90,6 +90,7 @@ struct DeployedFeedbackState {
     packet_id: String,
     verdict: String,
     summary: String,
+    completed_work_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -549,7 +550,7 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
              - You are running inside a strictly READ-ONLY sandboxed harness with BrowserOS neo MCP access.\n\
              - Execute completely autonomously — NEVER write an implementation plan, NEVER pause asking the user to approve or confirm actions. Run the live read-only QA walkthrough end-to-end and return the final JSON object immediately.\n\
              - NEVER edit, write, or modify any source files or git history. Test the live running app strictly like a human user!\n\
-             - Use BrowserOS neo (`navigate`, `snapshot`, `screenshot`, `act`, `read`, `evaluate_in_page`) to open the target URL, click real buttons, test real user journeys, inspect console/network/visual errors, and verify edge cases.\n\
+             - Use BrowserOS neo (`navigate`, `snapshot`, `screenshot`, `act`, `read`) to open the target URL, click real buttons, test real user journeys, inspect console/network/visual errors, and verify edge cases.\n\
              - When finished, end your response with ONE valid JSON object (fenced in ```json ... ```) matching:\n\
                ```json\n\
                {\n\
@@ -602,6 +603,29 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
             req.topic, req.directive
         ));
 
+        let active_profile_id = req
+            .profile_id
+            .clone()
+            .unwrap_or_else(|| anvil_projects::BUILTIN_HUMAN_TRIER_PROFILE_ID.to_string());
+        let ext_inv_id = format!("ext-trier-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let ext_factory_id = format!("agent_hall:{active_profile_id}");
+        let ext_cap_name = format!("external_harness:{exec_harness}");
+        if let Some(ev_tx) = events {
+            let _ = ev_tx.send(CategorizerEvent::FactoryCapabilityStarted {
+                factory_id: ext_factory_id.clone(),
+                call_id: req.call_id.clone(),
+                invocation_id: ext_inv_id.clone(),
+                capability_name: ext_cap_name.clone(),
+                capability_kind: "tool".to_string(),
+                arguments_summary: format!(
+                    "project={} · model={requested_model}",
+                    target_project
+                        .map(|p| p.as_str())
+                        .unwrap_or("*")
+                ),
+            });
+        }
+
         let spec = EphemeralHarnessRunSpec {
             model: requested_model.to_owned(),
             prompt,
@@ -610,14 +634,29 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
             allow_shell: false,
             timeout_secs: 720,
         };
-        let run_out = workers
+        let run_out = match workers
             .run_ephemeral_specialist(&binding, exec_harness, &spec)
             .await
-            .map_err(|e| {
-                CategorizerError::Other(format!(
+        {
+            Ok(out) => out,
+            Err(e) => {
+                let err_msg = format!(
                     "Human Trier external harness `{exec_harness}` (`{requested_model}`) failed: {e}"
-                ))
-            })?;
+                );
+                if let Some(ev_tx) = events {
+                    let _ = ev_tx.send(CategorizerEvent::FactoryCapabilityCompleted {
+                        factory_id: ext_factory_id,
+                        call_id: req.call_id.clone(),
+                        invocation_id: ext_inv_id,
+                        capability_name: ext_cap_name,
+                        capability_kind: "tool".to_string(),
+                        success: false,
+                        result_summary: truncate_chars(&err_msg, 140),
+                    });
+                }
+                return Err(CategorizerError::Other(err_msg));
+            }
+        };
 
         let resolved_model_str = run_out
             .resolved_model
@@ -635,6 +674,7 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
 
         let mut packet_id: Option<String> = None;
         let mut packet_deployed = false;
+        let mut completed_work_ids: Vec<String> = Vec::new();
 
         if let Some(pid) = target_project {
             let pid_owned = pid.clone();
@@ -661,6 +701,7 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                 &[],
             )
             .await;
+            completed_work_ids = completed_ids.clone();
 
             if req.auto_deploy_feedback_packet {
                 let mut signal = ProjectSignalPacket::new(
@@ -686,17 +727,13 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
         }
 
         if let Some(ev_tx) = events {
-            let active_profile_id = req
-                .profile_id
-                .clone()
-                .unwrap_or_else(|| anvil_projects::BUILTIN_HUMAN_TRIER_PROFILE_ID.to_string());
             let _ = ev_tx.send(CategorizerEvent::FactoryCapabilityCompleted {
-                factory_id: format!("agent_hall:{active_profile_id}"),
+                factory_id: ext_factory_id,
                 call_id: req.call_id.clone(),
-                invocation_id: format!("ext-trier-{}", &Uuid::new_v4().simple().to_string()[..8]),
-                capability_name: format!("external_harness:{exec_harness}"),
+                invocation_id: ext_inv_id,
+                capability_name: ext_cap_name,
                 capability_kind: "tool".to_string(),
-                success: !parsed.verdict.eq_ignore_ascii_case("blocked"),
+                success: !parsed.incomplete_output && !parsed.verdict.eq_ignore_ascii_case("blocked"),
                 result_summary: truncate_chars(&summary_with_badge, 140),
             });
             let bay_status = if parsed.incomplete_output {
@@ -749,6 +786,8 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
             output_tokens: run_out.output_tokens,
             cached_input_tokens: run_out.cached_input_tokens.min(run_out.input_tokens),
             tool_calls_executed: 1,
+            incomplete_output: parsed.incomplete_output,
+            completed_work_ids,
         })
     }
 
@@ -1856,6 +1895,7 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                                 packet_id: packet_id.clone(),
                                 verdict: verdict.clone(),
                                 summary: summary.clone(),
+                                completed_work_ids: Vec::new(),
                             });
                         }
 
@@ -1888,6 +1928,11 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                                     &shots_snap,
                                 )
                                 .await;
+                            if let Ok(mut slot) = deployed_ref.lock()
+                                && let Some(ref mut state) = *slot
+                            {
+                                state.completed_work_ids = completed_ids.clone();
+                            }
                             let mut signal = ProjectSignalPacket::new(
                                 packet_id.clone(),
                                 pid.clone(),
@@ -2096,7 +2141,36 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
         // Hydrate any unset persona, origin, URL, launch_hint, node, harness, and model defaults
         // with strict precedence: per-call arg -> per-project agent tuning -> project preview/launch
         // default -> Shared Agent Hall profile default (zero cross-project bleed!).
+        // Never allow a lower-precedence layer's harness to override a higher-precedence model's
+        // inferred harness, nor pull a lower-precedence model across a higher-precedence harness switch.
+        let parse_layer_harness = |h: Option<&str>, m: Option<&str>| -> Option<Option<HarnessKind>> {
+            if let Some(raw) = h.map(str::trim).filter(|s| !s.is_empty()) {
+                if raw.eq_ignore_ascii_case("native") || raw.eq_ignore_ascii_case("default") {
+                    return Some(None);
+                }
+                return HarnessKind::parse_loose(raw).map(Some);
+            }
+            if let Some(raw_m) = m.map(str::trim).filter(|s| !s.is_empty()) {
+                let lower = raw_m.to_ascii_lowercase();
+                if lower.starts_with("local/") || lower.starts_with("ollama/") {
+                    return Some(None);
+                }
+                if let Some(inferred) = infer_specialist_harness_from_model(Some(raw_m)) {
+                    return Some(Some(inferred));
+                }
+            }
+            None
+        };
+
         if let Some(ref tuning) = project_tuning {
+            let higher_harness_target = parse_layer_harness(
+                req.harness_override.as_deref(),
+                req.model_override.as_deref(),
+            );
+            let tuning_harness_target = parse_layer_harness(
+                tuning.harness_override.as_deref(),
+                tuning.model_override.as_deref(),
+            );
             if req.target_url.is_none() {
                 req.target_url = tuning.target_url.clone();
             }
@@ -2106,10 +2180,13 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
             if req.target_node.is_none() {
                 req.target_node = tuning.target_node.clone();
             }
-            if req.harness_override.is_none() {
+            if req.harness_override.is_none() && higher_harness_target.is_none() {
                 req.harness_override = tuning.harness_override.clone();
             }
-            if req.model_override.is_none() {
+            let same_or_unset_harness = higher_harness_target.is_none()
+                || tuning_harness_target.is_none()
+                || higher_harness_target == tuning_harness_target;
+            if req.model_override.is_none() && same_or_unset_harness {
                 req.model_override = tuning.model_override.clone();
             }
         }
@@ -2131,6 +2208,14 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
                 .get_agent_profile(&lookup_pid, &active_profile_id)
                 .await
             {
+                let higher_harness_target = parse_layer_harness(
+                    req.harness_override.as_deref(),
+                    req.model_override.as_deref(),
+                );
+                let profile_harness_target = parse_layer_harness(
+                    profile.harness.map(|h| h.as_str()),
+                    profile.model.as_deref(),
+                );
                 if req.persona_name.is_none() {
                     req.persona_name = Some(profile.name.clone());
                 }
@@ -2147,10 +2232,13 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
                 if req.launch_hint.is_none() {
                     req.launch_hint = profile.launch_hint.clone();
                 }
-                if req.harness_override.is_none() {
+                if req.harness_override.is_none() && higher_harness_target.is_none() {
                     req.harness_override = profile.harness.map(|h| h.as_str().to_string());
                 }
-                if req.model_override.is_none() {
+                let same_or_unset_harness = higher_harness_target.is_none()
+                    || profile_harness_target.is_none()
+                    || higher_harness_target == profile_harness_target;
+                if req.model_override.is_none() && same_or_unset_harness {
                     req.model_override = profile.model.clone();
                 }
             }
@@ -2513,20 +2601,21 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
                 .clone();
 
             let mut native_incomplete = false;
-            let (mut verdict, mut packet_id, mut packet_deployed, deployed_summary) = match deployed
-            {
-                Some(d) => (
-                    if d.verdict.trim().is_empty() {
-                        native_incomplete = true;
-                        "blocked".to_string()
-                    } else {
-                        d.verdict
-                    },
-                    Some(d.packet_id),
-                    packet_sent.load(Ordering::SeqCst),
-                    Some(d.summary),
-                ),
-                None => {
+            let (mut verdict, mut packet_id, mut packet_deployed, deployed_summary, mut completed_work_ids) =
+                match deployed {
+                    Some(d) => (
+                        if d.verdict.trim().is_empty() {
+                            native_incomplete = true;
+                            "blocked".to_string()
+                        } else {
+                            d.verdict
+                        },
+                        Some(d.packet_id),
+                        packet_sent.load(Ordering::SeqCst),
+                        Some(d.summary),
+                        d.completed_work_ids,
+                    ),
+                    None => {
                     let inferred_verdict = if obs_snap
                         .iter()
                         .any(|o| matches!(o.severity.as_str(), "blocker"))
@@ -2573,7 +2662,7 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
                             "blocked".to_string()
                         }
                     };
-                    (inferred_verdict, None, false, None)
+                    (inferred_verdict, None, false, None, Vec::new())
                 }
             };
 
@@ -2634,6 +2723,7 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
                     &shots_snap,
                 )
                 .await;
+                completed_work_ids = completed_ids.clone();
                 let mut signal = ProjectSignalPacket::new(
                     auto_id.clone(),
                     pid.clone(),
@@ -2672,7 +2762,7 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
                 )
                 .await;
                 if !req.work_ids.is_empty() {
-                    let _ = record_trier_outcome_on_linked_work_items_with_artifacts(
+                    completed_work_ids = record_trier_outcome_on_linked_work_items_with_artifacts(
                         &self.runtime,
                         pid,
                         &req.work_ids,
@@ -2754,6 +2844,8 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
                     .load(Ordering::SeqCst)
                     .min(out.usage.input_tokens),
                 tool_calls_executed: tool_calls_executed.load(Ordering::SeqCst),
+                incomplete_output: native_incomplete,
+                completed_work_ids,
             })
         }
         .await;
@@ -2776,6 +2868,22 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
                 });
             }
             let event = match &result {
+                Ok(out) if out.incomplete_output => CategorizerEvent::ResponderFailed {
+                    call_id,
+                    burst_id,
+                    lane: "human_trier".to_string(),
+                    project_id,
+                    model: out.model.clone().or(execution_model),
+                    error: format!(
+                        "Human Trier returned incomplete output (verdict={}): {}",
+                        out.verdict,
+                        truncate_chars(&out.content, 240)
+                    ),
+                    destination: reply_context
+                        .as_ref()
+                        .map(|(destination, _)| destination.clone()),
+                    message_ids: reply_context.map(|(_, ids)| ids).unwrap_or_default(),
+                },
                 Ok(out) => CategorizerEvent::ResponderCompleted {
                     call_id,
                     burst_id,
@@ -2910,7 +3018,8 @@ impl ProjectHumanTrierPort for RuntimeProjectHumanTrierBridge {
             let pkt_id = packet_id.clone();
             let linked_work_ids = req.work_ids.clone();
 
-            tokio::spawn(async move {
+            let runtime_track = self.runtime.clone();
+            runtime_track.spawn_tracked_agent_hall_task(async move {
                 let outcome = Self::run_trier_once(
                     runtime.clone(),
                     trier_agent,
@@ -3014,7 +3123,11 @@ impl ProjectHumanTrierPort for RuntimeProjectHumanTrierBridge {
             source_label: format!("Human Trier ({})", out.verdict),
             trigger_reason: format!("human_trier_sync:{}", out.verdict),
             summary: full_report.clone(),
-            completed_work_ids: linked_work_ids,
+            completed_work_ids: if out.verdict.eq_ignore_ascii_case("looks_good") {
+                out.completed_work_ids.clone()
+            } else {
+                Vec::new()
+            },
             proposed_work_titles: Vec::new(),
         });
 
@@ -3658,17 +3771,11 @@ pub fn resolve_trier_execution_target(
 }
 
 fn resolve_harness_model_slug(harness: HarnessKind, model_override: Option<&str>) -> String {
+    let mut profile = anvil_projects::AgentProfile::new_global("_trier", "_trier", "", "");
     if let Some(m) = model_override.map(str::trim).filter(|s| !s.is_empty()) {
-        if harness != HarnessKind::Master
-            && let Some((prefix, rest)) = m.split_once(':')
-            && HarnessKind::parse_loose(prefix) == Some(harness)
-            && !rest.trim().is_empty()
-        {
-            return rest.trim().to_string();
-        }
-        return m.to_string();
+        profile = profile.with_model(m);
     }
-    default_specialist_model_for_harness(harness).to_string()
+    profile.effective_model_for_harness(harness)
 }
 
 pub struct ParsedExternalTrierFeedback {
@@ -4125,13 +4232,43 @@ fn extract_trier_verdict_json(raw: &str) -> Option<Value> {
     None
 }
 
-#[derive(Debug)]
 struct LoopbackPreviewGuard {
+    // Dropped BEFORE `child.start_kill()` so `kill_process_group` discovers all child/grandchild
+    // processes (`npm`, `vite`, `node`, `cargo`, `python3`) via `/proc/<pid>/stat` before `sh` exits.
+    pgid_guard: Option<anvil_cli_runtime::ProcessGroupKillGuard>,
     child: tokio::process::Child,
+}
+
+impl LoopbackPreviewGuard {
+    fn spawn(hint: &str, ws: &Path) -> std::io::Result<Self> {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-lc")
+            .arg(hint)
+            .current_dir(ws)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        anvil_cli_runtime::configure_process_group(&mut cmd);
+        let child = cmd.spawn()?;
+        let pgid_guard = anvil_cli_runtime::ProcessGroupKillGuard::new(child.id());
+        Ok(Self {
+            pgid_guard: Some(pgid_guard),
+            child,
+        })
+    }
+}
+
+impl std::fmt::Debug for LoopbackPreviewGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoopbackPreviewGuard")
+            .field("pid", &self.child.id())
+            .finish()
+    }
 }
 
 impl Drop for LoopbackPreviewGuard {
     fn drop(&mut self) {
+        drop(self.pgid_guard.take());
         let _ = self.child.start_kill();
     }
 }
@@ -4243,18 +4380,9 @@ async fn maybe_start_loopback_preview(
         port = free_port;
     }
 
-    let mut cmd = tokio::process::Command::new("sh");
-    cmd.arg("-lc")
-        .arg(&effective_hint)
-        .current_dir(ws)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true);
-    let Ok(child) = cmd.spawn() else {
+    let Ok(guard) = LoopbackPreviewGuard::spawn(&effective_hint, ws) else {
         return Ok((None, None));
     };
-    let guard = LoopbackPreviewGuard { child };
     for _ in 0..35 {
         if tokio::time::timeout(
             Duration::from_millis(200),
@@ -5876,6 +6004,632 @@ elif "SCENARIO=max_turns" in prompt:
             "incomplete native QA run must NEVER auto-close linked QA item"
         );
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn phase2_human_trier_canonical_slash_model_routing_and_pi_prefix_stripping() {
+        let cases = [
+            (None, Some("agy/gemini-4-neon:high"), Some(HarnessKind::Agy), "gemini-4-neon:high"),
+            (None, Some("claude/claude-sonnet-4-6:high"), Some(HarnessKind::Claude), "claude-sonnet-4-6:high"),
+            (None, Some("claude-cli/sonnet"), Some(HarnessKind::Claude), "sonnet"),
+            (None, Some("codex/gpt-5.4:xhigh"), Some(HarnessKind::Codex), "gpt-5.4:xhigh"),
+            (
+                None,
+                Some("pi/google-ai-ultra/gemini-4-neon:xhigh"),
+                Some(HarnessKind::Pi),
+                "google-ai-ultra/gemini-4-neon:xhigh",
+            ),
+            (
+                None,
+                Some("master/agy:gemini-4-neon"),
+                Some(HarnessKind::Master),
+                "agy:gemini-4-neon",
+            ),
+        ];
+        for (h_ovr, m_ovr, expected_h, expected_slug) in cases {
+            let (resolved_h, resolved_m) =
+                resolve_trier_execution_target(h_ovr, m_ovr).expect("target resolves");
+            assert_eq!(resolved_h, expected_h, "harness for {m_ovr:?}");
+            let slug = resolve_harness_model_slug(expected_h.unwrap(), resolved_m.as_deref());
+            assert_eq!(slug, expected_slug, "model slug for {m_ovr:?}");
+            if expected_h == Some(HarnessKind::Pi) {
+                assert!(
+                    !slug.starts_with("pi/"),
+                    "pi/ prefix MUST be stripped before passing to PiLocalAdapter: {slug}"
+                );
+            }
+        }
+        // Explicit `"native"` overrides an external model spec.
+        let (native_h, _) =
+            resolve_trier_execution_target(Some("native"), Some("claude/sonnet")).unwrap();
+        assert_eq!(native_h, None);
+    }
+
+    #[tokio::test]
+    async fn phase2_human_trier_override_precedence_and_explicit_native() {
+        use crate::AnvilRuntimeConfig;
+        use anvil_projects::{AgentKind, ProjectAgentTuning};
+        use anvil_workers::{
+            BuilderLaunchScope, CanonicalThreadEvent, DispatchMode, EphemeralHarnessRunOutput,
+            EphemeralHarnessRunSpec, ExternalSessionSummary, HarnessCapabilities, RawHarnessEmit,
+            ThreadSnapshot, WorkerHarnessAdapter, WorkspaceCheckResult, WorkspaceEvidence,
+        };
+        use harness::types::{ModelRequest, ModelResponse, Role, ToolCall};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CaptureHarnessAdapter {
+            worker_id: WorkerId,
+            harness: HarnessKind,
+            calls: Arc<StdMutex<Vec<(HarnessKind, EphemeralHarnessRunSpec)>>>,
+        }
+        #[async_trait]
+        impl WorkerHarnessAdapter for CaptureHarnessAdapter {
+            fn worker_id(&self) -> &WorkerId { &self.worker_id }
+            fn harness_kind(&self) -> HarnessKind { self.harness }
+            fn capabilities(&self) -> HarnessCapabilities {
+                HarnessCapabilities {
+                    harness_kind: self.harness,
+                    transport: "test".into(),
+                    contract_injection: "test".into(),
+                    native_follow_up_queue: false,
+                    supports_mid_turn_steer: false,
+                    native_plan_stream: false,
+                    side_thread_strategy: "test".into(),
+                    default_model: format!("{}-default", self.harness.as_str()),
+                    persist_external_sessions: None,
+                }
+            }
+            fn subscribe(&self) -> broadcast::Receiver<CanonicalThreadEvent> { broadcast::channel(8).1 }
+            fn subscribe_raw(&self) -> broadcast::Receiver<RawHarnessEmit> { broadcast::channel(8).1 }
+            async fn verify_workspace(&self, _: &str) -> anvil_workers::Result<WorkspaceCheckResult> {
+                Ok(WorkspaceCheckResult { exists: true, is_git_repo: true, default_branch: Some("master".into()), git_remote: None })
+            }
+            async fn inspect_workspace_diff(&self, path: &str) -> anvil_workers::Result<WorkspaceEvidence> {
+                Ok(WorkspaceEvidence { workspace_path: path.into(), exists: true, is_git_repo: true, branch: Some("master".into()), head_commit: None, status_short: String::new(), diff_stat: String::new(), changed_files: vec![], recent_commits: vec![], worktrees: vec![] })
+            }
+            async fn init_git_workspace(&self, path: &str) -> anvil_workers::Result<WorkspaceBinding> {
+                Ok(WorkspaceBinding::on_worker(self.worker_id.clone(), path.to_string()))
+            }
+            async fn sync_stack_contract(&self, _: &ProjectId, _: &str) -> anvil_workers::Result<()> { Ok(()) }
+            async fn configure_launch_scope(&self, _: &ProjectId, _: BuilderLaunchScope) -> anvil_workers::Result<()> { Ok(()) }
+            async fn consult_side_thread(&self, _: &WorkspaceBinding, _: &str, _: &str) -> anvil_workers::Result<String> { Ok("ok".into()) }
+            async fn run_ephemeral_specialist(&self, _: &WorkspaceBinding, spec: &EphemeralHarnessRunSpec) -> anvil_workers::Result<EphemeralHarnessRunOutput> {
+                self.calls.lock().unwrap().push((self.harness, spec.clone()));
+                Ok(EphemeralHarnessRunOutput {
+                    final_text: json!({
+                        "verdict": "looks_good",
+                        "summary": "verified",
+                        "observations": [{"area":"ui","severity":"pass","finding":"clean"}],
+                        "steps_taken": [{"action":"check","result":"ok"}],
+                        "open_questions": []
+                    }).to_string(),
+                    resolved_model: Some(spec.model.clone()),
+                    input_tokens: 50,
+                    output_tokens: 20,
+                    cached_input_tokens: 0,
+                })
+            }
+            async fn discover_external_sessions(&self, _: &ProjectId, _: &WorkspaceBinding, _: usize) -> anvil_workers::Result<Vec<ExternalSessionSummary>> { Ok(vec![]) }
+            async fn ensure_managed_thread(&self, _: &ProjectId, _: &WorkspaceBinding, _: &str) -> anvil_workers::Result<anvil_projects::TrackedThread> { unreachable!() }
+            async fn dispatch(&self, _: &ProjectId, _: DispatchMode, _: &str) -> anvil_workers::Result<String> { unreachable!() }
+            async fn abort(&self, _: &ProjectId) -> anvil_workers::Result<()> { Ok(()) }
+            async fn clear_queue(&self, _: &ProjectId) -> anvil_workers::Result<()> { Ok(()) }
+            async fn thread_snapshot(&self, _: &ProjectId) -> anvil_workers::Result<Option<ThreadSnapshot>> { Ok(None) }
+            async fn take_delta_since_last_check(&self, _: &ProjectId) -> anvil_workers::Result<Option<(String, ThreadSnapshot)>> { Ok(None) }
+            async fn shutdown_project(&self, _: &ProjectId) -> anvil_workers::Result<()> { Ok(()) }
+        }
+
+        #[derive(Clone)]
+        struct NativeCountModel(Arc<AtomicUsize>);
+        #[async_trait]
+        impl harness::Model for NativeCountModel {
+            fn name(&self) -> &str { "native-trier-test" }
+            async fn complete(
+                &self,
+                req: ModelRequest,
+                _ctx: &harness::RunContext,
+            ) -> harness::Result<ModelResponse> {
+                let already_deployed = req.messages.iter().any(|m| m.role == Role::Tool);
+                if !already_deployed {
+                    let n = self.0.fetch_add(1, Ordering::SeqCst);
+                    Ok(ModelResponse::tool_calls(
+                        "",
+                        vec![ToolCall {
+                            id: format!("tc-dep-{n}"),
+                            name: "deploy_feedback_packet".into(),
+                            arguments: json!({
+                                "verdict": "looks_good",
+                                "summary": "native looks good",
+                                "observations": [{"area":"ui","severity":"pass","finding":"ok"}]
+                            }),
+                        }],
+                    ))
+                } else {
+                    Ok(ModelResponse::text("Native QA done."))
+                }
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!("anvil-trier-prec-{}", uuid::Uuid::new_v4()));
+        let ws = tmp.join("repo");
+        std::fs::create_dir_all(&ws).unwrap();
+        let runtime = AnvilRuntime::start(AnvilRuntimeConfig {
+            data_dir: Some(tmp.join("data")),
+            enable_live_llm: false,
+            ..AnvilRuntimeConfig::default()
+        })
+        .await
+        .expect("start runtime");
+
+        let pid = ProjectId::new("trier-prec");
+        let mut proj = Project::new("trier-prec", "Trier Precedence").with_workspace(
+            WorkspaceBinding::local(ws.to_string_lossy().to_string()).with_git_verified(true),
+        );
+        proj.properties.preview_url = Some("http://127.0.0.1:4100/project-preview".into());
+        runtime.registry().register_project(proj).await.unwrap();
+
+        let mut profile =
+            anvil_projects::AgentProfile::new_global("qa-prec", "QA Prec", "Human trier", "Test app.")
+                .with_agent_kind(AgentKind::HumanTrier);
+        profile.harness = Some(HarnessKind::Codex);
+        profile.model = Some("codex/gpt-5.4".into());
+        profile.target_url = Some("http://127.0.0.1:4100/profile-url".into());
+        runtime.registry().upsert_agent_profile(profile).await.unwrap();
+
+        let calls = Arc::new(StdMutex::new(Vec::new()));
+        for h in [HarnessKind::Codex, HarnessKind::Claude, HarnessKind::Agy] {
+            runtime
+                .workers()
+                .register(Arc::new(CaptureHarnessAdapter {
+                    worker_id: WorkerId::local(),
+                    harness: h,
+                    calls: Arc::clone(&calls),
+                }))
+                .await;
+        }
+        let native_hits = Arc::new(AtomicUsize::new(0));
+        let agent = HarnessHumanTrierAgent::new(
+            NativeCountModel(Arc::clone(&native_hits)),
+            runtime.clone(),
+        );
+        let (ev_tx, _) = broadcast::channel(64);
+
+        let make_req = |cid: &str, h: Option<&str>, m: Option<&str>, url: Option<&str>| HumanTrierRequest {
+            call_id: cid.into(),
+            burst_id: anvil_messages::BurstId::generate(),
+            reply_context: None,
+            project_id: Some(pid.to_string()),
+            topic: "prec".into(),
+            directive: "Audit UI".into(),
+            target_url: url.map(str::to_string),
+            launch_hint: None,
+            target_node: None,
+            focus_areas: vec![],
+            question: None,
+            work_ids: vec![],
+            harness_override: h.map(str::to_string),
+            model_override: m.map(str::to_string),
+            profile_id: Some("qa-prec".into()),
+            persona_name: Some("QA Prec".into()),
+            persona_instructions: Some("Test app.".into()),
+            origin: Some("operator".into()),
+            auto_deploy_feedback_packet: false,
+            history_tail: vec![],
+            global_context: anvil_projects::GlobalProjectContext::default(),
+        };
+
+        // 1. No call override, no project tuning => profile default (`Codex`, `gpt-5.4`) + project `preview_url`.
+        agent.handle(make_req("c1", None, None, None), Some(&ev_tx)).await.unwrap();
+        {
+            let c = calls.lock().unwrap();
+            assert_eq!(c.len(), 1);
+            assert_eq!(c[0].0, HarnessKind::Codex);
+            assert_eq!(c[0].1.model, "gpt-5.4");
+            assert!(c[0].1.prompt.contains("http://127.0.0.1:4100/project-preview"));
+        }
+
+        // 2. Add per-project tuning (`Claude`, `claude/sonnet`, custom target_url) => beats profile default!
+        let mut proj = runtime.registry().get_project(&pid).await.unwrap().unwrap();
+        proj.properties.agent_tunings.insert(
+            "qa-prec".into(),
+            ProjectAgentTuning {
+                harness_override: Some("claude".into()),
+                model_override: Some("claude/sonnet".into()),
+                target_url: Some("http://127.0.0.1:4100/tuning-url".into()),
+                ..Default::default()
+            },
+        );
+        runtime.registry().store().upsert_project(&proj).await.unwrap();
+
+        agent.handle(make_req("c2", None, None, None), Some(&ev_tx)).await.unwrap();
+        {
+            let c = calls.lock().unwrap();
+            assert_eq!(c.len(), 2);
+            assert_eq!(c[1].0, HarnessKind::Claude);
+            assert_eq!(c[1].1.model, "sonnet");
+            assert!(c[1].1.prompt.contains("http://127.0.0.1:4100/tuning-url"));
+        }
+
+        // 3. Call override (`agy`, `agy/gemini-4-neon:high`, custom url) => beats project tuning & profile!
+        agent
+            .handle(
+                make_req(
+                    "c3",
+                    Some("agy"),
+                    Some("agy/gemini-4-neon:high"),
+                    Some("http://127.0.0.1:4100/call-url"),
+                ),
+                Some(&ev_tx),
+            )
+            .await
+            .unwrap();
+        {
+            let c = calls.lock().unwrap();
+            assert_eq!(c.len(), 3);
+            assert_eq!(c[2].0, HarnessKind::Agy);
+            assert_eq!(c[2].1.model, "gemini-4-neon:high");
+            assert!(c[2].1.prompt.contains("http://127.0.0.1:4100/call-url"));
+        }
+
+        // 4. Explicit `"native"` call override => overrides BOTH project tuning (`claude`) and profile (`codex`)!
+        let ext_before = calls.lock().unwrap().len();
+        let nat_before = native_hits.load(Ordering::SeqCst);
+        agent.handle(make_req("c4", Some("native"), None, None), Some(&ev_tx)).await.unwrap();
+        assert_eq!(calls.lock().unwrap().len(), ext_before);
+        assert!(native_hits.load(Ordering::SeqCst) > nat_before);
+
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn phase2_loopback_preview_guard_kills_grandchild_on_drop() {
+        let tmp = std::env::temp_dir().join(format!("anvil-preview-guard-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let pid_file = tmp.join("grandchild.pid");
+        let cmd = format!(
+            "python3 -c 'import time; time.sleep(60)' & echo $! > '{}' ; wait",
+            pid_file.display()
+        );
+
+        let guard = LoopbackPreviewGuard::spawn(&cmd, &tmp).expect("spawn preview guard");
+        let mut grandchild_pid: Option<u32> = None;
+        for _ in 0..80 {
+            if let Ok(raw) = std::fs::read_to_string(&pid_file)
+                && let Ok(parsed) = raw.trim().parse::<u32>()
+            {
+                grandchild_pid = Some(parsed);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let gpid = grandchild_pid.expect("grandchild python3 should write its pid");
+
+        let is_alive = |pid: u32| -> bool {
+            let stat_path = format!("/proc/{pid}/stat");
+            if let Ok(stat) = std::fs::read_to_string(&stat_path) {
+                // Zombie state ('Z') means dead and merely awaiting parent wait().
+                if let Some(after_comm) = stat.rsplit_once(')') {
+                    let state = after_comm.1.trim_start().chars().next();
+                    return state != Some('Z');
+                }
+                return true;
+            }
+            std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        assert!(is_alive(gpid), "grandchild pid {gpid} must be alive before guard drop");
+
+        drop(guard);
+
+        let mut dead = false;
+        for _ in 0..80 {
+            if !is_alive(gpid) {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        if !dead {
+            let _ = std::process::Command::new("kill")
+                .args(["-9", &gpid.to_string()])
+                .status();
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(dead, "LoopbackPreviewGuard drop MUST reap grandchild process {gpid}");
+    }
+
+    #[tokio::test]
+    async fn phase2_human_trier_prompt_telemetry_and_completed_work_ids_gating() {
+        use crate::AnvilRuntimeConfig;
+        use anvil_project_manager::{ProjectHumanTrierPort, ProjectHumanTrierRequest};
+        use anvil_projects::{NewWorkItem, WorkItemStatus};
+        use anvil_workers::{
+            BuilderLaunchScope, CanonicalThreadEvent, DispatchMode, EphemeralHarnessRunOutput,
+            EphemeralHarnessRunSpec, ExternalSessionSummary, HarnessCapabilities, RawHarnessEmit,
+            ThreadSnapshot, WorkerError, WorkerHarnessAdapter, WorkspaceCheckResult,
+            WorkspaceEvidence,
+        };
+        use harness::types::{ModelRequest, ModelResponse};
+
+        #[derive(Clone)]
+        struct UnusedModel;
+        #[async_trait]
+        impl harness::Model for UnusedModel {
+            fn name(&self) -> &str { "unused" }
+            async fn complete(
+                &self,
+                _req: ModelRequest,
+                _ctx: &harness::RunContext,
+            ) -> harness::Result<ModelResponse> {
+                Ok(ModelResponse::text("unused"))
+            }
+        }
+
+        struct ScenarioAdapter {
+            worker_id: WorkerId,
+            prompts: Arc<StdMutex<Vec<EphemeralHarnessRunSpec>>>,
+        }
+        #[async_trait]
+        impl WorkerHarnessAdapter for ScenarioAdapter {
+            fn worker_id(&self) -> &WorkerId { &self.worker_id }
+            fn harness_kind(&self) -> HarnessKind { HarnessKind::Claude }
+            fn capabilities(&self) -> HarnessCapabilities {
+                HarnessCapabilities {
+                    harness_kind: HarnessKind::Claude,
+                    transport: "test".into(),
+                    contract_injection: "test".into(),
+                    native_follow_up_queue: false,
+                    supports_mid_turn_steer: false,
+                    native_plan_stream: false,
+                    side_thread_strategy: "test".into(),
+                    default_model: "sonnet".into(),
+                    persist_external_sessions: None,
+                }
+            }
+            fn subscribe(&self) -> broadcast::Receiver<CanonicalThreadEvent> { broadcast::channel(8).1 }
+            fn subscribe_raw(&self) -> broadcast::Receiver<RawHarnessEmit> { broadcast::channel(8).1 }
+            async fn verify_workspace(&self, _: &str) -> anvil_workers::Result<WorkspaceCheckResult> {
+                Ok(WorkspaceCheckResult { exists: true, is_git_repo: true, default_branch: Some("master".into()), git_remote: None })
+            }
+            async fn inspect_workspace_diff(&self, path: &str) -> anvil_workers::Result<WorkspaceEvidence> {
+                Ok(WorkspaceEvidence { workspace_path: path.into(), exists: true, is_git_repo: true, branch: Some("master".into()), head_commit: None, status_short: String::new(), diff_stat: String::new(), changed_files: vec![], recent_commits: vec![], worktrees: vec![] })
+            }
+            async fn init_git_workspace(&self, path: &str) -> anvil_workers::Result<WorkspaceBinding> {
+                Ok(WorkspaceBinding::on_worker(self.worker_id.clone(), path.to_string()))
+            }
+            async fn sync_stack_contract(&self, _: &ProjectId, _: &str) -> anvil_workers::Result<()> { Ok(()) }
+            async fn configure_launch_scope(&self, _: &ProjectId, _: BuilderLaunchScope) -> anvil_workers::Result<()> { Ok(()) }
+            async fn consult_side_thread(&self, _: &WorkspaceBinding, _: &str, _: &str) -> anvil_workers::Result<String> { Ok("ok".into()) }
+            async fn run_ephemeral_specialist(&self, _: &WorkspaceBinding, spec: &EphemeralHarnessRunSpec) -> anvil_workers::Result<EphemeralHarnessRunOutput> {
+                self.prompts.lock().unwrap().push(spec.clone());
+                if spec.prompt.contains("MODE=ERR") {
+                    return Err(WorkerError::Process("simulated adapter error".into()));
+                }
+                if spec.prompt.contains("MODE=INCOMPLETE") {
+                    return Ok(EphemeralHarnessRunOutput {
+                        final_text: "I will now inspect the page...".into(),
+                        resolved_model: Some(spec.model.clone()),
+                        input_tokens: 10,
+                        output_tokens: 10,
+                        cached_input_tokens: 0,
+                    });
+                }
+                if spec.prompt.contains("MODE=ISSUES") {
+                    return Ok(EphemeralHarnessRunOutput {
+                        final_text: json!({
+                            "verdict": "issues_found",
+                            "summary": "Found overlap",
+                            "observations": [{"area":"nav","severity":"major","finding":"button clipped"}],
+                            "steps_taken": [{"action":"click","result":"clipped"}],
+                            "open_questions": []
+                        }).to_string(),
+                        resolved_model: Some(spec.model.clone()),
+                        input_tokens: 20,
+                        output_tokens: 20,
+                        cached_input_tokens: 0,
+                    });
+                }
+                Ok(EphemeralHarnessRunOutput {
+                    final_text: json!({
+                        "verdict": "looks_good",
+                        "summary": "All good",
+                        "observations": [{"area":"nav","severity":"pass","finding":"clean"}],
+                        "steps_taken": [{"action":"click","result":"ok"}],
+                        "open_questions": []
+                    }).to_string(),
+                    resolved_model: Some(spec.model.clone()),
+                    input_tokens: 20,
+                    output_tokens: 20,
+                    cached_input_tokens: 0,
+                })
+            }
+            async fn discover_external_sessions(&self, _: &ProjectId, _: &WorkspaceBinding, _: usize) -> anvil_workers::Result<Vec<ExternalSessionSummary>> { Ok(vec![]) }
+            async fn ensure_managed_thread(&self, _: &ProjectId, _: &WorkspaceBinding, _: &str) -> anvil_workers::Result<anvil_projects::TrackedThread> { unreachable!() }
+            async fn dispatch(&self, _: &ProjectId, _: DispatchMode, _: &str) -> anvil_workers::Result<String> { unreachable!() }
+            async fn abort(&self, _: &ProjectId) -> anvil_workers::Result<()> { Ok(()) }
+            async fn clear_queue(&self, _: &ProjectId) -> anvil_workers::Result<()> { Ok(()) }
+            async fn thread_snapshot(&self, _: &ProjectId) -> anvil_workers::Result<Option<ThreadSnapshot>> { Ok(None) }
+            async fn take_delta_since_last_check(&self, _: &ProjectId) -> anvil_workers::Result<Option<(String, ThreadSnapshot)>> { Ok(None) }
+            async fn shutdown_project(&self, _: &ProjectId) -> anvil_workers::Result<()> { Ok(()) }
+        }
+
+        let tmp = std::env::temp_dir().join(format!("anvil-trier-tele-{}", uuid::Uuid::new_v4()));
+        let ws = tmp.join("repo");
+        std::fs::create_dir_all(&ws).unwrap();
+        let runtime = AnvilRuntime::start(AnvilRuntimeConfig {
+            data_dir: Some(tmp.join("data")),
+            enable_live_llm: false,
+            ..AnvilRuntimeConfig::default()
+        })
+        .await
+        .expect("start runtime");
+        let pid = ProjectId::new("tele-proj");
+        runtime
+            .registry()
+            .register_project(
+                Project::new("tele-proj", "Tele Proj").with_workspace(
+                    WorkspaceBinding::local(ws.to_string_lossy().to_string()).with_git_verified(true),
+                ),
+            )
+            .await
+            .unwrap();
+
+        let prompts = Arc::new(StdMutex::new(Vec::new()));
+        runtime
+            .workers()
+            .register(Arc::new(ScenarioAdapter {
+                worker_id: WorkerId::local(),
+                prompts: Arc::clone(&prompts),
+            }))
+            .await;
+        let agent = Arc::new(HarnessHumanTrierAgent::new(UnusedModel, runtime.clone()));
+        let bridge = RuntimeProjectHumanTrierBridge::new(runtime.clone(), agent);
+
+        let make_bridge_req = |goal: &str, wid: &str| ProjectHumanTrierRequest {
+            project_id: pid.clone(),
+            goal: goal.into(),
+            target_url: None,
+            launch_hint: None,
+            target_node: None,
+            focus_areas: vec![],
+            question: None,
+            work_ids: vec![wid.into()],
+            harness_override: Some("claude".into()),
+            model_override: Some("claude/sonnet".into()),
+            profile_id: None,
+            persona_name: None,
+            persona_instructions: None,
+            origin: None,
+            delivery_mode: "sync".into(),
+        };
+
+        // 1. Error case => paired FactoryCapabilityStarted + FactoryCapabilityCompleted(success=false) + ResponderFailed.
+        let wi_err = runtime
+            .registry()
+            .enqueue(&pid, NewWorkItem::human_trier_review("QA err", "err"))
+            .await
+            .unwrap();
+        let (ev_tx, mut ev_rx) = broadcast::channel(64);
+        assert!(bridge.dispatch_human_trier(make_bridge_req("MODE=ERR", wi_err.id.as_str()), &ev_tx).await.is_err());
+        let mut starts = 0usize;
+        let mut completes_false = 0usize;
+        let mut resp_failed = 0usize;
+        while let Ok(ev) = ev_rx.try_recv() {
+            match ev {
+                CategorizerEvent::FactoryCapabilityStarted { .. } => starts += 1,
+                CategorizerEvent::FactoryCapabilityCompleted { success: false, .. } => completes_false += 1,
+                CategorizerEvent::ResponderFailed { .. } => resp_failed += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(starts, 1, "must emit FactoryCapabilityStarted before run_ephemeral_specialist");
+        assert_eq!(completes_false, 1, "must pair FactoryCapabilityCompleted(false) on Err");
+        assert_eq!(resp_failed, 1);
+
+        // Prompt must NOT contain disallowed `evaluate_in_page`, and `allow_shell` must be false!
+        let last_spec = prompts.lock().unwrap().last().cloned().unwrap();
+        assert!(!last_spec.prompt.contains("evaluate_in_page"));
+        assert!(!last_spec.allow_shell);
+
+        // 2. Incomplete output => emits ResponderFailed (NOT ResponderCompleted), and emitted completed_work_ids is empty!
+        let wi_inc = runtime
+            .registry()
+            .enqueue(&pid, NewWorkItem::human_trier_review("QA inc", "inc"))
+            .await
+            .unwrap();
+        let (ev_tx, mut ev_rx) = broadcast::channel(64);
+        let inc_rep = bridge
+            .dispatch_human_trier(make_bridge_req("MODE=INCOMPLETE", wi_inc.id.as_str()), &ev_tx)
+            .await
+            .expect("returns blocked report");
+        assert_eq!(inc_rep.verdict, "blocked");
+        let mut saw_resp_failed = false;
+        let mut saw_resp_completed = false;
+        let mut saw_cap_started = false;
+        let mut saw_cap_completed = false;
+        let mut inc_signal_completed: Option<Vec<String>> = None;
+        while let Ok(ev) = ev_rx.try_recv() {
+            match ev {
+                CategorizerEvent::ResponderFailed { .. } => saw_resp_failed = true,
+                CategorizerEvent::ResponderCompleted { .. } => saw_resp_completed = true,
+                CategorizerEvent::FactoryCapabilityStarted { .. } => saw_cap_started = true,
+                CategorizerEvent::FactoryCapabilityCompleted { .. } => saw_cap_completed = true,
+                CategorizerEvent::ProjectSignalEmitted { completed_work_ids, .. } => {
+                    inc_signal_completed = Some(completed_work_ids);
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_cap_started && saw_cap_completed);
+        assert!(saw_resp_failed, "incomplete_output=true MUST emit ResponderFailed");
+        assert!(!saw_resp_completed, "incomplete_output=true MUST NOT emit ResponderCompleted");
+        assert_eq!(
+            inc_signal_completed,
+            Some(Vec::new()),
+            "blocked run must emit empty completed_work_ids on sync ProjectSignalEmitted"
+        );
+
+        // 3. `issues_found` => sync ProjectSignalEmitted MUST NOT list linked work items in `completed_work_ids`.
+        let wi_iss = runtime
+            .registry()
+            .enqueue(&pid, NewWorkItem::human_trier_review("QA issues", "issues"))
+            .await
+            .unwrap();
+        let (ev_tx, mut ev_rx) = broadcast::channel(64);
+        let iss_rep = bridge
+            .dispatch_human_trier(make_bridge_req("MODE=ISSUES", wi_iss.id.as_str()), &ev_tx)
+            .await
+            .expect("returns issues_found report");
+        assert_eq!(iss_rep.verdict, "issues_found");
+        let mut iss_signal_completed: Option<Vec<String>> = None;
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let CategorizerEvent::ProjectSignalEmitted { completed_work_ids, .. } = ev {
+                iss_signal_completed = Some(completed_work_ids);
+            }
+        }
+        assert_eq!(
+            iss_signal_completed,
+            Some(Vec::new()),
+            "issues_found run must NOT mark linked work items completed in sync signal"
+        );
+
+        // 4. `looks_good` on QA-only item => completes item and reports its ID in `completed_work_ids`.
+        let wi_ok = runtime
+            .registry()
+            .enqueue(&pid, NewWorkItem::human_trier_review("QA pass", "pass"))
+            .await
+            .unwrap();
+        let (ev_tx, mut ev_rx) = broadcast::channel(64);
+        let ok_rep = bridge
+            .dispatch_human_trier(make_bridge_req("MODE=OK", wi_ok.id.as_str()), &ev_tx)
+            .await
+            .expect("returns looks_good report");
+        assert_eq!(ok_rep.verdict, "looks_good");
+        let wi_ok_after = runtime.registry().store().get_work_item(&pid, &wi_ok.id).await.unwrap().unwrap();
+        assert_eq!(wi_ok_after.status, WorkItemStatus::Completed);
+        let mut ok_starts = 0usize;
+        let mut ok_completes = 0usize;
+        let mut ok_signal_completed: Option<Vec<String>> = None;
+        while let Ok(ev) = ev_rx.try_recv() {
+            match ev {
+                CategorizerEvent::FactoryCapabilityStarted { .. } => ok_starts += 1,
+                CategorizerEvent::FactoryCapabilityCompleted { success: true, .. } => ok_completes += 1,
+                CategorizerEvent::ProjectSignalEmitted { completed_work_ids, .. } => {
+                    ok_signal_completed = Some(completed_work_ids);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(ok_starts, 1);
+        assert_eq!(ok_completes, 1);
+        assert_eq!(ok_signal_completed, Some(vec![wi_ok.id.to_string()]));
+
+        runtime.shutdown().await;
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -2562,6 +2562,8 @@ async fn scheduled_pm_asking_question_re_routes_reply_deterministically_and_sche
                 output_tokens: 0,
                 cached_input_tokens: 0,
                 tool_calls_executed: 2,
+                incomplete_output: false,
+                completed_work_ids: Vec::new(),
             })
         }
     }
@@ -6029,6 +6031,8 @@ async fn quota_strategist_qa_pass_runs_human_trier_docks_at_pm_and_reconciles_wh
                 output_tokens: 0,
                 cached_input_tokens: 0,
                 tool_calls_executed: 3,
+                incomplete_output: false,
+                completed_work_ids: Vec::new(),
             })
         }
     }
@@ -6278,4 +6282,671 @@ async fn flag_partition_divergence_never_freezes_leader_and_deduplicates_followe
 
     follower.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir_follower);
+}
+
+#[tokio::test]
+async fn phase2_skipped_wake_fails_goal_dispatch_without_incrementing_completed_count() {
+    use anvil_categorizer::{
+        AgentWakeRequest, CategorizerEvent, ProjectFloorTrigger, ProjectOrganizeRequest,
+        ProjectOrganizerOutput, ProjectStackOrganizer, WakeOutcome,
+    };
+    use anvil_projects::{AgentProfile, Project, ProjectId, ProjectRegistry};
+    use anvil_protocol::{
+        GlobalGoalDto, GlobalGoalKind, GlobalGoalStatus, GoalAutonomyMode, GoalDispatchStatus,
+        QuotaDispatchMode,
+    };
+    use async_trait::async_trait;
+    use std::sync::Arc;
+    use tokio::sync::broadcast;
+
+    struct SkippingOrganizer;
+    #[async_trait]
+    impl ProjectStackOrganizer for SkippingOrganizer {
+        async fn organize(
+            &self,
+            _req: ProjectOrganizeRequest,
+            _registry: &ProjectRegistry,
+            _events: &broadcast::Sender<CategorizerEvent>,
+        ) -> anvil_categorizer::Result<ProjectOrganizerOutput> {
+            Ok(ProjectOrganizerOutput {
+                summary: "ok".into(),
+                model: None,
+                input_tokens: 0,
+                output_tokens: 0,
+                cached_input_tokens: 0,
+                uncached_input_tokens: 0,
+                tool_calls_executed: 0,
+                mutated_stack: false,
+                published_to_outbound: false,
+                accepted_receipt_hint: None,
+                context_report_json: None,
+            })
+        }
+        async fn handle_trigger(
+            &self,
+            _trigger: ProjectFloorTrigger,
+            _registry: &ProjectRegistry,
+            _events: &broadcast::Sender<CategorizerEvent>,
+        ) -> anvil_categorizer::Result<Option<ProjectOrganizerOutput>> {
+            Ok(None)
+        }
+        async fn wake_shared_agent_outcome(
+            &self,
+            req: AgentWakeRequest,
+            _registry: &ProjectRegistry,
+            _events: &broadcast::Sender<CategorizerEvent>,
+        ) -> anvil_categorizer::Result<WakeOutcome> {
+            Ok(WakeOutcome::Skipped(format!(
+                "project `{}` is paused",
+                req.project_id
+            )))
+        }
+    }
+
+    let dir = temp_dir("p2-skipped-wake");
+    let overrides = anvil_runtime::AnvilRuntimeOverrides {
+        organizer: Some(Arc::new(SkippingOrganizer)),
+        ..Default::default()
+    };
+    let rt = AnvilRuntime::start_with_overrides(test_config(Some(dir.clone()), "node-p2-skip"), overrides)
+        .await
+        .expect("start runtime");
+
+    let pid = ProjectId::new("paused-proj");
+    rt.registry()
+        .register_project(Project::new(pid.clone(), "Paused Proj"))
+        .await
+        .unwrap();
+    rt.registry()
+        .upsert_agent_profile(AgentProfile::new_global(
+            "code-auditor",
+            "Code Auditor",
+            "Audit",
+            "Audit code.",
+        ))
+        .await
+        .unwrap();
+
+    let goal = rt
+        .upsert_global_goal(GlobalGoalDto {
+            id: "goal-skip".into(),
+            title: "Skip Goal".into(),
+            description: "Check skipped wake failure".into(),
+            kind: GlobalGoalKind::Evergreen,
+            status: GlobalGoalStatus::Active,
+            priority: 10,
+            target_projects: vec!["paused-proj".into()],
+            excluded_projects: Vec::new(),
+            preferred_providers: Vec::new(),
+            preferred_harnesses: Vec::new(),
+            autonomy: GoalAutonomyMode::Immediate,
+            cooldown_secs: 60,
+            last_dispatched_at: None,
+            dispatch_count: 0,
+            completed_count: 0,
+            vetoed_count: 0,
+            progress_notes: Vec::new(),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        })
+        .unwrap();
+
+    let disp = rt
+        .stage_quota_dispatch(
+            goal.id.clone(),
+            "paused-proj".into(),
+            "Audit paused project".into(),
+            "Audit".into(),
+            "openai-codex".into(),
+            None,
+            "codex".into(),
+            None,
+            "test".into(),
+            Some(60),
+            QuotaDispatchMode::SpecialistRun,
+            Some("code-auditor".into()),
+            None,
+        )
+        .await
+        .expect("stage dispatch");
+
+    for _ in 0..40 {
+        let cur = rt.store().get_goal_dispatch(&disp.id).unwrap().unwrap();
+        if cur.status != GoalDispatchStatus::Dispatched {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let final_disp = rt.store().get_goal_dispatch(&disp.id).unwrap().unwrap();
+    assert_eq!(
+        final_disp.status,
+        GoalDispatchStatus::Failed,
+        "skipped wake MUST mark GoalDispatch Failed, never Completed"
+    );
+    assert_eq!(final_disp.pm_outcome.as_deref(), Some("agent_wake_skipped"));
+    let updated_goal = rt.get_global_goal(&goal.id).unwrap().unwrap();
+    assert_eq!(
+        updated_goal.completed_count, 0,
+        "skipped wake MUST NOT increment goal.completed_count"
+    );
+
+    rt.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn phase2_missing_human_trier_fails_goal_dispatch_and_docks_pm_error() {
+    use anvil_categorizer::{
+        CategorizerEvent, ProjectFloorTrigger, ProjectOrganizeRequest, ProjectOrganizerOutput,
+        ProjectStackOrganizer,
+    };
+    use anvil_projects::{Project, ProjectId, ProjectRegistry, ProjectSignalSourceKind};
+    use anvil_protocol::{
+        GlobalGoalDto, GlobalGoalKind, GlobalGoalStatus, GoalAutonomyMode, GoalDispatchStatus,
+        QuotaDispatchMode,
+    };
+    use async_trait::async_trait;
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::broadcast;
+
+    struct DockCaptureOrg {
+        docked: Arc<Mutex<Vec<(String, ProjectSignalSourceKind, String, String)>>>,
+    }
+    #[async_trait]
+    impl ProjectStackOrganizer for DockCaptureOrg {
+        async fn organize(
+            &self,
+            _req: ProjectOrganizeRequest,
+            _registry: &ProjectRegistry,
+            _events: &broadcast::Sender<CategorizerEvent>,
+        ) -> anvil_categorizer::Result<ProjectOrganizerOutput> {
+            Ok(ProjectOrganizerOutput {
+                summary: "ok".into(),
+                model: None,
+                input_tokens: 0,
+                output_tokens: 0,
+                cached_input_tokens: 0,
+                uncached_input_tokens: 0,
+                tool_calls_executed: 0,
+                mutated_stack: false,
+                published_to_outbound: false,
+                accepted_receipt_hint: None,
+                context_report_json: None,
+            })
+        }
+        async fn handle_trigger(
+            &self,
+            trigger: ProjectFloorTrigger,
+            _registry: &ProjectRegistry,
+            _events: &broadcast::Sender<CategorizerEvent>,
+        ) -> anvil_categorizer::Result<Option<ProjectOrganizerOutput>> {
+            if let ProjectFloorTrigger::InternalSignal { project_id, signal } = trigger {
+                self.docked.lock().unwrap().push((
+                    project_id.to_string(),
+                    signal.source_kind,
+                    signal.trigger_reason.clone(),
+                    signal.summary.clone(),
+                ));
+            }
+            Ok(None)
+        }
+    }
+
+    let dir = temp_dir("p2-missing-trier");
+    let docked = Arc::new(Mutex::new(Vec::new()));
+    let overrides = anvil_runtime::AnvilRuntimeOverrides {
+        organizer: Some(Arc::new(DockCaptureOrg {
+            docked: Arc::clone(&docked),
+        })),
+        // Intentionally leave `human_trier: None` with `enable_live_llm: false` so
+        // `rt.resolve_human_trier_agent()` returns `None`!
+        ..Default::default()
+    };
+    let rt = AnvilRuntime::start_with_overrides(test_config(Some(dir.clone()), "node-p2-notrier"), overrides)
+        .await
+        .expect("start runtime");
+
+    let pid = ProjectId::new("trier-missing-proj");
+    rt.registry()
+        .register_project(Project::new(pid.clone(), "Trier Missing"))
+        .await
+        .unwrap();
+
+    let goal = rt
+        .upsert_global_goal(GlobalGoalDto {
+            id: "goal-notrier".into(),
+            title: "QA Goal".into(),
+            description: "QA pass".into(),
+            kind: GlobalGoalKind::Evergreen,
+            status: GlobalGoalStatus::Active,
+            priority: 10,
+            target_projects: vec!["trier-missing-proj".into()],
+            excluded_projects: Vec::new(),
+            preferred_providers: Vec::new(),
+            preferred_harnesses: Vec::new(),
+            autonomy: GoalAutonomyMode::Immediate,
+            cooldown_secs: 60,
+            last_dispatched_at: None,
+            dispatch_count: 0,
+            completed_count: 0,
+            vetoed_count: 0,
+            progress_notes: Vec::new(),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        })
+        .unwrap();
+
+    let disp = rt
+        .stage_quota_dispatch(
+            goal.id.clone(),
+            "trier-missing-proj".into(),
+            "Run QA".into(),
+            "QA".into(),
+            "google-ai-ultra".into(),
+            None,
+            "agy".into(),
+            None,
+            "test".into(),
+            Some(60),
+            QuotaDispatchMode::QaPass,
+            Some("human-trier".into()),
+            None,
+        )
+        .await
+        .expect("stage dispatch");
+
+    for _ in 0..40 {
+        let cur = rt.store().get_goal_dispatch(&disp.id).unwrap().unwrap();
+        if cur.status != GoalDispatchStatus::Dispatched && !docked.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let final_disp = rt.store().get_goal_dispatch(&disp.id).unwrap().unwrap();
+    assert_eq!(
+        final_disp.status,
+        GoalDispatchStatus::Failed,
+        "missing Human Trier MUST mark GoalDispatch Failed instead of stranding in Dispatched"
+    );
+    assert_eq!(
+        final_disp.pm_outcome.as_deref(),
+        Some("human_trier_unavailable")
+    );
+    let pkts = docked.lock().unwrap().clone();
+    assert!(
+        pkts.iter().any(|(p, k, r, _)| {
+            p == "trier-missing-proj"
+                && *k == ProjectSignalSourceKind::HumanTrier
+                && r == "human_trier:unavailable"
+        }),
+        "missing Human Trier MUST dock an unavailable error packet to PM, got: {pkts:?}"
+    );
+
+    rt.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn phase2_quota_strategist_specialist_failure_fails_dispatch_and_docks_pm_error() {
+    use anvil_categorizer::{
+        AgentWakeRequest, CategorizerError, CategorizerEvent, ProjectFloorTrigger,
+        ProjectOrganizeRequest, ProjectOrganizerOutput, ProjectStackOrganizer, WakeOutcome,
+    };
+    use anvil_projects::{
+        AgentProfile, Project, ProjectId, ProjectRegistry, ProjectSignalSourceKind,
+    };
+    use anvil_protocol::{
+        GlobalGoalDto, GlobalGoalKind, GlobalGoalStatus, GoalAutonomyMode, GoalDispatchStatus,
+        QuotaDispatchMode,
+    };
+    use async_trait::async_trait;
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::broadcast;
+
+    struct FailingSpecialistOrg {
+        docked: Arc<Mutex<Vec<(String, ProjectSignalSourceKind, String, String)>>>,
+    }
+    #[async_trait]
+    impl ProjectStackOrganizer for FailingSpecialistOrg {
+        async fn organize(
+            &self,
+            _req: ProjectOrganizeRequest,
+            _registry: &ProjectRegistry,
+            _events: &broadcast::Sender<CategorizerEvent>,
+        ) -> anvil_categorizer::Result<ProjectOrganizerOutput> {
+            Ok(ProjectOrganizerOutput {
+                summary: "ok".into(),
+                model: None,
+                input_tokens: 0,
+                output_tokens: 0,
+                cached_input_tokens: 0,
+                uncached_input_tokens: 0,
+                tool_calls_executed: 0,
+                mutated_stack: false,
+                published_to_outbound: false,
+                accepted_receipt_hint: None,
+                context_report_json: None,
+            })
+        }
+        async fn handle_trigger(
+            &self,
+            trigger: ProjectFloorTrigger,
+            _registry: &ProjectRegistry,
+            _events: &broadcast::Sender<CategorizerEvent>,
+        ) -> anvil_categorizer::Result<Option<ProjectOrganizerOutput>> {
+            if let ProjectFloorTrigger::InternalSignal { project_id, signal } = trigger {
+                self.docked.lock().unwrap().push((
+                    project_id.to_string(),
+                    signal.source_kind,
+                    signal.trigger_reason.clone(),
+                    signal.summary.clone(),
+                ));
+            }
+            Ok(None)
+        }
+        async fn wake_shared_agent_outcome(
+            &self,
+            _req: AgentWakeRequest,
+            _registry: &ProjectRegistry,
+            _events: &broadcast::Sender<CategorizerEvent>,
+        ) -> anvil_categorizer::Result<WakeOutcome> {
+            Err(CategorizerError::Other(
+                "simulated specialist crash".into(),
+            ))
+        }
+    }
+
+    let dir = temp_dir("p2-qs-spec-err");
+    let docked = Arc::new(Mutex::new(Vec::new()));
+    let overrides = anvil_runtime::AnvilRuntimeOverrides {
+        organizer: Some(Arc::new(FailingSpecialistOrg {
+            docked: Arc::clone(&docked),
+        })),
+        ..Default::default()
+    };
+    let rt = AnvilRuntime::start_with_overrides(test_config(Some(dir.clone()), "node-p2-specerr"), overrides)
+        .await
+        .expect("start runtime");
+
+    let pid = ProjectId::new("spec-err-proj");
+    rt.registry()
+        .register_project(Project::new(pid.clone(), "Spec Err"))
+        .await
+        .unwrap();
+    rt.registry()
+        .upsert_agent_profile(AgentProfile::new_global(
+            "code-auditor",
+            "Code Auditor",
+            "Audit",
+            "Audit code.",
+        ))
+        .await
+        .unwrap();
+
+    let goal = rt
+        .upsert_global_goal(GlobalGoalDto {
+            id: "goal-specerr".into(),
+            title: "Spec Goal".into(),
+            description: "Spec audit".into(),
+            kind: GlobalGoalKind::Evergreen,
+            status: GlobalGoalStatus::Active,
+            priority: 10,
+            target_projects: vec!["spec-err-proj".into()],
+            excluded_projects: Vec::new(),
+            preferred_providers: Vec::new(),
+            preferred_harnesses: Vec::new(),
+            autonomy: GoalAutonomyMode::Immediate,
+            cooldown_secs: 60,
+            last_dispatched_at: None,
+            dispatch_count: 0,
+            completed_count: 0,
+            vetoed_count: 0,
+            progress_notes: Vec::new(),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        })
+        .unwrap();
+
+    let disp = rt
+        .stage_quota_dispatch(
+            goal.id.clone(),
+            "spec-err-proj".into(),
+            "Run Specialist".into(),
+            "Audit".into(),
+            "openai-codex".into(),
+            None,
+            "codex".into(),
+            None,
+            "test".into(),
+            Some(60),
+            QuotaDispatchMode::SpecialistRun,
+            Some("code-auditor".into()),
+            None,
+        )
+        .await
+        .expect("stage dispatch");
+
+    for _ in 0..40 {
+        let cur = rt.store().get_goal_dispatch(&disp.id).unwrap().unwrap();
+        if cur.status != GoalDispatchStatus::Dispatched && !docked.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let final_disp = rt.store().get_goal_dispatch(&disp.id).unwrap().unwrap();
+    assert_eq!(final_disp.status, GoalDispatchStatus::Failed);
+    assert_eq!(final_disp.pm_outcome.as_deref(), Some("specialist_failed"));
+    let pkts = docked.lock().unwrap().clone();
+    assert!(
+        pkts.iter().any(|(p, k, r, s)| {
+            p == "spec-err-proj"
+                && *k == ProjectSignalSourceKind::Agent
+                && r == "specialist:error"
+                && s.contains("simulated specialist crash")
+        }),
+        "Quota Strategist specialist failure MUST dock an error packet to PM, got: {pkts:?}"
+    );
+
+    rt.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn phase2_agent_hall_task_tracker_aborts_tasks_on_demotion_and_shutdown() {
+    use anvil_categorizer::{CategorizerEvent, HumanTrierAgent, HumanTrierOutput, HumanTrierRequest};
+    use anvil_projects::{Project, ProjectId};
+    use anvil_protocol::{DaemonWireFrame, EventCursor, NodeId, NodePlatform, PeerHeartbeatRequest};
+    use async_trait::async_trait;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::broadcast;
+
+    struct BlockingTrier {
+        started: Arc<AtomicBool>,
+        dropped: Arc<AtomicBool>,
+    }
+    #[async_trait]
+    impl HumanTrierAgent for BlockingTrier {
+        async fn handle(
+            &self,
+            _req: HumanTrierRequest,
+            _events: Option<&broadcast::Sender<CategorizerEvent>>,
+        ) -> anvil_categorizer::Result<HumanTrierOutput> {
+            struct DropSentinel(Arc<AtomicBool>);
+            impl Drop for DropSentinel {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
+            let _guard = DropSentinel(Arc::clone(&self.dropped));
+            self.started.store(true, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+            unreachable!()
+        }
+    }
+
+    // 1. Demotion to Follower aborts tracked `InvokeAgentProfile` tasks immediately.
+    let dir1 = temp_dir("p2-track-demote");
+    let started1 = Arc::new(AtomicBool::new(false));
+    let dropped1 = Arc::new(AtomicBool::new(false));
+    let rt1 = AnvilRuntime::start_with_overrides(
+        test_config(Some(dir1.clone()), "node-demote"),
+        anvil_runtime::AnvilRuntimeOverrides {
+            human_trier: Some(Arc::new(BlockingTrier {
+                started: Arc::clone(&started1),
+                dropped: Arc::clone(&dropped1),
+            })),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("start rt1");
+    rt1.registry()
+        .register_project(Project::new(ProjectId::new("track-proj"), "Track"))
+        .await
+        .unwrap();
+
+    let resp = rt1
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "inv-1".into(),
+                idempotency_key: None,
+                request: ClientRequest::InvokeAgentProfile {
+                    project_id: "track-proj".into(),
+                    profile_id: "human-trier".into(),
+                    directive: Some("Run QA".into()),
+                    harness_override: None,
+                    model_override: None,
+                    target_url: None,
+                    launch_hint: None,
+                    target_node: None,
+                },
+            },
+            true,
+        )
+        .await;
+    assert!(
+        matches!(resp, DaemonWireFrame::Response { ok: true, .. }),
+        "InvokeAgentProfile failed: {resp:?}"
+    );
+
+    for _ in 0..40 {
+        if started1.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(started1.load(Ordering::SeqCst), "tracked task should start");
+    assert!(rt1.active_agent_hall_task_count() >= 1);
+
+    // Demote rt1 to Follower via higher-term heartbeat from another leader.
+    let higher_term = rt1.leadership().current_term().saturating_add(5);
+    let (_hb_resp, changed) = rt1.leadership().handle_heartbeat(
+        PeerHeartbeatRequest {
+            term: higher_term,
+            leader_id: NodeId::new("other-leader"),
+            leader_label: "other-leader".into(),
+            leader_addr: "http://127.0.0.1:19991".into(),
+            head_cursor: EventCursor::new(higher_term, 100),
+            known_peers: Vec::new(),
+            leader_harnesses: Vec::new(),
+            mesh_provider: None,
+            leader_platform: NodePlatform::default(),
+            state_epoch: 0,
+            quorum_size: 1,
+            lease_duration_ms: 4000,
+            leader_build: None,
+            staged_releases: Vec::new(),
+            auto_update_enabled: None,
+        },
+        rt1.head_cursor(),
+        None,
+    );
+    assert!(changed);
+    assert!(!rt1.leadership().is_writable_leader());
+    rt1.notify_leadership_changed().await;
+
+    for _ in 0..40 {
+        if dropped1.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        dropped1.load(Ordering::SeqCst),
+        "leadership demotion MUST abort tracked Agent Hall tasks"
+    );
+    assert_eq!(rt1.active_agent_hall_task_count(), 0);
+    rt1.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir1);
+
+    // 2. Daemon shutdown aborts tracked tasks immediately.
+    let dir2 = temp_dir("p2-track-shutdown");
+    let started2 = Arc::new(AtomicBool::new(false));
+    let dropped2 = Arc::new(AtomicBool::new(false));
+    let rt2 = AnvilRuntime::start_with_overrides(
+        test_config(Some(dir2.clone()), "node-shut"),
+        anvil_runtime::AnvilRuntimeOverrides {
+            human_trier: Some(Arc::new(BlockingTrier {
+                started: Arc::clone(&started2),
+                dropped: Arc::clone(&dropped2),
+            })),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("start rt2");
+    rt2.registry()
+        .register_project(Project::new(ProjectId::new("track-proj-2"), "Track 2"))
+        .await
+        .unwrap();
+
+    let resp2 = rt2
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "inv-2".into(),
+                idempotency_key: None,
+                request: ClientRequest::InvokeAgentProfile {
+                    project_id: "track-proj-2".into(),
+                    profile_id: "human-trier".into(),
+                    directive: Some("Run QA".into()),
+                    harness_override: None,
+                    model_override: None,
+                    target_url: None,
+                    launch_hint: None,
+                    target_node: None,
+                },
+            },
+            true,
+        )
+        .await;
+    assert!(
+        matches!(resp2, DaemonWireFrame::Response { ok: true, .. }),
+        "InvokeAgentProfile failed: {resp2:?}"
+    );
+
+    for _ in 0..40 {
+        if started2.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(started2.load(Ordering::SeqCst));
+    rt2.shutdown().await;
+
+    for _ in 0..40 {
+        if dropped2.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        dropped2.load(Ordering::SeqCst),
+        "daemon shutdown MUST abort tracked Agent Hall tasks"
+    );
+    assert_eq!(rt2.active_agent_hall_task_count(), 0);
+    let _ = std::fs::remove_dir_all(&dir2);
 }

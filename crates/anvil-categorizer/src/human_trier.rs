@@ -107,6 +107,12 @@ pub struct HumanTrierOutput {
     pub output_tokens: u64,
     pub cached_input_tokens: u64,
     pub tool_calls_executed: usize,
+    /// True when the underlying model/harness produced empty, truncated, or unstructured output
+    /// missing the required verdict (signaling `ResponderFailed` instead of `ResponderCompleted`).
+    pub incomplete_output: bool,
+    /// Work item IDs actually transitioned to `Completed` during this Human Trier run (empty
+    /// whenever `verdict` is not `"looks_good"` or linked items are ineligible to close).
+    pub completed_work_ids: Vec<String>,
 }
 
 /// Pluggable tool-calling agent port implementing the Human Trier QA harness (`human_trier`).
