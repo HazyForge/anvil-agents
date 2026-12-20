@@ -18762,14 +18762,9 @@ impl AnvilRuntime {
                                     .ok()
                                     .flatten()
                                     .is_some_and(|p| p.properties.builder_paused);
-                                let blocks_auto = rt
-                                    .registry()
-                                    .get_active_lease_for_harness(&project_id, harness)
-                                    .await
-                                    .ok()
-                                    .flatten()
-                                    .is_some_and(|l| l.state.blocks_auto_dispatch());
-                                if !is_paused && !blocks_auto {
+                                // Waiting leases veto fast dispatch inside the manager,
+                                // but their settlement still needs a PM checkpoint.
+                                if !is_paused {
                                     let has_pending_questions = rt
                                         .pending_builder_questions
                                         .lock()
@@ -18809,8 +18804,12 @@ impl AnvilRuntime {
                                     // same-project serialization and `depends_on` ordering.
                                     // Skip fast-dispatch whenever the builder explicitly handed
                                     // off a PM-only action (e.g. `coordinate_worktrees` removal).
-                                    let needs_pm_action =
-                                        settlement_requests_pm_action(settled_text_for_fast);
+                                    let final_reply = last_assistant_text.as_deref().unwrap_or("");
+                                    let needs_pm_action = settlement_requests_pm_action(settled_text_for_fast)
+                                        || settlement_requests_pm_action(final_reply)
+                                        || anvil_project_manager::has_settlement_failure_or_question_signal(final_reply)
+                                        || rt.daemon_store.has_pending_operator_input(project_id.as_str())
+                                            .unwrap_or(true);
                                     if !needs_pm_action
                                         && let Some(outcome) =
                                             anvil_project_manager::try_fast_dispatch_next_queued_item(
@@ -18900,6 +18899,10 @@ impl AnvilRuntime {
                                         // and embed the pre-captured diff summary into `delta_text` so the PM
                                         // does not need to burn an extra `inspect_workspace_diff` turn!
                                         let mut enriched_delta = delta_text;
+                                        if !final_reply.is_empty() && !enriched_delta.contains(final_reply) {
+                                            enriched_delta.push_str("\n\n");
+                                            enriched_delta.push_str(final_reply);
+                                        }
                                         if let Ok(Some(proj)) =
                                             rt.registry().get_project(&project_id).await
                                             && let Some(binding) =
@@ -26291,6 +26294,7 @@ mod builder_error_tests {
                 .is_empty(),
             "list_pending_replies must hide entries whose paired question_prompt is already closed"
         );
+        assert!(!rt.daemon_store.has_pending_operator_input("hazy-trade").unwrap());
         assert_eq!(rt.reconcile_stale_pending_replies_and_emit(), 1);
         assert_eq!(rt.reconcile_stale_pending_replies_and_emit(), 0);
 

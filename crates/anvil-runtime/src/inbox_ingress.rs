@@ -691,6 +691,8 @@ mod tests {
             .upsert_question_prompt(&p, Some("msg-linked-99"))
             .expect("insert prompt with message_id");
 
+        assert!(store.has_pending_operator_input("hazy-trade").unwrap());
+        assert!(!store.has_pending_operator_input("other").unwrap());
         let resolved = store
             .resolve_question_prompts_for_message(
                 "msg-linked-99",
@@ -701,6 +703,7 @@ mod tests {
             .expect("resolve linked prompts");
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].status, QuestionPromptStatus::Answered);
+        assert!(!store.has_pending_operator_input("hazy-trade").unwrap());
 
         let open = store.list_question_prompts(None, false).expect("list open");
         assert!(open.is_empty(), "linked prompt must no longer be pending");

@@ -1960,6 +1960,28 @@ impl DaemonStore {
         })
     }
 
+    pub(crate) fn has_pending_operator_input(&self, project_id: &str) -> Result<bool> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT CASE WHEN EXISTS (
+                    SELECT 1 FROM question_prompts
+                    WHERE lower(project_id) = lower(?1) AND status = 'pending'
+                 ) OR EXISTS (
+                    SELECT 1 FROM pending_replies p
+                    WHERE lower(p.project_id) = lower(?1) AND p.resolved = 0
+                    AND NOT EXISTS (
+                        SELECT 1 FROM question_prompts q
+                        WHERE q.message_id = p.message_id AND q.status <> 'pending'
+                    )
+                 ) THEN 1 ELSE 0 END",
+                params![project_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|pending| pending != 0)
+            .map_err(sqlite_err)
+        })
+    }
+
     pub fn list_question_prompts(
         &self,
         destination: Option<&str>,

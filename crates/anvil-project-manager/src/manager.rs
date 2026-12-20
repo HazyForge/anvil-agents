@@ -1358,7 +1358,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                         "properties": {
                             "work_id": { "type": "string", "description": "Target work item ID (e.g. wi-1)" },
                             "status": { "type": "string", "enum": ["active", "completed", "failed", "queued"] },
-                            "note": { "type": ["string", "null"], "description": "Crisp progress breadcrumb, completion summary, or blocker note" }
+                            "note": { "type": ["string", "null"], "description": "Progress, summary or blocker. To reopen completed/failed work, set status=queued and supply a nonempty reason." }
                         },
                         "required": ["work_id", "status"],
                         "additionalProperties": false
@@ -1462,10 +1462,18 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 )));
                             }
                         }
-                        match reg
-                            .sync_work_status(&pid, &work_id, status, note)
-                            .await
+                        // Only the PM tool may reopen. Automated requeue callers must
+                        // still be fenced against late updates to terminal work.
+                        let result = if status == WorkItemStatus::Queued
+                            && let Some(reason) = note.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                            && let Ok(Some(item)) = reg.get_work_item(&pid, &work_id).await
+                            && matches!(item.status, WorkItemStatus::Completed | WorkItemStatus::Failed)
                         {
+                            reg.reopen(&pid, &work_id, reason, "project_manager").await
+                        } else {
+                            reg.sync_work_status(&pid, &work_id, status, note).await
+                        };
+                        match result {
                             Ok(item) => {
                                 if was_open_before && item.status == WorkItemStatus::Completed {
                                     completed_flag.store(true, Ordering::SeqCst);
@@ -9096,6 +9104,53 @@ pub fn has_settlement_failure_or_question_signal(text: &str) -> bool {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
+    let words = lower
+        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>();
+    if words.iter().any(|word| {
+        matches!(
+            *word,
+            "blocked"
+                | "blocker"
+                | "pause"
+                | "paused"
+                | "pausing"
+                | "incomplete"
+                | "unfinished"
+                | "refuse"
+                | "refused"
+                | "refusing"
+                | "refusal"
+                | "cannot"
+                | "can't"
+                | "unable"
+        )
+    }) {
+        return true;
+    }
+    let normalized = words.join(" ");
+    if [
+        "not complete",
+        "not done",
+        "not finished",
+        "not implemented",
+        "not delivered",
+        "did not complete",
+        "could not",
+        "couldn't",
+        "won't",
+        "will not proceed",
+        "without making edits",
+        "on hold",
+        "awaiting approval",
+        "non completion",
+    ]
+    .iter()
+    .any(|marker| normalized.contains(marker))
+    {
+        return true;
+    }
     let structured_markers = [
         "test result: failed",
         "compilation failed",
@@ -9104,8 +9159,6 @@ pub fn has_settlement_failure_or_question_signal(text: &str) -> bool {
         "need your input",
         "needs user input",
         "waiting for user",
-        "blocked:",
-        "blocker:",
         "panicked at",
         "error[e",
         "fatal:",
@@ -9340,7 +9393,7 @@ pub async fn try_fast_dispatch_next_queued_item(
         return None;
     }
 
-    let active_leases = reg.list_active_leases(pid).await.unwrap_or_default();
+    let active_leases = reg.list_active_leases(pid).await.ok()?;
     if active_leases.iter().any(|l| l.state.blocks_auto_dispatch()) {
         return None;
     }
@@ -9368,9 +9421,8 @@ pub async fn try_fast_dispatch_next_queued_item(
     if active_on_harness.len() != stack.active_items.len() {
         return None;
     }
-    if !active_on_harness.is_empty()
-        && (settled_text.trim().is_empty()
-            || has_settlement_failure_or_question_signal(settled_text))
+    if (!active_on_harness.is_empty() && settled_text.trim().is_empty())
+        || has_settlement_failure_or_question_signal(settled_text)
     {
         return None;
     }
@@ -9477,6 +9529,48 @@ pub async fn try_fast_dispatch_next_queued_item(
     }
     let next_item = next_item?;
 
+    let mut dispatch_prompt = format!(
+        "Continue queued work item `{}` — **{}**\n\n{}",
+        next_item.id, next_item.title, next_item.prompt
+    );
+    if !next_item.steering_notes.is_empty() {
+        dispatch_prompt.push_str("\n\n## Steering Notes\n");
+        for note in &next_item.steering_notes {
+            dispatch_prompt.push_str(&format!("- {}\n", note.directive));
+        }
+    }
+    // This path reuses the project binding without negotiating placement.
+    // Leave constrained work to the PM, even when a capable peer exists.
+    let hint = dispatch_prompt
+        .to_ascii_lowercase()
+        .replace(['*', '`'], "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if active_leases
+        .iter()
+        .any(|lease| lease.claimed_work_ids.contains(&next_item.id))
+        || !anvil_projects::infer_required_capabilities(&hint).is_empty()
+        || [
+            "unsatisfied_platform_requirement",
+            "platform-locked",
+            "macos",
+            "hold dispatch",
+            "hold strictly until",
+            "hold until",
+            "do not dispatch",
+            "do not auto dispatch",
+            "defer dispatch",
+            "wait to dispatch",
+            "don't dispatch",
+            "do not auto-dispatch",
+        ]
+        .iter()
+        .any(|marker| hint.contains(marker))
+    {
+        return None;
+    }
+
     // Capture baseline-aware workspace diff evidence on the ACTUAL executing worker & worktree
     // before releasing the lease & re-dispatching (AA-015 / Cross-Node #7).
     let exec_worker = settling_lease
@@ -9507,6 +9601,14 @@ pub async fn try_fast_dispatch_next_queued_item(
     } else {
         Vec::new()
     };
+
+    // Baseline-aware evidence includes committed changes. Empty commits,
+    // unavailable evidence and unchanged workspaces all need PM review.
+    if files_modified.is_empty()
+        && active_on_harness.iter().any(|item| settling_ids.contains(&item.id) && !item.is_qa_only())
+    {
+        return None;
+    }
 
     // Settle active items cleanly & release their lease atomically so a concurrent release or
     // reassignment cannot be clobbered by a delayed completion (wi-8).
@@ -9578,16 +9680,6 @@ pub async fn try_fast_dispatch_next_queued_item(
     } else {
         None
     };
-    let mut dispatch_prompt = format!(
-        "Continue queued work item `{}` — **{}**\n\n{}",
-        next_item.id, next_item.title, next_item.prompt
-    );
-    if !next_item.steering_notes.is_empty() {
-        dispatch_prompt.push_str("\n\n## Steering Notes\n");
-        for note in &next_item.steering_notes {
-            dispatch_prompt.push_str(&format!("- {}\n", note.directive));
-        }
-    }
     let target = BuilderDispatchTarget {
         worker_id: None,
         explicit_user_override: false,

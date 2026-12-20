@@ -7886,6 +7886,7 @@ async fn read_thread_entries_enforces_output_budget_and_duplicate_read_loop_guar
 
 struct StubPolicyAdapter {
     harness: HarnessKind,
+    changed_files: Vec<String>,
     dispatches: Arc<std::sync::Mutex<Vec<(String, String)>>>,
     ev_tx: broadcast::Sender<anvil_workers::CanonicalThreadEvent>,
     raw_tx: broadcast::Sender<anvil_workers::RawHarnessEmit>,
@@ -7898,6 +7899,7 @@ impl StubPolicyAdapter {
         let (raw_tx, _) = broadcast::channel(16);
         Self {
             harness,
+            changed_files: Vec::new(),
             dispatches: Arc::new(std::sync::Mutex::new(Vec::new())),
             ev_tx,
             raw_tx,
@@ -7945,7 +7947,7 @@ impl anvil_workers::WorkerHarnessAdapter for StubPolicyAdapter {
             head_commit: Some("abc1234".into()),
             status_short: String::new(),
             diff_stat: String::new(),
-            changed_files: Vec::new(),
+            changed_files: self.changed_files.clone(),
             recent_commits: Vec::new(),
             worktrees: Vec::new(),
         })
@@ -8346,7 +8348,9 @@ async fn try_fast_dispatch_honors_active_override_under_strict_lock_and_reverts_
     );
     let workers = WorkerRegistry::new(tmp.clone());
     let agy = Arc::new(StubPolicyAdapter::new(HarnessKind::Agy));
-    let codex = Arc::new(StubPolicyAdapter::new(HarnessKind::Codex));
+    let mut adapter = StubPolicyAdapter::new(HarnessKind::Codex);
+    adapter.changed_files.push("src/lib.rs".into());
+    let codex = Arc::new(adapter);
     workers.register(agy.clone()).await;
     workers.register(codex.clone()).await;
     let (cat_tx, _) = broadcast::channel(32);
@@ -8913,4 +8917,176 @@ async fn specialist_fails_fast_on_missing_or_stale_workspace_without_tmp_fallbac
     );
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn fast_dispatch_defers_unsafe_settlements_and_followups_to_pm() {
+    #[derive(Debug, Clone, Copy)]
+    enum Guard<'a> {
+        NoChanges,
+        Reply(&'a str),
+        Prompt(&'a str),
+        Steering(&'a str),
+        Claimed(LeaseState),
+        PendingQuestion,
+    }
+    use Guard::*;
+    for guard in [
+        NoChanges,
+        Reply("Pausing without making edits"),
+        Reply("**BLOCKED — CANNOT execute (NOT completed)**"),
+        Reply("MANUAL_BLOCKER"),
+        Reply("NOT completed"),
+        Reply("I refuse to proceed"),
+        Prompt("Build with Xcode"),
+        Prompt("Upload to TestFlight"),
+        Prompt("PLATFORM-LOCKED [macos, ios]"),
+        Prompt("UNSATISFIED_PLATFORM_REQUIREMENT"),
+        Prompt("HOLD DISPATCH"),
+        Steering("Hold strictly until reply"),
+        Steering("DO **NOT** dispatch to Linux"),
+        Claimed(LeaseState::Active),
+        Claimed(LeaseState::Negotiating),
+        Claimed(LeaseState::WaitingForUser),
+        PendingQuestion,
+    ] {
+        let implementation = matches!(guard, NoChanges);
+        let pending = matches!(guard, PendingQuestion);
+        let prompt = if let Prompt(text) = guard { text } else { "Next" };
+        let reply = if let Reply(text) = guard { text } else { "Done" };
+        let registry = ProjectRegistry::new(
+            Arc::new(InMemoryProjectStore::new()),
+            Arc::new(InMemoryKnowledgeBase::new()),
+            Arc::new(LocalGitLogReader::new()),
+        );
+        let pid = ProjectId::new("guard");
+        let tmp = std::env::temp_dir().join(format!("guard-{}", uuid::Uuid::new_v4()));
+        let workers = WorkerRegistry::new(tmp.clone());
+        let adapter = Arc::new(StubPolicyAdapter::new(HarnessKind::Codex));
+        workers.register(adapter.clone()).await;
+        let (events, _) = broadcast::channel(32);
+        registry
+            .register_project(
+                Project::new("guard", "Guard")
+                    .with_workspace(
+                        WorkspaceBinding::local(tmp.to_string_lossy().to_string()).with_git_verified(true),
+                    )
+                    .with_preferred_harness(HarnessKind::Codex, "model"),
+            )
+            .await
+            .unwrap();
+        let mut first = NewWorkItem::new("First", "Implement feature");
+        if !implementation {
+            first.delivery_kind = Some(anvil_projects::WorkDeliveryKind::QaOnly);
+        }
+        let active = registry.enqueue(&pid, first).await.unwrap();
+        assert_eq!(active.is_qa_only(), !implementation);
+        let next = registry
+            .enqueue(&pid, NewWorkItem::new("Second", prompt))
+            .await
+            .unwrap();
+        if let Steering(steering) = guard {
+            registry
+                .steer(&pid, Some(&next.id), steering, vec![])
+                .await
+                .unwrap();
+        }
+        registry
+            .sync_work_status(&pid, &active.id, WorkItemStatus::Active, None)
+            .await
+            .unwrap();
+        let mut lease = StackLease::new(
+            "lease",
+            pid.clone(),
+            "thread",
+            WorkerId::local(),
+            HarnessKind::Codex,
+            1,
+            vec![active.id.clone()],
+        );
+        lease.baseline_git_head = Some("abc1234".into());
+        lease.access = LeaseAccess::ReadWrite;
+        if let Claimed(state) = guard {
+            lease.state = state;
+            lease.claimed_work_ids.push(next.id.clone());
+        }
+        registry.upsert_lease(lease).await.unwrap();
+        let outcome = anvil_project_manager::try_fast_dispatch_next_queued_item(
+            &registry,
+            &workers,
+            &events,
+            &pid,
+            HarnessKind::Codex,
+            "thread",
+            reply,
+            std::time::Instant::now(),
+            pending,
+            false,
+        )
+        .await;
+        assert!(outcome.is_none(), "{guard:?}");
+        assert!(adapter.dispatches.lock().unwrap().is_empty());
+        let stack = registry.project_stack(&pid).await.unwrap();
+        assert_eq!(stack.active_items[0].id, active.id);
+        assert_eq!(stack.queued[0].id, next.id);
+        assert_eq!(registry.list_active_leases(&pid).await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn pm_sync_work_status_reopens_terminal_work_only_with_reason() {
+    for status in [WorkItemStatus::Completed, WorkItemStatus::Failed] {
+        let registry = ProjectRegistry::new(
+            Arc::new(InMemoryProjectStore::new()),
+            Arc::new(InMemoryKnowledgeBase::new()),
+            Arc::new(LocalGitLogReader::new()),
+        );
+        let pid = ProjectId::new("recover");
+        registry
+            .register_project(
+                Project::new("recover", "Recover")
+                    .with_workspace(WorkspaceBinding::local("/tmp/recover").with_git_verified(true)),
+            )
+            .await
+            .unwrap();
+        let item = registry
+            .enqueue(&pid, NewWorkItem::new("Fix", "Implement fix"))
+            .await
+            .unwrap();
+        registry
+            .sync_work_status(&pid, &item.id, status, Some("settled".into()))
+            .await
+            .unwrap();
+        let (events, _) = broadcast::channel(32);
+        for reason in ["  ", "Incorrect settlement"] {
+            let mock = MockModel::new()
+                .with_tool_call(
+                    "recover",
+                    "sync_work_status",
+                    json!({"work_id": item.id.as_str(), "status": "queued", "note": reason}),
+                )
+                .with_text("Reviewed.");
+            HarnessProjectOrganizer::new(mock)
+                .handle_trigger(
+                    ProjectFloorTrigger::ThreadCheckpoint {
+                        project_id: pid.clone(),
+                        reason: "agent_settled:codex".into(),
+                        delta_text: "Check settlement.".into(),
+                    },
+                    &registry,
+                    &events,
+                )
+                .await
+                .unwrap();
+            let current = registry.get_work_item(&pid, &item.id).await.unwrap().unwrap();
+            if reason.trim().is_empty() {
+                assert_eq!(current.status, status);
+            } else {
+                assert_eq!(current.status, WorkItemStatus::Queued);
+                assert_eq!(current.reopen_count, 1);
+                assert_eq!(current.last_reopen_reason.as_deref(), Some(reason));
+                assert!(current.result_summary.is_none());
+            }
+        }
+    }
 }
