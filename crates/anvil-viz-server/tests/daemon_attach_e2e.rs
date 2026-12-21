@@ -343,10 +343,31 @@ async fn composable_contexts_roundtrip_over_viz_bridge_and_daemon() {
         .await
         .expect("attach LiveBridge to daemon");
 
-    // 1. Clean by default: zero custom contexts, 8 editable starter templates (including 2 Inbox Law + 2 per-project Hall QA/Recording templates), 4 built-in capabilities.
+    // 1. Clean by default: zero custom contexts, 9 editable starter templates (including
+    //    `product-spec-governance`, 2 Inbox triage templates, and 2 per-project Hall QA/Recording
+    //    templates), 4 built-in capabilities.
     let initial = bridge.list_composable_contexts().await.unwrap();
     assert_eq!(initial["contexts"].as_array().unwrap().len(), 0);
-    assert_eq!(initial["templates"].as_array().unwrap().len(), 8);
+    let templates = initial["templates"].as_array().unwrap();
+    assert_eq!(templates.len(), 9);
+    let template_ids: Vec<&str> = templates
+        .iter()
+        .filter_map(|t| t["id"].as_str())
+        .collect();
+    assert_eq!(
+        template_ids,
+        vec![
+            "direct-to-master",
+            "pause-when-unsure",
+            "single-canonical-code",
+            "verify-before-done",
+            "product-spec-governance",
+            "inbox-signal-hygiene",
+            "inbox-bundle-reviews",
+            "project-qa-playbook",
+            "project-recording-guide",
+        ]
+    );
     assert_eq!(initial["process_contexts"].as_array().unwrap().len(), 4);
 
     // 2. Register a project + upsert a Law and a Guardrail over LiveBridge -> UDS -> anvil-agentd.
