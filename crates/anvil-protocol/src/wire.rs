@@ -1262,6 +1262,15 @@ pub enum ClientRequest {
         entity_id: String,
         tool_name: String,
     },
+    /// Read a project's canonical filesystem-first Product Spec (`docs/PRODUCT_SPEC.md`, fallback KB).
+    GetProjectProductSpec {
+        project_id: String,
+    },
+    /// Operator-only update of a project's canonical Product Spec (`docs/PRODUCT_SPEC.md` + KB cache).
+    UpdateProjectProductSpec {
+        project_id: String,
+        content: String,
+    },
     /// Send a turn inside an in-chat Aside discussion with the omniscient read-only `aside_advisor`
     /// (never fires Categorizer, mutates stacks, or closes open Question Cards).
     SendChatAside {

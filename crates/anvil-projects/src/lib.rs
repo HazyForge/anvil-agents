@@ -9,6 +9,7 @@ pub mod error;
 pub mod git;
 pub mod kb;
 pub mod ports;
+pub mod product_spec;
 pub mod registry;
 pub mod store;
 pub mod types;
@@ -18,6 +19,14 @@ pub use error::{ProjectError, Result};
 pub use git::{LocalGitLogReader, NoopGitLogReader};
 pub use kb::{InMemoryKnowledgeBase, MarkdownKb};
 pub use ports::{GitLogReader, KnowledgeBase, ProjectStore};
+pub use product_spec::{
+    CANONICAL_PRODUCT_SPEC_REL_PATH, MAX_PRODUCT_SPEC_INJECT_CHARS,
+    MAX_PRODUCT_SPEC_WRITE_CHARS, PRODUCT_SPEC_KB_SLUG, PRODUCT_SPEC_SEARCH_REL_PATHS,
+    ProductSpecSourceKind, ResolvedProductSpec, append_settled_decision_markdown,
+    apply_approved_spec_amendment, is_reserved_product_spec_kb_slug, read_repo_product_spec,
+    render_product_spec_prompt_section, resolve_project_product_spec,
+    starter_product_spec_template, write_project_product_spec,
+};
 pub use registry::{AgentProjectHandle, BuilderPolicyUpdate, ProjectRegistry};
 pub use store::InMemoryProjectStore;
 #[cfg(feature = "postgres")]

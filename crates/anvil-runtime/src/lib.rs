@@ -50,11 +50,14 @@ pub use artifacts::{
     NewArtifactInput, ProjectArtifactStore, probe_media_duration_ms, stitch_screenshots_to_mp4,
 };
 pub use attached_tools::{
-    DEFAULT_SELF_UPDATE_USAGE_CONTEXT, EntityAttachedToolManager, HANDLER_SELF_UPDATE_FROM_SOURCE,
-    PendingSelfUpdateReceipt, RuntimeProjectAttachedToolsPort, SelfUpdateInterruptedCheckpoint,
-    SelfUpdateOutcomeRecord, builtin_attachable_tools_catalog, default_attached_tools_for_entity,
-    extract_do_not_interrupt_reason, find_builtin_attachable_tool, git_sha_matches,
-    self_update_parameters_schema, validate_attached_tool_name, verify_pending_self_update_on_boot,
+    DEFAULT_MANAGE_PRODUCT_SPEC_USAGE_CONTEXT, DEFAULT_SELF_UPDATE_USAGE_CONTEXT,
+    EntityAttachedToolManager, HANDLER_MANAGE_PRODUCT_SPEC, HANDLER_SELF_UPDATE_FROM_SOURCE,
+    PendingProductSpecAmendment, PendingSelfUpdateReceipt, RuntimeProjectAttachedToolsPort,
+    SelfUpdateInterruptedCheckpoint, SelfUpdateOutcomeRecord, builtin_attachable_tools_catalog,
+    default_attached_tools_for_entity, extract_do_not_interrupt_reason,
+    find_builtin_attachable_tool, git_sha_matches, manage_product_spec_parameters_schema,
+    maybe_apply_approved_spec_amendment, self_update_parameters_schema,
+    validate_attached_tool_name, verify_pending_self_update_on_boot,
 };
 pub use autonomy::{AutonomyEngine, SlidingWindowBudget};
 pub use browser::{
@@ -127,8 +130,8 @@ pub use readiness::{
     remediation_for_missing_tool, sha256_hex,
 };
 pub use runtime::{
-    AnvilRuntime, AnvilRuntimeConfig, AnvilRuntimeOverrides, request_requires_leader,
-    required_scope_for_request,
+    AnvilRuntime, AnvilRuntimeConfig, AnvilRuntimeOverrides, PersistedPeerEndpoint,
+    request_requires_leader, required_scope_for_request,
 };
 pub use system_ops::{
     HarnessSystemOpsAgent, MeshDiscoveryProbe, PeerConnectResult, PeerOpsPort, PeerProbeReport,

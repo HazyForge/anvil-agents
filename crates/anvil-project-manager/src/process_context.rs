@@ -143,7 +143,7 @@ pub async fn compose_project_contexts_for_agent(
         ),
         None => (&[][..], &[][..], &[][..]),
     };
-    compose_contexts_for_target_with_profile(
+    let mut bundle = compose_contexts_for_target_with_profile(
         &all_contexts,
         project_id.map(ProjectId::as_str),
         proj_attached,
@@ -155,7 +155,28 @@ pub async fn compose_project_contexts_for_agent(
         harness,
         model,
         profile_id,
-    )
+    );
+    // Auto-inject the project's canonical filesystem-first Product Spec (`docs/PRODUCT_SPEC.md`,
+    // fallback `PRODUCT_SPEC.md` or KB `product-spec`) for all project-scoped agent roles so
+    // PM, Builders, Human Trier, and Specialists build around ONE shared operator-owned anchor.
+    if let Some(ref proj) = project
+        && !matches!(
+            role,
+            CompositionRole::SystemOps | CompositionRole::InboxSteward
+        )
+    {
+        let spec =
+            anvil_projects::resolve_project_product_spec(proj, registry.kb().as_ref()).await;
+        if let Some(spec_md) = anvil_projects::render_product_spec_prompt_section(&spec) {
+            if bundle.prompt_markdown.trim().is_empty() {
+                bundle.prompt_markdown = spec_md;
+            } else {
+                bundle.prompt_markdown.push_str("\n\n");
+                bundle.prompt_markdown.push_str(&spec_md);
+            }
+        }
+    }
+    bundle
 }
 
 impl RenderedProcessContexts {

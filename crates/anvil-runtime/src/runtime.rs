@@ -4992,6 +4992,10 @@ impl AnvilRuntime {
         &self.attached_tools
     }
 
+    pub fn daemon_store(&self) -> &Arc<DaemonStore> {
+        &self.daemon_store
+    }
+
     /// Running daemon build metadata (`git_sha`, version, build timestamp, target triple),
     /// populated by `anvil-agentd` on startup.
     pub fn self_build_info(&self) -> Option<anvil_protocol::NodeBuildInfo> {
@@ -11586,6 +11590,8 @@ impl AnvilRuntime {
             | ClientRequest::ListEntityAttachedTools { .. }
             | ClientRequest::UpsertEntityAttachedTool { .. }
             | ClientRequest::DeleteEntityAttachedTool { .. }
+            | ClientRequest::GetProjectProductSpec { .. }
+            | ClientRequest::UpdateProjectProductSpec { .. }
             | ClientRequest::SendChatAside { .. }
             | ClientRequest::ListChatAsides { .. }
             | ClientRequest::ClearChatAside { .. }) => {
@@ -15820,6 +15826,90 @@ impl AnvilRuntime {
                     WireError::new(WireErrorCode::InvalidRequest, err),
                 ),
             },
+            ClientRequest::GetProjectProductSpec { project_id } => {
+                let pid = ProjectId::new(&project_id);
+                match self.registry().get_project(&pid).await {
+                    Ok(Some(project)) => {
+                        let spec = anvil_projects::resolve_project_product_spec(
+                            &project,
+                            self.registry().kb().as_ref(),
+                        )
+                        .await;
+                        let starter = anvil_projects::starter_product_spec_template(
+                            &project.name,
+                            &project.summary,
+                        );
+                        DaemonWireFrame::ok(
+                            req_id,
+                            ClientResponsePayload::Json(json!({
+                                "ok": true,
+                                "canonical_rel_path": anvil_projects::CANONICAL_PRODUCT_SPEC_REL_PATH,
+                                "spec": spec,
+                                "starter_template": starter,
+                            })),
+                        )
+                    }
+                    Ok(None) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(
+                            WireErrorCode::NotFound,
+                            format!("project '{project_id}' not found"),
+                        ),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::Internal, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::UpdateProjectProductSpec {
+                project_id,
+                content,
+            } => {
+                let pid = ProjectId::new(&project_id);
+                match self.registry().get_project(&pid).await {
+                    Ok(Some(project)) => {
+                        match anvil_projects::write_project_product_spec(
+                            &project,
+                            self.registry().kb().as_ref(),
+                            &content,
+                        )
+                        .await
+                        {
+                            Ok(saved) => {
+                                sync_all_projects_stack_contracts(
+                                    &self.registry(),
+                                    &self.workers(),
+                                )
+                                .await;
+                                DaemonWireFrame::ok(
+                                    req_id,
+                                    ClientResponsePayload::Json(json!({
+                                        "ok": true,
+                                        "canonical_rel_path": anvil_projects::CANONICAL_PRODUCT_SPEC_REL_PATH,
+                                        "spec": saved,
+                                    })),
+                                )
+                            }
+                            Err(err) => DaemonWireFrame::err(
+                                req_id,
+                                WireError::new(WireErrorCode::InvalidRequest, err),
+                            ),
+                        }
+                    }
+                    Ok(None) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(
+                            WireErrorCode::NotFound,
+                            format!("project '{project_id}' not found"),
+                        ),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::Internal, err.to_string()),
+                    ),
+                }
+            }
             ClientRequest::SendChatAside {
                 destination,
                 thread_id,
@@ -23611,6 +23701,7 @@ pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
         | ClientRequest::GetClusterUpdateStatus
         | ClientRequest::ListAgentDirectory
         | ClientRequest::ListEntityAttachedTools { .. }
+        | ClientRequest::GetProjectProductSpec { .. }
         | ClientRequest::ListPromptOverrides
         | ClientRequest::GetPromptHistory { .. }
         | ClientRequest::ListInterAgentMessages { .. }
@@ -23734,7 +23825,8 @@ pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
         | ClientRequest::CreateCustomEntity { .. }
         | ClientRequest::UpdateEntityPrivileges { .. }
         | ClientRequest::UpsertEntityAttachedTool { .. }
-        | ClientRequest::DeleteEntityAttachedTool { .. } => AuthScope::Admin,
+        | ClientRequest::DeleteEntityAttachedTool { .. }
+        | ClientRequest::UpdateProjectProductSpec { .. } => AuthScope::Admin,
     }
 }
 
@@ -23874,6 +23966,8 @@ pub fn request_requires_leader(req: &ClientRequest) -> bool {
             | ClientRequest::ListEntityAttachedTools { .. }
             | ClientRequest::UpsertEntityAttachedTool { .. }
             | ClientRequest::DeleteEntityAttachedTool { .. }
+            | ClientRequest::GetProjectProductSpec { .. }
+            | ClientRequest::UpdateProjectProductSpec { .. }
             | ClientRequest::SendChatAside { .. }
             | ClientRequest::ListChatAsides { .. }
             | ClientRequest::ClearChatAside { .. }
@@ -25151,6 +25245,13 @@ impl AnvilRuntime {
                 }
             }
         }
+
+        // If this Question Card was a pending Product Spec amendment proposal and the operator
+        // approved it, write it straight to `<repo>/docs/PRODUCT_SPEC.md` and sync builder contracts!
+        let _ = crate::attached_tools::maybe_apply_approved_spec_amendment(
+            self, &prompt, &answers,
+        )
+        .await;
 
         self.mark_user_activity();
         if prompt.source == QuestionPromptSource::BuilderHarness {

@@ -418,6 +418,10 @@ pub fn build_router_with_static_dir(bridge: LiveBridge, static_dir: Option<PathB
             "/api/agents/entities/{id}/tools/delete",
             post(delete_entity_attached_tool_api),
         )
+        .route(
+            "/api/projects/{project_id}/product-spec",
+            get(get_project_product_spec_api).post(update_project_product_spec_api),
+        )
         .route("/api/traces/messages", get(list_message_traces_api))
         .route("/api/traces/messages/{message_id}", get(get_message_trace_api))
         .route("/api/inbox", get(get_execution_inbox_api))
@@ -4791,6 +4795,43 @@ async fn delete_entity_attached_tool_api(
     };
     match cli
         .delete_entity_attached_tool(&entity_id, &body.tool_name)
+        .await
+    {
+        Ok(result) => (StatusCode::OK, Json(result)),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateProjectProductSpecBody {
+    content: String,
+}
+
+async fn get_project_product_spec_api(
+    State(bridge): State<LiveBridge>,
+    Path(project_id): Path<String>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli.get_project_product_spec(&project_id).await {
+        Ok(result) => (StatusCode::OK, Json(result)),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+    }
+}
+
+async fn update_project_product_spec_api(
+    State(bridge): State<LiveBridge>,
+    Path(project_id): Path<String>,
+    Json(body): Json<UpdateProjectProductSpecBody>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli
+        .update_project_product_spec(&project_id, body.content)
         .await
     {
         Ok(result) => (StatusCode::OK, Json(result)),

@@ -30,7 +30,8 @@ use anvil_project_manager::{ProjectAttachedToolsPort, ResolvedAttachedTool};
 use anvil_projects::{ProjectId, ProjectSignalPacket, ProjectSignalSourceKind};
 use anvil_protocol::{
     BuiltinAttachedToolCatalogEntryDto, EntityAttachedToolDto, EntityAttachedToolKind,
-    NodeBuildInfo, SettingActor, UpsertEntityAttachedToolRequestDto,
+    NodeBuildInfo, QuestionAnswerDto, QuestionOptionDto, QuestionPromptDto, QuestionPromptSource,
+    QuestionPromptStatus, SettingActor, StructuredQuestionDto, UpsertEntityAttachedToolRequestDto,
 };
 use anvil_tools::ProjectManagerTool;
 use anvil_workers::DispatchMode;
@@ -47,11 +48,13 @@ use crate::event_log::DaemonStore;
 use crate::runtime::AnvilRuntime;
 
 pub const HANDLER_SELF_UPDATE_FROM_SOURCE: &str = "self_update_from_source";
+pub const HANDLER_MANAGE_PRODUCT_SPEC: &str = "manage_product_spec";
 
 const META_ENTITY_ATTACHED_TOOLS_JSON: &str = "entities:attached_tools_json";
 const META_ENTITY_ATTACHED_TOOL_TOMBSTONES_JSON: &str = "entities:attached_tool_tombstones_json";
 const META_SELF_UPDATE_PENDING_RECEIPT_JSON: &str = "self_update:pending_receipt_json";
 const META_SELF_UPDATE_LAST_OUTCOME_JSON: &str = "self_update:last_outcome_json";
+const META_PENDING_SPEC_AMENDMENTS_JSON: &str = "product_spec:pending_amendments_json";
 
 const MAX_USAGE_CONTEXT_CHARS: usize = 32_000;
 const MAX_COMMAND_OUTPUT_CHARS: usize = 16_000;
@@ -131,17 +134,83 @@ pub fn self_update_parameters_schema() -> Value {
     })
 }
 
+/// Default operator-editable usage context for `manage_product_spec` attached to Project Managers.
+pub const DEFAULT_MANAGE_PRODUCT_SPEC_USAGE_CONTEXT: &str = "\
+Use `manage_product_spec` to read and evolve this project's canonical operator-owned Product Spec at `docs/PRODUCT_SPEC.md` (read fallback: `PRODUCT_SPEC.md` or KB `product-spec`).\n\
+\n\
+**How to operate around the Product Spec:**\n\
+1. **Build autonomously within the Spec:** You and your builders/reviewers automatically receive `docs/PRODUCT_SPEC.md` in context. Make independent product, UX, and engineering calls freely whenever aligned with the spec or easily reversible — NEVER pester the Execution Inbox with nitty-gritty implementation questions.\n\
+2. **Focus Inbox questions on Spec gaps/boundaries:** Only raise a Question Card when a task hits a genuine spec gap, contradiction, scope boundary, or irreversible product/auth/security direction choice. Frame the question around the Product Spec so one operator answer anchors future work.\n\
+3. **Close the loop after operator answers (`action=\"record_settled_decision\"`):** Whenever the operator answers a product-decision Question Card (`prompt_id`), call `manage_product_spec(action=\"record_settled_decision\", prompt_id=..., title=..., decision=...)`. Anvil verifies `prompt_id` was genuinely answered by the operator for this project and appends a dated entry under `## 6. Settled Product Decisions` in `docs/PRODUCT_SPEC.md` without touching any other section.\n\
+4. **Propose new or refined core Spec sections (`action=\"propose_amendment\"`):** NEVER silently overwrite the core `docs/PRODUCT_SPEC.md`. When a project has no `docs/PRODUCT_SPEC.md` yet (or needs a core section added/updated), call `manage_product_spec(action=\"propose_amendment\", title=..., rationale=..., mode=..., section_heading=..., proposed_markdown=...)`. Anvil posts a 1-click Inbox approval card — when the operator clicks **Approve & write to docs/PRODUCT_SPEC.md**, Anvil automatically applies it to the repo file and updates active builder contracts.";
+
+/// JSON Schema for the built-in `manage_product_spec` tool.
+pub fn manage_product_spec_parameters_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": ["read", "record_settled_decision", "propose_amendment"],
+                "description": "'read' loads live docs/PRODUCT_SPEC.md (or starter template if missing); 'record_settled_decision' appends a verified answered Question Card decision to ## 6. Settled Product Decisions; 'propose_amendment' stages a core spec addition/edit in the Execution Inbox for 1-click operator approval."
+            },
+            "prompt_id": {
+                "type": ["string", "null"],
+                "description": "Required for action='record_settled_decision': the answered Question Card prompt_id (verified against DaemonStore)."
+            },
+            "title": {
+                "type": ["string", "null"],
+                "description": "Short decision or amendment title (e.g. 'Agent Key Lifetime' or 'Initial Product Spec')."
+            },
+            "decision": {
+                "type": ["string", "null"],
+                "description": "Required for action='record_settled_decision': concise summary of the operator's settled product decision."
+            },
+            "rationale": {
+                "type": ["string", "null"],
+                "description": "For action='propose_amendment': why this spec addition or update helps anchor future autonomous work."
+            },
+            "mode": {
+                "type": ["string", "null"],
+                "enum": ["append_section", "replace_full", null],
+                "description": "For action='propose_amendment': 'append_section' (default, appends under section_heading) or 'replace_full' (initial spec draft or full replacement)."
+            },
+            "section_heading": {
+                "type": ["string", "null"],
+                "description": "Target Markdown heading for mode='append_section' (e.g. '## 3. Product Invariants & Non-Negotiables')."
+            },
+            "proposed_markdown": {
+                "type": ["string", "null"],
+                "description": "Required for action='propose_amendment': exact Markdown content to write upon operator approval."
+            }
+        },
+        "required": ["action"],
+        "additionalProperties": false
+    })
+}
+
 /// Canonical catalog of all built-in attachable runtime tools.
 pub fn builtin_attachable_tools_catalog() -> Vec<BuiltinAttachedToolCatalogEntryDto> {
-    vec![BuiltinAttachedToolCatalogEntryDto {
-        handler_id: HANDLER_SELF_UPDATE_FROM_SOURCE.to_string(),
-        default_tool_name: HANDLER_SELF_UPDATE_FROM_SOURCE.to_string(),
-        display_name: "Self-Update From Source".to_string(),
-        description: "Inspect running daemon build vs committed repo HEAD, cooperatively ask active sibling builders for safe stopping points, build release artifacts, and trigger a detached rollback-safe self-update (or .prev rollback).".to_string(),
-        default_usage_context: DEFAULT_SELF_UPDATE_USAGE_CONTEXT.to_string(),
-        parameters_schema: self_update_parameters_schema(),
-        default_scopes: vec!["full".to_string(), "checkpoint".to_string()],
-    }]
+    vec![
+        BuiltinAttachedToolCatalogEntryDto {
+            handler_id: HANDLER_SELF_UPDATE_FROM_SOURCE.to_string(),
+            default_tool_name: HANDLER_SELF_UPDATE_FROM_SOURCE.to_string(),
+            display_name: "Self-Update From Source".to_string(),
+            description: "Inspect running daemon build vs committed repo HEAD, cooperatively ask active sibling builders for safe stopping points, build release artifacts, and trigger a detached rollback-safe self-update (or .prev rollback).".to_string(),
+            default_usage_context: DEFAULT_SELF_UPDATE_USAGE_CONTEXT.to_string(),
+            parameters_schema: self_update_parameters_schema(),
+            default_scopes: vec!["full".to_string(), "checkpoint".to_string()],
+        },
+        BuiltinAttachedToolCatalogEntryDto {
+            handler_id: HANDLER_MANAGE_PRODUCT_SPEC.to_string(),
+            default_tool_name: HANDLER_MANAGE_PRODUCT_SPEC.to_string(),
+            display_name: "Product Spec Steward (docs/PRODUCT_SPEC.md)".to_string(),
+            description: "Read the project's operator-owned docs/PRODUCT_SPEC.md, append verified answered Question Card decisions to Settled Product Decisions, or propose core spec amendments for 1-click Inbox approval.".to_string(),
+            default_usage_context: DEFAULT_MANAGE_PRODUCT_SPEC_USAGE_CONTEXT.to_string(),
+            parameters_schema: manage_product_spec_parameters_schema(),
+            default_scopes: vec!["full".to_string(), "checkpoint".to_string()],
+        },
+    ]
 }
 
 /// Look up a built-in attachable tool catalog entry by `handler_id`.
@@ -154,14 +223,40 @@ pub fn find_builtin_attachable_tool(handler_id: &str) -> Option<BuiltinAttachedT
 
 /// Default built-in entity tool attachments before operator overrides or tombstones.
 ///
-/// Pre-attaches `self_update_from_source` ONLY to `project_manager:anvil-agents`. Operators may
-/// edit its `usage_context`, toggle/remove it, or attach it (or custom command tools) to any entity.
+/// - Pre-attaches `manage_product_spec` to EVERY `project_manager:*` entity so every PM can anchor
+///   around `docs/PRODUCT_SPEC.md` and keep settled operator decisions codified.
+/// - Pre-attaches `self_update_from_source` ONLY to `project_manager:anvil-agents`.
+/// Operators may edit `usage_context`, toggle, delete, or attach tools on any entity.
 pub fn default_attached_tools_for_entity(entity_id: &str) -> Vec<EntityAttachedToolDto> {
     let norm = normalize_entity_id(entity_id);
+    let mut out = Vec::new();
+    let epoch = DateTime::<Utc>::from_timestamp(0, 0).unwrap_or_else(Utc::now);
+
+    if norm.starts_with("project_manager:")
+        && let Some(cat) = find_builtin_attachable_tool(HANDLER_MANAGE_PRODUCT_SPEC)
+    {
+        out.push(EntityAttachedToolDto {
+            tool_name: cat.default_tool_name,
+            entity_id: norm.clone(),
+            display_name: cat.display_name,
+            description: cat.description,
+            usage_context: cat.default_usage_context,
+            backend: EntityAttachedToolKind::Builtin {
+                handler_id: cat.handler_id,
+                config: json!({}),
+            },
+            scopes: cat.default_scopes,
+            enabled: true,
+            builtin_default: true,
+            updated_by: SettingActor::watcher("builtin_default"),
+            updated_at: epoch,
+        });
+    }
+
     if norm == "project_manager:anvil-agents"
         && let Some(cat) = find_builtin_attachable_tool(HANDLER_SELF_UPDATE_FROM_SOURCE)
     {
-        return vec![EntityAttachedToolDto {
+        out.push(EntityAttachedToolDto {
             tool_name: cat.default_tool_name,
             entity_id: norm,
             display_name: cat.display_name,
@@ -175,10 +270,26 @@ pub fn default_attached_tools_for_entity(entity_id: &str) -> Vec<EntityAttachedT
             enabled: true,
             builtin_default: true,
             updated_by: SettingActor::watcher("builtin_default"),
-            updated_at: DateTime::<Utc>::from_timestamp(0, 0).unwrap_or_else(Utc::now),
-        }];
+            updated_at: epoch,
+        });
     }
-    Vec::new()
+    out
+}
+
+/// Durable pending Product Spec amendment awaiting 1-click operator approval on a Question Card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingProductSpecAmendment {
+    pub prompt_id: String,
+    pub project_id: String,
+    pub entity_id: String,
+    pub title: String,
+    pub rationale: String,
+    /// `"append_section"` | `"replace_full"`
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section_heading: Option<String>,
+    pub proposed_markdown: String,
+    pub created_at: DateTime<Utc>,
 }
 
 /// Durable pending receipt persisted immediately before triggering a detached self-update restart.
@@ -533,6 +644,46 @@ impl EntityAttachedToolManager {
         serde_json::from_str::<SelfUpdateOutcomeRecord>(&raw).ok()
     }
 
+    pub fn save_pending_spec_amendment(&self, proposal: PendingProductSpecAmendment) {
+        let _g = store_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.load_pending_spec_amendments_locked();
+        map.insert(proposal.prompt_id.clone(), proposal);
+        self.save_pending_spec_amendments_locked(&map);
+    }
+
+    pub fn take_pending_spec_amendment(
+        &self,
+        prompt_id: &str,
+    ) -> Option<PendingProductSpecAmendment> {
+        let _g = store_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.load_pending_spec_amendments_locked();
+        let found = map.remove(prompt_id.trim());
+        if found.is_some() {
+            self.save_pending_spec_amendments_locked(&map);
+        }
+        found
+    }
+
+    fn load_pending_spec_amendments_locked(
+        &self,
+    ) -> BTreeMap<String, PendingProductSpecAmendment> {
+        self.store
+            .get_meta(META_PENDING_SPEC_AMENDMENTS_JSON)
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_pending_spec_amendments_locked(
+        &self,
+        map: &BTreeMap<String, PendingProductSpecAmendment>,
+    ) {
+        if let Ok(raw) = serde_json::to_string(map) {
+            let _ = self.store.set_meta(META_PENDING_SPEC_AMENDMENTS_JSON, &raw);
+        }
+    }
+
     fn resolve_entity_locked(
         &self,
         key: &str,
@@ -726,6 +877,10 @@ impl ProjectAttachedToolsPort for RuntimeProjectAttachedToolsPort {
                         )
                         .await
                     }
+                    HANDLER_MANAGE_PRODUCT_SPEC => {
+                        execute_manage_product_spec(&self.runtime, entity_id, project_id, args)
+                            .await
+                    }
                     other => Err(format!(
                         "unsupported built-in attached tool handler `{other}`"
                     )),
@@ -904,6 +1059,349 @@ pub async fn verify_pending_self_update_on_boot(runtime: &AnvilRuntime, running:
             body,
         );
         runtime.dock_project_signal(packet);
+    }
+}
+
+// =============================================================================
+// Built-in Handler: `manage_product_spec` (docs/PRODUCT_SPEC.md)
+// =============================================================================
+
+async fn execute_manage_product_spec(
+    runtime: &AnvilRuntime,
+    entity_id: &str,
+    project_id: &ProjectId,
+    args: Value,
+) -> Result<String, String> {
+    let action = args["action"]
+        .as_str()
+        .map(str::trim)
+        .unwrap_or("read")
+        .to_ascii_lowercase();
+    let project = runtime
+        .registry()
+        .get_project(project_id)
+        .await
+        .map_err(|e| format!("project `{project_id}` lookup failed: {e}"))?
+        .ok_or_else(|| format!("project `{project_id}` not found"))?;
+
+    match action.as_str() {
+        "read" => {
+            let spec = anvil_projects::resolve_project_product_spec(
+                &project,
+                runtime.registry().kb().as_ref(),
+            )
+            .await;
+            let starter = if spec.exists {
+                None
+            } else {
+                Some(anvil_projects::starter_product_spec_template(
+                    &project.name,
+                    &project.summary,
+                ))
+            };
+            let payload = json!({
+                "ok": true,
+                "action": "read",
+                "canonical_rel_path": anvil_projects::CANONICAL_PRODUCT_SPEC_REL_PATH,
+                "spec": spec,
+                "starter_template": starter,
+            });
+            Ok(serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string()))
+        }
+        "record_settled_decision" => {
+            let prompt_id = args["prompt_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "record_settled_decision requires an answered `prompt_id`".to_string()
+                })?;
+            let decision = args["decision"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "record_settled_decision requires a non-empty `decision`".to_string())?;
+
+            // Strictly verify against DaemonStore that the operator genuinely answered this prompt
+            // for this project (agents can NEVER forge settled operator decisions).
+            let prompt = runtime
+                .daemon_store()
+                .get_question_prompt(prompt_id)
+                .map_err(|e| format!("lookup prompt `{prompt_id}` failed: {e}"))?
+                .ok_or_else(|| {
+                    format!(
+                        "SECURITY GUARD: question prompt `{prompt_id}` does not exist in DaemonStore"
+                    )
+                })?;
+            if prompt.status != QuestionPromptStatus::Answered {
+                return Err(format!(
+                    "SECURITY GUARD: prompt `{prompt_id}` is `{}` (must be `answered` by the operator before recording in docs/PRODUCT_SPEC.md)",
+                    prompt.status.as_str()
+                ));
+            }
+            if let Some(ref pid_str) = prompt.project_id
+                && !pid_str.trim().is_empty()
+                && !pid_str.trim().eq_ignore_ascii_case(project_id.as_str())
+            {
+                return Err(format!(
+                    "SECURITY GUARD: prompt `{prompt_id}` belongs to project `{pid_str}`, not `{project_id}`"
+                ));
+            }
+
+            let title = args["title"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(prompt.title.as_str());
+            let decided_date = prompt
+                .resolved_at
+                .unwrap_or_else(Utc::now)
+                .format("%Y-%m-%d")
+                .to_string();
+
+            let current = anvil_projects::resolve_project_product_spec(
+                &project,
+                runtime.registry().kb().as_ref(),
+            )
+            .await;
+            let (updated_md, added) = anvil_projects::append_settled_decision_markdown(
+                &current.content,
+                &project.name,
+                &project.summary,
+                prompt_id,
+                title,
+                decision,
+                &decided_date,
+            );
+            let saved = if added {
+                let s = anvil_projects::write_project_product_spec(
+                    &project,
+                    runtime.registry().kb().as_ref(),
+                    &updated_md,
+                )
+                .await?;
+                anvil_project_manager::sync_all_projects_stack_contracts(
+                    &runtime.registry(),
+                    &runtime.workers(),
+                )
+                .await;
+                s
+            } else {
+                current
+            };
+            let payload = json!({
+                "ok": true,
+                "action": "record_settled_decision",
+                "recorded": added,
+                "prompt_id": prompt_id,
+                "source_kind": saved.source_kind.as_str(),
+                "relative_path": saved.relative_path,
+                "absolute_path": saved.absolute_path,
+                "message": if added {
+                    format!("Appended verified operator decision from `{prompt_id}` to {}.", saved.relative_path.as_deref().unwrap_or("KB:product-spec"))
+                } else {
+                    format!("Decision for `{prompt_id}` was already recorded in Product Spec.")
+                }
+            });
+            Ok(serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string()))
+        }
+        "propose_amendment" => {
+            let title = args["title"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "propose_amendment requires a non-empty `title`".to_string())?;
+            let proposed_markdown = args["proposed_markdown"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "propose_amendment requires non-empty `proposed_markdown`".to_string()
+                })?;
+            let mode = args["mode"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("append_section")
+                .to_ascii_lowercase();
+            if mode != "append_section" && mode != "replace_full" {
+                return Err("mode must be 'append_section' or 'replace_full'".to_string());
+            }
+            let section_heading = args["section_heading"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let rationale = args["rationale"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Proposed spec anchor update for operator approval.")
+                .to_string();
+
+            let preview: String = proposed_markdown.chars().take(1_200).collect();
+            let target_hint = section_heading
+                .as_deref()
+                .map(|h| format!(" under `{h}`"))
+                .unwrap_or_default();
+            let q = StructuredQuestionDto {
+                id: "spec_amendment_decision".to_string(),
+                header: Some("Product Spec Proposal".to_string()),
+                question: format!(
+                    "Approve writing this Product Spec update (`{mode}`{target_hint}) to `{}` for `{}`?\n\nRationale: {rationale}\n\n```markdown\n{preview}\n```",
+                    anvil_projects::CANONICAL_PRODUCT_SPEC_REL_PATH,
+                    project.name
+                ),
+                options: vec![
+                    QuestionOptionDto {
+                        label: "Approve & write to docs/PRODUCT_SPEC.md".to_string(),
+                        description: Some(
+                            "Apply this update directly to the repo's docs/PRODUCT_SPEC.md (and refresh active agents)."
+                                .to_string(),
+                        ),
+                        recommended: true,
+                    },
+                    QuestionOptionDto {
+                        label: "Reject (keep current spec)".to_string(),
+                        description: Some("Leave docs/PRODUCT_SPEC.md unchanged.".to_string()),
+                        recommended: false,
+                    },
+                ],
+                multi_select: false,
+                allow_other: true,
+                is_secret: false,
+            };
+
+            let qp = runtime
+                .create_operator_question_prompt(
+                    QuestionPromptSource::AnvilAgent,
+                    format!("Product Spec Proposal ({}): {title}", project.name),
+                    Some(format!(
+                        "Proposed `{mode}` update to `{}`{target_hint}: {rationale}",
+                        anvil_projects::CANONICAL_PRODUCT_SPEC_REL_PATH
+                    )),
+                    Some(project_id.to_string()),
+                    vec![q],
+                )
+                .map_err(|e| format!("failed to publish Product Spec proposal prompt: {e}"))?;
+
+            runtime
+                .attached_tools()
+                .save_pending_spec_amendment(PendingProductSpecAmendment {
+                    prompt_id: qp.prompt_id.clone(),
+                    project_id: project_id.to_string(),
+                    entity_id: entity_id.to_string(),
+                    title: title.to_string(),
+                    rationale,
+                    mode,
+                    section_heading,
+                    proposed_markdown: proposed_markdown.to_string(),
+                    created_at: Utc::now(),
+                });
+
+            let payload = json!({
+                "ok": true,
+                "action": "propose_amendment",
+                "status": "awaiting_operator_approval",
+                "prompt_id": qp.prompt_id,
+                "target_path": anvil_projects::CANONICAL_PRODUCT_SPEC_REL_PATH,
+                "message": "Published Product Spec amendment proposal to the Execution Inbox. Once the operator approves it, Anvil will automatically write it to docs/PRODUCT_SPEC.md and refresh active builder contracts."
+            });
+            Ok(serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string()))
+        }
+        other => Err(format!(
+            "unknown manage_product_spec action '{other}' (expected read|record_settled_decision|propose_amendment)"
+        )),
+    }
+}
+
+/// Hook called by `AnvilRuntime::answer_question_prompt` after the operator answers a Question Card.
+///
+/// If the answered prompt corresponds to a pending [`PendingProductSpecAmendment`] and the operator
+/// approved it, applies the amendment directly to `<repo>/docs/PRODUCT_SPEC.md` (mirroring KB
+/// `product-spec`) and refreshes active builder `stack-contract.md` files automatically.
+pub async fn maybe_apply_approved_spec_amendment(
+    runtime: &AnvilRuntime,
+    prompt: &QuestionPromptDto,
+    answers: &[QuestionAnswerDto],
+) -> Option<String> {
+    let proposal = runtime
+        .attached_tools()
+        .take_pending_spec_amendment(&prompt.prompt_id)?;
+
+    let flat: Vec<String> = answers
+        .iter()
+        .flat_map(QuestionAnswerDto::flattened_values)
+        .collect();
+    let approved = flat.iter().any(|v| {
+        let lower = v.trim().to_ascii_lowercase();
+        lower.starts_with("approve") || lower.contains("write to docs/product_spec.md")
+    });
+    if !approved {
+        info!(
+            prompt_id = %prompt.prompt_id,
+            project_id = %proposal.project_id,
+            "operator rejected Product Spec amendment proposal"
+        );
+        return None;
+    }
+
+    let pid = ProjectId::new(&proposal.project_id);
+    let Ok(Some(project)) = runtime.registry().get_project(&pid).await else {
+        warn!(project_id = %proposal.project_id, "cannot apply approved Product Spec amendment: project missing");
+        return None;
+    };
+    let current = anvil_projects::resolve_project_product_spec(
+        &project,
+        runtime.registry().kb().as_ref(),
+    )
+    .await;
+    let next_md = anvil_projects::apply_approved_spec_amendment(
+        &current.content,
+        &project.name,
+        &project.summary,
+        &proposal.mode,
+        proposal.section_heading.as_deref(),
+        &proposal.proposed_markdown,
+    );
+
+    match anvil_projects::write_project_product_spec(
+        &project,
+        runtime.registry().kb().as_ref(),
+        &next_md,
+    )
+    .await
+    {
+        Ok(saved) => {
+            anvil_project_manager::sync_all_projects_stack_contracts(
+                &runtime.registry(),
+                &runtime.workers(),
+            )
+            .await;
+            let dest = saved
+                .relative_path
+                .as_deref()
+                .unwrap_or(anvil_projects::CANONICAL_PRODUCT_SPEC_REL_PATH);
+            info!(
+                prompt_id = %prompt.prompt_id,
+                project_id = %proposal.project_id,
+                path = %dest,
+                "applied operator-approved Product Spec amendment"
+            );
+            Some(format!(
+                "Applied approved Product Spec amendment `{}` to `{dest}`.",
+                proposal.title
+            ))
+        }
+        Err(err) => {
+            warn!(
+                prompt_id = %prompt.prompt_id,
+                project_id = %proposal.project_id,
+                error = %err,
+                "failed to write approved Product Spec amendment"
+            );
+            None
+        }
     }
 }
 
@@ -2044,13 +2542,24 @@ mod tests {
         let mgr = EntityAttachedToolManager::new(store);
 
         let anvil_tools = mgr.list_for_entity("project_manager:anvil-agents");
-        assert_eq!(anvil_tools.len(), 1);
-        assert_eq!(anvil_tools[0].tool_name, HANDLER_SELF_UPDATE_FROM_SOURCE);
-        assert!(anvil_tools[0].enabled);
-        assert!(anvil_tools[0].usage_context.contains("DO NOT INTERRUPT"));
+        assert_eq!(anvil_tools.len(), 2);
+        let anvil_names: Vec<&str> = anvil_tools.iter().map(|t| t.tool_name.as_str()).collect();
+        assert!(anvil_names.contains(&HANDLER_SELF_UPDATE_FROM_SOURCE));
+        assert!(anvil_names.contains(&HANDLER_MANAGE_PRODUCT_SPEC));
+        let self_upd = anvil_tools
+            .iter()
+            .find(|t| t.tool_name == HANDLER_SELF_UPDATE_FROM_SOURCE)
+            .unwrap();
+        assert!(self_upd.enabled);
+        assert!(self_upd.usage_context.contains("DO NOT INTERRUPT"));
 
-        assert!(mgr.list_for_entity("project_manager:hazy-trade").is_empty());
-        assert!(mgr.list_for_entity("project_manager:wishlist").is_empty());
+        // Sibling PMs get `manage_product_spec` ONLY — NEVER `self_update_from_source`!
+        let hazy_tools = mgr.list_for_entity("project_manager:hazy-trade");
+        assert_eq!(hazy_tools.len(), 1);
+        assert_eq!(hazy_tools[0].tool_name, HANDLER_MANAGE_PRODUCT_SPEC);
+        let wish_tools = mgr.list_for_entity("project_manager:wishlist");
+        assert_eq!(wish_tools.len(), 1);
+        assert_eq!(wish_tools[0].tool_name, HANDLER_MANAGE_PRODUCT_SPEC);
         assert!(mgr.list_for_entity("builder:anvil-agents").is_empty());
     }
 
@@ -2128,7 +2637,9 @@ mod tests {
             )
             .unwrap()
         );
-        assert!(mgr.list_for_entity("project_manager:anvil-agents").is_empty());
+        let after_del = mgr.list_for_entity("project_manager:anvil-agents");
+        assert_eq!(after_del.len(), 1);
+        assert_eq!(after_del[0].tool_name, HANDLER_MANAGE_PRODUCT_SPEC);
 
         // Re-attaching clears the tombstone cleanly.
         mgr.upsert_tool(
@@ -2150,8 +2661,11 @@ mod tests {
         )
         .unwrap();
         let reloaded = mgr.list_for_entity("project_manager:anvil-agents");
-        assert_eq!(reloaded.len(), 1);
-        assert_eq!(reloaded[0].usage_context, "Custom operator guidance.");
+        let self_upd = reloaded
+            .iter()
+            .find(|t| t.tool_name == HANDLER_SELF_UPDATE_FROM_SOURCE)
+            .unwrap();
+        assert_eq!(self_upd.usage_context, "Custom operator guidance.");
     }
 
     #[test]
@@ -2227,8 +2741,12 @@ mod tests {
         let tools = port
             .list_attached_tools("project_manager:demo", &ProjectId::new("demo"))
             .await;
-        assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0].tool_name, "print_env_args");
+        assert!(tools.iter().any(|t| t.tool_name == "print_env_args"));
+        assert!(
+            tools
+                .iter()
+                .any(|t| t.tool_name == HANDLER_MANAGE_PRODUCT_SPEC)
+        );
 
         let out = port
             .invoke_attached_tool(
@@ -2320,5 +2838,105 @@ mod tests {
         assert_eq!(outcome2.status, "rolled_back");
         assert_eq!(outcome2.target_git_sha, "cccc333");
         runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn manage_product_spec_verifies_answered_decisions_and_auto_applies_approved_amendments()
+    {
+        let tmp = std::env::temp_dir().join(format!(
+            "anvil-spec-tool-test-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let runtime = AnvilRuntime::start(AnvilRuntimeConfig::default())
+            .await
+            .unwrap();
+        let proj = Project::new("wishlist", "Wishlist")
+            .with_summary("Private gift wishlists")
+            .with_workspace(WorkspaceBinding::local(tmp.display().to_string()));
+        runtime.registry().register_project(proj).await.unwrap();
+
+        let port = RuntimeProjectAttachedToolsPort::new(runtime.clone());
+        let (tx, _rx) = broadcast::channel(8);
+        let pid = ProjectId::new("wishlist");
+
+        // 1. Forging a settled decision with a bogus prompt_id MUST fail.
+        let forged = port
+            .invoke_attached_tool(
+                "project_manager:wishlist",
+                &pid,
+                HANDLER_MANAGE_PRODUCT_SPEC,
+                json!({
+                    "action": "record_settled_decision",
+                    "prompt_id": "qprompt-fake",
+                    "decision": "Made up decision"
+                }),
+                &tx,
+            )
+            .await
+            .unwrap_err();
+        assert!(forged.contains("SECURITY GUARD"));
+
+        // 2. Propose an initial Product Spec amendment -> lands as Inbox Question Card.
+        let prop_raw = port
+            .invoke_attached_tool(
+                "project_manager:wishlist",
+                &pid,
+                HANDLER_MANAGE_PRODUCT_SPEC,
+                json!({
+                    "action": "propose_amendment",
+                    "title": "Initial Product Spec",
+                    "rationale": "Establish docs/PRODUCT_SPEC.md anchor for Wishlist.",
+                    "mode": "replace_full",
+                    "proposed_markdown": "# Product Spec — Wishlist\n\n## 1. Vision & Target Users\nPrivate gift lists.\n\n## 6. Settled Product Decisions\n"
+                }),
+                &tx,
+            )
+            .await
+            .unwrap();
+        let prop_json: Value = serde_json::from_str(&prop_raw).unwrap();
+        let prompt_id = prop_json["prompt_id"].as_str().unwrap().to_string();
+        assert!(!tmp.join("docs/PRODUCT_SPEC.md").exists());
+
+        // 3. Operator approves the Question Card -> automatically writes docs/PRODUCT_SPEC.md!
+        runtime
+            .answer_question_prompt(
+                &prompt_id,
+                vec![QuestionAnswerDto {
+                    question_id: "spec_amendment_decision".into(),
+                    selected: vec!["Approve & write to docs/PRODUCT_SPEC.md".into()],
+                    other_text: None,
+                }],
+                Some("local_chat"),
+            )
+            .await
+            .unwrap();
+        assert!(tmp.join("docs/PRODUCT_SPEC.md").is_file());
+        let disk_body = std::fs::read_to_string(tmp.join("docs/PRODUCT_SPEC.md")).unwrap();
+        assert!(disk_body.contains("Private gift lists."));
+
+        // 4. Verified answered prompt CAN now be recorded in Settled Product Decisions!
+        let settled_raw = port
+            .invoke_attached_tool(
+                "project_manager:wishlist",
+                &pid,
+                HANDLER_MANAGE_PRODUCT_SPEC,
+                json!({
+                    "action": "record_settled_decision",
+                    "prompt_id": prompt_id,
+                    "title": "Initial Spec Approved",
+                    "decision": "Anchor all Wishlist work on docs/PRODUCT_SPEC.md."
+                }),
+                &tx,
+            )
+            .await
+            .unwrap();
+        let settled_json: Value = serde_json::from_str(&settled_raw).unwrap();
+        assert_eq!(settled_json["recorded"], Value::Bool(true));
+        let final_body = std::fs::read_to_string(tmp.join("docs/PRODUCT_SPEC.md")).unwrap();
+        assert!(final_body.contains("Initial Spec Approved"));
+
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -4381,6 +4381,11 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                     "write_kb_doc requires non-empty `slug`, `title`, and `content`",
                                 ));
                             }
+                            if anvil_projects::is_reserved_product_spec_kb_slug(slug) {
+                                return Ok(ToolOutput::error(
+                                    "KB slug `product-spec` is reserved for the operator-owned Product Spec (`docs/PRODUCT_SPEC.md`). Never overwrite it directly; use `manage_product_spec(action=\"record_settled_decision\", prompt_id=...)` to record verified operator Question Card answers or `manage_product_spec(action=\"propose_amendment\", ...)` to request 1-click Inbox approval.",
+                                ));
+                            }
                             match reg.write_kb(&pid, slug, title, content).await {
                                 Ok(doc) => Ok(ToolOutput::text(format!(
                                     "Saved KB document `{}` (`{}.md`, {} chars) for project `{pid}`.",

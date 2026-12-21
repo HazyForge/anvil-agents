@@ -3416,6 +3416,25 @@ export interface AgentDirectoryDto {
   generated_at: string;
 }
 
+export interface ProjectProductSpecDto {
+  project_id: string;
+  exists: boolean;
+  source_kind: "repo_file" | "kb_fallback" | "missing" | string;
+  relative_path?: string | null;
+  absolute_path?: string | null;
+  content: string;
+  total_chars: number;
+  truncated_for_prompt: boolean;
+  updated_at?: string | null;
+}
+
+export interface ProjectProductSpecResponse {
+  ok: boolean;
+  canonical_rel_path: string;
+  spec: ProjectProductSpecDto;
+  starter_template?: string | null;
+}
+
 export interface InterAgentRouteRequestDto {
   from_entity_id: string;
   target_entity_id?: string | null;

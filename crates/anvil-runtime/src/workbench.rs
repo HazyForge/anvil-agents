@@ -3030,6 +3030,48 @@ impl AnvilRuntime {
             }
         }
 
+        // Canonical filesystem-first Product Spec (`docs/PRODUCT_SPEC.md`, fallback KB `product-spec`)
+        if let Some(ref proj) = project
+            && !matches!(canonical_role, "system_ops" | "inbox_steward")
+        {
+            let spec = anvil_projects::resolve_project_product_spec(
+                proj,
+                self.registry().kb().as_ref(),
+            )
+            .await;
+            if let Some(spec_md) = anvil_projects::render_product_spec_prompt_section(&spec) {
+                let chars = spec_md.chars().count();
+                let rel_label = spec
+                    .relative_path
+                    .as_deref()
+                    .unwrap_or(anvil_projects::CANONICAL_PRODUCT_SPEC_REL_PATH);
+                active_instructions.push(ContextSelectionItemDto {
+                    id: "project_product_spec".to_string(),
+                    category: "instructions".to_string(),
+                    title: format!("Product Spec Anchor ({rel_label})"),
+                    source: spec
+                        .absolute_path
+                        .clone()
+                        .unwrap_or_else(|| format!("kb:{}/product-spec", proj.id)),
+                    chars,
+                    estimated_tokens: estimate_tokens(chars),
+                    selection_reason: format!(
+                        "Operator-owned Product Spec auto-injected for `{canonical_role}` (source={})",
+                        spec.source_kind.as_str()
+                    ),
+                    preview: Some(truncate_preview(&spec.content, 200)),
+                    full_content: Some(spec.content),
+                    origin_kind: Some(spec.source_kind.as_str().to_string()),
+                    origin_label: Some("Product Spec Anchor".to_string()),
+                    origin_location: spec
+                        .absolute_path
+                        .or_else(|| Some(rel_label.to_string())),
+                    injection_channel: Some("system_prompt / stack-contract (auto-composed)".to_string()),
+                    source_node_id: pid_opt.as_ref().map(|p| format!("fs:{p}")),
+                });
+            }
+        }
+
         // 4. Skills (role-accurate: only Builder and Specialist inject skills; load actual SKILL.md when present)
         let workspace_path = project
             .as_ref()

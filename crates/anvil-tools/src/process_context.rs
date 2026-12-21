@@ -1245,6 +1245,31 @@ pub fn starter_context_templates() -> Vec<ComposableContext> {
         .with_targets([ContextTarget::Auto])
         .with_priority(65),
         ComposableContext::new(
+            "product-spec-governance",
+            "Product Spec Anchor & Autonomy Boundary",
+            ContextKind::Law,
+            "Every project repository anchors product behavior to one canonical, operator-owned Markdown file at `docs/PRODUCT_SPEC.md` (read fallback: `PRODUCT_SPEC.md`).\n\
+             1. **Act independently inside the Spec:** Make autonomous product, UX, and engineering decisions freely whenever a choice is implied by, aligned with, or easily reversible under `docs/PRODUCT_SPEC.md`. Do NOT interrupt the operator in the Execution Inbox with nitty-gritty implementation details or low-risk reversible defaults — ship cleanly and note non-obvious calls briefly in your completion summary.\n\
+             2. **Direct Inbox questions to the Spec level:** Escalate via a structured Question Card ONLY when you encounter a genuine spec gap, contradiction, scope-boundary change, or irreversible product/auth/security direction trade-off (or when genuinely uncertain about high-impact intent). Frame the question around the Product Spec so one operator decision anchors all future work.\n\
+             3. **Operator owns the core Spec:** Coding builders and reviewers MUST NOT silently overwrite `docs/PRODUCT_SPEC.md` (or KB `product-spec`).\n\
+             4. **Closed-loop Spec evolution:** After the operator answers a product-decision Question Card, the Project Manager records the verified answer into `docs/PRODUCT_SPEC.md` under `## 6. Settled Product Decisions` via `manage_product_spec(action=\"record_settled_decision\", prompt_id=...)`. When a project lacks `docs/PRODUCT_SPEC.md` or needs a core section refined, propose an update via `manage_product_spec(action=\"propose_amendment\", ...)` for 1-click Inbox approval.",
+        )
+        .with_short_label("SPEC·LAW")
+        .with_description(
+            "Standardizes `docs/PRODUCT_SPEC.md` as the operator-owned product anchor, empowers independent agent decisions inside the spec, and focuses Inbox questions on genuine spec-level decisions.",
+        )
+        .with_responsibility(ContextResponsibility::General)
+        .with_scope(ContextScope::Global)
+        .with_targets([
+            ContextTarget::Auto,
+            ContextTarget::ProjectManager,
+            ContextTarget::Builders,
+            ContextTarget::MasterDriver,
+            ContextTarget::Specialists,
+            ContextTarget::HumanTrier,
+        ])
+        .with_priority(85),
+        ComposableContext::new(
             "inbox-signal-hygiene",
             "Inbox Signal Hygiene & Deduplication",
             ContextKind::Law,
@@ -1869,6 +1894,7 @@ mod tests {
             ids,
             vec![
                 "pause-when-unsure",
+                "product-spec-governance",
                 "direct-to-master",
                 "verify-before-done",
                 "single-canonical-code",
@@ -1896,7 +1922,7 @@ mod tests {
             None,
         );
         let pm_ids: Vec<&str> = pm_bundle.active.iter().map(|c| c.id.as_str()).collect();
-        assert_eq!(pm_ids, vec!["pause-when-unsure"]);
+        assert_eq!(pm_ids, vec!["pause-when-unsure", "product-spec-governance"]);
         assert!(pm_bundle
             .skipped
             .iter()

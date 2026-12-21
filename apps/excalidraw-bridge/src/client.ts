@@ -69,6 +69,7 @@ import type {
   ProfileCatalogDto,
   ProfileSeedMode,
   ProjectMetaSnapshot,
+  ProjectProductSpecResponse,
   ProjectAgentTuning,
   ProjectPropertiesSnapshot,
   QuestionAnswer,
@@ -1143,6 +1144,15 @@ export const bridgeApi = {
     postJson<{ ok: boolean; entity_id: string; tool_name: string; deleted: boolean }>(
       `/api/agents/entities/${encodeURIComponent(entityId)}/tools/delete`,
       { tool_name: toolName }
+    ),
+  getProjectProductSpec: (projectId: string) =>
+    getJson<ProjectProductSpecResponse>(
+      `/api/projects/${encodeURIComponent(projectId)}/product-spec`
+    ),
+  updateProjectProductSpec: (projectId: string, content: string) =>
+    postJson<ProjectProductSpecResponse>(
+      `/api/projects/${encodeURIComponent(projectId)}/product-spec`,
+      { content }
     ),
   reset: () =>
     postJson<{ ok: boolean; recovery_snapshot_id?: string | null }>("/api/reset"),

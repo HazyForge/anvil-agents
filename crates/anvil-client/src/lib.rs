@@ -2721,6 +2721,36 @@ impl DaemonClient {
         .await
     }
 
+    pub async fn get_project_product_spec(
+        &self,
+        project_id: &str,
+    ) -> Result<serde_json::Value, String> {
+        self.call_json(
+            ClientRequest::GetProjectProductSpec {
+                project_id: project_id.to_string(),
+            },
+            "get_project_product_spec",
+            false,
+        )
+        .await
+    }
+
+    pub async fn update_project_product_spec(
+        &self,
+        project_id: &str,
+        content: String,
+    ) -> Result<serde_json::Value, String> {
+        self.call_json(
+            ClientRequest::UpdateProjectProductSpec {
+                project_id: project_id.to_string(),
+                content,
+            },
+            "update_project_product_spec",
+            true,
+        )
+        .await
+    }
+
     pub async fn send_chat_aside(
         &self,
         destination: Option<String>,
