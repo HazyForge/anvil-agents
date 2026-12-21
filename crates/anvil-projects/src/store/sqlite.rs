@@ -964,7 +964,7 @@ impl ProjectStore for SqliteProjectStore {
                     out.push(row.map_err(sqlite_err)??);
                 }
             } else {
-                let cap = limit as i64;
+                let cap = i64::try_from(limit).unwrap_or(i64::MAX);
                 let mut stmt = conn
                     .prepare(
                         "SELECT project_id, lease_id, thread_id, worker_id, harness_kind, stack_revision,

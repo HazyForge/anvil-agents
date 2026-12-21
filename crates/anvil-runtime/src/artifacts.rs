@@ -6,7 +6,7 @@
 //! unpinned artifacts, and preserves explicitly pinned/saved artifacts forever.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anvil_projects::{
     ArtifactKind, ArtifactPurgeSummary, ArtifactRetentionPolicy, ArtifactSourceKind,
@@ -15,12 +15,17 @@ use anvil_projects::{
 };
 use chrono::Utc;
 use sha2::{Digest, Sha256};
+use tokio::io::AsyncReadExt;
+
+/// Maximum single-file artifact ingest size (128 MiB) enforced via pre-read metadata + `take()`.
+pub const DEFAULT_MAX_ARTIFACT_INGEST_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Canonical artifact storage & retention controller rooted at `<data_dir>/artifacts`.
 #[derive(Debug, Clone)]
 pub struct ProjectArtifactStore {
     root_dir: PathBuf,
     retention_config: ProjectArtifactRetentionConfig,
+    max_ingest_bytes: u64,
 }
 
 /// Parameters for storing a new artifact into a project's dedicated artifact directory.
@@ -43,11 +48,26 @@ impl ProjectArtifactStore {
         Self {
             root_dir,
             retention_config,
+            max_ingest_bytes: DEFAULT_MAX_ARTIFACT_INGEST_BYTES,
         }
+    }
+
+    pub fn with_max_ingest_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_ingest_bytes = max_bytes.max(1);
+        self
+    }
+
+    pub fn max_ingest_bytes(&self) -> u64 {
+        self.max_ingest_bytes
     }
 
     pub fn root_dir(&self) -> &Path {
         &self.root_dir
+    }
+
+    pub fn project_staging_root(&self, project_id: &ProjectId) -> PathBuf {
+        let proj_seg = sanitize_profile_id(project_id.as_str());
+        self.root_dir.join(proj_seg).join(".staging")
     }
 
     pub fn retention_config(&self) -> ProjectArtifactRetentionConfig {
@@ -93,40 +113,180 @@ impl ProjectArtifactStore {
     }
 
     /// Resolve a stored `storage_rel_path` strictly inside `self.root_dir`, rejecting any path
-    /// traversal or symlink escape outside the artifact root.
+    /// traversal, non-normal component, or symlink escape outside the artifact root (`L2`).
     pub fn resolve_artifact_path(&self, storage_rel_path: &str) -> std::result::Result<PathBuf, String> {
-        let trimmed = storage_rel_path.trim().trim_start_matches('/');
-        if trimmed.is_empty() || trimmed.contains("..") {
+        let trimmed = storage_rel_path.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('/')
+            || trimmed.starts_with('\\')
+            || trimmed.contains('\\')
+            || trimmed.contains('\0')
+        {
+            return Err("invalid artifact storage path".to_string());
+        }
+        // Reject empty segments (`//`), `.`, and `..` before `Path::components()` (which
+        // normalizes away interior `.` segments).
+        if trimmed
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            return Err("invalid artifact storage path segment".to_string());
+        }
+        let mut clean_rel = PathBuf::new();
+        for comp in Path::new(trimmed).components() {
+            match comp {
+                Component::Normal(seg) => clean_rel.push(seg),
+                _ => return Err("invalid artifact storage path component".to_string()),
+            }
+        }
+        if clean_rel.as_os_str().is_empty() {
             return Err("invalid artifact storage path".to_string());
         }
         let _ = std::fs::create_dir_all(&self.root_dir);
         let canon_root = std::fs::canonicalize(&self.root_dir)
-            .unwrap_or_else(|_| self.root_dir.clone());
-        let candidate = canon_root.join(trimmed);
-        if candidate.exists() {
-            let canon_file = std::fs::canonicalize(&candidate)
+            .map_err(|e| format!("failed to canonicalize artifact storage root: {e}"))?;
+
+        // Inspect each path component with `symlink_metadata()` to reject existing & dangling symlinks.
+        let mut cur = canon_root.clone();
+        for comp in clean_rel.components() {
+            if let Component::Normal(seg) = comp {
+                cur.push(seg);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err("artifact path cannot traverse or reference symlinks".to_string());
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err(format!("failed inspecting artifact path: {err}"));
+                    }
+                }
+            }
+        }
+
+        if std::fs::symlink_metadata(&cur).is_ok() {
+            let canon_file = std::fs::canonicalize(&cur)
                 .map_err(|e| format!("failed to resolve artifact path: {e}"))?;
             if !canon_file.starts_with(&canon_root) {
                 return Err("artifact path escapes artifact storage root".to_string());
             }
             Ok(canon_file)
         } else {
-            Ok(candidate)
+            Ok(cur)
         }
     }
 
+    /// Validate that `source_path` resolves to a canonical regular file strictly inside at least
+    /// one canonical directory in `allowed_roots` (`C4`).
+    pub fn validate_source_path_in_roots(
+        source_path: &Path,
+        allowed_roots: &[PathBuf],
+    ) -> std::result::Result<PathBuf, String> {
+        let canon_source = std::fs::canonicalize(source_path).map_err(|e| {
+            format!(
+                "artifact source path '{}' cannot be resolved: {e}",
+                source_path.display()
+            )
+        })?;
+        let meta = std::fs::metadata(&canon_source).map_err(|e| {
+            format!(
+                "artifact source path '{}' metadata unavailable: {e}",
+                source_path.display()
+            )
+        })?;
+        if !meta.is_file() {
+            return Err(format!(
+                "artifact source path '{}' must be a regular file",
+                source_path.display()
+            ));
+        }
+        let allowed = allowed_roots.iter().any(|root| {
+            std::fs::canonicalize(root)
+                .map(|cr| canon_source.starts_with(&cr))
+                .unwrap_or(false)
+        });
+        if !allowed {
+            return Err(format!(
+                "artifact source path '{}' is outside the project's bound workspace and staging roots",
+                source_path.display()
+            ));
+        }
+        Ok(canon_source)
+    }
+
+    /// Copy an existing file strictly within `allowed_roots` into dedicated per-project artifact
+    /// storage, enforcing regular-file checks, containment, and strict byte caps (`C4`).
+    pub async fn ingest_file_from_allowed_roots(
+        &self,
+        registry: &ProjectRegistry,
+        source_path: &Path,
+        allowed_roots: &[PathBuf],
+        input: NewArtifactInput,
+    ) -> std::result::Result<ProjectArtifact, String> {
+        let canon_source = Self::validate_source_path_in_roots(source_path, allowed_roots)?;
+        self.ingest_file(registry, &canon_source, input).await
+    }
+
     /// Copy an existing file (e.g. a screenshot, chart, or rendered MP4) into dedicated per-project
-    /// artifact storage, persist metadata into `registry`, and enforce retention budgets.
+    /// artifact storage, persist metadata into `registry`, and enforce regular-file + size caps (`C4`).
     pub async fn ingest_file(
         &self,
         registry: &ProjectRegistry,
         source_path: &Path,
         mut input: NewArtifactInput,
     ) -> std::result::Result<ProjectArtifact, String> {
-        let bytes = tokio::fs::read(source_path)
+        let canon_source = tokio::fs::canonicalize(source_path).await.map_err(|e| {
+            format!(
+                "failed resolving artifact source '{}': {e}",
+                source_path.display()
+            )
+        })?;
+        let meta = tokio::fs::metadata(&canon_source).await.map_err(|e| {
+            format!(
+                "failed inspecting artifact source '{}': {e}",
+                source_path.display()
+            )
+        })?;
+        if !meta.is_file() {
+            return Err(format!(
+                "artifact source '{}' must be a regular file",
+                source_path.display()
+            ));
+        }
+        let max_bytes = self.max_ingest_bytes;
+        if meta.len() > max_bytes {
+            return Err(format!(
+                "artifact source '{}' ({} bytes) exceeds maximum allowed size ({} bytes)",
+                source_path.display(),
+                meta.len(),
+                max_bytes
+            ));
+        }
+        let file = tokio::fs::File::open(&canon_source).await.map_err(|e| {
+            format!(
+                "failed opening artifact source '{}': {e}",
+                source_path.display()
+            )
+        })?;
+        let mut bytes = Vec::with_capacity((meta.len() as usize).min(1024 * 1024));
+        file.take(max_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)
             .await
-            .map_err(|e| format!("failed reading artifact source '{}': {e}", source_path.display()))?;
-        let ext = source_path
+            .map_err(|e| {
+                format!(
+                    "failed reading artifact source '{}': {e}",
+                    source_path.display()
+                )
+            })?;
+        if (bytes.len() as u64) > max_bytes {
+            return Err(format!(
+                "artifact source '{}' exceeds maximum allowed size ({} bytes)",
+                source_path.display(),
+                max_bytes
+            ));
+        }
+        let ext = canon_source
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("bin")
@@ -137,7 +297,7 @@ impl ProjectArtifactStore {
                 "mp4" | "webm" | "mov" | "mkv" | "m4v" | "mp3" | "wav" | "ogg" | "m4a" | "flac"
             )
         {
-            input.duration_ms = probe_media_duration_ms(source_path).await;
+            input.duration_ms = probe_media_duration_ms(&canon_source).await;
         }
         self.ingest_bytes(registry, &bytes, &ext, None, input).await
     }
@@ -646,6 +806,118 @@ mod tests {
         assert_eq!(summary.purged_expired, 1);
         assert_eq!(summary.pinned_preserved, 1);
         assert!(store.resolve_artifact_path(&pinned_art.storage_rel_path).unwrap().is_file());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn artifact_ingest_enforces_root_jail_size_cap_and_path_component_safety() {
+        let tmp = std::env::temp_dir().join(format!(
+            "anvil-artifact-sec-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let ws = tmp.join("ws");
+        let outside = tmp.join("outside");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let store_dir = tmp.join("artifacts");
+        let registry = ProjectRegistry::new(
+            Arc::new(InMemoryProjectStore::new()),
+            Arc::new(InMemoryKnowledgeBase::new()),
+            Arc::new(NoopGitLogReader),
+        );
+        let pid = ProjectId::new("sec-app");
+        registry
+            .register_project(anvil_projects::Project::new(pid.clone(), "Sec App"))
+            .await
+            .unwrap();
+
+        let store = ProjectArtifactStore::new(
+            store_dir.clone(),
+            ProjectArtifactRetentionConfig::default(),
+        )
+        .with_max_ingest_bytes(64);
+
+        let inside_ok = ws.join("shot.png");
+        std::fs::write(&inside_ok, vec![0x89u8; 32]).unwrap();
+        let inside_big = ws.join("huge.png");
+        std::fs::write(&inside_big, vec![0x89u8; 128]).unwrap();
+        let outside_secret = outside.join("secret.txt");
+        std::fs::write(&outside_secret, b"TOP_SECRET").unwrap();
+
+        let mk_input = || NewArtifactInput {
+            project_id: pid.clone(),
+            title: "Test".into(),
+            caption: None,
+            source_kind: ArtifactSourceKind::Operator,
+            source_id: None,
+            backing_project_id: None,
+            work_item_id: None,
+            requested_by_user: false,
+            retention_override: None,
+            duration_ms: None,
+        };
+
+        // 1. Inside allowed root & under byte cap succeeds.
+        let ok = store
+            .ingest_file_from_allowed_roots(&registry, &inside_ok, std::slice::from_ref(&ws), mk_input())
+            .await
+            .expect("valid in-workspace artifact should ingest");
+        assert_eq!(ok.size_bytes, 32);
+
+        // 2. Outside allowed root rejected (C4).
+        let out_err = store
+            .ingest_file_from_allowed_roots(
+                &registry,
+                &outside_secret,
+                std::slice::from_ref(&ws),
+                mk_input(),
+            )
+            .await
+            .unwrap_err();
+        assert!(out_err.contains("outside"), "got {out_err}");
+
+        // 3. Oversized file rejected via metadata + take() cap (C4).
+        let big_err = store
+            .ingest_file_from_allowed_roots(&registry, &inside_big, std::slice::from_ref(&ws), mk_input())
+            .await
+            .unwrap_err();
+        assert!(big_err.contains("exceeds maximum allowed size"), "got {big_err}");
+
+        // 4. Directory / non-regular path rejected (C4).
+        let dir_err = store
+            .ingest_file_from_allowed_roots(&registry, &ws, std::slice::from_ref(&ws), mk_input())
+            .await
+            .unwrap_err();
+        assert!(dir_err.contains("regular file"), "got {dir_err}");
+
+        // 5. L2: `resolve_artifact_path` rejects leading slash, `..`, `.`, backslash, and symlinks.
+        assert!(store.resolve_artifact_path("/etc/passwd").is_err());
+        assert!(store.resolve_artifact_path("../escape.png").is_err());
+        assert!(store.resolve_artifact_path("sec-app/./shot.png").is_err());
+        assert!(store.resolve_artifact_path("sec-app\\shot.png").is_err());
+        #[cfg(unix)]
+        {
+            std::fs::create_dir_all(store_dir.join("sec-app")).unwrap();
+            std::os::unix::fs::symlink(&outside_secret, store_dir.join("sec-app/link.txt"))
+                .unwrap();
+            assert!(store.resolve_artifact_path("sec-app/link.txt").is_err());
+
+            // Symlink inside ws pointing outside must also be rejected by `ingest_file_from_allowed_roots`.
+            std::os::unix::fs::symlink(&outside_secret, ws.join("escape.txt")).unwrap();
+            assert!(
+                store
+                    .ingest_file_from_allowed_roots(
+                        &registry,
+                        &ws.join("escape.txt"),
+                        std::slice::from_ref(&ws),
+                        mk_input()
+                    )
+                    .await
+                    .is_err()
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

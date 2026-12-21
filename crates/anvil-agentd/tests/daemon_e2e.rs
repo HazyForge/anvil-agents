@@ -2517,7 +2517,7 @@ async fn profile_switch_and_snapshot_restore_replicate_to_follower_via_state_epo
         "node-wsl-profiles",
         port_wsl,
         vec![addr_arch.clone()],
-        None,
+        Some("test-profiles-cluster-tok".into()),
     );
     cfg_wsl.node_label = Some("ubuntu-wsl".into());
     cfg_wsl.advertise_addr = Some(addr_wsl.clone());
@@ -2542,7 +2542,7 @@ async fn profile_switch_and_snapshot_restore_replicate_to_follower_via_state_epo
         "node-arch-profiles",
         port_arch,
         vec![addr_wsl.clone()],
-        None,
+        Some("test-profiles-cluster-tok".into()),
     );
     cfg_arch.node_label = Some("archlinux".into());
     cfg_arch.advertise_addr = Some(addr_arch.clone());
@@ -2701,7 +2701,7 @@ async fn leader_inspects_remote_follower_fs_tree_and_file_diff_over_peer_rpc() {
         "node-wsl-fs",
         port_wsl,
         vec![addr_arch.clone()],
-        None,
+        Some("test-fs-cluster-tok".into()),
     );
     cfg_wsl.node_label = Some("ubuntu-wsl".into());
     cfg_wsl.advertise_addr = Some(addr_wsl.clone());
@@ -2726,7 +2726,7 @@ async fn leader_inspects_remote_follower_fs_tree_and_file_diff_over_peer_rpc() {
         "node-arch-fs",
         port_arch,
         vec![addr_wsl.clone()],
-        None,
+        Some("test-fs-cluster-tok".into()),
     );
     cfg_arch.node_label = Some("archlinux".into());
     cfg_arch.advertise_addr = Some(addr_arch.clone());
@@ -5592,7 +5592,7 @@ async fn cn1_remote_checkpoints_capture_owner_node_repo_and_surface_unavailable_
         "node-ubuntu-cn1",
         port_wsl,
         vec![addr_arch.clone()],
-        None,
+        Some("test-cn1-cluster-tok".into()),
     );
     cfg_wsl.node_label = Some("ubuntu-wsl".into());
     cfg_wsl.advertise_addr = Some(addr_wsl.clone());
@@ -5614,7 +5614,7 @@ async fn cn1_remote_checkpoints_capture_owner_node_repo_and_surface_unavailable_
         "node-arch-cn1",
         port_arch,
         vec![addr_wsl.clone()],
-        None,
+        Some("test-cn1-cluster-tok".into()),
     );
     cfg_arch.node_label = Some("archlinux".into());
     cfg_arch.advertise_addr = Some(addr_arch.clone());
@@ -5757,7 +5757,7 @@ async fn anv27_28_29_cn2_3_6_7_complete_state_replication_conflicts_replicas_and
         "node-ubuntu-full",
         port_wsl,
         vec![addr_arch.clone()],
-        None,
+        Some("test-full-cluster-tok".into()),
     );
     cfg_wsl.node_label = Some("ubuntu-wsl".into());
     cfg_wsl.advertise_addr = Some(addr_wsl.clone());
@@ -5779,7 +5779,7 @@ async fn anv27_28_29_cn2_3_6_7_complete_state_replication_conflicts_replicas_and
         "node-arch-full",
         port_arch,
         vec![addr_wsl.clone()],
-        None,
+        Some("test-full-cluster-tok".into()),
     );
     cfg_arch.node_label = Some("archlinux".into());
     cfg_arch.advertise_addr = Some(addr_arch.clone());
@@ -6348,7 +6348,13 @@ async fn anv30_cn4_simultaneous_builders_2_1_0_consistent_across_resources_capac
     let addr_wsl = format!("http://127.0.0.1:{port_wsl}");
     let addr_arch = format!("http://127.0.0.1:{port_arch}");
 
-    let mut cfg_wsl = fast_node_config(dir_wsl.clone(), "node-ubuntu-30", port_wsl, vec![addr_arch.clone()], None);
+    let mut cfg_wsl = fast_node_config(
+        dir_wsl.clone(),
+        "node-ubuntu-30",
+        port_wsl,
+        vec![addr_arch.clone()],
+        Some("test-30-cluster-tok".into()),
+    );
     cfg_wsl.node_label = Some("ubuntu-wsl".into());
     cfg_wsl.advertise_addr = Some(addr_wsl.clone());
     cfg_wsl.failover_policy = FailoverPolicy::Availability;
@@ -6361,7 +6367,13 @@ async fn anv30_cn4_simultaneous_builders_2_1_0_consistent_across_resources_capac
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
 
-    let mut cfg_arch = fast_node_config(dir_arch.clone(), "node-arch-30", port_arch, vec![addr_wsl.clone()], None);
+    let mut cfg_arch = fast_node_config(
+        dir_arch.clone(),
+        "node-arch-30",
+        port_arch,
+        vec![addr_wsl.clone()],
+        Some("test-30-cluster-tok".into()),
+    );
     cfg_arch.node_label = Some("archlinux".into());
     cfg_arch.advertise_addr = Some(addr_arch.clone());
     cfg_arch.failover_policy = FailoverPolicy::Availability;
@@ -6628,7 +6640,13 @@ async fn anv27_snapshot_recovery_and_active_build_failover_countable_side_effect
     let addr_wsl = format!("http://127.0.0.1:{port_wsl}");
     let addr_arch = format!("http://127.0.0.1:{port_arch}");
 
-    let mut cfg_wsl = fast_node_config(dir_wsl.clone(), "node-ubuntu-ab", port_wsl, vec![addr_arch.clone()], None);
+    let mut cfg_wsl = fast_node_config(
+        dir_wsl.clone(),
+        "node-ubuntu-ab",
+        port_wsl,
+        vec![addr_arch.clone()],
+        Some("test-ab-cluster-tok".into()),
+    );
     cfg_wsl.node_label = Some("ubuntu-wsl".into());
     cfg_wsl.advertise_addr = Some(addr_wsl.clone());
     cfg_wsl.failover_policy = FailoverPolicy::Availability;
@@ -6641,7 +6659,13 @@ async fn anv27_snapshot_recovery_and_active_build_failover_countable_side_effect
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
 
-    let mut cfg_arch = fast_node_config(dir_arch.clone(), "node-arch-ab", port_arch, vec![addr_wsl.clone()], None);
+    let mut cfg_arch = fast_node_config(
+        dir_arch.clone(),
+        "node-arch-ab",
+        port_arch,
+        vec![addr_wsl.clone()],
+        Some("test-ab-cluster-tok".into()),
+    );
     cfg_arch.node_label = Some("archlinux".into());
     cfg_arch.advertise_addr = Some(addr_arch.clone());
     cfg_arch.failover_policy = FailoverPolicy::Availability;
@@ -7306,7 +7330,13 @@ async fn gzip_peer_snapshot_and_clean_leader_shutdown_flushes_to_follower() {
     let addr_a = format!("http://127.0.0.1:{port_a}");
     let addr_b = format!("http://127.0.0.1:{port_b}");
 
-    let mut cfg_a = fast_node_config(dir_a.clone(), "node-gzip-a", port_a, vec![], None);
+    let mut cfg_a = fast_node_config(
+        dir_a.clone(),
+        "node-gzip-a",
+        port_a,
+        vec![],
+        Some("test-gzip-cluster-tok".into()),
+    );
     cfg_a.node_label = Some("leader-a".into());
     cfg_a.failover_policy = FailoverPolicy::Availability;
 
@@ -7315,7 +7345,7 @@ async fn gzip_peer_snapshot_and_clean_leader_shutdown_flushes_to_follower() {
         "node-gzip-b",
         port_b,
         vec![addr_a.clone()],
-        None,
+        Some("test-gzip-cluster-tok".into()),
     );
     cfg_b.node_label = Some("follower-b".into());
     cfg_b.failover_policy = FailoverPolicy::Availability;
@@ -7344,6 +7374,7 @@ async fn gzip_peer_snapshot_and_clean_leader_shutdown_flushes_to_follower() {
     let client = reqwest::Client::new();
     let resp = client
         .get(format!("{addr_a}/v1/peer/snapshot"))
+        .header(anvil_agentd::peer_mesh::CLUSTER_TOKEN_HEADER, "test-gzip-cluster-tok")
         .header(reqwest::header::ACCEPT_ENCODING, "gzip")
         .send()
         .await

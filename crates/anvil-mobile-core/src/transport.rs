@@ -293,11 +293,7 @@ pub async fn connect_ws_chat_stream(
     since: EventCursor,
 ) -> Result<ChatWsStream, MobileClientError> {
     let ws_base = to_ws_base_url(base_url);
-    let ws_url = if token.trim().is_empty() {
-        format!("{ws_base}/v1/ws")
-    } else {
-        format!("{ws_base}/v1/ws?token={}", token.trim())
-    };
+    let ws_url = format!("{ws_base}/v1/ws");
 
     let (mut ws_stream, _) = tokio_tungstenite::connect_async(&ws_url)
         .await

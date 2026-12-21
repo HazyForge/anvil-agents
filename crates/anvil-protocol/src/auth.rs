@@ -170,6 +170,20 @@ pub struct NotificationHookDto {
     pub enabled: bool,
 }
 
+impl NotificationHookDto {
+    /// Return a copy safe for external API/RPC responses with secret webhook bearer tokens redacted.
+    #[must_use]
+    pub fn redacted(&self) -> Self {
+        let mut cloned = self.clone();
+        if let NotificationHookTarget::Webhook { bearer_token, .. } = &mut cloned.target
+            && bearer_token.as_deref().is_some_and(|s| !s.is_empty())
+        {
+            *bearer_token = Some("[REDACTED]".to_string());
+        }
+        cloned
+    }
+}
+
 fn default_true() -> bool {
     true
 }

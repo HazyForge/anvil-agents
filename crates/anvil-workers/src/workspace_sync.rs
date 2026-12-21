@@ -2714,12 +2714,63 @@ pub async fn export_local_path_archive(
     .map_err(|e| WorkerError::Process(format!("export_local_path_archive join failed: {e}")))?
 }
 
+/// Hard cap on cumulative decompressed bytes extracted by [`apply_local_path_archive`] (512 MiB).
+pub const MAX_PATH_ARCHIVE_EXTRACTED_BYTES: u64 = 512 * 1024 * 1024;
+/// Hard cap on total tar entries inspected by [`apply_local_path_archive`].
+pub const MAX_PATH_ARCHIVE_ENTRIES: usize = 20_000;
+
+fn ensure_no_symlinks_under_root(canon_root: &Path, clean_rel: &Path) -> Result<()> {
+    let mut cur = canon_root.to_path_buf();
+    for comp in clean_rel.components() {
+        if let std::path::Component::Normal(seg) = comp {
+            cur.push(seg);
+            match std::fs::symlink_metadata(&cur) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(WorkerError::InvalidArgument(format!(
+                        "refusing to extract through symlink '{}'",
+                        cur.display()
+                    )));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => {
+                    return Err(WorkerError::Process(format!(
+                        "failed inspecting extraction path '{}': {e}",
+                        cur.display()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Safely unpack a gzip-compressed tar archive exported by [`export_local_path_archive`] onto the
-/// local filesystem at `target_path`, strictly rejecting any path traversal or unsafe link entries.
+/// local filesystem at `target_path`, strictly rejecting any path traversal, unsafe link/special
+/// entries, canonical parent escapes, or tar/gzip-bomb expansion beyond default safety limits.
 pub async fn apply_local_path_archive(
     target_path: &str,
     entry_kind: &str,
     archive_bytes: &[u8],
+) -> Result<AppliedPathArchive> {
+    apply_local_path_archive_with_limits(
+        target_path,
+        entry_kind,
+        archive_bytes,
+        MAX_PATH_ARCHIVE_EXTRACTED_BYTES,
+        MAX_PATH_ARCHIVE_ENTRIES,
+    )
+    .await
+}
+
+/// Bounded variant of [`apply_local_path_archive`] enforcing explicit decompressed byte and entry
+/// count ceilings (`H10`).
+pub async fn apply_local_path_archive_with_limits(
+    target_path: &str,
+    entry_kind: &str,
+    archive_bytes: &[u8],
+    max_extracted_bytes: u64,
+    max_entries: usize,
 ) -> Result<AppliedPathArchive> {
     let trimmed = target_path.trim().to_string();
     if trimmed.is_empty() {
@@ -2731,6 +2782,8 @@ pub async fn apply_local_path_archive(
     let bytes = archive_bytes.to_vec();
 
     tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+
         let dst = expand_home_prefix(&trimmed);
         if dst == Path::new("/") {
             return Err(WorkerError::InvalidArgument(
@@ -2738,27 +2791,74 @@ pub async fn apply_local_path_archive(
             ));
         }
 
-        let decoder = flate2::read::GzDecoder::new(std::io::Cursor::new(bytes));
+        // Bound the raw decompressed tar stream itself so padding/header gzip bombs cannot expand
+        // unboundedly before entry extraction limits trigger.
+        let max_decompressed_stream = max_extracted_bytes
+            .saturating_add((max_entries as u64).saturating_mul(4096))
+            .saturating_add(1024 * 1024);
+        let decoder =
+            flate2::read::GzDecoder::new(std::io::Cursor::new(bytes)).take(max_decompressed_stream);
         let mut archive = tar::Archive::new(decoder);
         let mut files_extracted = 0usize;
+        let mut entries_seen = 0usize;
         let mut bytes_extracted = 0u64;
 
         if kind == "file" {
-            if let Some(parent) = dst.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    WorkerError::Process(format!(
-                        "failed creating parent dir '{}': {e}",
-                        parent.display()
-                    ))
-                })?;
+            let Some(parent) = dst.parent() else {
+                return Err(WorkerError::InvalidArgument(
+                    "target file path must have a parent directory".into(),
+                ));
+            };
+            std::fs::create_dir_all(parent).map_err(|e| {
+                WorkerError::Process(format!(
+                    "failed creating parent dir '{}': {e}",
+                    parent.display()
+                ))
+            })?;
+            let canon_parent = std::fs::canonicalize(parent).map_err(|e| {
+                WorkerError::Process(format!(
+                    "failed canonicalizing parent dir '{}': {e}",
+                    parent.display()
+                ))
+            })?;
+            let Some(file_name) = dst.file_name() else {
+                return Err(WorkerError::InvalidArgument(
+                    "target file path must include a file name".into(),
+                ));
+            };
+            let safe_dst = canon_parent.join(file_name);
+            if let Ok(meta) = std::fs::symlink_metadata(&safe_dst)
+                && meta.file_type().is_symlink()
+            {
+                return Err(WorkerError::InvalidArgument(format!(
+                    "refusing to overwrite symlink '{}'",
+                    safe_dst.display()
+                )));
             }
             let entries = archive
                 .entries()
                 .map_err(|e| WorkerError::Process(format!("read tar entries failed: {e}")))?;
             for entry_res in entries {
+                entries_seen += 1;
+                if entries_seen > max_entries {
+                    return Err(WorkerError::InvalidArgument(format!(
+                        "archive exceeds maximum entry count ({max_entries})"
+                    )));
+                }
                 let mut entry = entry_res
                     .map_err(|e| WorkerError::Process(format!("tar entry error: {e}")))?;
                 let etype = entry.header().entry_type();
+                if etype.is_symlink()
+                    || etype.is_hard_link()
+                    || etype.is_fifo()
+                    || etype.is_character_special()
+                    || etype.is_block_special()
+                {
+                    return Err(WorkerError::InvalidArgument(
+                        "symlinks/hardlinks/special entries are rejected in path sync archives"
+                            .into(),
+                    ));
+                }
                 if !etype.is_file() {
                     continue;
                 }
@@ -2766,17 +2866,32 @@ pub async fn apply_local_path_archive(
                     .path()
                     .map_err(|e| WorkerError::Process(format!("tar entry path error: {e}")))?;
                 let _ = validate_safe_archive_rel_path(&raw_path)?;
+                let remaining = max_extracted_bytes.saturating_sub(bytes_extracted);
+                if entry.size() > remaining {
+                    return Err(WorkerError::InvalidArgument(format!(
+                        "archive decompressed size exceeds limit ({max_extracted_bytes} bytes)"
+                    )));
+                }
                 let mode = entry.header().mode().ok();
-                let mut out_file = std::fs::File::create(&dst).map_err(|e| {
-                    WorkerError::Process(format!("create target file '{}': {e}", dst.display()))
+                let mut out_file = std::fs::File::create(&safe_dst).map_err(|e| {
+                    WorkerError::Process(format!("create target file '{}': {e}", safe_dst.display()))
                 })?;
-                let copied = std::io::copy(&mut entry, &mut out_file).map_err(|e| {
-                    WorkerError::Process(format!("write target file '{}': {e}", dst.display()))
+                let mut limited = (&mut entry).take(remaining.saturating_add(1));
+                let copied = std::io::copy(&mut limited, &mut out_file).map_err(|e| {
+                    WorkerError::Process(format!("write target file '{}': {e}", safe_dst.display()))
                 })?;
+                if copied > remaining {
+                    drop(out_file);
+                    let _ = std::fs::remove_file(&safe_dst);
+                    return Err(WorkerError::InvalidArgument(format!(
+                        "archive decompressed size exceeds limit ({max_extracted_bytes} bytes)"
+                    )));
+                }
                 #[cfg(unix)]
                 if let Some(m) = mode {
                     use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(m & 0o777));
+                    let _ =
+                        std::fs::set_permissions(&safe_dst, std::fs::Permissions::from_mode(m & 0o777));
                 }
                 bytes_extracted = bytes_extracted.saturating_add(copied);
                 files_extracted += 1;
@@ -2786,27 +2901,54 @@ pub async fn apply_local_path_archive(
             std::fs::create_dir_all(&dst).map_err(|e| {
                 WorkerError::Process(format!("create target dir '{}': {e}", dst.display()))
             })?;
+            let canon_dst = std::fs::canonicalize(&dst).map_err(|e| {
+                WorkerError::Process(format!("canonicalize target dir '{}': {e}", dst.display()))
+            })?;
             let entries = archive
                 .entries()
                 .map_err(|e| WorkerError::Process(format!("read tar entries failed: {e}")))?;
             for entry_res in entries {
+                entries_seen += 1;
+                if entries_seen > max_entries {
+                    return Err(WorkerError::InvalidArgument(format!(
+                        "archive exceeds maximum entry count ({max_entries})"
+                    )));
+                }
                 let mut entry = entry_res
                     .map_err(|e| WorkerError::Process(format!("tar entry error: {e}")))?;
                 let etype = entry.header().entry_type();
-                if etype.is_symlink() || etype.is_hard_link() {
+                if etype.is_symlink()
+                    || etype.is_hard_link()
+                    || etype.is_fifo()
+                    || etype.is_character_special()
+                    || etype.is_block_special()
+                {
                     return Err(WorkerError::InvalidArgument(
-                        "symlinks/hardlinks are rejected in path sync archives".into(),
+                        "symlinks/hardlinks/special entries are rejected in path sync archives"
+                            .into(),
                     ));
                 }
                 let raw_path = entry
                     .path()
                     .map_err(|e| WorkerError::Process(format!("tar entry path error: {e}")))?;
                 let clean_rel = validate_safe_archive_rel_path(&raw_path)?;
-                let out_path = dst.join(clean_rel);
+                ensure_no_symlinks_under_root(&canon_dst, &clean_rel)?;
+                let out_path = canon_dst.join(&clean_rel);
                 if etype.is_dir() {
                     std::fs::create_dir_all(&out_path).map_err(|e| {
                         WorkerError::Process(format!("create subdir '{}': {e}", out_path.display()))
                     })?;
+                    let canon_dir = std::fs::canonicalize(&out_path).map_err(|e| {
+                        WorkerError::Process(format!(
+                            "canonicalize subdir '{}': {e}",
+                            out_path.display()
+                        ))
+                    })?;
+                    if !canon_dir.starts_with(&canon_dst) {
+                        return Err(WorkerError::InvalidArgument(
+                            "archive directory escapes destination root".into(),
+                        ));
+                    }
                     continue;
                 }
                 if !etype.is_file() {
@@ -2816,14 +2958,47 @@ pub async fn apply_local_path_archive(
                     std::fs::create_dir_all(parent).map_err(|e| {
                         WorkerError::Process(format!("create parent '{}': {e}", parent.display()))
                     })?;
+                    let canon_parent = std::fs::canonicalize(parent).map_err(|e| {
+                        WorkerError::Process(format!(
+                            "canonicalize parent '{}': {e}",
+                            parent.display()
+                        ))
+                    })?;
+                    if !canon_parent.starts_with(&canon_dst) {
+                        return Err(WorkerError::InvalidArgument(
+                            "archive parent directory escapes destination root".into(),
+                        ));
+                    }
+                }
+                if let Ok(meta) = std::fs::symlink_metadata(&out_path)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(WorkerError::InvalidArgument(format!(
+                        "refusing to overwrite symlink '{}'",
+                        out_path.display()
+                    )));
+                }
+                let remaining = max_extracted_bytes.saturating_sub(bytes_extracted);
+                if entry.size() > remaining {
+                    return Err(WorkerError::InvalidArgument(format!(
+                        "archive decompressed size exceeds limit ({max_extracted_bytes} bytes)"
+                    )));
                 }
                 let mode = entry.header().mode().ok();
                 let mut out_file = std::fs::File::create(&out_path).map_err(|e| {
                     WorkerError::Process(format!("create file '{}': {e}", out_path.display()))
                 })?;
-                let copied = std::io::copy(&mut entry, &mut out_file).map_err(|e| {
+                let mut limited = (&mut entry).take(remaining.saturating_add(1));
+                let copied = std::io::copy(&mut limited, &mut out_file).map_err(|e| {
                     WorkerError::Process(format!("write file '{}': {e}", out_path.display()))
                 })?;
+                if copied > remaining {
+                    drop(out_file);
+                    let _ = std::fs::remove_file(&out_path);
+                    return Err(WorkerError::InvalidArgument(format!(
+                        "archive decompressed size exceeds limit ({max_extracted_bytes} bytes)"
+                    )));
+                }
                 #[cfg(unix)]
                 if let Some(m) = mode {
                     use std::os::unix::fs::PermissionsExt;
@@ -4160,5 +4335,116 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn apply_local_path_archive_rejects_gzip_bomb_entry_cap_and_symlinks() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+
+        // 1. Gzip bomb / cumulative byte limit exceeded (highly compressible zeroes).
+        let mut gz_buf = Vec::new();
+        {
+            let enc = GzEncoder::new(&mut gz_buf, Compression::best());
+            let mut builder = tar::Builder::new(enc);
+            let data = vec![0u8; 256 * 1024];
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "bomb.bin", data.as_slice())
+                .unwrap();
+            let enc = builder.into_inner().unwrap();
+            enc.finish().unwrap();
+        }
+        let dst_bomb = temp_repo_dir("gz-bomb");
+        let bomb_err = apply_local_path_archive_with_limits(
+            &dst_bomb.to_string_lossy(),
+            "directory",
+            &gz_buf,
+            16 * 1024, // 16 KiB limit vs 256 KiB payload
+            100,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            bomb_err.to_string().contains("exceeds limit"),
+            "gzip bomb must be rejected, got {bomb_err}"
+        );
+        let _ = std::fs::remove_dir_all(&dst_bomb);
+
+        // 2. Entry-count cap exceeded.
+        let mut many_buf = Vec::new();
+        {
+            let enc = GzEncoder::new(&mut many_buf, Compression::fast());
+            let mut builder = tar::Builder::new(enc);
+            for i in 0..12 {
+                let data = b"x";
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, format!("f{i}.txt"), data.as_slice())
+                    .unwrap();
+            }
+            let enc = builder.into_inner().unwrap();
+            enc.finish().unwrap();
+        }
+        let dst_many = temp_repo_dir("gz-many");
+        let many_err = apply_local_path_archive_with_limits(
+            &dst_many.to_string_lossy(),
+            "directory",
+            &many_buf,
+            1024 * 1024,
+            5, // max 5 entries vs 12 in archive
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            many_err.to_string().contains("maximum entry count"),
+            "entry count overflow must be rejected, got {many_err}"
+        );
+        let _ = std::fs::remove_dir_all(&dst_many);
+
+        // 3. Existing symlink inside destination directory cannot be traversed during extraction.
+        #[cfg(unix)]
+        {
+            let dst_sym = temp_repo_dir("gz-sym");
+            let outside = temp_repo_dir("gz-outside");
+            std::os::unix::fs::symlink(&outside, dst_sym.join("sub")).unwrap();
+            let mut sym_buf = Vec::new();
+            {
+                let enc = GzEncoder::new(&mut sym_buf, Compression::fast());
+                let mut builder = tar::Builder::new(enc);
+                let data = b"pwned";
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, "sub/escape.txt", data.as_slice())
+                    .unwrap();
+                let enc = builder.into_inner().unwrap();
+                enc.finish().unwrap();
+            }
+            let sym_err = apply_local_path_archive_with_limits(
+                &dst_sym.to_string_lossy(),
+                "directory",
+                &sym_buf,
+                1024 * 1024,
+                100,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                sym_err.to_string().contains("symlink"),
+                "extracting through symlink must be rejected, got {sym_err}"
+            );
+            assert!(!outside.join("escape.txt").exists());
+            let _ = std::fs::remove_dir_all(&dst_sym);
+            let _ = std::fs::remove_dir_all(&outside);
+        }
     }
 }

@@ -1596,10 +1596,16 @@ impl PeerOpsPort for PeerMeshManager {
             };
         };
 
+        let is_registered_peer = matched.is_some();
+        let probe_http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(3))
+            .build()
+            .unwrap_or_else(|_| self.http.clone());
+
         let start = std::time::Instant::now();
         let health_url = format!("{}/v1/health", url.trim_end_matches('/'));
-        let health_res = self
-            .http
+        let health_res = probe_http
             .get(&health_url)
             .timeout(Duration::from_secs(3))
             .send()
@@ -1631,10 +1637,11 @@ impl PeerOpsPort for PeerMeshManager {
             .as_ref()
             .is_some_and(|h| h.service == "anvil-agentd");
 
-        // Probe peer auth endpoint to detect cluster-token mismatches clearly.
-        let cluster_auth_ok = if is_anvil {
+        // C3: NEVER send `x-anvil-cluster-token` to unregistered/untrusted endpoints!
+        // Only probe authenticated peer RPC on already-registered cluster peers (with redirects disabled).
+        let cluster_auth_ok = if is_anvil && is_registered_peer {
             let auth_url = format!("{}/v1/peer/events?after_seq=0&limit=0", url.trim_end_matches('/'));
-            let mut req = self.http.get(&auth_url).timeout(Duration::from_secs(2));
+            let mut req = probe_http.get(&auth_url).timeout(Duration::from_secs(2));
             if let Some(ref tok) = self.cluster_token {
                 req = req.header(CLUSTER_TOKEN_HEADER, tok);
             }

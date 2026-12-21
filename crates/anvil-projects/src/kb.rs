@@ -27,53 +27,91 @@ impl MarkdownKb {
     }
 
     pub fn project_kb_dir(&self, project_id: &ProjectId) -> PathBuf {
+        let norm = ProjectId::normalize(project_id.as_str());
         self.root
             .join("projects")
-            .join(ProjectId::normalize(project_id.as_str()).as_str())
+            .join(norm.as_str())
             .join("kb")
     }
 
+    fn validated_project_kb_dir(&self, project_id: &ProjectId) -> Result<PathBuf> {
+        let raw = project_id.as_str().trim();
+        if is_reserved_kb_id(raw) {
+            return Err(ProjectError::InvalidInput(format!(
+                "invalid KB project_id '{raw}'"
+            )));
+        }
+        let clean_pid = sanitize_slug(raw)?;
+        Ok(self.root.join("projects").join(clean_pid).join("kb"))
+    }
+
     fn doc_path(&self, project_id: &ProjectId, slug: &str) -> Result<PathBuf> {
+        let dir = self.validated_project_kb_dir(project_id)?;
         let clean_slug = sanitize_slug(slug)?;
-        Ok(self.project_kb_dir(project_id).join(format!("{clean_slug}.md")))
+        Ok(dir.join(format!("{clean_slug}.md")))
     }
 }
 
 #[async_trait]
 impl KnowledgeBase for MarkdownKb {
     async fn ensure_project_kb(&self, project: &Project) -> Result<()> {
-        let dir = self.project_kb_dir(&project.id);
+        let dir = self.validated_project_kb_dir(&project.id)?;
         tokio::fs::create_dir_all(&dir).await?;
+        reject_symlink_path(&dir).await?;
         let overview = dir.join("overview.md");
-        if tokio::fs::metadata(&overview).await.is_err() {
-            let body = if project.summary.trim().is_empty() {
-                format!(
-                    "# {}\n\nProject ID: `{}`\n\n## Overview\n\n(Add architecture, stack, conventions, and key decisions here.)\n",
-                    project.name, project.id
-                )
-            } else {
-                format!(
-                    "# {}\n\nProject ID: `{}`\n\n## Overview\n\n{}\n",
-                    project.name,
-                    project.id,
-                    project.summary.trim()
-                )
-            };
-            tokio::fs::write(&overview, body).await?;
+        match tokio::fs::symlink_metadata(&overview).await {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(ProjectError::InvalidInput(
+                        "KB overview path cannot be a symlink or non-regular file".to_string(),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let body = if project.summary.trim().is_empty() {
+                    format!(
+                        "# {}\n\nProject ID: `{}`\n\n## Overview\n\n(Add architecture, stack, conventions, and key decisions here.)\n",
+                        project.name, project.id
+                    )
+                } else {
+                    format!(
+                        "# {}\n\nProject ID: `{}`\n\n## Overview\n\n{}\n",
+                        project.name,
+                        project.id,
+                        project.summary.trim()
+                    )
+                };
+                tokio::fs::write(&overview, body).await?;
+            }
+            Err(err) => return Err(ProjectError::Io(err)),
         }
         Ok(())
     }
 
     async fn list_docs(&self, project_id: &ProjectId) -> Result<Vec<KbDoc>> {
-        let dir = self.project_kb_dir(project_id);
-        if tokio::fs::metadata(&dir).await.is_err() {
-            return Ok(Vec::new());
+        let dir = self.validated_project_kb_dir(project_id)?;
+        match tokio::fs::symlink_metadata(&dir).await {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(ProjectError::InvalidInput(
+                        "KB directory cannot be a symlink".to_string(),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(ProjectError::Io(err)),
         }
         let mut entries = tokio::fs::read_dir(&dir).await?;
         let mut docs = Vec::new();
         while let Some(entry) = entries.next_entry().await? {
             let path = entry.path();
             if path.extension().and_then(|s| s.to_str()) != Some("md") {
+                continue;
+            }
+            let Ok(meta) = tokio::fs::symlink_metadata(&path).await else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
                 continue;
             }
             if let Some(doc) = read_md_file(&path).await? {
@@ -85,9 +123,22 @@ impl KnowledgeBase for MarkdownKb {
     }
 
     async fn read_doc(&self, project_id: &ProjectId, slug: &str) -> Result<Option<KbDoc>> {
+        let dir = self.validated_project_kb_dir(project_id)?;
+        if tokio::fs::symlink_metadata(&dir).await.is_ok() {
+            reject_symlink_path(&dir).await?;
+        }
         let path = self.doc_path(project_id, slug)?;
-        if tokio::fs::metadata(&path).await.is_err() {
-            return Ok(None);
+        match tokio::fs::symlink_metadata(&path).await {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(ProjectError::InvalidInput(format!(
+                        "KB doc '{}' cannot be a symlink or non-regular file",
+                        slug
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(ProjectError::Io(err)),
         }
         read_md_file(&path).await
     }
@@ -99,9 +150,22 @@ impl KnowledgeBase for MarkdownKb {
         title: &str,
         content: &str,
     ) -> Result<KbDoc> {
-        let dir = self.project_kb_dir(project_id);
+        let dir = self.validated_project_kb_dir(project_id)?;
         tokio::fs::create_dir_all(&dir).await?;
+        reject_symlink_path(&dir).await?;
         let path = self.doc_path(project_id, slug)?;
+        match tokio::fs::symlink_metadata(&path).await {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(ProjectError::InvalidInput(format!(
+                        "refusing to write KB doc '{}': target is a symlink or non-regular file",
+                        slug
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(ProjectError::Io(err)),
+        }
         let normalized = format_markdown(title, content);
         tokio::fs::write(&path, &normalized).await?;
         read_md_file(&path).await?.ok_or_else(|| {
@@ -205,13 +269,34 @@ impl KnowledgeBase for InMemoryKnowledgeBase {
     }
 }
 
+async fn reject_symlink_path(path: &Path) -> Result<()> {
+    let meta = tokio::fs::symlink_metadata(path).await?;
+    if meta.file_type().is_symlink() {
+        return Err(ProjectError::InvalidInput(format!(
+            "KB path '{}' cannot be a symlink",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 async fn read_md_file(path: &Path) -> Result<Option<KbDoc>> {
+    let meta = match tokio::fs::symlink_metadata(path).await {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(ProjectError::Io(err)),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(ProjectError::InvalidInput(format!(
+            "KB document '{}' cannot be a symlink or non-regular file",
+            path.display()
+        )));
+    }
     let content = match tokio::fs::read_to_string(path).await {
         Ok(c) => c,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(ProjectError::Io(err)),
     };
-    let meta = tokio::fs::metadata(path).await?;
     let updated_at: DateTime<Utc> = meta
         .modified()
         .map(DateTime::<Utc>::from)
@@ -253,13 +338,23 @@ fn extract_title(markdown: &str) -> Option<String> {
     None
 }
 
+fn is_reserved_kb_id(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.is_empty()
+        || trimmed == "*"
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.eq_ignore_ascii_case(crate::types::SYSTEM_OPS_SCHEDULE_SCOPE)
+        || trimmed.contains('*')
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+}
+
 fn sanitize_slug(raw: &str) -> Result<String> {
-    let stripped = raw.trim().trim_end_matches(".md");
-    if stripped.is_empty()
-        || stripped.contains("..")
-        || stripped.contains('/')
-        || stripped.contains('\\')
-    {
+    let stripped = raw.trim().trim_end_matches(".md").trim();
+    if is_reserved_kb_id(stripped) {
         return Err(ProjectError::InvalidInput(format!(
             "invalid KB doc slug '{raw}'"
         )));
@@ -269,7 +364,17 @@ fn sanitize_slug(raw: &str) -> Result<String> {
             "invalid KB doc slug '{raw}'"
         )));
     };
-    Ok(clean.as_str().to_string())
+    let s = clean.as_str();
+    if is_reserved_kb_id(s)
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(ProjectError::InvalidInput(format!(
+            "invalid KB doc slug '{raw}'"
+        )));
+    }
+    Ok(s.to_string())
 }
 
 fn sort_docs(docs: &mut [KbDoc]) {
@@ -322,4 +427,54 @@ fn render_kb_summary(docs: &[KbDoc], max_chars: usize) -> String {
         }
     }
     out.trim().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn markdown_kb_rejects_reserved_slugs_and_symlinks() {
+        let tmp = std::env::temp_dir().join(format!(
+            "anvil-kb-sec-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let kb = MarkdownKb::new(&tmp);
+        let pid = ProjectId::new("demo-proj");
+
+        // L2: Reserved/wildcard slugs and project IDs rejected.
+        assert!(kb.write_doc(&pid, "*", "Wild", "nope").await.is_err());
+        assert!(kb.write_doc(&pid, "__system_ops__", "Sys", "nope").await.is_err());
+        assert!(kb.write_doc(&pid, "../escape", "Esc", "nope").await.is_err());
+        assert!(kb.write_doc(&ProjectId::new("*"), "overview", "Wild", "nope").await.is_err());
+        assert!(
+            kb.write_doc(&ProjectId::new("__system_ops__"), "overview", "Sys", "nope")
+                .await
+                .is_err()
+        );
+
+        // Normal doc works cleanly.
+        let doc = kb
+            .write_doc(&pid, "architecture", "Architecture", "Hello KB")
+            .await
+            .expect("normal KB doc writes");
+        assert_eq!(doc.slug, "architecture");
+
+        // L2: Symlink inside KB dir is ignored by list_docs and rejected by read_doc/write_doc.
+        #[cfg(unix)]
+        {
+            let outside = tmp.join("outside-secret.md");
+            std::fs::write(&outside, "# Secret\nDO_NOT_LEAK").unwrap();
+            let link_path = kb.project_kb_dir(&pid).join("leak.md");
+            std::os::unix::fs::symlink(&outside, &link_path).unwrap();
+
+            assert!(kb.read_doc(&pid, "leak").await.is_err());
+            assert!(kb.write_doc(&pid, "leak", "Overwrite", "pwned").await.is_err());
+            assert_eq!(std::fs::read_to_string(&outside).unwrap(), "# Secret\nDO_NOT_LEAK");
+            let listed = kb.list_docs(&pid).await.unwrap();
+            assert!(!listed.iter().any(|d| d.slug == "leak"));
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

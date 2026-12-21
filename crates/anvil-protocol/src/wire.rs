@@ -1605,5 +1605,184 @@ mod entity_wire_roundtrip_tests {
                 serde_json::from_str(&raw).expect("request frame must deserialize cleanly");
             assert_eq!(back, req);
         }
+
+        assert_eq!(ClientRequest::Ping.op_name(), "ping");
+        assert_eq!(ClientRequest::ListProjects.op_name(), "list_projects");
+        assert_eq!(
+            ClientRequest::ProbePeer {
+                target: "arch".into()
+            }
+            .op_name(),
+            "probe_peer"
+        );
+    }
+}
+
+impl ClientRequest {
+    /// Return the stable snake_case wire `"op"` discriminator for this request without serializing
+    /// any payload fields.
+    #[must_use]
+    pub fn op_name(&self) -> String {
+        struct FoundOp(String);
+        impl std::fmt::Display for FoundOp {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+        impl std::fmt::Debug for FoundOp {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+        impl std::error::Error for FoundOp {}
+        impl serde::ser::Error for FoundOp {
+            fn custom<T: std::fmt::Display>(_msg: T) -> Self {
+                FoundOp("unknown".to_string())
+            }
+        }
+
+        struct OpExtractor;
+        struct MapOpExtractor {
+            expecting_op_value: bool,
+        }
+
+        impl serde::ser::SerializeMap for MapOpExtractor {
+            type Ok = ();
+            type Error = FoundOp;
+
+            fn serialize_key<T: ?Sized + Serialize>(&mut self, key: &T) -> Result<(), FoundOp> {
+                struct IsOpKey;
+                impl serde::Serializer for IsOpKey {
+                    type Ok = bool;
+                    type Error = FoundOp;
+                    type SerializeSeq = serde::ser::Impossible<bool, FoundOp>;
+                    type SerializeTuple = serde::ser::Impossible<bool, FoundOp>;
+                    type SerializeTupleStruct = serde::ser::Impossible<bool, FoundOp>;
+                    type SerializeTupleVariant = serde::ser::Impossible<bool, FoundOp>;
+                    type SerializeMap = serde::ser::Impossible<bool, FoundOp>;
+                    type SerializeStruct = serde::ser::Impossible<bool, FoundOp>;
+                    type SerializeStructVariant = serde::ser::Impossible<bool, FoundOp>;
+                    fn serialize_str(self, v: &str) -> Result<bool, FoundOp> {
+                        Ok(v == "op")
+                    }
+                    fn serialize_bool(self, _: bool) -> Result<bool, FoundOp> { Ok(false) }
+                    fn serialize_i8(self, _: i8) -> Result<bool, FoundOp> { Ok(false) }
+                    fn serialize_i16(self, _: i16) -> Result<bool, FoundOp> { Ok(false) }
+                    fn serialize_i32(self, _: i32) -> Result<bool, FoundOp> { Ok(false) }
+                    fn serialize_i64(self, _: i64) -> Result<bool, FoundOp> { Ok(false) }
+                    fn serialize_u8(self, _: u8) -> Result<bool, FoundOp> { Ok(false) }
+                    fn serialize_u16(self, _: u16) -> Result<bool, FoundOp> { Ok(false) }
+                    fn serialize_u32(self, _: u32) -> Result<bool, FoundOp> { Ok(false) }
+                    fn serialize_u64(self, _: u64) -> Result<bool, FoundOp> { Ok(false) }
+                    fn serialize_f32(self, _: f32) -> Result<bool, FoundOp> { Ok(false) }
+                    fn serialize_f64(self, _: f64) -> Result<bool, FoundOp> { Ok(false) }
+                    fn serialize_char(self, _: char) -> Result<bool, FoundOp> { Ok(false) }
+                    fn serialize_bytes(self, _: &[u8]) -> Result<bool, FoundOp> { Ok(false) }
+                    fn serialize_none(self) -> Result<bool, FoundOp> { Ok(false) }
+                    fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<bool, FoundOp> { Ok(false) }
+                    fn serialize_unit(self) -> Result<bool, FoundOp> { Ok(false) }
+                    fn serialize_unit_struct(self, _: &'static str) -> Result<bool, FoundOp> { Ok(false) }
+                    fn serialize_unit_variant(self, _: &'static str, _: u32, _: &'static str) -> Result<bool, FoundOp> { Ok(false) }
+                    fn serialize_newtype_struct<T: ?Sized + Serialize>(self, _: &'static str, _: &T) -> Result<bool, FoundOp> { Ok(false) }
+                    fn serialize_newtype_variant<T: ?Sized + Serialize>(self, _: &'static str, _: u32, _: &'static str, _: &T) -> Result<bool, FoundOp> { Ok(false) }
+                    fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, FoundOp> { Err(FoundOp("unknown".to_string())) }
+                    fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, FoundOp> { Err(FoundOp("unknown".to_string())) }
+                    fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeTupleStruct, FoundOp> { Err(FoundOp("unknown".to_string())) }
+                    fn serialize_tuple_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<Self::SerializeTupleVariant, FoundOp> { Err(FoundOp("unknown".to_string())) }
+                    fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, FoundOp> { Err(FoundOp("unknown".to_string())) }
+                    fn serialize_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeStruct, FoundOp> { Err(FoundOp("unknown".to_string())) }
+                    fn serialize_struct_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<Self::SerializeStructVariant, FoundOp> { Err(FoundOp("unknown".to_string())) }
+                }
+                self.expecting_op_value = key.serialize(IsOpKey)?;
+                Ok(())
+            }
+
+            fn serialize_value<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), FoundOp> {
+                if self.expecting_op_value {
+                    value.serialize(OpExtractor)?;
+                }
+                Ok(())
+            }
+
+            fn end(self) -> Result<(), FoundOp> {
+                Err(FoundOp("unknown".to_string()))
+            }
+        }
+
+        impl serde::ser::SerializeStruct for MapOpExtractor {
+            type Ok = ();
+            type Error = FoundOp;
+
+            fn serialize_field<T: ?Sized + Serialize>(
+                &mut self,
+                key: &'static str,
+                value: &T,
+            ) -> Result<(), FoundOp> {
+                if key == "op" {
+                    value.serialize(OpExtractor)?;
+                }
+                Ok(())
+            }
+
+            fn end(self) -> Result<(), FoundOp> {
+                Err(FoundOp("unknown".to_string()))
+            }
+        }
+
+        impl serde::Serializer for OpExtractor {
+            type Ok = ();
+            type Error = FoundOp;
+            type SerializeSeq = serde::ser::Impossible<(), FoundOp>;
+            type SerializeTuple = serde::ser::Impossible<(), FoundOp>;
+            type SerializeTupleStruct = serde::ser::Impossible<(), FoundOp>;
+            type SerializeTupleVariant = serde::ser::Impossible<(), FoundOp>;
+            type SerializeMap = MapOpExtractor;
+            type SerializeStruct = MapOpExtractor;
+            type SerializeStructVariant = serde::ser::Impossible<(), FoundOp>;
+
+            fn serialize_str(self, v: &str) -> Result<(), FoundOp> {
+                Err(FoundOp(v.to_string()))
+            }
+            fn serialize_bool(self, _: bool) -> Result<(), FoundOp> { Err(FoundOp("unknown".to_string())) }
+            fn serialize_i8(self, _: i8) -> Result<(), FoundOp> { Err(FoundOp("unknown".to_string())) }
+            fn serialize_i16(self, _: i16) -> Result<(), FoundOp> { Err(FoundOp("unknown".to_string())) }
+            fn serialize_i32(self, _: i32) -> Result<(), FoundOp> { Err(FoundOp("unknown".to_string())) }
+            fn serialize_i64(self, _: i64) -> Result<(), FoundOp> { Err(FoundOp("unknown".to_string())) }
+            fn serialize_u8(self, _: u8) -> Result<(), FoundOp> { Err(FoundOp("unknown".to_string())) }
+            fn serialize_u16(self, _: u16) -> Result<(), FoundOp> { Err(FoundOp("unknown".to_string())) }
+            fn serialize_u32(self, _: u32) -> Result<(), FoundOp> { Err(FoundOp("unknown".to_string())) }
+            fn serialize_u64(self, _: u64) -> Result<(), FoundOp> { Err(FoundOp("unknown".to_string())) }
+            fn serialize_f32(self, _: f32) -> Result<(), FoundOp> { Err(FoundOp("unknown".to_string())) }
+            fn serialize_f64(self, _: f64) -> Result<(), FoundOp> { Err(FoundOp("unknown".to_string())) }
+            fn serialize_char(self, _: char) -> Result<(), FoundOp> { Err(FoundOp("unknown".to_string())) }
+            fn serialize_bytes(self, _: &[u8]) -> Result<(), FoundOp> { Err(FoundOp("unknown".to_string())) }
+            fn serialize_none(self) -> Result<(), FoundOp> { Err(FoundOp("unknown".to_string())) }
+            fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<(), FoundOp> { Err(FoundOp("unknown".to_string())) }
+            fn serialize_unit(self) -> Result<(), FoundOp> { Err(FoundOp("unknown".to_string())) }
+            fn serialize_unit_struct(self, _: &'static str) -> Result<(), FoundOp> { Err(FoundOp("unknown".to_string())) }
+            fn serialize_unit_variant(self, _: &'static str, _: u32, variant: &'static str) -> Result<(), FoundOp> {
+                Err(FoundOp(variant.to_string()))
+            }
+            fn serialize_newtype_struct<T: ?Sized + Serialize>(self, _: &'static str, _: &T) -> Result<(), FoundOp> { Err(FoundOp("unknown".to_string())) }
+            fn serialize_newtype_variant<T: ?Sized + Serialize>(self, _: &'static str, _: u32, variant: &'static str, _: &T) -> Result<(), FoundOp> {
+                Err(FoundOp(variant.to_string()))
+            }
+            fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, FoundOp> { Err(FoundOp("unknown".to_string())) }
+            fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, FoundOp> { Err(FoundOp("unknown".to_string())) }
+            fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeTupleStruct, FoundOp> { Err(FoundOp("unknown".to_string())) }
+            fn serialize_tuple_variant(self, _: &'static str, _: u32, variant: &'static str, _: usize) -> Result<Self::SerializeTupleVariant, FoundOp> { Err(FoundOp(variant.to_string())) }
+            fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, FoundOp> {
+                Ok(MapOpExtractor { expecting_op_value: false })
+            }
+            fn serialize_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeStruct, FoundOp> {
+                Ok(MapOpExtractor { expecting_op_value: false })
+            }
+            fn serialize_struct_variant(self, _: &'static str, _: u32, variant: &'static str, _: usize) -> Result<Self::SerializeStructVariant, FoundOp> { Err(FoundOp(variant.to_string())) }
+        }
+
+        match self.serialize(OpExtractor) {
+            Err(FoundOp(op)) => op,
+            Ok(()) => "unknown".to_string(),
+        }
     }
 }

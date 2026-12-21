@@ -774,7 +774,7 @@ impl ProjectStore for PostgresProjectStore {
                 .await
                 .map_err(pg_err)?
         } else {
-            let cap = limit as i64;
+            let cap = i64::try_from(limit).unwrap_or(i64::MAX);
             client
                 .query(
                     "SELECT project_id, lease_id, thread_id, worker_id, harness_kind, stack_revision,

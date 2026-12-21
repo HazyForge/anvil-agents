@@ -46,6 +46,21 @@ impl DaemonServer {
         config: DaemonConfig,
         overrides: AnvilRuntimeOverrides,
     ) -> Result<RunningDaemon, String> {
+        let has_cluster_token = config
+            .cluster_token
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+
+        // C1: Fail closed at startup when multi-node / peer / mesh options are configured without
+        // `ANVIL_CLUSTER_TOKEN` — `/v1/peer/*` never accepts unauthenticated peer traffic.
+        if !has_cluster_token && (!config.peers.is_empty() || config.bind_mesh_ip || config.worker_only) {
+            return Err(
+                "ANVIL_CLUSTER_TOKEN (--cluster-token) is required when configuring peers, --worker-only, or --bind-mesh-ip; refusing to start with unauthenticated peer mesh"
+                    .to_string(),
+            );
+        }
+
         // Bind HTTP listener FIRST so ephemeral port `:0` resolves before advertising to peers!
         let mut desired_bind = config.http_bind;
         if config.bind_mesh_ip {
@@ -64,6 +79,16 @@ impl DaemonServer {
                     .unwrap_or(DEFAULT_HTTP_PORT);
                 desired_bind = Some(SocketAddr::new(ip, port));
             }
+        }
+
+        if !has_cluster_token
+            && let Some(addr) = desired_bind
+            && !anvil_protocol::is_loopback_ip(addr.ip())
+        {
+            tracing::warn!(
+                bind = %addr,
+                "starting anvil-agentd on non-loopback address without ANVIL_CLUSTER_TOKEN; all /v1/peer/* endpoints will reject requests (401 Unauthorized) until ANVIL_CLUSTER_TOKEN is configured"
+            );
         }
 
         let (listener, bound_http_addr) = match desired_bind {

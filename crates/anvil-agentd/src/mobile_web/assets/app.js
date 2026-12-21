@@ -1685,9 +1685,7 @@
 
   function openWebSocket() {
     const wsBase = state.baseUrl.replace(/\/$/, "").replace(/^https:/, "wss:").replace(/^http:/, "ws:");
-    const wsUrl = state.token
-      ? `${wsBase}/v1/ws?token=${encodeURIComponent(state.token)}`
-      : `${wsBase}/v1/ws`;
+    const wsUrl = `${wsBase}/v1/ws`;
     const ws = new WebSocket(wsUrl);
     state.ws = ws;
 

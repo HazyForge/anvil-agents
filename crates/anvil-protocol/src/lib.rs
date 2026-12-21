@@ -17,9 +17,15 @@ pub mod node;
 pub mod ops;
 pub mod peer;
 pub mod profiles;
+pub mod security;
 pub mod update;
 pub mod wire;
 pub mod workbench;
+
+pub use security::{
+    ParsedOrigin, constant_time_eq, constant_time_eq_str, is_allowed_origin, is_loopback_ip,
+    parse_origin, parse_origin_from_url, url_matches_origin_and_path,
+};
 
 pub use auth::{
     ActiveSessionDto, ApnsConfigInputDto, ApnsEnvironment, ApnsStatusDto, AuthScope,

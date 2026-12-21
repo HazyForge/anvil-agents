@@ -53,15 +53,111 @@ impl Default for OpsCodePolicy {
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
             max_stream_bytes: DEFAULT_MAX_STREAM_BYTES,
             max_concurrent: DEFAULT_MAX_CONCURRENT,
-            require_cluster_token_for_remote: false,
+            require_cluster_token_for_remote: true,
             sandbox_root: None,
         }
     }
 }
 
+/// Resolve a path component-by-component using `symlink_metadata()` + `read_link()` so BOTH
+/// existing symlinks AND dangling symlinks are followed before checking sandbox containment.
+fn resolve_path_following_symlinks(path: &Path) -> std::result::Result<PathBuf, String> {
+    use std::collections::VecDeque;
+    use std::ffi::OsString;
+    use std::path::Component;
+
+    enum PendingComp {
+        Root,
+        Prefix(OsString),
+        Parent,
+        Normal(OsString),
+    }
+
+    fn push_components_front(queue: &mut VecDeque<PendingComp>, p: &Path) {
+        let mut items = Vec::new();
+        for comp in p.components() {
+            match comp {
+                Component::Prefix(pref) => items.push(PendingComp::Prefix(pref.as_os_str().to_os_string())),
+                Component::RootDir => items.push(PendingComp::Root),
+                Component::CurDir => {}
+                Component::ParentDir => items.push(PendingComp::Parent),
+                Component::Normal(name) => items.push(PendingComp::Normal(name.to_os_string())),
+            }
+        }
+        for item in items.into_iter().rev() {
+            queue.push_front(item);
+        }
+    }
+
+    const MAX_SYMLINK_HOPS: usize = 40;
+    let mut queue = VecDeque::new();
+    push_components_front(&mut queue, path);
+
+    let mut resolved = PathBuf::new();
+    let mut hops = 0usize;
+
+    while let Some(comp) = queue.pop_front() {
+        match comp {
+            PendingComp::Prefix(pref) => {
+                resolved.push(pref);
+            }
+            PendingComp::Root => {
+                resolved.push(Component::RootDir.as_os_str());
+            }
+            PendingComp::Parent => {
+                resolved.pop();
+            }
+            PendingComp::Normal(name) => {
+                let candidate = resolved.join(&name);
+                match std::fs::symlink_metadata(&candidate) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        hops += 1;
+                        if hops > MAX_SYMLINK_HOPS {
+                            return Err(format!(
+                                "sandbox path boundary violation: too many symbolic links while resolving '{}'",
+                                candidate.display()
+                            ));
+                        }
+                        let target = std::fs::read_link(&candidate).map_err(|e| {
+                            format!(
+                                "sandbox path boundary violation: failed reading symlink '{}': {e}",
+                                candidate.display()
+                            )
+                        })?;
+                        if target.is_absolute() {
+                            resolved.clear();
+                        }
+                        push_components_front(&mut queue, &target);
+                    }
+                    Ok(_) => {
+                        resolved = candidate;
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        resolved = candidate;
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "sandbox path boundary violation: cannot inspect '{}': {e}",
+                            candidate.display()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(resolved)
+}
+
 /// Canonical host-path jail for Sandbox Nodes: expands `~`, resolves relative paths inside
-/// `sandbox_root`, canonicalizes the deepest existing ancestor to defeat symlink and `..`
-/// escapes, and verifies the resulting path stays strictly inside `sandbox_root`.
+/// `sandbox_root`, inspects every component with `symlink_metadata()` (defeating BOTH existing
+/// and dangling symlink escapes as well as `..` traversals), and verifies the resulting path stays
+/// strictly inside `sandbox_root`.
 pub fn enforce_sandbox_path(sandbox_root: &Path, raw: &str) -> std::result::Result<PathBuf, String> {
     std::fs::create_dir_all(sandbox_root).map_err(|e| {
         format!(
@@ -98,36 +194,7 @@ pub fn enforce_sandbox_path(sandbox_root: &Path, raw: &str) -> std::result::Resu
         }
     };
 
-    // Normalize lexical `.` / `..` components first.
-    let mut lexical = PathBuf::new();
-    for comp in expanded.components() {
-        match comp {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                lexical.pop();
-            }
-            other => lexical.push(other.as_os_str()),
-        }
-    }
-
-    // Walk up to the deepest existing ancestor and canonicalize it to defeat symlink escapes.
-    let mut existing = lexical.as_path();
-    let mut tail_parts: Vec<std::ffi::OsString> = Vec::new();
-    while !existing.exists() {
-        let Some(name) = existing.file_name() else {
-            break;
-        };
-        tail_parts.push(name.to_os_string());
-        match existing.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => existing = parent,
-            _ => break,
-        }
-    }
-    let mut resolved = std::fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
-    for part in tail_parts.into_iter().rev() {
-        resolved.push(part);
-    }
-
+    let resolved = resolve_path_following_symlinks(&expanded)?;
     if !resolved.starts_with(&canon_root) {
         return Err(format!(
             "sandbox path boundary violation: '{}' escapes sandbox root '{}'",
@@ -1337,7 +1404,33 @@ mod tests {
                 enforce_sandbox_path(&root, &root.join("escape-link/secret.txt").to_string_lossy())
                     .unwrap_err();
             assert!(sym_err.contains("sandbox path boundary violation"), "got {sym_err}");
+
+            // H10: Dangling symlinks whose target resolves outside sandbox_root MUST be rejected!
+            let dangling_outside = base.join("outside-does-not-exist");
+            std::os::unix::fs::symlink(&dangling_outside, root.join("dangling-escape")).unwrap();
+            let dangling_err = enforce_sandbox_path(
+                &root,
+                &root.join("dangling-escape/new-file.txt").to_string_lossy(),
+            )
+            .unwrap_err();
+            assert!(
+                dangling_err.contains("sandbox path boundary violation"),
+                "dangling symlink escape must be rejected, got {dangling_err}"
+            );
+
+            // Relative dangling symlink escaping root must also be rejected!
+            std::os::unix::fs::symlink("../../../outside-nonexistent", root.join("rel-dangling"))
+                .unwrap();
+            let rel_dangling_err =
+                enforce_sandbox_path(&root, "rel-dangling/pwned.txt").unwrap_err();
+            assert!(
+                rel_dangling_err.contains("sandbox path boundary violation"),
+                "relative dangling symlink escape must be rejected, got {rel_dangling_err}"
+            );
         }
+
+        // C1: Default OpsCodePolicy must require cluster token for remote execution.
+        assert!(OpsCodePolicy::default().require_cluster_token_for_remote);
 
         // 3. OpsCodeRunner with sandbox_root defaults cwd to sandbox_root and exports ANVIL_SANDBOX.
         let runner = OpsCodeRunner::new(

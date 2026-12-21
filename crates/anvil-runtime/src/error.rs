@@ -14,6 +14,8 @@ pub enum RuntimeError {
     InvalidArgument(String),
     #[error("unauthorized: {0}")]
     Unauthorized(String),
+    #[error("rate limited: {0}")]
+    RateLimited(String),
     #[error("not found: {0}")]
     NotFound(String),
     #[error("not leader: {0}")]

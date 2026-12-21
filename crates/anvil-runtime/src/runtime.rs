@@ -3598,10 +3598,12 @@ impl AnvilRuntime {
         self.sandbox_root.as_deref()
     }
 
-    /// Enforce this node's Sandbox Root confinement boundary whenever running in Sandbox mode.
+    /// Enforce this node's Sandbox Root confinement boundary whenever running in Sandbox mode
+    /// (or when `ops_code_policy.sandbox_root` is explicitly configured).
     /// On regular (non-sandbox) nodes, returns `raw` unchanged.
     pub fn enforce_sandbox_path_if_enabled(&self, raw: &str) -> std::result::Result<String, String> {
-        let Some(root) = self.sandbox_root.as_deref() else {
+        let policy_root = self.ops_runner.policy().sandbox_root;
+        let Some(root) = self.sandbox_root.as_deref().or(policy_root.as_deref()) else {
             return Ok(raw.to_string());
         };
         crate::ops_code::enforce_sandbox_path(root, raw).map(|p| p.to_string_lossy().to_string())
@@ -3703,12 +3705,17 @@ impl AnvilRuntime {
         let (target_wid, target_label, is_local, resolved_ws_path) = self
             .resolve_workspace_inspect_target(project_id, worker_id, workspace_path)
             .await?;
+        let validated_worktree = match worktree_path.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(wt) if is_local => Some(
+                self.enforce_sandbox_path_if_enabled(wt)
+                    .map_err(|msg| WireError::new(WireErrorCode::Unauthorized, msg))?,
+            ),
+            Some(wt) => Some(wt.to_string()),
+            None => None,
+        };
         let req = PeerFsTreeRequest {
             path: resolved_ws_path,
-            worktree_path: worktree_path
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string),
+            worktree_path: validated_worktree,
             include_worktrees,
         };
         if is_local {
@@ -3747,13 +3754,18 @@ impl AnvilRuntime {
         let (target_wid, target_label, is_local, resolved_ws_path) = self
             .resolve_workspace_inspect_target(project_id, worker_id, workspace_path)
             .await?;
+        let validated_worktree = match worktree_path.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(wt) if is_local => Some(
+                self.enforce_sandbox_path_if_enabled(wt)
+                    .map_err(|msg| WireError::new(WireErrorCode::Unauthorized, msg))?,
+            ),
+            Some(wt) => Some(wt.to_string()),
+            None => None,
+        };
         let req = PeerFsDiffRequest {
             project_id: project_id.to_string(),
             workspace_path: resolved_ws_path,
-            worktree_path: worktree_path
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string),
+            worktree_path: validated_worktree,
             path: rel_path.to_string(),
         };
         if is_local {
@@ -8143,43 +8155,97 @@ impl AnvilRuntime {
                 .unwrap_or_else(|| resolved_wid.as_str().to_string())
         };
 
-        let resolved_path = if let Some(explicit) = workspace_path.map(str::trim).filter(|s| !s.is_empty()) {
-            explicit.to_string()
-        } else if let Some(ref p) = proj {
-            let from_replica = p.properties.workspace_replicas.iter().find_map(|r| {
-                let matches = r.worker_id.as_str().eq_ignore_ascii_case(resolved_wid.as_str())
-                    || (!r.worker_label.is_empty() && r.worker_label.eq_ignore_ascii_case(&target_label))
-                    || (is_local && r.worker_id.is_local())
-                    || requested_wid.is_some_and(|raw| {
-                        r.worker_id.as_str().eq_ignore_ascii_case(raw)
-                            || r.worker_label.eq_ignore_ascii_case(raw)
-                    });
-                matches.then(|| r.path.clone())
-            });
-            if let Some(rp) = from_replica {
-                rp
-            } else if let Some(b) = p.properties.git_repo.as_acquired()
-                && (b.worker_id.as_str().eq_ignore_ascii_case(resolved_wid.as_str())
-                    || (is_local && b.worker_id.is_local())
-                    || requested_wid.is_none())
-            {
-                b.path.clone()
-            } else {
-                return Err(WireError::new(
-                    WireErrorCode::NotFound,
-                    format!(
-                        "project '{project_id}' has no workspace path recorded on node '{target_label}'"
-                    ),
-                ));
-            }
-        } else {
+        let Some(ref p) = proj else {
             return Err(WireError::new(
                 WireErrorCode::NotFound,
-                format!("project '{project_id}' not found and no workspace_path supplied"),
+                format!("project '{project_id}' not found"),
             ));
         };
 
-        Ok((resolved_wid, target_label, is_local, resolved_path))
+        // C4: Collect strictly registered workspace paths (`git_repo` and `workspace_replicas`)
+        // for this project on the target node; NEVER allow arbitrary caller-supplied paths.
+        let mut registered_paths: Vec<String> = Vec::new();
+        for r in &p.properties.workspace_replicas {
+            let matches = r.worker_id.as_str().eq_ignore_ascii_case(resolved_wid.as_str())
+                || (!r.worker_label.is_empty() && r.worker_label.eq_ignore_ascii_case(&target_label))
+                || (is_local && r.worker_id.is_local())
+                || requested_wid.is_some_and(|raw| {
+                    r.worker_id.as_str().eq_ignore_ascii_case(raw)
+                        || r.worker_label.eq_ignore_ascii_case(raw)
+                });
+            if matches && !r.path.trim().is_empty() && !registered_paths.contains(&r.path) {
+                registered_paths.push(r.path.clone());
+            }
+        }
+        if let Some(b) = p.properties.git_repo.as_acquired()
+            && (b.worker_id.as_str().eq_ignore_ascii_case(resolved_wid.as_str())
+                || (is_local && b.worker_id.is_local())
+                || requested_wid.is_none())
+            && !b.path.trim().is_empty()
+            && !registered_paths.contains(&b.path)
+        {
+            registered_paths.push(b.path.clone());
+        }
+
+        if registered_paths.is_empty() {
+            return Err(WireError::new(
+                WireErrorCode::NotFound,
+                format!(
+                    "project '{project_id}' has no workspace path recorded on node '{target_label}'"
+                ),
+            ));
+        }
+
+        let resolved_path = if let Some(explicit) = workspace_path.map(str::trim).filter(|s| !s.is_empty()) {
+            if is_local {
+                let explicit_canon = std::fs::canonicalize(anvil_workers::expand_tilde(explicit))
+                    .map_err(|_| {
+                        WireError::new(
+                            WireErrorCode::Unauthorized,
+                            format!(
+                                "workspace_path '{explicit}' is not a registered workspace for project '{project_id}'"
+                            ),
+                        )
+                    })?;
+                let matched = registered_paths.iter().find_map(|reg| {
+                    let reg_canon = std::fs::canonicalize(anvil_workers::expand_tilde(reg)).ok()?;
+                    (reg_canon == explicit_canon).then(|| reg_canon.to_string_lossy().into_owned())
+                });
+                matched.ok_or_else(|| {
+                    WireError::new(
+                        WireErrorCode::Unauthorized,
+                        format!(
+                            "workspace_path '{explicit}' does not match any registered workspace for project '{project_id}'"
+                        ),
+                    )
+                })?
+            } else {
+                let norm_explicit = explicit.trim_end_matches('/');
+                registered_paths
+                    .iter()
+                    .find(|reg| reg.trim().trim_end_matches('/') == norm_explicit)
+                    .cloned()
+                    .ok_or_else(|| {
+                        WireError::new(
+                            WireErrorCode::Unauthorized,
+                            format!(
+                                "workspace_path '{explicit}' does not match any registered workspace for project '{project_id}' on node '{target_label}'"
+                            ),
+                        )
+                    })?
+            }
+        } else {
+            registered_paths[0].clone()
+        };
+
+        let final_path = if is_local {
+            self.enforce_sandbox_path_if_enabled(&resolved_path)
+                .map_err(|msg| WireError::new(WireErrorCode::Unauthorized, msg))?
+        } else {
+            resolved_path
+        };
+
+        Ok((resolved_wid, target_label, is_local, final_path))
     }
 
     /// Idempotently install Chromium, Linux virtual display/AT-SPI (`Xvfb`), and `trycua/cua`
@@ -11241,36 +11307,65 @@ impl AnvilRuntime {
         let req_id = frame.request_id.clone();
 
         // ANV-04: Enforce fine-grained View / Execute / Admin permission separation.
-        if !matches!(
+        let is_scope_exempt = matches!(
             frame.request,
             ClientRequest::Hello { .. }
                 | ClientRequest::Ping
                 | ClientRequest::GetHealth
                 | ClientRequest::ClaimPairingCode { .. }
-        ) {
-            let needed = required_scope_for_request(&frame.request);
-            if !AuthScope::set_allows(caller_scopes, needed) {
-                return DaemonWireFrame::err(
-                    req_id,
-                    WireError::new(
-                        WireErrorCode::Unauthorized,
-                        format!(
-                            "insufficient permissions: operation requires '{}' scope (caller has {:?})",
-                            needed.as_str(),
-                            caller_scopes.iter().map(|s| s.as_str()).collect::<Vec<_>>()
-                        ),
+        );
+        let needed_scope = required_scope_for_request(&frame.request);
+        if !is_scope_exempt && !AuthScope::set_allows(caller_scopes, needed_scope) {
+            return DaemonWireFrame::err(
+                req_id,
+                WireError::new(
+                    WireErrorCode::Unauthorized,
+                    format!(
+                        "insufficient permissions: operation requires '{}' scope (caller has {:?})",
+                        needed_scope.as_str(),
+                        caller_scopes.iter().map(|s| s.as_str()).collect::<Vec<_>>()
                     ),
-                );
-            }
+                ),
+            );
         }
 
+        let is_admin = AuthScope::set_allows(caller_scopes, AuthScope::Admin);
+        // H6: Exclude scope-exempt and read-only (`View`) ops from idempotency cache, and scope
+        // storage keys by `(op_kind, required_scope, caller_device_or_admin)` so lower-privilege
+        // or different callers can never read or poison another principal's cached response.
+        let scoped_idem = if !is_scope_exempt && needed_scope != AuthScope::View {
+            frame
+                .idempotency_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|raw| {
+                    let principal = caller_device_id
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|did| format!("device:{did}"))
+                        .unwrap_or_else(|| {
+                            if is_admin {
+                                "admin".to_string()
+                            } else {
+                                "anon".to_string()
+                            }
+                        });
+                    format!(
+                        "v2|{}|{}|{}|{}",
+                        frame.request.op_name(),
+                        needed_scope.as_str(),
+                        principal,
+                        raw
+                    )
+                })
+        } else {
+            None
+        };
+
         // Check idempotency cache before performing any mutating work.
-        if let Some(idem) = frame
-            .idempotency_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            && let Ok(Some(cached)) = self.daemon_store.get_idempotency(idem)
+        if let Some(ref idem_storage_key) = scoped_idem
+            && let Ok(Some(cached)) = self.daemon_store.get_idempotency(idem_storage_key)
         {
             return retag_cached_response(cached, req_id);
         }
@@ -11301,7 +11396,6 @@ impl AnvilRuntime {
             );
         }
 
-        let is_admin = AuthScope::set_allows(caller_scopes, AuthScope::Admin);
         let response = self
             .dispatch_request_inner(
                 &req_id,
@@ -11312,14 +11406,10 @@ impl AnvilRuntime {
             )
             .await;
 
-        if let Some(idem) = frame
-            .idempotency_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        if let Some(ref idem_storage_key) = scoped_idem
             && matches!(&response, DaemonWireFrame::Response { ok: true, .. })
         {
-            let _ = self.daemon_store.put_idempotency(idem, &response);
+            let _ = self.daemon_store.put_idempotency(idem_storage_key, &response);
         }
 
         response
@@ -11624,6 +11714,30 @@ impl AnvilRuntime {
                 }
             }
             ClientRequest::ProbePeer { target } => {
+                // C3: Non-admin (`View`/`Execute`) callers may only probe already-registered
+                // cluster peers; arbitrary URLs require `AuthScope::Admin`.
+                if !trusted_local {
+                    let cluster = self.cluster_status().await;
+                    let t_trim = target.trim();
+                    let t_norm = t_trim.trim_end_matches('/');
+                    let is_registered = cluster.peers.iter().any(|p| {
+                        p.label.eq_ignore_ascii_case(t_trim)
+                            || p.node_id.as_str().eq_ignore_ascii_case(t_trim)
+                            || (!p.advertise_addr.is_empty()
+                                && p.advertise_addr
+                                    .trim_end_matches('/')
+                                    .eq_ignore_ascii_case(t_norm))
+                    });
+                    if !is_registered {
+                        return DaemonWireFrame::err(
+                            req_id,
+                            WireError::new(
+                                WireErrorCode::Unauthorized,
+                                "probing arbitrary unregistered peer URLs requires 'admin' scope",
+                            ),
+                        );
+                    }
+                }
                 let report = self.probe_peer(&target).await;
                 DaemonWireFrame::ok(
                     req_id,
@@ -12485,7 +12599,29 @@ impl AnvilRuntime {
             } => {
                 let pid = ProjectId::new(project_id);
                 let resolved_wid = self.leadership.resolve_worker_id(worker_id.as_deref());
-                let mut binding = WorkspaceBinding::on_worker(resolved_wid.clone(), path.clone());
+                let is_local = self.workers().is_local_worker(&resolved_wid).await
+                    || resolved_wid.is_local()
+                    || resolved_wid
+                        .as_str()
+                        .eq_ignore_ascii_case(self.identity.node_id.as_str())
+                    || resolved_wid
+                        .as_str()
+                        .eq_ignore_ascii_case(&self.identity.label);
+                let effective_path = if is_local {
+                    match self.enforce_sandbox_path_if_enabled(&path) {
+                        Ok(safe) => safe,
+                        Err(msg) => {
+                            return DaemonWireFrame::err(
+                                req_id,
+                                WireError::new(WireErrorCode::Unauthorized, msg),
+                            );
+                        }
+                    }
+                } else {
+                    path
+                };
+                let mut binding =
+                    WorkspaceBinding::on_worker(resolved_wid.clone(), effective_path.clone());
                 let check_harness = self
                     .registry()
                     .get_project(&pid)
@@ -12494,17 +12630,28 @@ impl AnvilRuntime {
                     .flatten()
                     .map(|p| p.properties.preferred_harness)
                     .unwrap_or(HarnessKind::Pi);
-                if let Ok(check) = self
+                match self
                     .workers()
-                    .verify_workspace(&resolved_wid, check_harness, &path)
+                    .verify_workspace(&resolved_wid, check_harness, &effective_path)
                     .await
                 {
-                    binding = binding.with_git_verified(check.is_git_repo);
-                    if let Some(b) = check.default_branch {
-                        binding = binding.with_branch(b);
+                    Ok(check) => {
+                        binding = binding.with_git_verified(check.is_git_repo);
+                        if let Some(b) = check.default_branch {
+                            binding = binding.with_branch(b);
+                        }
+                        if let Some(r) = check.git_remote {
+                            binding = binding.with_remote(r);
+                        }
                     }
-                    if let Some(r) = check.git_remote {
-                        binding = binding.with_remote(r);
+                    Err(err) => {
+                        let msg = err.to_string();
+                        if msg.to_ascii_lowercase().contains("sandbox path boundary") {
+                            return DaemonWireFrame::err(
+                                req_id,
+                                WireError::new(WireErrorCode::Unauthorized, msg),
+                            );
+                        }
                     }
                 }
                 match self.registry().bind_workspace(&pid, binding).await {
@@ -13372,7 +13519,8 @@ impl AnvilRuntime {
             }
             ClientRequest::GetProjectLeases { project_id, limit } => {
                 let pid = ProjectId::new(project_id);
-                match self.registry().list_leases(&pid, limit).await {
+                let clamped_limit = limit.clamp(1, 500);
+                match self.registry().list_leases(&pid, clamped_limit).await {
                     Ok(leases) => DaemonWireFrame::ok(
                         req_id,
                         ClientResponsePayload::Json(json!({ "leases": leases })),
@@ -14361,6 +14509,49 @@ impl AnvilRuntime {
                 ttl_secs,
             } => {
                 let pid = ProjectId::new(project_id);
+                let proj = match self.registry().get_project(&pid).await {
+                    Ok(Some(p)) => p,
+                    Ok(None) => {
+                        return DaemonWireFrame::err(
+                            req_id,
+                            WireError::new(
+                                WireErrorCode::NotFound,
+                                format!("project '{pid}' not found"),
+                            ),
+                        );
+                    }
+                    Err(err) => {
+                        return DaemonWireFrame::err(
+                            req_id,
+                            WireError::new(WireErrorCode::Internal, err.to_string()),
+                        );
+                    }
+                };
+                // C4: Restrict `source_path` strictly to canonical regular files inside the
+                // project's bound workspace/replicas or its dedicated `.staging/` directory, and
+                // enforce sandbox jailing when enabled.
+                let checked_source = match self.enforce_sandbox_path_if_enabled(&source_path) {
+                    Ok(p) => PathBuf::from(p),
+                    Err(msg) => {
+                        return DaemonWireFrame::err(
+                            req_id,
+                            WireError::new(WireErrorCode::Unauthorized, msg),
+                        );
+                    }
+                };
+                let mut allowed_roots: Vec<PathBuf> = Vec::new();
+                if let Some(b) = proj.properties.git_repo.as_acquired()
+                    && !b.path.trim().is_empty()
+                {
+                    allowed_roots.push(anvil_workers::expand_tilde(&b.path));
+                }
+                for rep in &proj.properties.workspace_replicas {
+                    if !rep.path.trim().is_empty() {
+                        allowed_roots.push(anvil_workers::expand_tilde(&rep.path));
+                    }
+                }
+                allowed_roots.push(self.artifact_store.project_staging_root(&pid));
+
                 let parsed_source = source_kind
                     .as_deref()
                     .map(ArtifactSourceKind::parse_loose)
@@ -14370,9 +14561,10 @@ impl AnvilRuntime {
                     .and_then(|r| ArtifactRetentionPolicy::parse(r, ttl_secs).ok());
                 match self
                     .artifact_store
-                    .ingest_file(
+                    .ingest_file_from_allowed_roots(
                         &self.registry(),
-                        std::path::Path::new(&source_path),
+                        &checked_source,
+                        &allowed_roots,
                         crate::artifacts::NewArtifactInput {
                             project_id: pid,
                             title,
@@ -15117,9 +15309,10 @@ impl AnvilRuntime {
                 kinds,
                 requires_reply_only,
             ) {
-                Ok(hook) => {
-                    DaemonWireFrame::ok(req_id, ClientResponsePayload::NotificationHook(hook))
-                }
+                Ok(hook) => DaemonWireFrame::ok(
+                    req_id,
+                    ClientResponsePayload::NotificationHook(hook.redacted()),
+                ),
                 Err(err) => DaemonWireFrame::err(
                     req_id,
                     WireError::new(WireErrorCode::Internal, err.to_string()),
@@ -15274,15 +15467,39 @@ impl AnvilRuntime {
                 device_id,
                 push_token,
             } => {
-                let target_device_id = if trusted_local {
-                    device_id.as_deref().or(caller_device_id)
+                // L1: Non-admin callers may ONLY unregister their own caller device's push token.
+                let (target_device_id, require_device_match) = if trusted_local {
+                    (device_id.as_deref().or(caller_device_id), false)
                 } else {
-                    caller_device_id
+                    let Some(caller_did) = caller_device_id.map(str::trim).filter(|s| !s.is_empty())
+                    else {
+                        return DaemonWireFrame::err(
+                            req_id,
+                            WireError::new(
+                                WireErrorCode::Unauthorized,
+                                "no registered device_id associated with this request",
+                            ),
+                        );
+                    };
+                    if let Some(requested_did) =
+                        device_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                        && requested_did != caller_did
+                    {
+                        return DaemonWireFrame::err(
+                            req_id,
+                            WireError::new(
+                                WireErrorCode::Unauthorized,
+                                "cannot unregister push token belonging to another device",
+                            ),
+                        );
+                    }
+                    (Some(caller_did), true)
                 };
-                match self
-                    .daemon_store
-                    .unregister_push_device(target_device_id, push_token.as_deref())
-                {
+                match self.daemon_store.unregister_push_device(
+                    target_device_id,
+                    push_token.as_deref(),
+                    require_device_match,
+                ) {
                     Ok(removed) => DaemonWireFrame::ok(
                         req_id,
                         ClientResponsePayload::Ack {
@@ -15293,10 +15510,7 @@ impl AnvilRuntime {
                             },
                         },
                     ),
-                    Err(err) => DaemonWireFrame::err(
-                        req_id,
-                        WireError::new(WireErrorCode::Internal, err.to_string()),
-                    ),
+                    Err(err) => DaemonWireFrame::err(req_id, runtime_err_to_wire(err)),
                 }
             }
             ClientRequest::GetPushStatus => {
@@ -20698,7 +20912,7 @@ impl AnvilRuntime {
                             let msg_id_for_push = delivery.message_id.clone();
                             let daemon_ev = map_outbound_delivery(delivery, stored_meta);
                             if let Ok(env) = rt.emit_event(daemon_ev) {
-                                if let Ok(hooks) = rt.daemon_store.list_notification_hooks() {
+                                if let Ok(hooks) = rt.daemon_store.list_notification_hooks_for_dispatch() {
                                     dispatch_notification_hooks(
                                         hooks,
                                         env,

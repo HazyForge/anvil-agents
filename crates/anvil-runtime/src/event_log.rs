@@ -5,9 +5,10 @@
 //! - Device pairing codes, SHA-256 bearer token auth & revocation
 //! - Notification hook registry & persisted election `(term, voted_for)` metadata
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use anvil_projects::{ProjectId, ProjectSignalPacket};
 use anvil_protocol::{
@@ -554,6 +555,7 @@ CREATE INDEX IF NOT EXISTS idx_inbox_push_receipts_pushed_at
 #[derive(Clone)]
 pub struct DaemonStore {
     backend: DbBackend,
+    pair_claim_failures: Arc<Mutex<VecDeque<Instant>>>,
 }
 
 impl DaemonStore {
@@ -576,6 +578,7 @@ impl DaemonStore {
         let pool = PgSyncPool::connect(database_url, 16).map_err(sqlite_err)?;
         let store = Self {
             backend: DbBackend::Postgres(Arc::new(pool)),
+            pair_claim_failures: Arc::new(Mutex::new(VecDeque::new())),
         };
         store.with_conn(|conn| {
             conn.execute_batch(POSTGRES_SCHEMA_SQL).map_err(sqlite_err)?;
@@ -966,6 +969,7 @@ impl DaemonStore {
 
         Ok(Self {
             backend: DbBackend::Sqlite(Arc::new(Mutex::new(conn))),
+            pair_claim_failures: Arc::new(Mutex::new(VecDeque::new())),
         })
     }
 
@@ -2455,8 +2459,33 @@ impl DaemonStore {
         label_override: Option<String>,
         surface_override: Option<ClientSurface>,
     ) -> Result<ClaimedDeviceTokenDto> {
+        const MAX_PAIR_FAILURES: usize = 10;
+        const PAIR_WINDOW: std::time::Duration = std::time::Duration::from_secs(300);
+
+        // M1: Enforce consistent pairing-claim rate limiting inside the store itself so
+        // `/v1/pair/claim`, `/v1/rpc`, `/v1/ws`, and UDS cannot bypass brute-force protection.
+        {
+            let mut guard = self
+                .pair_claim_failures
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            while let Some(&front) = guard.front() {
+                if now.saturating_duration_since(front) >= PAIR_WINDOW {
+                    guard.pop_front();
+                } else {
+                    break;
+                }
+            }
+            if guard.len() >= MAX_PAIR_FAILURES {
+                return Err(RuntimeError::RateLimited(
+                    "too many failed pairing attempts; try again later".to_string(),
+                ));
+            }
+        }
+
         let normalized = code.trim().to_ascii_uppercase();
-        self.with_conn(|conn| {
+        let res = self.with_conn(|conn| {
             let tx = conn.transaction().map_err(sqlite_err)?;
             let row: Option<(String, String, String, String, Option<String>)> = tx
                 .query_row(
@@ -2541,7 +2570,14 @@ impl DaemonStore {
                 },
                 token: raw_token,
             })
-        })
+        });
+
+        if res.is_err()
+            && let Ok(mut guard) = self.pair_claim_failures.lock()
+        {
+            guard.push_back(Instant::now());
+        }
+        res
     }
 
     pub fn verify_device_token(&self, raw_token: &str) -> Result<Option<PairedDeviceDto>> {
@@ -2758,7 +2794,17 @@ impl DaemonStore {
         })
     }
 
+    /// List notification hooks with secret webhook `bearer_token` values redacted (`M9`).
     pub fn list_notification_hooks(&self) -> Result<Vec<NotificationHookDto>> {
+        Ok(self
+            .list_notification_hooks_for_dispatch()?
+            .into_iter()
+            .map(|h| h.redacted())
+            .collect())
+    }
+
+    /// Internal-only: list notification hooks with raw webhook credentials for outbound delivery.
+    pub(crate) fn list_notification_hooks_for_dispatch(&self) -> Result<Vec<NotificationHookDto>> {
         self.with_conn(|conn| {
             let mut stmt = conn
                 .prepare("SELECT config_json FROM notification_hooks ORDER BY created_at ASC")
@@ -2972,28 +3018,67 @@ impl DaemonStore {
         &self,
         device_id: Option<&str>,
         push_token: Option<&str>,
+        require_device_match: bool,
     ) -> Result<bool> {
+        let did = device_id.map(str::trim).filter(|s| !s.is_empty());
+        let tok = push_token.map(normalize_push_token).filter(|s| !s.is_empty());
+        if require_device_match && did.is_none() {
+            return Err(RuntimeError::Unauthorized(
+                "non-admin push token unregistration requires caller device_id".to_string(),
+            ));
+        }
         self.with_conn(|conn| {
             let mut removed = 0usize;
-            if let Some(did) = device_id.map(str::trim).filter(|s| !s.is_empty()) {
-                removed += conn
-                    .execute(
+            if require_device_match {
+                let owner_did = did.expect("checked above");
+                removed += if let Some(ref token_val) = tok {
+                    conn.execute(
+                        "DELETE FROM device_push_tokens WHERE device_id = ?1 AND push_token = ?2",
+                        params![owner_did, token_val],
+                    )
+                    .map_err(sqlite_err)?
+                } else {
+                    conn.execute(
                         "DELETE FROM device_push_tokens WHERE device_id = ?1",
-                        params![did],
+                        params![owner_did],
                     )
-                    .map_err(sqlite_err)?;
-                let _ = conn.execute(
-                    "DELETE FROM inbox_push_receipts WHERE device_id = ?1",
-                    params![did],
-                );
-            }
-            if let Some(tok) = push_token.map(normalize_push_token).filter(|s| !s.is_empty()) {
-                removed += conn
-                    .execute(
-                        "DELETE FROM device_push_tokens WHERE push_token = ?1",
-                        params![tok],
-                    )
-                    .map_err(sqlite_err)?;
+                    .map_err(sqlite_err)?
+                };
+                if removed > 0 {
+                    let _ = conn.execute(
+                        "DELETE FROM inbox_push_receipts WHERE device_id = ?1",
+                        params![owner_did],
+                    );
+                }
+            } else {
+                if let Some(owner_did) = did {
+                    removed += if let Some(ref token_val) = tok {
+                        conn.execute(
+                            "DELETE FROM device_push_tokens WHERE device_id = ?1 AND push_token = ?2",
+                            params![owner_did, token_val],
+                        )
+                        .map_err(sqlite_err)?
+                    } else {
+                        conn.execute(
+                            "DELETE FROM device_push_tokens WHERE device_id = ?1",
+                            params![owner_did],
+                        )
+                        .map_err(sqlite_err)?
+                    };
+                    if removed > 0 {
+                        let _ = conn.execute(
+                            "DELETE FROM inbox_push_receipts WHERE device_id = ?1",
+                            params![owner_did],
+                        );
+                    }
+                } else if let Some(ref token_val) = tok {
+                    removed += conn
+                        .execute(
+                            "DELETE FROM device_push_tokens WHERE push_token = ?1",
+                            params![token_val],
+                        )
+                        .map_err(sqlite_err)?;
+                }
             }
             Ok(removed > 0)
         })

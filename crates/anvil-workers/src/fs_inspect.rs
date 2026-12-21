@@ -19,6 +19,9 @@ use crate::workspace::summarize_touched_areas;
 pub const MAX_SCAN_ENTRIES: usize = 140;
 pub const MAX_DIFF_PREVIEW_BYTES: usize = 6 * 1024;
 pub const MAX_FULL_DIFF_BYTES: usize = 128 * 1024;
+/// Hard pre-read byte cap for `read_local_file_visual_diff` so multi-GB files or special files
+/// cannot exhaust daemon memory (`C4`).
+pub const MAX_DIFF_READ_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Compact per-file `(status, byte_len, mtime_ms)` fingerprint for live filesystem delta detection.
 pub type WorkspaceFingerprint = BTreeMap<String, (String, u64, u64)>;
@@ -464,10 +467,27 @@ pub fn read_local_file_visual_diff(
     } else {
         Vec::new()
     };
-    let new_bytes = if abs.is_file() {
-        std::fs::read(&abs).unwrap_or_default()
-    } else {
-        Vec::new()
+    let (new_bytes, new_total_bytes, new_was_capped) = match std::fs::metadata(&abs) {
+        Ok(meta) if meta.is_file() => {
+            use std::io::Read;
+            let file_len = meta.len();
+            let mut buf = Vec::with_capacity((file_len.min(MAX_DIFF_READ_BYTES)) as usize);
+            if let Ok(f) = std::fs::File::open(&abs) {
+                let _ = f.take(MAX_DIFF_READ_BYTES.saturating_add(1)).read_to_end(&mut buf);
+            }
+            let capped = (buf.len() as u64) > MAX_DIFF_READ_BYTES || file_len > MAX_DIFF_READ_BYTES;
+            if (buf.len() as u64) > MAX_DIFF_READ_BYTES {
+                buf.truncate(MAX_DIFF_READ_BYTES as usize);
+            }
+            (buf, file_len, capped)
+        }
+        Ok(_) => {
+            return Err(format!(
+                "refusing to read non-regular file '{}'",
+                norm_rel
+            ));
+        }
+        Err(_) => (Vec::new(), 0, false),
     };
 
     let is_binary = old_bytes.iter().take(4096).any(|&b| b == 0)
@@ -480,8 +500,8 @@ pub fn read_local_file_visual_diff(
             added_lines: 0,
             removed_lines: 0,
             is_binary: true,
-            truncated: false,
-            unified_diff: format!("Binary file ({} bytes)", new_bytes.len()),
+            truncated: new_was_capped,
+            unified_diff: format!("Binary file ({} bytes)", new_total_bytes),
             old_content: String::new(),
             new_content: String::new(),
         });
@@ -490,7 +510,7 @@ pub fn read_local_file_visual_diff(
     let raw_old = String::from_utf8_lossy(&old_bytes).to_string();
     let raw_new = String::from_utf8_lossy(&new_bytes).to_string();
 
-    let mut unified = if status == "added" || (!head_exists && abs.is_file()) {
+    let mut unified = if status == "added" || (!head_exists && new_total_bytes > 0) {
         synthesize_added_diff(&norm_rel, &raw_new)
     } else if status == "deleted" {
         synthesize_deleted_diff(&norm_rel, &raw_old)
@@ -513,7 +533,8 @@ pub fn read_local_file_visual_diff(
     };
 
     let (added_lines, removed_lines) = count_unified_diff_lines(&unified);
-    let truncated = unified.len() > MAX_FULL_DIFF_BYTES
+    let truncated = new_was_capped
+        || unified.len() > MAX_FULL_DIFF_BYTES
         || raw_old.len() > MAX_FULL_DIFF_BYTES
         || raw_new.len() > MAX_FULL_DIFF_BYTES;
     if unified.len() > MAX_FULL_DIFF_BYTES {
@@ -1003,6 +1024,14 @@ mod tests {
         let d = diff.diff.unwrap();
         assert_eq!(d.status, "modified");
         assert!(d.unified_diff.contains("println!"));
+
+        // C4: Oversized file is read with bounded `take()` and marked truncated without OOM.
+        let huge_size = (MAX_DIFF_READ_BYTES as usize) + 65_536;
+        std::fs::write(dir.join("src/huge.txt"), vec![b'A'; huge_size]).unwrap();
+        let huge_diff = read_local_file_visual_diff("demo", &dir, "src/huge.txt")
+            .expect("oversized file should return truncated diff cleanly");
+        assert!(huge_diff.truncated);
+        assert!(huge_diff.new_content.len() <= MAX_FULL_DIFF_BYTES + 64);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

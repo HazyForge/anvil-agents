@@ -450,18 +450,14 @@ impl DaemonClient {
                 bearer_token,
             } => {
                 let ws_base = to_ws_base_url(base_url);
-                let ws_url_redacted = format!("{ws_base}/v1/ws");
-                let ws_url = match bearer_token {
-                    Some(tok) => format!("{ws_base}/v1/ws?token={}", url_encode(tok)),
-                    None => ws_url_redacted.clone(),
-                };
+                let ws_url = format!("{ws_base}/v1/ws");
                 let (mut ws_stream, _) = tokio::time::timeout(
                     Duration::from_secs(15),
                     tokio_tungstenite::connect_async(&ws_url),
                 )
                 .await
-                .map_err(|_| format!("connect WS {ws_url_redacted}: timed out after 15s"))?
-                .map_err(|e| format!("connect WS {ws_url_redacted}: {e}"))?;
+                .map_err(|_| format!("connect WS {ws_url}: timed out after 15s"))?
+                .map_err(|e| format!("connect WS {ws_url}: {e}"))?;
 
                 let hello = ClientRequestFrame {
                     request_id: "hello-1".to_string(),
@@ -517,12 +513,12 @@ impl DaemonClient {
                             Some(Ok(WsMsg::Pong(_))) => continue,
                             Some(Ok(WsMsg::Close(_))) | None => {
                                 return Err(format!(
-                                    "WS {ws_url_redacted} closed before HelloAck"
+                                    "WS {ws_url} closed before HelloAck"
                                 ));
                             }
                             Some(Err(e)) => {
                                 return Err(format!(
-                                    "WS {ws_url_redacted} error awaiting HelloAck: {e}"
+                                    "WS {ws_url} error awaiting HelloAck: {e}"
                                 ));
                             }
                             Some(Ok(_)) => continue,
@@ -535,7 +531,7 @@ impl DaemonClient {
                     Ok(Err(e)) => return Err(e),
                     Err(_) => {
                         return Err(format!(
-                            "WS {ws_url_redacted} timed out awaiting HelloAck"
+                            "WS {ws_url} timed out awaiting HelloAck"
                         ));
                     }
                 }

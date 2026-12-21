@@ -9,14 +9,15 @@ use std::time::{Duration, Instant};
 use anvil_protocol::{
     ActiveSessionDto, AuthScope, BrowserHandoffInput, ClientRequest, ClientRequestFrame,
     ClientResponsePayload, ClientSurface, ClusterUpdatePolicyPatch, ClusterUpdateRollbackRequest,
-    ClusterUpdateRolloutRequest, DaemonWireFrame, PeerAnnounceRequest,
-    PeerBrowserRpcRequest, PeerEventsResponse, PeerForwardRequest, PeerForwardResponse,
-    PeerFsApplyRequest, PeerFsApplyResponse, PeerFsDiffRequest, PeerFsDiffResponse,
-    PeerFsExportRequest, PeerFsExportResponse, PeerFsTreeRequest, PeerFsTreeResponse,
-    PeerHeartbeatRequest, PeerRepoBundleApplyRequest, PeerRepoBundleApplyResponse,
-    PeerRepoBundleExportRequest, PeerRepoBundleExportResponse, PeerRepoStateRequest,
-    PeerRepoStateResponse, PeerTelemetryRequest, PeerUpdateApplyRequest, PeerUpdateRollbackRequest,
-    PeerVoteRequest, QuestionAnswerDto, SubscriptionTopic, WireError, WireErrorCode,
+    ClusterUpdateRolloutRequest, DaemonWireFrame, PeerAnnounceRequest, PeerBrowserRpcRequest,
+    PeerEventsResponse, PeerForwardRequest, PeerForwardResponse, PeerFsApplyRequest,
+    PeerFsApplyResponse, PeerFsDiffRequest, PeerFsDiffResponse, PeerFsExportRequest,
+    PeerFsExportResponse, PeerFsTreeRequest, PeerFsTreeResponse, PeerHeartbeatRequest,
+    PeerRepoBundleApplyRequest, PeerRepoBundleApplyResponse, PeerRepoBundleExportRequest,
+    PeerRepoBundleExportResponse, PeerRepoStateRequest, PeerRepoStateResponse,
+    PeerTelemetryRequest, PeerUpdateApplyRequest, PeerUpdateRollbackRequest, PeerVoteRequest,
+    QuestionAnswerDto, SubscriptionTopic, WireError, WireErrorCode, constant_time_eq_str,
+    is_allowed_origin, is_loopback_ip,
 };
 use axum::body::Body;
 use axum::extract::DefaultBodyLimit;
@@ -49,31 +50,9 @@ pub struct HttpState {
     pub pair_failures: Arc<Mutex<HashMap<IpAddr, (u32, Instant)>>>,
 }
 
-fn constant_time_eq(a: &str, b: &str) -> bool {
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    let len_diff = ab.len() ^ bb.len();
-    let max_len = ab.len().max(bb.len());
-    let mut diff = len_diff;
-    for i in 0..max_len {
-        let x = ab.get(i).copied().unwrap_or(0);
-        let y = bb.get(i).copied().unwrap_or(0);
-        diff |= (x ^ y) as usize;
-    }
-    diff == 0
-}
-
-fn is_loopback_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_loopback(),
-        IpAddr::V6(v6) => {
-            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
-        }
-    }
-}
-
 /// ANV-04: Never grant unauthenticated access to non-loopback / LAN / private-network clients.
-/// Only loopback (`127.0.0.1` / `::1`) is eligible for unauthenticated local access when not in `Strict` mode.
+/// Only loopback (`127.0.0.1` / `::1` / `::ffff:127.0.0.1`) is eligible for unauthenticated local
+/// access when not in `Strict` mode.
 fn allows_unauthenticated_client(state: &HttpState, remote: SocketAddr) -> bool {
     if !is_loopback_ip(remote.ip()) {
         return false;
@@ -94,42 +73,56 @@ struct AuthenticatedCaller {
     auth_kind: &'static str,
 }
 
-fn is_valid_port_suffix(rest: &str) -> bool {
-    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) && rest.parse::<u16>().is_ok()
+fn configured_extra_origins() -> Vec<String> {
+    std::env::var("ANVIL_ALLOWED_ORIGINS")
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 pub(crate) fn is_allowed_cors_origin(origin: &HeaderValue, advertise_origin: Option<&str>) -> bool {
     let Ok(raw) = origin.to_str() else {
         return false;
     };
-    let lower = raw.trim().to_ascii_lowercase();
-    if lower == "http://localhost"
-        || lower == "http://127.0.0.1"
-        || lower == "http://[::1]"
-        || lower == "https://localhost"
-        || lower == "tauri://localhost"
-        || lower == "https://tauri.localhost"
-        || lower
-            .strip_prefix("http://localhost:")
-            .is_some_and(is_valid_port_suffix)
-        || lower
-            .strip_prefix("http://127.0.0.1:")
-            .is_some_and(is_valid_port_suffix)
-        || lower
-            .strip_prefix("http://[::1]:")
-            .is_some_and(is_valid_port_suffix)
-        || lower
-            .strip_prefix("https://localhost:")
-            .is_some_and(is_valid_port_suffix)
-    {
-        return true;
+    let configured = configured_extra_origins();
+    let mut extras: Vec<&str> = configured.iter().map(String::as_str).collect();
+    if let Some(adv) = advertise_origin {
+        extras.push(adv);
     }
-    if let Some(adv) = advertise_origin
-        && lower == adv.to_ascii_lowercase()
-    {
-        return true;
+    is_allowed_origin(raw, &extras)
+}
+
+fn state_advertise_origin(state: &HttpState) -> Option<String> {
+    state
+        .mesh
+        .runtime()
+        .leadership()
+        .self_advertise_addr()
+        .map(|s| s.trim_end_matches('/').to_string())
+}
+
+fn is_cross_site_fetch_metadata(headers: &HeaderMap) -> bool {
+    headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .is_some_and(|site| !matches!(site.as_str(), "same-origin" | "same-site" | "none"))
+}
+
+fn validate_browser_origin_header(state: &HttpState, headers: &HeaderMap) -> Result<(), StatusCode> {
+    if let Some(origin) = headers.get(axum::http::header::ORIGIN) {
+        let adv = state_advertise_origin(state);
+        if !is_allowed_cors_origin(origin, adv.as_deref()) {
+            return Err(StatusCode::FORBIDDEN);
+        }
     }
-    false
+    Ok(())
 }
 
 pub fn build_http_router(state: HttpState) -> Router {
@@ -275,30 +268,28 @@ pub fn build_http_router(state: HttpState) -> Router {
         .with_state(Arc::new(state))
 }
 
-fn extract_bearer(headers: &HeaderMap, query_token: Option<&str>) -> Option<String> {
+fn extract_bearer(headers: &HeaderMap) -> Option<String> {
     if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok())
         && let Some(rest) = auth.strip_prefix("Bearer ").or_else(|| auth.strip_prefix("bearer "))
         && !rest.trim().is_empty()
     {
         return Some(rest.trim().to_string());
     }
-    query_token
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
+    None
 }
 
 fn authorize_client(
     state: &HttpState,
     remote: SocketAddr,
     headers: &HeaderMap,
-    query_token: Option<&str>,
 ) -> Result<AuthenticatedCaller, StatusCode> {
-    if let Some(tok) = extract_bearer(headers, query_token) {
+    validate_browser_origin_header(state, headers)?;
+
+    if let Some(tok) = extract_bearer(headers) {
         if state
             .admin_token
             .as_deref()
-            .is_some_and(|expected| constant_time_eq(expected, &tok))
+            .is_some_and(|expected| constant_time_eq_str(expected, &tok))
         {
             return Ok(AuthenticatedCaller {
                 scopes: AuthScope::full_admin(),
@@ -328,6 +319,11 @@ fn authorize_client(
     }
 
     if allows_unauthenticated_client(state, remote) {
+        if headers.get(axum::http::header::ORIGIN).is_none()
+            && is_cross_site_fetch_metadata(headers)
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
         return Ok(AuthenticatedCaller {
             scopes: AuthScope::full_admin(),
             device_id: None,
@@ -340,9 +336,17 @@ fn authorize_client(
     Err(StatusCode::UNAUTHORIZED)
 }
 
+/// Fail-closed peer mesh authentication (`C1`):
+/// Requires a non-empty configured `ANVIL_CLUSTER_TOKEN` and a constant-time matching
+/// `x-anvil-cluster-token` or `Authorization: Bearer` header on every `/v1/peer/*` request.
 fn authorize_peer(state: &HttpState, headers: &HeaderMap) -> Result<(), StatusCode> {
-    let Some(expected) = state.mesh.cluster_token() else {
-        return Ok(());
+    let Some(expected) = state
+        .mesh
+        .cluster_token()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(StatusCode::UNAUTHORIZED);
     };
     let supplied = headers
         .get(CLUSTER_TOKEN_HEADER)
@@ -355,7 +359,7 @@ fn authorize_peer(state: &HttpState, headers: &HeaderMap) -> Result<(), StatusCo
                 .and_then(|a| a.strip_prefix("Bearer ").or_else(|| a.strip_prefix("bearer ")))
                 .map(str::trim)
         });
-    if supplied.is_some_and(|s| constant_time_eq(s, expected)) {
+    if supplied.is_some_and(|s| constant_time_eq_str(s, expected)) {
         Ok(())
     } else {
         Err(StatusCode::UNAUTHORIZED)
@@ -368,7 +372,7 @@ async fn health(
     headers: HeaderMap,
 ) -> Json<Value> {
     let mut h = state.mesh.runtime().health().await;
-    if let Ok(caller) = authorize_client(&state, remote, &headers, None) {
+    if let Ok(caller) = authorize_client(&state, remote, &headers) {
         h.auth_scopes = caller.scopes;
     }
     let mut val = serde_json::to_value(h).unwrap_or_else(|_| json!({"ok": true}));
@@ -391,31 +395,51 @@ struct ClaimPairingReq {
     surface: Option<ClientSurface>,
 }
 
+fn check_pair_ip_rate_limit(state: &HttpState, ip: IpAddr) -> bool {
+    let mut guard = state
+        .pair_failures
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if guard.len() > 256 {
+        guard.retain(|_, (_, since)| since.elapsed() < Duration::from_secs(300));
+    }
+    if let Some((fails, since)) = guard.get(&ip).copied() {
+        if since.elapsed() < Duration::from_secs(300) && fails >= 10 {
+            return false;
+        }
+        if since.elapsed() >= Duration::from_secs(300) {
+            guard.remove(&ip);
+        }
+    }
+    true
+}
+
+fn record_pair_ip_outcome(state: &HttpState, ip: IpAddr, ok: bool) {
+    if let Ok(mut guard) = state.pair_failures.lock() {
+        if ok {
+            guard.remove(&ip);
+        } else {
+            let entry = guard.entry(ip).or_insert_with(|| (0, Instant::now()));
+            if entry.1.elapsed() >= Duration::from_secs(300) {
+                *entry = (1, Instant::now());
+            } else {
+                entry.0 = entry.0.saturating_add(1);
+            }
+        }
+    }
+}
+
 async fn claim_pairing_code(
     State(state): State<Arc<HttpState>>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     Json(body): Json<ClaimPairingReq>,
 ) -> impl IntoResponse {
-    // ANV-04: Brute-force rate limiting on pairing code redemption (max 10 failures / 5 min per IP).
-    {
-        let mut guard = state
-            .pair_failures
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if guard.len() > 256 {
-            guard.retain(|_, (_, since)| since.elapsed() < Duration::from_secs(300));
-        }
-        if let Some((fails, since)) = guard.get(&remote.ip()).copied() {
-            if since.elapsed() < Duration::from_secs(300) && fails >= 10 {
-                return (
-                    StatusCode::TOO_MANY_REQUESTS,
-                    Json(json!({ "error": "too many failed pairing attempts; try again later" })),
-                );
-            }
-            if since.elapsed() >= Duration::from_secs(300) {
-                guard.remove(&remote.ip());
-            }
-        }
+    // ANV-04 / M1: Brute-force rate limiting on pairing code redemption (max 10 failures / 5 min per IP).
+    if !check_pair_ip_rate_limit(&state, remote.ip()) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "too many failed pairing attempts; try again later" })),
+        );
     }
 
     match state
@@ -425,25 +449,18 @@ async fn claim_pairing_code(
         .claim_pairing_code(&body.code, body.label, body.surface)
     {
         Ok(claimed) => {
-            if let Ok(mut guard) = state.pair_failures.lock() {
-                guard.remove(&remote.ip());
-            }
+            record_pair_ip_outcome(&state, remote.ip(), true);
             (
                 StatusCode::OK,
                 Json(serde_json::to_value(claimed).unwrap_or_else(|_| json!({}))),
             )
         }
+        Err(anvil_runtime::RuntimeError::RateLimited(msg)) => {
+            record_pair_ip_outcome(&state, remote.ip(), false);
+            (StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": msg })))
+        }
         Err(err) => {
-            if let Ok(mut guard) = state.pair_failures.lock() {
-                let entry = guard
-                    .entry(remote.ip())
-                    .or_insert_with(|| (0, Instant::now()));
-                if entry.1.elapsed() >= Duration::from_secs(300) {
-                    *entry = (1, Instant::now());
-                } else {
-                    entry.0 = entry.0.saturating_add(1);
-                }
-            }
+            record_pair_ip_outcome(&state, remote.ip(), false);
             (
                 StatusCode::UNAUTHORIZED,
                 Json(json!({ "error": err.to_string() })),
@@ -487,14 +504,20 @@ async fn dispatch_http_rpc(
     state: &Arc<HttpState>,
     remote: SocketAddr,
     headers: &HeaderMap,
-    query_token: Option<&str>,
     req_id: &str,
     request: ClientRequest,
     map_payload: impl FnOnce(ClientResponsePayload) -> Option<Value>,
 ) -> (StatusCode, Json<Value>) {
-    let auth = match authorize_client(state, remote, headers, query_token) {
+    let auth = match authorize_client(state, remote, headers) {
         Ok(c) => c,
-        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
+        Err(code) => {
+            let msg = if code == StatusCode::FORBIDDEN {
+                "forbidden origin"
+            } else {
+                "unauthorized"
+            };
+            return (code, Json(json!({ "error": msg })));
+        }
     };
     let frame = ClientRequestFrame {
         request_id: req_id.to_string(),
@@ -539,7 +562,6 @@ async fn list_devices_http(
         &state,
         remote,
         &headers,
-        None,
         "http-list-devices",
         ClientRequest::ListDevices,
         |p| match p {
@@ -560,7 +582,6 @@ async fn create_pairing_code_http(
         &state,
         remote,
         &headers,
-        None,
         "http-create-pair-code",
         ClientRequest::CreatePairingCode {
             label: body.label,
@@ -589,7 +610,6 @@ async fn update_device_scopes_http(
         &state,
         remote,
         &headers,
-        None,
         "http-update-device-scopes",
         ClientRequest::UpdateDeviceScopes {
             device_id,
@@ -613,7 +633,6 @@ async fn revoke_device_http(
         &state,
         remote,
         &headers,
-        None,
         "http-revoke-device",
         ClientRequest::RevokeDevice { device_id },
         |p| match p {
@@ -633,7 +652,6 @@ async fn list_active_sessions_http(
         &state,
         remote,
         &headers,
-        None,
         "http-list-sessions",
         ClientRequest::ListActiveSessions,
         |p| match p {
@@ -656,7 +674,6 @@ async fn disconnect_session_http(
         &state,
         remote,
         &headers,
-        None,
         "http-disconnect-session",
         ClientRequest::DisconnectSession { session_id },
         |p| match p {
@@ -672,7 +689,7 @@ async fn cluster_status(
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    if let Err(code) = authorize_client(&state, remote, &headers, None) {
+    if let Err(code) = authorize_client(&state, remote, &headers) {
         return (code, Json(json!({ "error": "unauthorized" })));
     }
     let st = state.mesh.runtime().cluster_status().await;
@@ -687,7 +704,7 @@ async fn discover_mesh_peers(
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    if let Err(code) = authorize_client(&state, remote, &headers, None) {
+    if let Err(code) = authorize_client(&state, remote, &headers) {
         return (code, Json(json!({ "error": "unauthorized" })));
     }
     let peers = state.mesh.runtime().discover_mesh_peers().await;
@@ -700,14 +717,32 @@ async fn rpc_handler(
     headers: HeaderMap,
     Json(frame): Json<ClientRequestFrame>,
 ) -> impl IntoResponse {
-    let auth = match authorize_client(&state, remote, &headers, None) {
+    let auth = match authorize_client(&state, remote, &headers) {
         Ok(caller) => caller,
-        Err(code) => return (code, Json(json!({ "error": "unauthorized" }))),
+        Err(code) => {
+            let msg = if code == StatusCode::FORBIDDEN {
+                "forbidden origin"
+            } else {
+                "unauthorized"
+            };
+            return (code, Json(json!({ "error": msg })));
+        }
     };
+    let is_claim = matches!(frame.request, ClientRequest::ClaimPairingCode { .. });
+    if is_claim && !check_pair_ip_rate_limit(&state, remote.ip()) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "too many failed pairing attempts; try again later" })),
+        );
+    }
     let resp = state
         .mesh
         .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
         .await;
+    if is_claim {
+        let ok = matches!(&resp, DaemonWireFrame::Response { ok: true, .. });
+        record_pair_ip_outcome(&state, remote.ip(), ok);
+    }
     (
         StatusCode::OK,
         Json(serde_json::to_value(resp).unwrap_or_else(|_| json!({}))),
@@ -740,7 +775,6 @@ async fn chat_timeline(
         &state,
         remote,
         &headers,
-        None,
         "http-chat-timeline",
         ClientRequest::GetChatTimeline {
             destination: Some(q.destination.unwrap_or_else(|| "local_chat".to_string())),
@@ -774,7 +808,6 @@ async fn chat_pending(
         &state,
         remote,
         &headers,
-        None,
         "http-chat-pending",
         ClientRequest::GetPendingReplies {
             destination: q.destination,
@@ -796,7 +829,6 @@ async fn get_execution_inbox_http(
         &state,
         remote,
         &headers,
-        None,
         "http-get-inbox",
         ClientRequest::GetExecutionInbox,
         |p| match p {
@@ -823,7 +855,6 @@ async fn curate_execution_inbox_http(
         &state,
         remote,
         &headers,
-        None,
         "http-curate-inbox",
         ClientRequest::TriggerInboxCuration {
             force: body.map(|b| b.0.force).unwrap_or(true),
@@ -855,7 +886,6 @@ async fn dismiss_inbox_entry_http(
         &state,
         remote,
         &headers,
-        None,
         "http-dismiss-inbox",
         ClientRequest::DismissInboxEntry {
             entry_id: body.entry_id,
@@ -885,7 +915,6 @@ async fn restore_inbox_curation_http(
         &state,
         remote,
         &headers,
-        None,
         "http-restore-inbox",
         ClientRequest::RestoreInboxCuration {
             entry_id: body.entry_id,
@@ -907,7 +936,6 @@ async fn get_push_status_http(
         &state,
         remote,
         &headers,
-        None,
         "http-push-status",
         ClientRequest::GetPushStatus,
         |p| match p {
@@ -946,7 +974,6 @@ async fn register_push_token_http(
         &state,
         remote,
         &headers,
-        None,
         "http-register-push",
         ClientRequest::RegisterPushToken {
             push_token: body.push_token,
@@ -981,7 +1008,6 @@ async fn update_push_preferences_http(
         &state,
         remote,
         &headers,
-        None,
         "http-update-push-prefs",
         ClientRequest::UpdatePushPreferences {
             device_id: body.device_id,
@@ -1014,7 +1040,6 @@ async fn unregister_push_token_http(
         &state,
         remote,
         &headers,
-        None,
         "http-unregister-push",
         ClientRequest::UnregisterPushToken {
             device_id: b.as_ref().and_then(|v| v.device_id.clone()),
@@ -1049,7 +1074,6 @@ async fn send_test_push_http(
         &state,
         remote,
         &headers,
-        None,
         "http-test-push",
         ClientRequest::SendTestPush {
             device_id: b.as_ref().and_then(|v| v.device_id.clone()),
@@ -1082,7 +1106,6 @@ async fn list_question_prompts(
         &state,
         remote,
         &headers,
-        None,
         "http-list-question-prompts",
         ClientRequest::ListQuestionPrompts {
             destination: q.destination,
@@ -1116,7 +1139,6 @@ async fn answer_question_http(
         &state,
         remote,
         &headers,
-        None,
         "http-answer-question",
         ClientRequest::AnswerQuestion {
             prompt_id,
@@ -1148,7 +1170,6 @@ async fn dismiss_question_http(
         &state,
         remote,
         &headers,
-        None,
         "http-dismiss-question",
         ClientRequest::DismissQuestion {
             prompt_id,
@@ -1178,7 +1199,6 @@ async fn list_chats(
         &state,
         remote,
         &headers,
-        None,
         "http-list-chats",
         ClientRequest::ListChats {
             limit: q.limit.unwrap_or(40).clamp(1, 200),
@@ -1207,7 +1227,6 @@ async fn create_chat(
         &state,
         remote,
         &headers,
-        None,
         "http-create-chat",
         ClientRequest::CreateChat { title: body.title },
         |p| match p {
@@ -1240,7 +1259,6 @@ async fn search_chat_archive(
         &state,
         remote,
         &headers,
-        None,
         "http-search-chats",
         ClientRequest::SearchChatArchive {
             query: q.q,
@@ -1267,7 +1285,6 @@ async fn list_profiles(
         &state,
         remote,
         &headers,
-        None,
         "http-list-profiles",
         ClientRequest::ListProfiles,
         |p| match p {
@@ -1289,7 +1306,6 @@ async fn list_projects(
         &state,
         remote,
         &headers,
-        None,
         "http-list-projects",
         ClientRequest::ListProjects,
         |p| match p {
@@ -1300,23 +1316,26 @@ async fn list_projects(
     .await
 }
 
-#[derive(Deserialize)]
-struct WsAuthQuery {
-    #[serde(default)]
-    token: Option<String>,
-}
-
 async fn ws_upgrade(
     ws: WebSocketUpgrade,
     State(state): State<Arc<HttpState>>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Query(q): Query<WsAuthQuery>,
 ) -> impl IntoResponse {
-    let initial_auth = authorize_client(&state, remote, &headers, q.token.as_deref()).ok();
+    // C2: Reject cross-site WebSocket handshakes (CSWSH) when an Origin header is present and
+    // fails the strict allowlist; absent Origin remains allowed for native CLI/iOS/desktop clients.
+    if let Err(code) = validate_browser_origin_header(&state, &headers) {
+        return (
+            code,
+            Json(json!({ "error": "forbidden WebSocket origin" })),
+        )
+            .into_response();
+    }
+    let initial_auth = authorize_client(&state, remote, &headers).ok();
     // Allow upgrade even if token will be presented in the first `Hello` frame,
     // or enforce immediately when no loopback/header auth is present on non-Hello frames.
     ws.on_upgrade(move |socket| handle_ws(socket, state, remote, initial_auth))
+        .into_response()
 }
 
 #[derive(Debug, Clone)]
@@ -1432,7 +1451,7 @@ async fn handle_ws(
                                     if state
                                         .admin_token
                                         .as_deref()
-                                        .is_some_and(|expected| constant_time_eq(expected, tok))
+                                        .is_some_and(|expected| constant_time_eq_str(expected, tok))
                                     {
                                         caller = Some(AuthenticatedCaller {
                                             scopes: AuthScope::full_admin(),
@@ -1550,6 +1569,18 @@ async fn handle_ws(
                                 ));
                             }
                             _ => {
+                                let is_claim =
+                                    matches!(frame.request, ClientRequest::ClaimPairingCode { .. });
+                                if is_claim && !check_pair_ip_rate_limit(&state, remote.ip()) {
+                                    let _ = out_tx.send(DaemonWireFrame::err(
+                                        frame.request_id,
+                                        WireError::new(
+                                            WireErrorCode::Unauthorized,
+                                            "too many failed pairing attempts; try again later",
+                                        ),
+                                    ));
+                                    continue;
+                                }
                                 let live_scopes = if c.device_id.is_some() {
                                     state
                                         .mesh
@@ -1570,6 +1601,13 @@ async fn handle_ws(
                                         c.device_id.as_deref(),
                                     )
                                     .await;
+                                if is_claim {
+                                    let ok = matches!(
+                                        &resp,
+                                        DaemonWireFrame::Response { ok: true, .. }
+                                    );
+                                    record_pair_ip_outcome(&state, remote.ip(), ok);
+                                }
                                 let _ = out_tx.send(resp);
                             }
                         }
@@ -1914,6 +1952,7 @@ async fn peer_forward(
     headers: HeaderMap,
     Json(req): Json<PeerForwardRequest>,
 ) -> impl IntoResponse {
+    // C1: Peer authentication MUST succeed before trusting forwarded `caller_scopes` or device ID.
     if let Err(code) = authorize_peer(&state, &headers) {
         return (code, Json(json!({ "error": "unauthorized peer" })));
     }
@@ -1921,7 +1960,7 @@ async fn peer_forward(
     let scopes = if req.caller_scopes.is_empty() {
         vec![AuthScope::View]
     } else {
-        req.caller_scopes
+        AuthScope::normalize_list(req.caller_scopes)
     };
     let response = state
         .mesh
@@ -2034,11 +2073,6 @@ async fn peer_browser_rpc(
 }
 
 #[derive(Debug, Deserialize)]
-struct TokenOnlyQuery {
-    token: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
 struct RelayOAuthBody {
     callback_url: String,
 }
@@ -2053,11 +2087,10 @@ async fn call_browser_rpc_for_client(
     state: &Arc<HttpState>,
     remote: SocketAddr,
     headers: &HeaderMap,
-    token: Option<&str>,
     request: ClientRequest,
 ) -> (StatusCode, Json<Value>) {
     let req_id = format!("http-brw-{}", uuid::Uuid::new_v4().simple());
-    dispatch_http_rpc(state, remote, headers, token, &req_id, request, |payload| {
+    dispatch_http_rpc(state, remote, headers, &req_id, request, |payload| {
         Some(serde_json::to_value(payload).unwrap_or_else(|_| json!({})))
     })
     .await
@@ -2067,16 +2100,8 @@ async fn list_browser_handoffs(
     State(state): State<Arc<HttpState>>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Query(q): Query<TokenOnlyQuery>,
 ) -> impl IntoResponse {
-    call_browser_rpc_for_client(
-        &state,
-        remote,
-        &headers,
-        q.token.as_deref(),
-        ClientRequest::ListBrowserHandoffs,
-    )
-    .await
+    call_browser_rpc_for_client(&state, remote, &headers, ClientRequest::ListBrowserHandoffs).await
 }
 
 async fn browser_handoff_frame(
@@ -2084,13 +2109,11 @@ async fn browser_handoff_frame(
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Query(q): Query<TokenOnlyQuery>,
 ) -> impl IntoResponse {
     call_browser_rpc_for_client(
         &state,
         remote,
         &headers,
-        q.token.as_deref(),
         ClientRequest::CaptureBrowserHandoffFrame { session_id: id },
     )
     .await
@@ -2101,14 +2124,12 @@ async fn browser_handoff_input(
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Query(q): Query<TokenOnlyQuery>,
     Json(input): Json<BrowserHandoffInput>,
 ) -> impl IntoResponse {
     call_browser_rpc_for_client(
         &state,
         remote,
         &headers,
-        q.token.as_deref(),
         ClientRequest::DispatchBrowserHandoffInput {
             session_id: id,
             input,
@@ -2122,14 +2143,12 @@ async fn browser_handoff_relay_oauth(
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Query(q): Query<TokenOnlyQuery>,
     Json(body): Json<RelayOAuthBody>,
 ) -> impl IntoResponse {
     call_browser_rpc_for_client(
         &state,
         remote,
         &headers,
-        q.token.as_deref(),
         ClientRequest::RelayBrowserOAuthCallback {
             session_id: id,
             callback_url: body.callback_url,
@@ -2143,14 +2162,12 @@ async fn browser_handoff_complete(
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Query(q): Query<TokenOnlyQuery>,
     body: Option<Json<CompleteHandoffBody>>,
 ) -> impl IntoResponse {
     call_browser_rpc_for_client(
         &state,
         remote,
         &headers,
-        q.token.as_deref(),
         ClientRequest::CompleteBrowserHandoff {
             session_id: id,
             note: body.and_then(|Json(b)| b.note),
@@ -2164,13 +2181,11 @@ async fn browser_handoff_close(
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Query(q): Query<TokenOnlyQuery>,
 ) -> impl IntoResponse {
     call_browser_rpc_for_client(
         &state,
         remote,
         &headers,
-        q.token.as_deref(),
         ClientRequest::CloseBrowserHandoff { session_id: id },
     )
     .await
@@ -2814,13 +2829,11 @@ async fn get_cluster_doctor(
     State(state): State<Arc<HttpState>>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Query(q): Query<TokenOnlyQuery>,
 ) -> impl IntoResponse {
     dispatch_http_rpc(
         &state,
         remote,
         &headers,
-        q.token.as_deref(),
         "http-cluster-doctor",
         ClientRequest::GetClusterDoctor,
         |p| match p {
@@ -2837,8 +2850,6 @@ async fn get_cluster_doctor(
 struct QuotasQuery {
     #[serde(default)]
     refresh: bool,
-    #[serde(default)]
-    token: Option<String>,
 }
 
 async fn inspect_quotas(
@@ -2851,7 +2862,6 @@ async fn inspect_quotas(
         &state,
         remote,
         &headers,
-        q.token.as_deref(),
         "http-inspect-quotas",
         ClientRequest::InspectSubscriptionQuotas { refresh: q.refresh },
         |p| match p {
@@ -2868,8 +2878,6 @@ async fn inspect_quotas(
 struct ResourcesQuery {
     #[serde(default)]
     node: Option<String>,
-    #[serde(default)]
-    token: Option<String>,
 }
 
 async fn inspect_resources(
@@ -2882,7 +2890,6 @@ async fn inspect_resources(
         &state,
         remote,
         &headers,
-        q.token.as_deref(),
         "http-inspect-resources",
         ClientRequest::InspectNodeResources {
             target_node: q.node,
@@ -2916,8 +2923,6 @@ async fn peer_telemetry(
 struct DaysQuery {
     #[serde(default)]
     days: Option<u32>,
-    #[serde(default)]
-    token: Option<String>,
 }
 
 async fn get_goals_overview(
@@ -2930,7 +2935,6 @@ async fn get_goals_overview(
         &state,
         remote,
         &headers,
-        q.token.as_deref(),
         "http-goals-overview",
         ClientRequest::GetGoalDirectorOverview {
             days: q.days.unwrap_or(7),
@@ -2949,14 +2953,12 @@ async fn upsert_goal_http(
     State(state): State<Arc<HttpState>>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Query(q): Query<DaysQuery>,
     Json(goal): Json<anvil_protocol::GlobalGoalDto>,
 ) -> impl IntoResponse {
     dispatch_http_rpc(
         &state,
         remote,
         &headers,
-        q.token.as_deref(),
         "http-upsert-goal",
         ClientRequest::UpsertGlobalGoal { goal },
         |p| match p {
@@ -2973,14 +2975,12 @@ async fn update_goal_config_http(
     State(state): State<Arc<HttpState>>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Query(q): Query<DaysQuery>,
     Json(cfg): Json<anvil_protocol::GoalDirectorConfigDto>,
 ) -> impl IntoResponse {
     dispatch_http_rpc(
         &state,
         remote,
         &headers,
-        q.token.as_deref(),
         "http-update-goal-config",
         ClientRequest::UpdateGoalDirectorConfig { config: cfg },
         |p| match p {
@@ -2997,13 +2997,11 @@ async fn get_model_expertise_kb_http(
     State(state): State<Arc<HttpState>>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Query(q): Query<DaysQuery>,
 ) -> impl IntoResponse {
     dispatch_http_rpc(
         &state,
         remote,
         &headers,
-        q.token.as_deref(),
         "http-get-model-kb",
         ClientRequest::GetModelExpertiseKb,
         |p| match p {
@@ -3020,14 +3018,12 @@ async fn update_model_expertise_kb_http(
     State(state): State<Arc<HttpState>>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Query(q): Query<DaysQuery>,
     Json(kb): Json<anvil_protocol::ModelExpertiseKbDto>,
 ) -> impl IntoResponse {
     dispatch_http_rpc(
         &state,
         remote,
         &headers,
-        q.token.as_deref(),
         "http-update-model-kb",
         ClientRequest::UpdateModelExpertiseKb { kb },
         |p| match p {
@@ -3052,14 +3048,12 @@ async fn trigger_goal_sweep_http(
     State(state): State<Arc<HttpState>>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Query(q): Query<DaysQuery>,
     Json(body): Json<SweepBody>,
 ) -> impl IntoResponse {
     dispatch_http_rpc(
         &state,
         remote,
         &headers,
-        q.token.as_deref(),
         "http-goal-sweep",
         ClientRequest::TriggerGoalDirectorSweep {
             reason: body.reason,
@@ -3083,7 +3077,6 @@ async fn veto_goal_dispatch_http(
     State(state): State<Arc<HttpState>>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Query(q): Query<DaysQuery>,
     axum::extract::Path(id): axum::extract::Path<String>,
     Json(body): Json<VetoBody>,
 ) -> impl IntoResponse {
@@ -3091,7 +3084,6 @@ async fn veto_goal_dispatch_http(
         &state,
         remote,
         &headers,
-        q.token.as_deref(),
         "http-veto-goal-dispatch",
         ClientRequest::VetoGoalDispatch {
             dispatch_id: id,
@@ -3111,14 +3103,12 @@ async fn execute_goal_dispatch_http(
     State(state): State<Arc<HttpState>>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Query(q): Query<DaysQuery>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> impl IntoResponse {
     dispatch_http_rpc(
         &state,
         remote,
         &headers,
-        q.token.as_deref(),
         "http-run-goal-dispatch",
         ClientRequest::ExecuteGoalDispatchNow { dispatch_id: id },
         |p| match p {
@@ -3141,7 +3131,6 @@ async fn get_daily_usage_http(
         &state,
         remote,
         &headers,
-        q.token.as_deref(),
         "http-daily-usage",
         ClientRequest::GetDailyUsageAnalytics {
             days: q.days.unwrap_or(7),
@@ -3160,13 +3149,11 @@ async fn get_cluster_update_status_http(
     State(state): State<Arc<HttpState>>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Query(q): Query<TokenOnlyQuery>,
 ) -> impl IntoResponse {
     dispatch_http_rpc(
         &state,
         remote,
         &headers,
-        q.token.as_deref(),
         "http-cluster-update-status",
         ClientRequest::GetClusterUpdateStatus,
         |p| match p {
@@ -3183,14 +3170,12 @@ async fn update_cluster_update_policy_http(
     State(state): State<Arc<HttpState>>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Query(q): Query<TokenOnlyQuery>,
     Json(patch): Json<ClusterUpdatePolicyPatch>,
 ) -> impl IntoResponse {
     dispatch_http_rpc(
         &state,
         remote,
         &headers,
-        q.token.as_deref(),
         "http-cluster-update-policy",
         ClientRequest::UpdateClusterUpdatePolicy { patch },
         |p| match p {
@@ -3207,14 +3192,12 @@ async fn trigger_cluster_update_rollout_http(
     State(state): State<Arc<HttpState>>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Query(q): Query<TokenOnlyQuery>,
     Json(request): Json<ClusterUpdateRolloutRequest>,
 ) -> impl IntoResponse {
     dispatch_http_rpc(
         &state,
         remote,
         &headers,
-        q.token.as_deref(),
         "http-cluster-update-rollout",
         ClientRequest::TriggerClusterUpdateRollout { request },
         |p| match p {
@@ -3231,14 +3214,12 @@ async fn rollback_peer_update_http(
     State(state): State<Arc<HttpState>>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Query(q): Query<TokenOnlyQuery>,
     Json(request): Json<ClusterUpdateRollbackRequest>,
 ) -> impl IntoResponse {
     dispatch_http_rpc(
         &state,
         remote,
         &headers,
-        q.token.as_deref(),
         "http-cluster-update-rollback",
         ClientRequest::RollbackPeerUpdate { request },
         |p| match p {
@@ -3340,6 +3321,17 @@ async fn peer_update_apply(
     if let Err(code) = authorize_peer(&state, &headers) {
         return (code, Json(json!({ "error": "unauthorized peer" })));
     }
+    if let Err((code, msg)) = authorize_leader_fencing(&state, &headers) {
+        return (
+            code,
+            Json(json!({
+                "accepted": false,
+                "status": "fenced",
+                "detail": msg,
+                "error": msg
+            })),
+        );
+    }
     let resp = state.mesh.updater().handle_peer_apply(req).await;
     (
         StatusCode::OK,
@@ -3354,6 +3346,17 @@ async fn peer_update_rollback(
 ) -> impl IntoResponse {
     if let Err(code) = authorize_peer(&state, &headers) {
         return (code, Json(json!({ "error": "unauthorized peer" })));
+    }
+    if let Err((code, msg)) = authorize_leader_fencing(&state, &headers) {
+        return (
+            code,
+            Json(json!({
+                "accepted": false,
+                "status": "fenced",
+                "detail": msg,
+                "error": msg
+            })),
+        );
     }
     let resp = state.mesh.updater().handle_peer_rollback(req).await;
     (

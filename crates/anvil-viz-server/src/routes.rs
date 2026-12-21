@@ -1,56 +1,65 @@
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Component, Path as FsPath, PathBuf};
 
 use anvil_categorizer::{OutboundDestination, OutboundFacts, OutboundItem, OutboundKind};
+use anvil_protocol::{constant_time_eq, is_allowed_origin, is_loopback_ip};
+use axum::body::Body;
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio_util::io::ReaderStream;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::bridge::{BurstConfigDto, LiveBridge};
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
+const HEADER_X_CONTENT_TYPE_OPTIONS: HeaderName = HeaderName::from_static("x-content-type-options");
+const HEADER_CONTENT_SECURITY_POLICY: HeaderName = HeaderName::from_static("content-security-policy");
 
-fn is_allowed_studio_origin(origin: &HeaderValue) -> bool {
+pub(crate) fn is_allowed_studio_origin(origin: &HeaderValue) -> bool {
     let Ok(raw) = origin.to_str() else {
         return false;
     };
-    let lower = raw.trim().to_ascii_lowercase();
-    if lower.starts_with("http://localhost")
-        || lower.starts_with("https://localhost")
-        || lower.starts_with("http://127.0.0.1")
-        || lower.starts_with("https://127.0.0.1")
-        || lower.starts_with("http://[::1]")
-        || lower.starts_with("https://[::1]")
-        || lower.starts_with("tauri://localhost")
-        || lower.starts_with("https://tauri.localhost")
-    {
-        return true;
-    }
-    if let Ok(extra) = std::env::var("ANVIL_VIZ_ALLOWED_ORIGINS") {
-        for allowed in extra.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            if lower == allowed.to_ascii_lowercase() {
-                return true;
-            }
-        }
-    }
-    false
+    let configured: Vec<String> = std::env::var("ANVIL_VIZ_ALLOWED_ORIGINS")
+        .ok()
+        .map(|extra| {
+            extra
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let extras: Vec<&str> = configured.iter().map(String::as_str).collect();
+    is_allowed_origin(raw, &extras)
+}
+
+fn is_mutating_method(method: &Method) -> bool {
+    !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+}
+
+fn is_cross_site_fetch_metadata(headers: &HeaderMap) -> bool {
+    headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .is_some_and(|site| !matches!(site.as_str(), "same-origin" | "same-site" | "none"))
+}
+
+fn token_matches_any(provided_token: Option<&str>, valid_tokens: &[String]) -> bool {
+    provided_token.is_some_and(|token| {
+        valid_tokens
+            .iter()
+            .any(|expected| constant_time_eq(token.as_bytes(), expected.as_bytes()))
+    })
 }
 
 fn studio_request_authorized(
@@ -64,32 +73,22 @@ fn studio_request_authorized(
     if !is_protected || path == "/api/health" || *method == Method::OPTIONS {
         return true;
     }
-    if remote_ip.is_none_or(|ip| ip.is_loopback()) {
+    // L5: Fail closed when ConnectInfo is absent; honor IPv4-mapped IPv6 loopback (`::ffff:127.0.0.1`).
+    if remote_ip.is_some_and(is_loopback_ip) {
         return true;
     }
-    if let Some(token) = provided_token {
-        return valid_tokens
-            .iter()
-            .any(|expected| constant_time_eq(token.as_bytes(), expected.as_bytes()));
-    }
-    false
+    token_matches_any(provided_token, valid_tokens)
 }
 
-/// ANV-04: Require authenticated bearer token on non-loopback Studio API and WebSocket requests.
-/// Loopback callers (127.0.0.1 / ::1) retain frictionless local access, while private-network
-/// or external clients must present the configured admin/viz token.
-async fn studio_remote_auth_guard(
-    req: axum::extract::Request,
-    next: Next,
-) -> axum::response::Response {
-    let path = req.uri().path();
-    let remote_ip = req
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ci| ci.0.ip());
-
-    let provided_token = req
-        .headers()
+fn extract_studio_request_token(
+    path: &str,
+    headers: &HeaderMap,
+    query: Option<&str>,
+) -> Option<String> {
+    // M9: Only extract bearer tokens from `Authorization: Bearer` on HTTP `/api/*` routes.
+    // Query `?token=` is NOT accepted on non-WS HTTP endpoints (kept narrowly on `/ws` only
+    // because browser WebSocket APIs cannot send custom Authorization headers).
+    headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| {
@@ -100,13 +99,39 @@ async fn studio_remote_auth_guard(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .or_else(|| {
-            req.uri().query().and_then(|q| {
+            if path != "/ws" {
+                return None;
+            }
+            query.and_then(|q| {
                 q.split('&').find_map(|pair| {
                     let (k, v) = pair.split_once('=')?;
                     (k == "token" && !v.trim().is_empty()).then(|| v.trim().to_string())
                 })
             })
-        });
+        })
+}
+
+/// ANV-04 / C2 / M9 / L5:
+/// - Require authenticated bearer token on non-loopback Studio API and WebSocket requests (and fail
+///   closed if `ConnectInfo` is missing).
+/// - Reject `?token=` query auth on non-WS HTTP `/api/*` endpoints (only allow `Authorization: Bearer`).
+/// - Enforce strict `Origin` allowlist on `/ws` (CSWSH) and mutating `/api/*` routes, plus
+///   `Sec-Fetch-Site` check on unauthenticated loopback mutating routes so cross-site browser pages
+///   cannot invoke local admin routes like `POST /api/ops/run`.
+async fn studio_remote_auth_guard(
+    req: axum::extract::Request,
+    next: Next,
+) -> axum::response::Response {
+    let path = req.uri().path();
+    let method = req.method().clone();
+    let is_protected = path.starts_with("/api/") || path == "/ws";
+
+    let remote_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip());
+
+    let provided_token = extract_studio_request_token(path, req.headers(), req.uri().query());
 
     let valid_tokens: Vec<String> = [
         "ANVIL_ADMIN_TOKEN",
@@ -120,9 +145,38 @@ async fn studio_remote_auth_guard(
     .filter(|v| !v.is_empty())
     .collect();
 
+    if is_protected && path != "/api/health" && method != Method::OPTIONS {
+        let needs_origin_guard = path == "/ws" || is_mutating_method(&method);
+        if needs_origin_guard {
+            if let Some(origin) = req.headers().get(header::ORIGIN) {
+                if !is_allowed_studio_origin(origin) {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({
+                            "ok": false,
+                            "error": "Forbidden Origin header for Studio API / WebSocket."
+                        })),
+                    )
+                        .into_response();
+                }
+            } else if !token_matches_any(provided_token.as_deref(), &valid_tokens)
+                && is_cross_site_fetch_metadata(req.headers())
+            {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "ok": false,
+                        "error": "Cross-site browser request blocked by Sec-Fetch-Site policy."
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
     if studio_request_authorized(
         path,
-        req.method(),
+        &method,
         remote_ip,
         provided_token.as_deref(),
         &valid_tokens,
@@ -1878,7 +1932,7 @@ async fn project_lease(
     State(bridge): State<LiveBridge>,
     Query(q): Query<LeaseQuery>,
 ) -> impl IntoResponse {
-    match bridge.project_leases(q.project_id, q.limit).await {
+    match bridge.project_leases(q.project_id, q.limit.clamp(1, 500)).await {
         Ok((active_lease, leases, stack_revision)) => {
             let active_leases: Vec<_> = leases
                 .iter()
@@ -1952,9 +2006,10 @@ async fn list_process_contexts(State(bridge): State<LiveBridge>) -> impl IntoRes
             (StatusCode::OK, Json(payload))
         }
         Err(err) => (
-            StatusCode::OK,
+            StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({
-                "ok": true,
+                "ok": false,
+                "error": err,
                 "process_contexts": anvil_tools::builtin_process_contexts(),
                 "contexts": [],
                 "templates": anvil_tools::starter_context_templates(),
@@ -2853,8 +2908,23 @@ async fn reset_all(State(bridge): State<LiveBridge>) -> impl IntoResponse {
     }
 }
 
-async fn ws_upgrade(ws: WebSocketUpgrade, State(bridge): State<LiveBridge>) -> impl IntoResponse {
+async fn ws_upgrade(
+    ws: WebSocketUpgrade,
+    State(bridge): State<LiveBridge>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    // C2: Defense-in-depth CSWSH check on WebSocket upgrade handler itself.
+    if let Some(origin) = headers.get(header::ORIGIN)
+        && !is_allowed_studio_origin(origin)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "forbidden WebSocket origin" })),
+        )
+            .into_response();
+    }
     ws.on_upgrade(move |socket| handle_ws(socket, bridge))
+        .into_response()
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -3544,6 +3614,137 @@ async fn get_work_item_detail_api(
     }
 }
 
+/// Resolve canonical `anvil-agentd` data directory roots for artifact/evidence jailing (`H14`).
+/// Prefers `ANVIL_AGENTD_DATA_DIR`, falling back to `ANVIL_DATA_DIR` only if unset, plus standard
+/// user data directory and dedicated `anvil-agentd` tempdir subdir (NEVER bare `/tmp`).
+fn resolve_agentd_data_dir_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(dir) = std::env::var("ANVIL_AGENTD_DATA_DIR")
+        && !dir.trim().is_empty()
+    {
+        roots.push(PathBuf::from(dir.trim()));
+    } else if let Ok(dir) = std::env::var("ANVIL_DATA_DIR")
+        && !dir.trim().is_empty()
+    {
+        roots.push(PathBuf::from(dir.trim()));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        roots.push(PathBuf::from(home).join(".local/share/anvil-agentd"));
+    }
+    roots.push(std::env::temp_dir().join("anvil-agentd"));
+    roots
+}
+
+fn is_active_web_content(mime: &str, ext: &str) -> bool {
+    let base_mime = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let ext_lower = ext.trim().to_ascii_lowercase();
+    matches!(
+        base_mime.as_str(),
+        "text/html"
+            | "application/xhtml+xml"
+            | "image/svg+xml"
+            | "application/javascript"
+            | "text/javascript"
+            | "application/ecmascript"
+            | "text/ecmascript"
+            | "text/xml"
+            | "application/xml"
+    ) || matches!(
+        ext_lower.as_str(),
+        "html" | "htm" | "xhtml" | "svg" | "js" | "mjs" | "cjs" | "xml"
+    )
+}
+
+fn sanitize_download_filename(raw: &str, fallback_ext: &str) -> String {
+    let safe: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(64)
+        .collect();
+    let trimmed = safe.trim_matches(|c| c == '-' || c == '.');
+    if trimmed.is_empty() {
+        format!("artifact.{fallback_ext}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn apply_artifact_security_headers(
+    resp_headers: &mut HeaderMap,
+    mime: &str,
+    ext: &str,
+    explicit_download_name: Option<String>,
+    fallback_file_name: &str,
+) {
+    resp_headers.insert(
+        HEADER_X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp_headers.insert(
+        HEADER_CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; sandbox"),
+    );
+    let disposition_name = if let Some(name) = explicit_download_name {
+        Some(name)
+    } else if is_active_web_content(mime, ext) {
+        Some(sanitize_download_filename(fallback_file_name, if ext.is_empty() { "bin" } else { ext }))
+    } else {
+        None
+    };
+    if let Some(fname) = disposition_name
+        && let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{fname}\""))
+    {
+        resp_headers.insert(header::CONTENT_DISPOSITION, v);
+    }
+}
+
+fn is_safe_workspace_evidence_path(canonical: &FsPath, canon_workspace_root: &FsPath, ext: &str) -> bool {
+    let Ok(rel) = canonical.strip_prefix(canon_workspace_root) else {
+        return false;
+    };
+    // Block all dot-files and dot-directories inside project workspaces (`.env`, `.git/config`, etc.).
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => {
+                if seg.to_string_lossy().starts_with('.') {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    // Only allow safe non-secret evidence media/documents from workspace roots.
+    matches!(
+        ext,
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "gif"
+            | "bmp"
+            | "avif"
+            | "svg"
+            | "mp4"
+            | "m4v"
+            | "webm"
+            | "mov"
+            | "mp3"
+            | "wav"
+            | "pdf"
+    )
+}
+
 #[derive(Debug, Deserialize)]
 struct EvidenceArtifactQuery {
     path: String,
@@ -3577,46 +3778,72 @@ async fn get_evidence_artifact_api(
             .into_response();
     }
 
-    // Security jail: only serve artifacts inside Anvil's evidence/data directories, `/tmp`, or
-    // a registered project's local workspace root!
-    let mut allowed_roots: Vec<PathBuf> = Vec::new();
-    if let Some(home) = std::env::var_os("HOME") {
-        let h = PathBuf::from(home);
-        allowed_roots.push(h.join(".local/share/anvil-agentd/evidence"));
-        allowed_roots.push(h.join(".local/share/anvil-viz"));
-    }
-    allowed_roots.push(std::env::temp_dir());
-    allowed_roots.extend(bridge.allowed_workspace_roots().await);
-    let allowed = allowed_roots.iter().any(|root| {
-        std::fs::canonicalize(root)
-            .map(|cr| canonical.starts_with(&cr))
-            .unwrap_or(false)
-    });
-    if !allowed {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "ok": false, "error": "artifact path is outside allowed evidence & workspace roots" })),
-        )
-            .into_response();
-    }
-
-    let Ok(bytes) = tokio::fs::read(&canonical).await else {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "ok": false, "error": "failed to read artifact file" })),
-        )
-            .into_response();
-    };
     let ext = canonical
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
+
+    // H14: Security jail — NEVER include bare `/tmp`. Allow dedicated Anvil evidence/artifact/viz
+    // roots, or non-hidden safe media/PDF evidence files inside registered project workspaces.
+    let mut dedicated_roots: Vec<PathBuf> = Vec::new();
+    for data_root in resolve_agentd_data_dir_roots() {
+        dedicated_roots.push(data_root.join("evidence"));
+        dedicated_roots.push(data_root.join("artifacts"));
+    }
+    if let Ok(viz_dir) = std::env::var("ANVIL_VIZ_DATA_DIR")
+        && !viz_dir.trim().is_empty()
+    {
+        dedicated_roots.push(PathBuf::from(viz_dir.trim()));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        dedicated_roots.push(PathBuf::from(home).join(".local/share/anvil-viz"));
+    }
+    let in_dedicated = dedicated_roots.iter().any(|root| {
+        std::fs::canonicalize(root)
+            .map(|cr| canonical.starts_with(&cr))
+            .unwrap_or(false)
+    });
+    let in_safe_workspace = if in_dedicated {
+        false
+    } else {
+        let ws_roots = bridge.allowed_workspace_roots().await;
+        ws_roots.iter().any(|root| {
+            std::fs::canonicalize(root)
+                .map(|cr| is_safe_workspace_evidence_path(&canonical, &cr, &ext))
+                .unwrap_or(false)
+        })
+    };
+    if !in_dedicated && !in_safe_workspace {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "artifact path is outside allowed evidence roots or blocked by workspace secret filter" })),
+        )
+            .into_response();
+    }
+
+    let Ok(file_meta) = tokio::fs::metadata(&canonical).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "artifact metadata unavailable" })),
+        )
+            .into_response();
+    };
+    let Ok(file) = tokio::fs::File::open(&canonical).await else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": "failed to open artifact file" })),
+        )
+            .into_response();
+    };
+
     let content_type = match ext.as_str() {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "webp" => "image/webp",
         "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "avif" => "image/avif",
         "svg" => "image/svg+xml",
         "mp4" | "m4v" => "video/mp4",
         "webm" => "video/webm",
@@ -3625,21 +3852,29 @@ async fn get_evidence_artifact_api(
         "wav" => "audio/wav",
         "pdf" => "application/pdf",
         "json" => "application/json",
+        "html" | "htm" => "text/html; charset=utf-8",
+        "js" | "mjs" | "cjs" => "application/javascript; charset=utf-8",
         "md" | "txt" | "log" | "diff" => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     };
-    (
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, HeaderValue::from_static(content_type)),
-            (
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("private, max-age=300"),
-            ),
-        ],
-        bytes,
-    )
-        .into_response()
+    let fallback_name = canonical
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("evidence");
+
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    if let Ok(v) = HeaderValue::from_str(&file_meta.len().to_string()) {
+        resp_headers.insert(header::CONTENT_LENGTH, v);
+    }
+    resp_headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=300"),
+    );
+    apply_artifact_security_headers(&mut resp_headers, content_type, &ext, None, fallback_name);
+
+    let stream = ReaderStream::new(file);
+    (StatusCode::OK, resp_headers, Body::from_stream(stream)).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -3778,19 +4013,13 @@ async fn stream_project_artifact_content_api(
             .into_response();
     }
 
-    // Security jail: only serve files inside Anvil's dedicated artifact storage roots.
-    let mut allowed_roots: Vec<PathBuf> = Vec::new();
-    if let Ok(data_dir) = std::env::var("ANVIL_DATA_DIR")
-        && !data_dir.trim().is_empty()
-    {
-        allowed_roots.push(PathBuf::from(data_dir).join("artifacts"));
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        let h = PathBuf::from(home);
-        allowed_roots.push(h.join(".local/share/anvil-agentd/artifacts"));
-    }
-    allowed_roots.push(std::env::temp_dir().join("anvil-agentd/artifacts"));
-    allowed_roots.push(std::env::temp_dir());
+    // H14: Security jail — only serve files inside Anvil's dedicated artifact storage roots
+    // (`ANVIL_AGENTD_DATA_DIR` / `ANVIL_DATA_DIR` fallback / `$HOME/.local/share/anvil-agentd` /
+    // `<temp>/anvil-agentd/artifacts`). NEVER allow bare `/tmp`.
+    let allowed_roots: Vec<PathBuf> = resolve_agentd_data_dir_roots()
+        .into_iter()
+        .map(|r| r.join("artifacts"))
+        .collect();
     let allowed = allowed_roots.iter().any(|root| {
         std::fs::canonicalize(root)
             .map(|cr| canonical.starts_with(&cr))
@@ -3811,8 +4040,13 @@ async fn stream_project_artifact_content_api(
         .to_string();
     let content_type_val = HeaderValue::from_str(&mime_str)
         .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    let ext = canonical
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("bin")
+        .to_ascii_lowercase();
 
-    let Ok(file_meta) = std::fs::metadata(&canonical) else {
+    let Ok(file_meta) = tokio::fs::metadata(&canonical).await else {
         return (
             StatusCode::GONE,
             Json(json!({ "ok": false, "purged": true, "error": "artifact file unreadable" })),
@@ -3826,37 +4060,20 @@ async fn stream_project_artifact_content_api(
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
 
+    let fallback_name = {
+        let raw_title = artifact["title"].as_str().unwrap_or(&artifact_id);
+        let safe = sanitize_download_filename(raw_title, &ext);
+        if safe.ends_with(&format!(".{ext}")) {
+            safe
+        } else {
+            format!("{safe}.{ext}")
+        }
+    };
     let download_name = q
         .download
         .as_deref()
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .then(|| {
-            let safe_title: String = artifact["title"]
-                .as_str()
-                .unwrap_or(&artifact_id)
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
-                        c
-                    } else {
-                        '-'
-                    }
-                })
-                .take(48)
-                .collect();
-            let ext = canonical
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("bin");
-            let trimmed = safe_title.trim_matches('-');
-            if trimmed.is_empty() {
-                format!("{artifact_id}.{ext}")
-            } else if trimmed.ends_with(&format!(".{ext}")) {
-                trimmed.to_string()
-            } else {
-                format!("{trimmed}.{ext}")
-            }
-        });
+        .then(|| fallback_name.clone());
 
     if let Some(raw_range) = range_header {
         let Some((start, end)) = parse_http_byte_range(&raw_range, total_len) else {
@@ -3870,62 +4087,75 @@ async fn stream_project_artifact_content_api(
         // Cap single range chunk read to 16 MiB so video players stream smoothly in chunks.
         let capped_len = chunk_len.min(16 * 1024 * 1024);
         let actual_end = start + capped_len - 1;
-        let path_for_read = canonical.clone();
-        let bytes_res = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
-            use std::io::{Read, Seek, SeekFrom};
-            let mut f = std::fs::File::open(&path_for_read)?;
-            f.seek(SeekFrom::Start(start))?;
-            let mut buf = vec![0u8; capped_len as usize];
-            f.read_exact(&mut buf)?;
-            Ok(buf)
-        })
-        .await;
-        let Ok(Ok(buf)) = bytes_res else {
+        let Ok(mut file) = tokio::fs::File::open(&canonical).await else {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "ok": false, "error": "failed to stream artifact range" })),
+                Json(json!({ "ok": false, "error": "failed to open artifact file" })),
             )
                 .into_response();
         };
+        if file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": "failed to seek artifact range" })),
+            )
+                .into_response();
+        }
         let mut resp_headers = HeaderMap::new();
         resp_headers.insert(header::CONTENT_TYPE, content_type_val);
         resp_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
         if let Ok(v) = HeaderValue::from_str(&format!("bytes {start}-{actual_end}/{total_len}")) {
             resp_headers.insert(header::CONTENT_RANGE, v);
         }
-        if let Ok(v) = HeaderValue::from_str(&buf.len().to_string()) {
+        if let Ok(v) = HeaderValue::from_str(&capped_len.to_string()) {
             resp_headers.insert(header::CONTENT_LENGTH, v);
         }
         resp_headers.insert(
             header::CACHE_CONTROL,
             HeaderValue::from_static("private, max-age=60"),
         );
-        return (StatusCode::PARTIAL_CONTENT, resp_headers, buf).into_response();
+        apply_artifact_security_headers(
+            &mut resp_headers,
+            &mime_str,
+            &ext,
+            download_name,
+            &fallback_name,
+        );
+        let stream = ReaderStream::new(file.take(capped_len));
+        return (
+            StatusCode::PARTIAL_CONTENT,
+            resp_headers,
+            Body::from_stream(stream),
+        )
+            .into_response();
     }
 
-    let Ok(bytes) = tokio::fs::read(&canonical).await else {
+    let Ok(file) = tokio::fs::File::open(&canonical).await else {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "ok": false, "error": "failed to read artifact file" })),
+            Json(json!({ "ok": false, "error": "failed to open artifact file" })),
         )
             .into_response();
     };
     let mut resp_headers = HeaderMap::new();
     resp_headers.insert(header::CONTENT_TYPE, content_type_val);
     resp_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    if let Ok(v) = HeaderValue::from_str(&bytes.len().to_string()) {
+    if let Ok(v) = HeaderValue::from_str(&total_len.to_string()) {
         resp_headers.insert(header::CONTENT_LENGTH, v);
     }
     resp_headers.insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, max-age=60"),
     );
-    if let Some(fname) = download_name
-        && let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{fname}\""))
-    {
-        resp_headers.insert(header::CONTENT_DISPOSITION, v);
-    }
-    (StatusCode::OK, resp_headers, bytes).into_response()
+    apply_artifact_security_headers(
+        &mut resp_headers,
+        &mime_str,
+        &ext,
+        download_name,
+        &fallback_name,
+    );
+    let stream = ReaderStream::new(file);
+    (StatusCode::OK, resp_headers, Body::from_stream(stream)).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -4609,9 +4839,72 @@ mod anv04_studio_auth_tests {
             &tokens
         ));
 
-        // 3. Loopback callers retain local access, and /api/health remains readable.
+        // 3. Loopback callers (v4, v6, and IPv4-mapped v6) retain local access; /api/health remains readable.
         assert!(studio_request_authorized("/api/state", &Method::GET, loopback_v4, None, &tokens));
         assert!(studio_request_authorized("/api/reset", &Method::POST, loopback_v6, None, &tokens));
+        let mapped_loopback: Option<IpAddr> = Some("::ffff:127.0.0.1".parse().unwrap());
+        assert!(studio_request_authorized("/api/state", &Method::GET, mapped_loopback, None, &tokens));
+        let mapped_lan: Option<IpAddr> = Some("::ffff:192.168.1.50".parse().unwrap());
+        assert!(!studio_request_authorized("/api/state", &Method::GET, mapped_lan, None, &tokens));
         assert!(studio_request_authorized("/api/health", &Method::GET, lan_ip, None, &tokens));
+
+        // 4. L5: Missing ConnectInfo (`None`) MUST fail closed when no valid bearer token is provided!
+        assert!(!studio_request_authorized("/api/state", &Method::GET, None, None, &tokens));
+        assert!(!studio_request_authorized("/api/ops/run", &Method::POST, None, None, &tokens));
+        assert!(studio_request_authorized(
+            "/api/state",
+            &Method::GET,
+            None,
+            Some("secret-admin-tok"),
+            &tokens
+        ));
+    }
+
+    #[test]
+    fn c2_studio_origin_rejects_prefix_spoofs_and_allows_exact_loopback_and_tauri() {
+        let ok = |s: &str| is_allowed_studio_origin(&HeaderValue::from_str(s).unwrap());
+        assert!(ok("http://localhost:4177"));
+        assert!(ok("http://127.0.0.1:4177"));
+        assert!(ok("http://localhost:14177"));
+        assert!(ok("http://127.0.0.1:14177"));
+        assert!(ok("http://[::1]:4177"));
+        assert!(ok("tauri://localhost"));
+        assert!(ok("http://tauri.localhost"));
+        assert!(ok("https://tauri.localhost"));
+
+        // Prefix spoofs MUST be rejected!
+        assert!(!ok("http://localhost.evil.com"));
+        assert!(!ok("http://localhost.attacker.example"));
+        assert!(!ok("http://127.0.0.1.evil.com"));
+        assert!(!ok("http://[::1].evil.com"));
+        assert!(!ok("http://tauri.localhost.evil.com"));
+        assert!(!ok("http://localhost:4177/path"));
+        assert!(!ok("null"));
+    }
+
+    #[test]
+    fn m9_query_token_auth_is_rejected_on_non_ws_http_endpoints() {
+        let empty = HeaderMap::new();
+        assert_eq!(
+            extract_studio_request_token("/api/state", &empty, Some("token=secret")),
+            None
+        );
+        assert_eq!(
+            extract_studio_request_token("/api/ops/run", &empty, Some("token=secret")),
+            None
+        );
+        assert_eq!(
+            extract_studio_request_token("/ws", &empty, Some("token=secret")),
+            Some("secret".to_string())
+        );
+        let mut with_bearer = HeaderMap::new();
+        with_bearer.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer header-secret"),
+        );
+        assert_eq!(
+            extract_studio_request_token("/api/state", &with_bearer, None),
+            Some("header-secret".to_string())
+        );
     }
 }

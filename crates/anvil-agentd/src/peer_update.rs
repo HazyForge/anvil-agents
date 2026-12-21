@@ -26,7 +26,7 @@ use anvil_protocol::{
     ClusterUpdateRolloutResponse, ClusterUpdateStatusDto, NodeBuildInfo, NodeId,
     PeerUpdateApplyRequest, PeerUpdateApplyResponse, PeerUpdateNodeStatus,
     PeerUpdateRollbackRequest, PeerUpdateRollbackResponse, PeerUpdateStateKind,
-    PeerUpdateSummaryDto, StagedReleaseDescriptor,
+    PeerUpdateSummaryDto, StagedReleaseDescriptor, url_matches_origin_and_path,
 };
 use anvil_runtime::AnvilRuntime;
 use chrono::{DateTime, Utc};
@@ -36,8 +36,28 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::Notify;
 use tracing::{info, warn};
 
-/// Authenticated header carrying the shared cluster secret (matches `peer_mesh::CLUSTER_TOKEN_HEADER`).
-const CLUSTER_TOKEN_HEADER: &str = "x-anvil-cluster-token";
+use crate::peer_mesh::{CLUSTER_TOKEN_HEADER, LEADER_ID_HEADER, LEADER_TERM_HEADER};
+
+/// Hard size cap on downloaded peer-update release binaries (256 MiB, `H9`).
+pub const MAX_PEER_UPDATE_BINARY_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Returns `true` iff `s` is strictly 64 ASCII hexadecimal characters (`H9`).
+#[must_use]
+pub fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_valid_target_triple(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && !s.contains("..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn short_sha_prefix(s: &str) -> String {
+    s.chars().take(8).collect()
+}
 
 /// Compile-time crate version (`CARGO_PKG_VERSION`).
 pub const BUILD_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -442,6 +462,7 @@ impl PeerUpdateManager {
             .set_self_update_status(initial_status.clone());
 
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(5))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
@@ -1181,6 +1202,14 @@ impl PeerUpdateManager {
                 .http
                 .post(&url)
                 .timeout(Duration::from_secs(10))
+                .header(
+                    LEADER_TERM_HEADER,
+                    self.runtime.leadership().current_term().to_string(),
+                )
+                .header(
+                    LEADER_ID_HEADER,
+                    self.runtime.identity().node_id.as_str(),
+                )
                 .json(&apply_req);
             if let Some(ref t) = self.cluster_token {
                 http_req = http_req.header(CLUSTER_TOKEN_HEADER, t);
@@ -1361,6 +1390,14 @@ impl PeerUpdateManager {
             .http
             .post(&url)
             .timeout(Duration::from_secs(10))
+            .header(
+                LEADER_TERM_HEADER,
+                self.runtime.leadership().current_term().to_string(),
+            )
+            .header(
+                LEADER_ID_HEADER,
+                self.runtime.identity().node_id.as_str(),
+            )
             .json(&rb_req);
         if let Some(ref t) = self.cluster_token {
             http_req = http_req.header(CLUSTER_TOKEN_HEADER, t);
@@ -1420,6 +1457,25 @@ impl PeerUpdateManager {
                 node_status: self.local_status(),
             };
         }
+        // H9: Validate `expected_sha256` strictly as 64 ASCII hex chars before any prefix slicing
+        // so non-ASCII or malformed inputs can never panic on UTF-8 boundaries.
+        if !is_valid_sha256_hex(&req.expected_sha256) {
+            return PeerUpdateApplyResponse {
+                accepted: false,
+                status: "rejected".to_string(),
+                detail: "invalid expected_sha256: must be exactly 64 ASCII hex characters"
+                    .to_string(),
+                node_status: self.local_status(),
+            };
+        }
+        if !is_valid_target_triple(&req.target_triple) {
+            return PeerUpdateApplyResponse {
+                accepted: false,
+                status: "rejected".to_string(),
+                detail: "invalid target_triple".to_string(),
+                node_status: self.local_status(),
+            };
+        }
         if req.target_triple != self.self_build.target_triple {
             return PeerUpdateApplyResponse {
                 accepted: false,
@@ -1427,6 +1483,27 @@ impl PeerUpdateManager {
                 detail: format!(
                     "target mismatch: peer runs {} but update is for {}",
                     self.self_build.target_triple, req.target_triple
+                ),
+                node_status: self.local_status(),
+            };
+        }
+        // H9: Restrict `download_url` strictly to the elected leader's verified base URL and
+        // `/v1/peer/update/artifact/<target_triple>` path (prevents SSRF & cluster token leak).
+        let Some(leader_base) = self.runtime.leadership().leader_addr() else {
+            return PeerUpdateApplyResponse {
+                accepted: false,
+                status: "rejected".to_string(),
+                detail: "no elected leader address available to validate download_url".to_string(),
+                node_status: self.local_status(),
+            };
+        };
+        let expected_artifact_path = format!("/v1/peer/update/artifact/{}", req.target_triple);
+        if !url_matches_origin_and_path(&req.download_url, &leader_base, &expected_artifact_path) {
+            return PeerUpdateApplyResponse {
+                accepted: false,
+                status: "rejected".to_string(),
+                detail: format!(
+                    "download_url must target the elected leader's artifact path '{expected_artifact_path}'"
                 ),
                 node_status: self.local_status(),
             };
@@ -1486,7 +1563,7 @@ impl PeerUpdateManager {
             "downloading v{}@{} ({})",
             req.version,
             req.git_sha,
-            &req.expected_sha256[..req.expected_sha256.len().min(8)]
+            short_sha_prefix(&req.expected_sha256)
         ));
         self.set_local_status(st.clone());
 
@@ -1573,24 +1650,9 @@ impl PeerUpdateManager {
         }
         let sha_short: String = req.expected_sha256.chars().take(12).collect();
         let staged_path = updates_dir.join(format!("anvil-agentd.staging.{sha_short}"));
-        let mut download_res = self
+        let download_res = self
             .download_and_verify_sha256(&req.download_url, &staged_path, &req.expected_sha256)
             .await;
-        if download_res.is_err()
-            && let Some(local_leader) = self.runtime.leadership().leader_addr()
-        {
-            let fallback_url = format!(
-                "{}/v1/peer/update/artifact/{}",
-                local_leader.trim_end_matches('/'),
-                req.target_triple
-            );
-            if fallback_url != req.download_url {
-                let _ = std::fs::remove_file(&staged_path);
-                download_res = self
-                    .download_and_verify_sha256(&fallback_url, &staged_path, &req.expected_sha256)
-                    .await;
-            }
-        }
         if let Err(e) = download_res {
             let _ = std::fs::remove_file(&staged_path);
             self.fail_update(&e);
@@ -1697,7 +1759,7 @@ impl PeerUpdateManager {
                 "restarting into v{}@{} ({})",
                 req.version,
                 req.git_sha,
-                &req.expected_sha256[..req.expected_sha256.len().min(8)]
+                short_sha_prefix(&req.expected_sha256)
             )),
         );
         if self.disable_exec_restart {
@@ -1794,7 +1856,7 @@ impl PeerUpdateManager {
                     target_sha256: Some(rb_sha.clone()),
                     detail: format!(
                         "rolled back to .prev ({})",
-                        &rb_sha[..rb_sha.len().min(8)]
+                        short_sha_prefix(&rb_sha)
                     ),
                     updated_at: Utc::now(),
                 },
@@ -1842,10 +1904,23 @@ impl PeerUpdateManager {
             .send()
             .await
             .map_err(|e| format!("download artifact from {url}: {e}"))?;
+        if resp.status().is_redirection() {
+            return Err(format!(
+                "download artifact from {url} rejected unexpected HTTP redirect ({})",
+                resp.status()
+            ));
+        }
         if !resp.status().is_success() {
             return Err(format!(
                 "download artifact from {url} failed with HTTP {}",
                 resp.status()
+            ));
+        }
+        if let Some(declared_len) = resp.content_length()
+            && declared_len > MAX_PEER_UPDATE_BINARY_BYTES
+        {
+            return Err(format!(
+                "artifact declared size ({declared_len} bytes) exceeds maximum allowed ({MAX_PEER_UPDATE_BINARY_BYTES} bytes)"
             ));
         }
 
@@ -1859,11 +1934,18 @@ impl PeerUpdateManager {
             .await
             .map_err(|e| format!("read artifact stream: {e}"))?
         {
+            total_bytes = total_bytes.saturating_add(chunk.len() as u64);
+            if total_bytes > MAX_PEER_UPDATE_BINARY_BYTES {
+                drop(file);
+                let _ = tokio::fs::remove_file(dst).await;
+                return Err(format!(
+                    "downloaded artifact exceeds maximum allowed size ({MAX_PEER_UPDATE_BINARY_BYTES} bytes)"
+                ));
+            }
             hasher.update(&chunk);
             file.write_all(&chunk)
                 .await
                 .map_err(|e| format!("write staging file: {e}"))?;
-            total_bytes = total_bytes.saturating_add(chunk.len() as u64);
         }
         file.flush()
             .await
@@ -2641,5 +2723,21 @@ mod tests {
         assert_eq!(resolved.mode_str(), "data_dir_trampoline");
         assert_eq!(resolved.paths().unwrap().0, dir.join("bin/anvil-agentd"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn h9_sha256_validator_rejects_non_ascii_and_bad_lengths_without_panicking() {
+        assert!(is_valid_sha256_hex(&"a".repeat(64)));
+        assert!(is_valid_sha256_hex(&"0123456789abcdefABCDEF0123456789abcdefABCDEF0123456789abcdef0123"));
+        // Non-ASCII multi-byte UTF-8 previously panicked at `&expected_sha256[..8]`.
+        let multibyte = "🔥".repeat(20);
+        assert!(!is_valid_sha256_hex(&multibyte));
+        assert_eq!(short_sha_prefix(&multibyte).chars().count(), 8);
+        assert!(!is_valid_sha256_hex(""));
+        assert!(!is_valid_sha256_hex(&"a".repeat(63)));
+        assert!(!is_valid_sha256_hex(&"g".repeat(64)));
+        assert!(!is_valid_target_triple("../evil"));
+        assert!(!is_valid_target_triple("x86_64/evil"));
+        assert!(is_valid_target_triple("x86_64-unknown-linux-gnu"));
     }
 }
