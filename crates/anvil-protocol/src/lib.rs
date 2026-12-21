@@ -11,6 +11,7 @@ pub mod cursor;
 pub mod doctor;
 pub mod entities;
 pub mod events;
+pub mod fs_atomic;
 pub mod goals;
 pub mod model_spec;
 pub mod node;
@@ -22,6 +23,9 @@ pub mod update;
 pub mod wire;
 pub mod workbench;
 
+pub use fs_atomic::{
+    atomic_write_file, atomic_write_secret_file, atomic_write_with, sync_parent_dir,
+};
 pub use security::{
     ParsedOrigin, constant_time_eq, constant_time_eq_str, is_allowed_origin, is_loopback_ip,
     parse_origin, parse_origin_from_url, url_matches_origin_and_path,

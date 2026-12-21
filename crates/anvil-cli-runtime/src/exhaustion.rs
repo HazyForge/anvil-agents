@@ -263,6 +263,12 @@ pub fn default_provider_exhaustion_path() -> Option<PathBuf> {
             return Some(PathBuf::from(trimmed));
         }
     }
+    if let Ok(data_dir) = std::env::var("ANVIL_AGENTD_DATA_DIR") {
+        let trimmed = data_dir.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join("provider-exhaustion.json"));
+        }
+    }
     if let Ok(data_dir) = std::env::var("ANVIL_DATA_DIR") {
         let trimmed = data_dir.trim();
         if !trimmed.is_empty() {
@@ -300,14 +306,8 @@ fn read_exhaustion_file(path: &Path) -> BTreeMap<String, ProviderExhaustionRecor
 }
 
 fn write_exhaustion_file(path: &Path, records: &BTreeMap<String, ProviderExhaustionRecord>) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    if let Ok(bytes) = serde_json::to_vec_pretty(records)
-        && std::fs::write(&tmp, bytes).is_ok()
-    {
-        let _ = std::fs::rename(&tmp, path);
+    if let Ok(bytes) = serde_json::to_vec_pretty(records) {
+        let _ = anvil_protocol::atomic_write_file(path, &bytes);
     }
 }
 
@@ -611,5 +611,34 @@ mod tests {
         }));
         assert!(!records.contains_key("google-ai-ultra-external"));
         assert!(records.contains_key("openai-codex"));
+    }
+
+    #[test]
+    fn phase3_l3_exhaustion_atomic_write_leaves_no_tmp_files() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-exhaustion-l3-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("provider-exhaustion.json");
+        record_provider_quota_exhausted_at(
+            Some(&target),
+            "openai-codex",
+            "weekly limit reached",
+            ExhaustionSeverity::HardQuota,
+            10_000,
+        );
+        assert!(target.is_file());
+        let entries: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        assert_eq!(entries, vec!["provider-exhaustion.json".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -506,6 +506,11 @@ CREATE TABLE IF NOT EXISTS inbox_curation_decisions (
 );
 CREATE INDEX IF NOT EXISTS idx_inbox_curation_kind
     ON inbox_curation_decisions(decision_kind, user_restored);
+ALTER TABLE paired_devices ADD COLUMN IF NOT EXISTS scopes_json TEXT NOT NULL DEFAULT '["view","execute"]';
+ALTER TABLE paired_devices ADD COLUMN IF NOT EXISTS expires_at TEXT;
+ALTER TABLE pairing_codes ADD COLUMN IF NOT EXISTS scopes_json TEXT NOT NULL DEFAULT '["view","execute"]';
+ALTER TABLE question_prompts ADD COLUMN IF NOT EXISTS topic_key TEXT;
+ALTER TABLE question_prompts ADD COLUMN IF NOT EXISTS fingerprint TEXT;
 ALTER TABLE inbox_curation_decisions ADD COLUMN IF NOT EXISTS operator_brief_json TEXT;
 
 CREATE TABLE IF NOT EXISTS specialist_report_handoffs (
@@ -550,6 +555,34 @@ CREATE INDEX IF NOT EXISTS idx_inbox_push_receipts_pushed_at
     ON inbox_push_receipts(pushed_at);
 "#;
 
+/// Summary of expired/capped rows removed during a [`DaemonStore::prune_operational_tables`] pass (`M7`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OperationalPruneSummary {
+    pub execution_spans: usize,
+    pub idempotency_keys: usize,
+    pub pairing_codes: usize,
+    pub pending_replies: usize,
+    pub question_prompts: usize,
+    pub goal_dispatches: usize,
+    pub specialist_report_handoffs: usize,
+    pub inbox_dismissals: usize,
+    pub watcher_cooldowns: usize,
+}
+
+impl OperationalPruneSummary {
+    pub fn total(&self) -> usize {
+        self.execution_spans
+            + self.idempotency_keys
+            + self.pairing_codes
+            + self.pending_replies
+            + self.question_prompts
+            + self.goal_dispatches
+            + self.specialist_report_handoffs
+            + self.inbox_dismissals
+            + self.watcher_cooldowns
+    }
+}
+
 /// Thread-safe durable ledger backing `AnvilRuntime` (SQLite by default, or PostgreSQL when
 /// configured via `--database-url` / `ANVIL_DATABASE_URL`).
 #[derive(Clone)]
@@ -590,6 +623,11 @@ impl DaemonStore {
     /// Returns `true` when this store is backed by PostgreSQL rather than SQLite.
     pub fn is_postgres(&self) -> bool {
         self.backend.is_postgres()
+    }
+
+    /// Borrow the underlying PostgreSQL connection pool (if backed by PostgreSQL) (`H1`).
+    pub(crate) fn postgres_pool(&self) -> Option<&deadpool_postgres::Pool> {
+        self.backend.postgres_pool()
     }
 
     /// Synchronize PostgreSQL identity sequences (`quota_usage_samples.id`) after bulk import.
@@ -640,6 +678,8 @@ impl DaemonStore {
                 ON daemon_events(destination, seq);
             CREATE INDEX IF NOT EXISTS idx_daemon_events_kind_seq
                 ON daemon_events(event_kind, seq);
+            CREATE INDEX IF NOT EXISTS idx_daemon_events_term_seq
+                ON daemon_events(term, seq);
 
             CREATE TABLE IF NOT EXISTS idempotency_keys (
                 key TEXT PRIMARY KEY,
@@ -671,7 +711,9 @@ impl DaemonStore {
                 status TEXT NOT NULL,
                 prompt_json TEXT NOT NULL,
                 created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
+                updated_at TEXT NOT NULL,
+                topic_key TEXT,
+                fingerprint TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_question_prompts_dest_status
                 ON question_prompts(destination, status, created_at);
@@ -1075,8 +1117,151 @@ impl DaemonStore {
             "PRAGMA wal_checkpoint(PASSIVE);"
         };
         self.with_conn(|conn| {
-            let _ = conn.execute_batch(pragma);
+            conn.execute_batch(pragma).map_err(sqlite_err)?;
             Ok(())
+        })
+    }
+
+    /// Prune expired/capped rows across high-churn operational tables inside one `Immediate`
+    /// transaction so `daemon.db` and PostgreSQL tables stay bounded over months of uptime (`M7`).
+    pub fn prune_operational_tables(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<OperationalPruneSummary> {
+        const MAX_EXECUTION_SPANS: i64 = 2_000;
+        const MAX_IDEMPOTENCY_KEYS: i64 = 10_000;
+        const MAX_TERMINAL_GOAL_DISPATCHES: i64 = 1_000;
+
+        let now_str = format_ts(&now);
+        let cutoff_24h = format_ts(&(now - Duration::hours(24)));
+        let cutoff_7d = format_ts(&(now - Duration::days(7)));
+        let cutoff_14d = format_ts(&(now - Duration::days(14)));
+        let cutoff_30d = format_ts(&(now - Duration::days(30)));
+
+        self.with_conn(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
+            let mut summary = OperationalPruneSummary::default();
+
+            // 1. execution_spans: delete terminal spans >14d old + enforce 2,000-row cap.
+            summary.execution_spans += tx
+                .execute(
+                    "DELETE FROM execution_spans
+                     WHERE status IN ('completed', 'failed', 'cancelled', 'error')
+                       AND started_at < ?1",
+                    params![&cutoff_14d],
+                )
+                .map_err(sqlite_err)?;
+            summary.execution_spans += tx
+                .execute(
+                    "DELETE FROM execution_spans
+                     WHERE span_id NOT IN (
+                         SELECT span_id FROM execution_spans
+                         ORDER BY started_at DESC
+                         LIMIT ?1
+                     )",
+                    params![MAX_EXECUTION_SPANS],
+                )
+                .map_err(sqlite_err)?;
+
+            // 2. idempotency_keys: delete >7d old + enforce 10,000-row cap.
+            summary.idempotency_keys += tx
+                .execute(
+                    "DELETE FROM idempotency_keys WHERE created_at < ?1",
+                    params![&cutoff_7d],
+                )
+                .map_err(sqlite_err)?;
+            summary.idempotency_keys += tx
+                .execute(
+                    "DELETE FROM idempotency_keys
+                     WHERE key NOT IN (
+                         SELECT key FROM idempotency_keys
+                         ORDER BY created_at DESC
+                         LIMIT ?1
+                     )",
+                    params![MAX_IDEMPOTENCY_KEYS],
+                )
+                .map_err(sqlite_err)?;
+
+            // 3. pairing_codes: delete claimed or expired >24h ago.
+            summary.pairing_codes += tx
+                .execute(
+                    "DELETE FROM pairing_codes
+                     WHERE (claimed_at IS NOT NULL AND claimed_at < ?1)
+                        OR expires_at < ?1",
+                    params![&cutoff_24h],
+                )
+                .map_err(sqlite_err)?;
+
+            // 4. pending_replies: delete resolved >14d old.
+            summary.pending_replies += tx
+                .execute(
+                    "DELETE FROM pending_replies WHERE resolved = 1 AND created_at < ?1",
+                    params![&cutoff_14d],
+                )
+                .map_err(sqlite_err)?;
+
+            // 5. question_prompts: delete closed (>30d old).
+            summary.question_prompts += tx
+                .execute(
+                    "DELETE FROM question_prompts WHERE status != 'pending' AND updated_at < ?1",
+                    params![&cutoff_30d],
+                )
+                .map_err(sqlite_err)?;
+
+            // 6. goal_dispatches: delete terminal >30d old + cap terminal rows at 1,000.
+            summary.goal_dispatches += tx
+                .execute(
+                    "DELETE FROM goal_dispatches
+                     WHERE status IN ('completed', 'failed', 'cancelled', 'skipped')
+                       AND updated_at < ?1",
+                    params![&cutoff_30d],
+                )
+                .map_err(sqlite_err)?;
+            summary.goal_dispatches += tx
+                .execute(
+                    "DELETE FROM goal_dispatches
+                     WHERE status IN ('completed', 'failed', 'cancelled', 'skipped')
+                       AND id NOT IN (
+                           SELECT id FROM goal_dispatches
+                           WHERE status IN ('completed', 'failed', 'cancelled', 'skipped')
+                           ORDER BY updated_at DESC
+                           LIMIT ?1
+                       )",
+                    params![MAX_TERMINAL_GOAL_DISPATCHES],
+                )
+                .map_err(sqlite_err)?;
+
+            // 7. specialist_report_handoffs: delete delivered >14d old.
+            summary.specialist_report_handoffs += tx
+                .execute(
+                    "DELETE FROM specialist_report_handoffs
+                     WHERE status = 'delivered' AND updated_at < ?1",
+                    params![&cutoff_14d],
+                )
+                .map_err(sqlite_err)?;
+
+            // 8. inbox_dismissals: delete expired or >30d old.
+            summary.inbox_dismissals += tx
+                .execute(
+                    "DELETE FROM inbox_dismissals
+                     WHERE (expires_at IS NOT NULL AND expires_at < ?1)
+                        OR dismissed_at < ?2",
+                    params![&now_str, &cutoff_30d],
+                )
+                .map_err(sqlite_err)?;
+
+            // 9. watcher_cooldowns: delete expired >7d ago.
+            summary.watcher_cooldowns += tx
+                .execute(
+                    "DELETE FROM watcher_cooldowns WHERE cooldown_until < ?1",
+                    params![&cutoff_7d],
+                )
+                .map_err(sqlite_err)?;
+
+            tx.commit().map_err(sqlite_err)?;
+            Ok(summary)
         })
     }
 
@@ -1141,32 +1326,351 @@ impl DaemonStore {
     }
 
     /// Clear conversational runtime tables (`daemon_events`, `idempotency_keys`, `pending_replies`)
-    /// for a clean-slate runtime reset while preserving `cluster_meta`, `paired_devices`,
-    /// `pairing_codes`, and `notification_hooks`.
+    /// atomically inside one `Immediate` transaction for a clean-slate runtime reset while preserving
+    /// `cluster_meta`, `paired_devices`, `pairing_codes`, and `notification_hooks` (`H4`).
     pub fn clear_runtime_tables(&self) -> Result<()> {
         self.with_conn(|conn| {
-            conn.execute_batch(
-                "DELETE FROM daemon_events;
-                 DELETE FROM idempotency_keys;
-                 DELETE FROM pending_replies;
-                 DELETE FROM question_prompts;
-                 DELETE FROM global_goals;
-                 DELETE FROM goal_dispatches;
-                 DELETE FROM execution_spans;
-                 DELETE FROM execution_checkpoints;
-                 DELETE FROM interventions;
-                 DELETE FROM placement_decisions;
-                 DELETE FROM burst_traces;
-                 DELETE FROM workspace_sync_conflicts;
-                 DELETE FROM completion_notifications;
-                 DELETE FROM inbox_dismissals;
-                 DELETE FROM watcher_cooldowns;
-                 DELETE FROM inbox_curation_decisions;
-                 DELETE FROM specialist_report_handoffs;",
-            )
-            .map_err(sqlite_err)?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
+            clear_runtime_tables_on_tx(&tx)?;
+            tx.commit().map_err(sqlite_err)?;
             Ok(())
         })
+    }
+
+    /// Atomically replace all runtime tables inside ONE `Immediate` SQLite/Postgres transaction (`H1`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn replace_runtime_tables_atomic(
+        &self,
+        events: &[DaemonEventEnvelope],
+        expected_events: u64,
+        pending_replies: &[PendingReplyItem],
+        question_prompts: &[StoredQuestionPromptRow],
+        idempotency_keys: &[StoredIdempotencyRow],
+        goals: &[GlobalGoalDto],
+        dispatches: &[GoalDispatchDto],
+        checkpoints: &[ExecutionCheckpointDto],
+        spans: &[ExecutionSpanDto],
+        interventions: &[InterventionRecordDto],
+        placements: &[PlacementDecisionRecordDto],
+        completion_notifs: &[serde_json::Value],
+        conflicts: &[anvil_protocol::WorkspaceSyncConflictDto],
+    ) -> Result<Vec<anvil_protocol::WorkspaceSyncConflictDto>> {
+        self.with_conn(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
+            let effective_conflicts = Self::replace_runtime_tables_on_tx(
+                &tx,
+                events,
+                expected_events,
+                pending_replies,
+                question_prompts,
+                idempotency_keys,
+                goals,
+                dispatches,
+                checkpoints,
+                spans,
+                interventions,
+                placements,
+                completion_notifs,
+                conflicts,
+            )?;
+            tx.commit().map_err(sqlite_err)?;
+            Ok(effective_conflicts)
+        })
+    }
+
+    /// Canonical single-transaction implementation of runtime-table replacement shared by both
+    /// SQLite (`replace_runtime_tables_atomic`) and PostgreSQL (`run_combined_pg_tx`) (`H1`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn replace_runtime_tables_on_tx(
+        tx: &Transaction<'_>,
+        events: &[DaemonEventEnvelope],
+        expected_events: u64,
+        pending_replies: &[PendingReplyItem],
+        question_prompts: &[StoredQuestionPromptRow],
+        idempotency_keys: &[StoredIdempotencyRow],
+        goals: &[GlobalGoalDto],
+        dispatches: &[GoalDispatchDto],
+        checkpoints: &[ExecutionCheckpointDto],
+        spans: &[ExecutionSpanDto],
+        interventions: &[InterventionRecordDto],
+        placements: &[PlacementDecisionRecordDto],
+        completion_notifs: &[serde_json::Value],
+        conflicts: &[anvil_protocol::WorkspaceSyncConflictDto],
+    ) -> Result<Vec<anvil_protocol::WorkspaceSyncConflictDto>> {
+        clear_runtime_tables_on_tx(tx)?;
+
+        if std::env::var("ANVIL_TEST_FAIL_REPLACE_AT_STAGE")
+            .ok()
+            .as_deref()
+            == Some("after_daemon_clear")
+        {
+            return Err(RuntimeError::Storage(
+                "injected fault at stage 'after_daemon_clear'".to_string(),
+            ));
+        }
+
+        for envelope in events {
+            let existing_term: Option<i64> = tx
+                .query_row(
+                    "SELECT term FROM daemon_events WHERE seq = ?1",
+                    params![envelope.cursor.seq as i64],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            if let Some(prev_term) = existing_term {
+                if (prev_term.max(0) as u64) >= envelope.cursor.term {
+                    continue;
+                }
+                tx.execute(
+                    "DELETE FROM daemon_events WHERE seq = ?1",
+                    params![envelope.cursor.seq as i64],
+                )
+                .map_err(sqlite_err)?;
+            }
+            insert_envelope_tx(tx, envelope)?;
+        }
+
+        let restored_ev_count: i64 = tx
+            .query_row("SELECT COUNT(*) FROM daemon_events", [], |r| r.get(0))
+            .map_err(sqlite_err)?;
+        if restored_ev_count.max(0) as u64 != expected_events {
+            return Err(RuntimeError::Storage(format!(
+                "restored event count mismatch: expected {expected_events}, got {restored_ev_count}"
+            )));
+        }
+
+        for item in pending_replies {
+            let choices_json = serde_json::to_string(&item.choices)?;
+            tx.execute(
+                "INSERT INTO pending_replies (
+                    message_id, seq, destination, project_id, kind, title, content,
+                    question, choices_json, created_at, resolved
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT(message_id) DO UPDATE SET
+                    resolved = excluded.resolved,
+                    content = excluded.content",
+                params![
+                    &item.message_id,
+                    item.seq as i64,
+                    &item.destination,
+                    &item.project_id,
+                    &item.kind,
+                    &item.title,
+                    &item.content,
+                    &item.question,
+                    choices_json,
+                    format_ts(&item.created_at),
+                    if item.resolved { 1i64 } else { 0i64 },
+                ],
+            )
+            .map_err(sqlite_err)?;
+        }
+
+        for qp_row in question_prompts {
+            upsert_question_prompt_conn(tx, &qp_row.prompt, qp_row.message_id.as_deref())?;
+        }
+
+        for row in idempotency_keys {
+            tx.execute(
+                "INSERT INTO idempotency_keys (key, response_json, created_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET
+                    response_json = excluded.response_json,
+                    created_at = excluded.created_at",
+                params![&row.key, &row.response_json, &row.created_at],
+            )
+            .map_err(sqlite_err)?;
+        }
+
+        for goal in goals {
+            let json = serde_json::to_string(goal)?;
+            tx.execute(
+                "INSERT INTO global_goals (id, goal_json, updated_at) VALUES (?1, ?2, ?3)",
+                params![&goal.id, json, format_ts(&goal.updated_at)],
+            )
+            .map_err(sqlite_err)?;
+        }
+
+        let now_s = format_ts(&Utc::now());
+        for d in dispatches {
+            let json = serde_json::to_string(d)?;
+            let exec_at = d.execute_at.as_ref().map(format_ts);
+            tx.execute(
+                "INSERT INTO goal_dispatches (
+                    id, goal_id, status, execute_at, dispatch_json, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    &d.id,
+                    &d.goal_id,
+                    d.status.as_str(),
+                    exec_at,
+                    json,
+                    format_ts(&d.created_at),
+                    &now_s,
+                ],
+            )
+            .map_err(sqlite_err)?;
+        }
+
+        for cp in checkpoints {
+            let json = serde_json::to_string(cp)?;
+            let created = format_ts(&cp.created_at);
+            tx.execute(
+                "INSERT INTO execution_checkpoints (
+                    checkpoint_id, project_id, status, created_at, checkpoint_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(checkpoint_id) DO UPDATE SET
+                    project_id = excluded.project_id,
+                    status = excluded.status,
+                    checkpoint_json = excluded.checkpoint_json",
+                params![&cp.checkpoint_id, &cp.project_id, &cp.status, &created, &json],
+            )
+            .map_err(sqlite_err)?;
+        }
+
+        for sp in spans {
+            let mut sp_norm = sp.clone();
+            sp_norm.normalize_prompt_cache();
+            let json = serde_json::to_string(&sp_norm)?;
+            let started = format_ts(&sp_norm.started_at);
+            tx.execute(
+                "INSERT INTO execution_spans (
+                    span_id, building_id, project_id, work_item_id, burst_id, status, started_at, span_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(span_id) DO UPDATE SET
+                    building_id = excluded.building_id,
+                    project_id = excluded.project_id,
+                    work_item_id = excluded.work_item_id,
+                    burst_id = excluded.burst_id,
+                    status = excluded.status,
+                    started_at = excluded.started_at,
+                    span_json = excluded.span_json",
+                params![
+                    &sp_norm.span_id,
+                    &sp_norm.building_id,
+                    &sp_norm.project_id,
+                    &sp_norm.work_item_id,
+                    &sp_norm.burst_id,
+                    &sp_norm.status,
+                    &started,
+                    &json,
+                ],
+            )
+            .map_err(sqlite_err)?;
+        }
+
+        for iv in interventions {
+            let json = serde_json::to_string(iv)?;
+            let created = format_ts(&iv.created_at);
+            tx.execute(
+                "INSERT INTO interventions (
+                    intervention_id, project_id, created_at, intervention_json
+                 ) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(intervention_id) DO UPDATE SET
+                    project_id = excluded.project_id,
+                    intervention_json = excluded.intervention_json",
+                params![&iv.intervention_id, &iv.project_id, &created, &json],
+            )
+            .map_err(sqlite_err)?;
+        }
+
+        for pd in placements {
+            let json = serde_json::to_string(pd)?;
+            let created = format_ts(&pd.timestamp);
+            tx.execute(
+                "INSERT INTO placement_decisions (
+                    decision_id, project_id, chosen_node_id, created_at, decision_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(decision_id) DO UPDATE SET
+                    decision_json = excluded.decision_json",
+                params![
+                    &pd.decision_id,
+                    &pd.project_id,
+                    &pd.chosen_node_id,
+                    &created,
+                    &json,
+                ],
+            )
+            .map_err(sqlite_err)?;
+        }
+
+        for notif in completion_notifs {
+            if let (Some(pid), Some(wid)) = (
+                notif.get("project_id").and_then(|v| v.as_str()),
+                notif.get("work_item_id").and_then(|v| v.as_str()),
+            ) {
+                let mid = notif.get("message_id").and_then(|v| v.as_str());
+                let ts = notif
+                    .get("delivered_at")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(Utc::now);
+                let dedup_key = format!("{pid}::{wid}");
+                let ts_s = format_ts(&ts);
+                tx.execute(
+                    "INSERT INTO completion_notifications (
+                        dedup_key, project_id, work_item_id, message_id, delivered_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(dedup_key) DO NOTHING",
+                    params![&dedup_key, pid, wid, mid, &ts_s],
+                )
+                .map_err(sqlite_err)?;
+            }
+        }
+
+        let effective_conflicts = if conflicts.is_empty() {
+            let mut open: std::collections::BTreeMap<String, anvil_protocol::WorkspaceSyncConflictDto> =
+                std::collections::BTreeMap::new();
+            for env in events {
+                match &env.event {
+                    DaemonEvent::WorkspaceSyncConflictDetected { conflict } => {
+                        open.insert(conflict.conflict_id.clone(), conflict.clone());
+                    }
+                    DaemonEvent::WorkspaceSyncConflictResolved { conflict_id, .. } => {
+                        open.remove(conflict_id);
+                    }
+                    _ => {}
+                }
+            }
+            open.into_values().collect()
+        } else {
+            conflicts.to_vec()
+        };
+
+        for conflict in &effective_conflicts {
+            let json = serde_json::to_string(conflict)?;
+            let detected = format_ts(&conflict.detected_at);
+            tx.execute(
+                "INSERT INTO workspace_sync_conflicts (
+                    conflict_id, project_id, detected_at, conflict_json
+                 ) VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    &conflict.conflict_id,
+                    &conflict.project_id,
+                    &detected,
+                    &json
+                ],
+            )
+            .map_err(sqlite_err)?;
+        }
+
+        if std::env::var("ANVIL_TEST_FAIL_REPLACE_AT_STAGE")
+            .ok()
+            .as_deref()
+            == Some("before_commit")
+        {
+            return Err(RuntimeError::Storage(
+                "injected fault at stage 'before_commit'".to_string(),
+            ));
+        }
+
+        Ok(effective_conflicts)
     }
 
     /// Load persisted election `(term, voted_for)` metadata across restarts.
@@ -1196,10 +1700,12 @@ impl DaemonStore {
         })
     }
 
-    /// Persist election `(term, voted_for)` atomically so restarts never double-vote in a term.
+    /// Persist election `(term, voted_for)` atomically so restarts never double-vote in a term (`H4`).
     pub fn save_election_state(&self, term: u64, voted_for: Option<&NodeId>) -> Result<()> {
         self.with_conn(|conn| {
-            let tx = conn.transaction().map_err(sqlite_err)?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
             tx.execute(
                 "INSERT INTO cluster_meta (key, value) VALUES ('term', ?1)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -1278,6 +1784,64 @@ impl DaemonStore {
         })
     }
 
+    /// Atomically read-modify-write a JSON document stored in `cluster_meta` inside an
+    /// `Immediate` database transaction, failing closed on corrupt JSON instead of silently
+    /// overwriting it with defaults (`M5`).
+    pub fn update_meta_json_tx<T, F, R>(&self, key: &str, f: F) -> Result<R>
+    where
+        T: serde::de::DeserializeOwned + serde::Serialize + Default,
+        F: FnOnce(&mut T) -> Result<(bool, R)>,
+    {
+        self.with_conn(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
+            let raw: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM cluster_meta WHERE key = ?1",
+                    params![key],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            let mut value: T = match raw {
+                Some(ref s) if !s.trim().is_empty() => serde_json::from_str(s).map_err(|e| {
+                    RuntimeError::Storage(format!("corrupt cluster_meta JSON for '{key}': {e}"))
+                })?,
+                _ => T::default(),
+            };
+            let (changed, out) = f(&mut value)?;
+            if changed {
+                let encoded = serde_json::to_string(&value)?;
+                tx.execute(
+                    "INSERT INTO cluster_meta (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![key, encoded],
+                )
+                .map_err(sqlite_err)?;
+            }
+            tx.commit().map_err(sqlite_err)?;
+            Ok(out)
+        })
+    }
+
+    /// Read and strictly decode a JSON document stored in `cluster_meta`, surfacing parse errors
+    /// instead of silently discarding corrupt metadata (`M5`).
+    pub fn get_meta_json<T>(&self, key: &str) -> Result<Option<T>>
+    where
+        T: serde::de::DeserializeOwned,
+    {
+        let Some(raw) = self.get_meta(key)? else {
+            return Ok(None);
+        };
+        if raw.trim().is_empty() {
+            return Ok(None);
+        }
+        serde_json::from_str(&raw)
+            .map(Some)
+            .map_err(|e| RuntimeError::Storage(format!("corrupt cluster_meta JSON for '{key}': {e}")))
+    }
+
     /// Append a new locally originated event to the durable log, assigning the next monotonic `seq`.
     pub fn append_event(
         &self,
@@ -1320,7 +1884,9 @@ impl DaemonStore {
     /// Returns `Ok(true)` if newly inserted or replaced, `Ok(false)` if already present at `>= term`.
     pub fn insert_replicated_event(&self, envelope: &DaemonEventEnvelope) -> Result<bool> {
         self.with_conn(|conn| {
-            let tx = conn.transaction().map_err(sqlite_err)?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
             let existing_term: Option<i64> = tx
                 .query_row(
                     "SELECT term FROM daemon_events WHERE seq = ?1",
@@ -1345,8 +1911,8 @@ impl DaemonStore {
         })
     }
 
-    /// Insert a batch of replicated/restored event envelopes inside ONE atomic SQLite transaction
-    /// (1000x faster than per-event commits during profile switching and snapshot restore).
+    /// Insert a batch of replicated/restored event envelopes inside ONE atomic `Immediate`
+    /// transaction (1000x faster than per-event commits during profile switching and snapshot restore).
     pub fn insert_replicated_events_batch(
         &self,
         envelopes: &[DaemonEventEnvelope],
@@ -1355,7 +1921,9 @@ impl DaemonStore {
             return Ok(Vec::new());
         }
         self.with_conn(|conn| {
-            let tx = conn.transaction().map_err(sqlite_err)?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
             let mut inserted = Vec::with_capacity(envelopes.len());
             for envelope in envelopes {
                 let existing_term: Option<i64> = tx
@@ -2030,7 +2598,12 @@ impl DaemonStore {
         message_id: Option<&str>,
     ) -> Result<()> {
         self.with_conn(|conn| {
-            upsert_question_prompt_conn(conn, prompt, message_id)
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
+            upsert_question_prompt_conn(&tx, prompt, message_id)?;
+            tx.commit().map_err(sqlite_err)?;
+            Ok(())
         })
     }
 
@@ -2084,26 +2657,31 @@ impl DaemonStore {
     /// or `expired`), returning `(message_id, destination)` pairs that were healed.
     pub fn reconcile_stale_pending_replies(&self) -> Result<Vec<(String, String)>> {
         self.with_conn(|conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT pr.message_id, pr.destination
-                     FROM pending_replies pr
-                     INNER JOIN question_prompts qp ON qp.message_id = pr.message_id
-                     WHERE pr.resolved = 0 AND qp.status != 'pending'",
-                )
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_err)?;
-            let stale: Vec<(String, String)> = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-                .map_err(sqlite_err)?
-                .filter_map(|r| r.ok())
-                .collect();
+            let stale: Vec<(String, String)> = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT pr.message_id, pr.destination
+                         FROM pending_replies pr
+                         INNER JOIN question_prompts qp ON qp.message_id = pr.message_id
+                         WHERE pr.resolved = 0 AND qp.status != 'pending'",
+                    )
+                    .map_err(sqlite_err)?;
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    .map_err(sqlite_err)?
+                    .filter_map(|r| r.ok())
+                    .collect()
+            };
             for (mid, _) in &stale {
-                conn.execute(
+                tx.execute(
                     "UPDATE pending_replies SET resolved = 1 WHERE message_id = ?1",
                     params![mid],
                 )
                 .map_err(sqlite_err)?;
             }
+            tx.commit().map_err(sqlite_err)?;
             Ok(stale)
         })
     }
@@ -2234,7 +2812,10 @@ impl DaemonStore {
 
     pub fn resolve_pending_reply(&self, message_id: &str) -> Result<Option<String>> {
         self.with_conn(|conn| {
-            let dest: Option<String> = conn
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
+            let dest: Option<String> = tx
                 .query_row(
                     "SELECT destination FROM pending_replies WHERE message_id = ?1 AND resolved = 0",
                     params![message_id],
@@ -2242,14 +2823,17 @@ impl DaemonStore {
                 )
                 .optional()
                 .map_err(sqlite_err)?;
-            if dest.is_some() {
-                conn.execute(
-                    "UPDATE pending_replies SET resolved = 1 WHERE message_id = ?1",
+            let Some(destination) = dest else {
+                return Ok(None);
+            };
+            let changed = tx
+                .execute(
+                    "UPDATE pending_replies SET resolved = 1 WHERE message_id = ?1 AND resolved = 0",
                     params![message_id],
                 )
                 .map_err(sqlite_err)?;
-            }
-            Ok(dest)
+            tx.commit().map_err(sqlite_err)?;
+            Ok(if changed > 0 { Some(destination) } else { None })
         })
     }
 
@@ -2347,7 +2931,9 @@ impl DaemonStore {
             return Ok(());
         }
         self.with_conn(|conn| {
-            let tx = conn.transaction().map_err(sqlite_err)?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
             {
                 let mut stmt = tx
                     .prepare(
@@ -2494,7 +3080,11 @@ impl DaemonStore {
 
         let normalized = code.trim().to_ascii_uppercase();
         let res = self.with_conn(|conn| {
-            let tx = conn.transaction().map_err(sqlite_err)?;
+            // H2: Serialize pairing-code claims with `TransactionBehavior::Immediate` and require
+            // `claimed_at IS NULL` in the UPDATE so concurrent claims can never mint duplicate tokens.
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
             let row: Option<(String, String, String, String, Option<String>)> = tx
                 .query_row(
                     "SELECT label, surface_json, scopes_json, expires_at, claimed_at
@@ -2523,11 +3113,17 @@ impl DaemonStore {
             }
 
             let now = Utc::now();
-            tx.execute(
-                "UPDATE pairing_codes SET claimed_at = ?2 WHERE code = ?1",
-                params![&normalized, format_ts(&now)],
-            )
-            .map_err(sqlite_err)?;
+            let changed = tx
+                .execute(
+                    "UPDATE pairing_codes SET claimed_at = ?2 WHERE code = ?1 AND claimed_at IS NULL",
+                    params![&normalized, format_ts(&now)],
+                )
+                .map_err(sqlite_err)?;
+            if changed == 0 {
+                return Err(RuntimeError::Unauthorized(
+                    "pairing code has already been claimed".to_string(),
+                ));
+            }
 
             let surface = surface_override.unwrap_or_else(|| {
                 serde_json::from_str(&surface_json).unwrap_or(ClientSurface::Mobile)
@@ -2754,20 +3350,26 @@ impl DaemonStore {
     pub fn revoke_device(&self, device_id: &str) -> Result<bool> {
         let now = format_ts(&Utc::now());
         self.with_conn(|conn| {
-            let changed = conn
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
+            let changed = tx
                 .execute(
                     "UPDATE paired_devices SET revoked_at = ?2 WHERE device_id = ?1 AND revoked_at IS NULL",
                     params![device_id, now],
                 )
                 .map_err(sqlite_err)?;
-            let _ = conn.execute(
+            tx.execute(
                 "DELETE FROM device_push_tokens WHERE device_id = ?1",
                 params![device_id],
-            );
-            let _ = conn.execute(
+            )
+            .map_err(sqlite_err)?;
+            tx.execute(
                 "DELETE FROM inbox_push_receipts WHERE device_id = ?1",
                 params![device_id],
-            );
+            )
+            .map_err(sqlite_err)?;
+            tx.commit().map_err(sqlite_err)?;
             Ok(changed > 0)
         })
     }
@@ -2916,8 +3518,11 @@ impl DaemonStore {
         };
 
         self.with_conn(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
             // Preserve existing preferences if caller did not pass explicit overrides.
-            let existing: Option<(String, String, Option<String>, Option<i64>)> = conn
+            let existing: Option<(String, String, Option<String>, Option<i64>)> = tx
                 .query_row(
                     "SELECT preferences_json, registered_at, last_pushed_at, last_badge_count
                      FROM device_push_tokens WHERE device_id = ?1",
@@ -2949,13 +3554,14 @@ impl DaemonStore {
             let prefs_json = serde_json::to_string(&effective_prefs)?;
 
             // Deduplicate physical device token if re-paired under a different device_id.
-            let _ = conn.execute(
+            tx.execute(
                 "DELETE FROM device_push_tokens
                  WHERE platform = ?1 AND push_token = ?2 AND device_id != ?3",
                 params![platform.as_str(), &clean_token, device_id],
-            );
+            )
+            .map_err(sqlite_err)?;
 
-            conn.execute(
+            tx.execute(
                 "INSERT INTO device_push_tokens (
                     device_id, device_label, platform, push_token, bundle_id, environment,
                     preferences_json, registered_at, updated_at, last_pushed_at, last_error,
@@ -2986,6 +3592,7 @@ impl DaemonStore {
                 ],
             )
             .map_err(sqlite_err)?;
+            tx.commit().map_err(sqlite_err)?;
 
             Ok((
                 StoredPushDevice {
@@ -3593,7 +4200,9 @@ impl DaemonStore {
 
     pub fn replace_global_goals(&self, goals: &[GlobalGoalDto]) -> Result<()> {
         self.with_conn(|conn| {
-            let tx = conn.transaction().map_err(sqlite_err)?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
             tx.execute("DELETE FROM global_goals", [])
                 .map_err(sqlite_err)?;
             for goal in goals {
@@ -3680,7 +4289,9 @@ impl DaemonStore {
 
     pub fn replace_goal_dispatches(&self, dispatches: &[GoalDispatchDto]) -> Result<()> {
         self.with_conn(|conn| {
-            let tx = conn.transaction().map_err(sqlite_err)?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
             tx.execute("DELETE FROM goal_dispatches", [])
                 .map_err(sqlite_err)?;
             let now_s = format_ts(&Utc::now());
@@ -3779,7 +4390,9 @@ impl DaemonStore {
             .to_string();
 
         self.with_conn(|conn| {
-            let tx = conn.transaction().map_err(sqlite_err)?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
             for sub in &snap.subscriptions {
                 if sub.status != "ok" {
                     continue;
@@ -4805,7 +5418,9 @@ impl DaemonStore {
         conflicts: &[anvil_protocol::WorkspaceSyncConflictDto],
     ) -> Result<()> {
         self.with_conn(|conn| {
-            let tx = conn.transaction().map_err(sqlite_err)?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
             tx.execute("DELETE FROM workspace_sync_conflicts", [])
                 .map_err(sqlite_err)?;
             for conflict in conflicts {
@@ -5881,7 +6496,10 @@ impl DaemonStore {
     ) -> Result<()> {
         let now = format_ts(&Utc::now());
         self.with_conn(|conn| {
-            let existing: Option<String> = conn
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
+            let existing: Option<String> = tx
                 .query_row(
                     "SELECT routes_json FROM burst_traces WHERE burst_id = ?1",
                     params![burst_id],
@@ -5898,7 +6516,7 @@ impl DaemonStore {
             }
             routes.push(route.clone());
             let json = serde_json::to_string(&routes)?;
-            conn.execute(
+            tx.execute(
                 "INSERT INTO burst_traces (burst_id, clauses_json, routes_json, updated_at)
                  VALUES (?1, '[]', ?2, ?3)
                  ON CONFLICT(burst_id) DO UPDATE SET
@@ -5907,6 +6525,7 @@ impl DaemonStore {
                 params![burst_id, json, now],
             )
             .map_err(sqlite_err)?;
+            tx.commit().map_err(sqlite_err)?;
             Ok(())
         })
     }
@@ -6057,6 +6676,32 @@ fn cancel_pending_dispatches_tx(
         cancelled.push(dispatch);
     }
     Ok(cancelled)
+}
+
+fn clear_runtime_tables_on_tx(tx: &Transaction<'_>) -> Result<()> {
+    for table in [
+        "daemon_events",
+        "idempotency_keys",
+        "pending_replies",
+        "question_prompts",
+        "global_goals",
+        "goal_dispatches",
+        "execution_spans",
+        "execution_checkpoints",
+        "interventions",
+        "placement_decisions",
+        "burst_traces",
+        "workspace_sync_conflicts",
+        "completion_notifications",
+        "inbox_dismissals",
+        "watcher_cooldowns",
+        "inbox_curation_decisions",
+        "specialist_report_handoffs",
+    ] {
+        tx.execute(&format!("DELETE FROM {table}"), [])
+            .map_err(sqlite_err)?;
+    }
+    Ok(())
 }
 
 fn insert_envelope_tx(tx: &Transaction<'_>, envelope: &DaemonEventEnvelope) -> Result<()> {
@@ -7029,5 +7674,298 @@ mod quota_burn_tests {
 
         store.save_pending_reconciliation(None).unwrap();
         assert_eq!(store.load_pending_reconciliation().unwrap(), None);
+    }
+
+    #[test]
+    fn phase3_h2_concurrent_claim_pairing_code_allows_exactly_one_winner() {
+        use super::{ClientSurface, DaemonStore};
+        use std::sync::{Arc, Barrier};
+
+        let store = Arc::new(DaemonStore::open_in_memory().expect("in-memory daemon store"));
+        let code = store
+            .create_pairing_code("iPhone".into(), ClientSurface::Mobile, 300, None)
+            .expect("create pairing code");
+
+        let threads = 12usize;
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::with_capacity(threads);
+        for i in 0..threads {
+            let st = Arc::clone(&store);
+            let b = Arc::clone(&barrier);
+            let c = code.code.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                st.claim_pairing_code(&c, Some(format!("racer-{i}")), None)
+            }));
+        }
+        let mut ok_count = 0usize;
+        let mut unauth_count = 0usize;
+        for h in handles {
+            match h.join().unwrap() {
+                Ok(_) => ok_count += 1,
+                Err(crate::error::RuntimeError::Unauthorized(_))
+                | Err(crate::error::RuntimeError::RateLimited(_)) => unauth_count += 1,
+                Err(other) => panic!("unexpected error in pairing race: {other:?}"),
+            }
+        }
+        assert_eq!(ok_count, 1, "H2: exactly ONE concurrent claim may succeed");
+        assert_eq!(unauth_count, threads - 1);
+    }
+
+    #[test]
+    fn phase3_h4_resolve_pending_reply_atomic_and_revoke_device_cleans_push_tables() {
+        use super::{
+            ApnsEnvironment, ClientSurface, DaemonStore, PendingReplyItem, PushPlatform,
+        };
+
+        let store = DaemonStore::open_in_memory().expect("in-memory daemon store");
+        let item = PendingReplyItem {
+            message_id: "msg-h4-1".into(),
+            seq: 1,
+            destination: "local_chat".into(),
+            project_id: Some("proj-a".into()),
+            kind: "question".into(),
+            title: Some("Confirm".into()),
+            content: "Proceed?".into(),
+            question: Some("Proceed?".into()),
+            choices: vec!["Yes".into(), "No".into()],
+            question_prompt: None,
+            created_at: Utc::now(),
+            resolved: false,
+        };
+        store.upsert_pending_reply(&item).unwrap();
+        assert_eq!(
+            store.resolve_pending_reply("msg-h4-1").unwrap().as_deref(),
+            Some("local_chat")
+        );
+        assert_eq!(
+            store.resolve_pending_reply("msg-h4-1").unwrap(),
+            None,
+            "H4: second resolve_pending_reply must return None atomically"
+        );
+
+        let code = store
+            .create_pairing_code("Phone".into(), ClientSurface::Mobile, 300, None)
+            .unwrap();
+        let claimed = store.claim_pairing_code(&code.code, None, None).unwrap();
+        store
+            .upsert_push_device(
+                &claimed.device.device_id,
+                "Phone",
+                PushPlatform::Apns,
+                "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff",
+                None,
+                ApnsEnvironment::Production,
+                None,
+            )
+            .unwrap();
+        assert!(!store.list_push_devices(false).unwrap().is_empty());
+        assert!(store.revoke_device(&claimed.device.device_id).unwrap());
+        assert!(
+            store.list_push_devices(false).unwrap().is_empty(),
+            "H4: revoke_device must atomically remove push tokens"
+        );
+    }
+
+    #[test]
+    fn phase3_m4_legacy_sqlite_schema_backfill_and_postgres_ddl_parity() {
+        use super::{DaemonStore, POSTGRES_SCHEMA_SQL};
+
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-legacy-daemon-db-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("daemon.db");
+
+        // Create a legacy daemon.db missing backfilled columns & idx_daemon_events_term_seq.
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE daemon_events (
+                    seq INTEGER PRIMARY KEY,
+                    term INTEGER NOT NULL,
+                    origin_node TEXT NOT NULL,
+                    topic TEXT NOT NULL,
+                    destination TEXT,
+                    event_kind TEXT NOT NULL,
+                    envelope_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE paired_devices (
+                    device_id TEXT PRIMARY KEY,
+                    label TEXT NOT NULL,
+                    surface_json TEXT NOT NULL,
+                    token_hash TEXT NOT NULL UNIQUE,
+                    created_at TEXT NOT NULL,
+                    last_used_at TEXT,
+                    revoked_at TEXT
+                );
+                CREATE TABLE pairing_codes (
+                    code TEXT PRIMARY KEY,
+                    label TEXT NOT NULL,
+                    surface_json TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    claimed_at TEXT
+                );
+                CREATE TABLE question_prompts (
+                    prompt_id TEXT PRIMARY KEY,
+                    message_id TEXT,
+                    destination TEXT NOT NULL,
+                    project_id TEXT,
+                    status TEXT NOT NULL,
+                    prompt_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE inbox_curation_decisions (
+                    entry_id TEXT PRIMARY KEY,
+                    fingerprint TEXT NOT NULL DEFAULT '',
+                    decision_kind TEXT NOT NULL,
+                    canonical_entry_id TEXT,
+                    group_key TEXT,
+                    override_title TEXT,
+                    override_summary TEXT,
+                    override_severity TEXT,
+                    original_title TEXT,
+                    original_category TEXT,
+                    project_id TEXT,
+                    reason TEXT NOT NULL,
+                    law_id TEXT,
+                    curated_by TEXT NOT NULL,
+                    expires_at TEXT,
+                    user_restored INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+        }
+
+        // Opening via DaemonStore must backfill all missing columns & indexes without losing data.
+        let store = DaemonStore::open(&db_path).expect("open legacy daemon.db");
+        let idx_exists: i64 = store
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_daemon_events_term_seq'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(super::sqlite_err)
+            })
+            .unwrap();
+        assert_eq!(idx_exists, 1, "M4: idx_daemon_events_term_seq must exist on SQLite");
+
+        // Verify all 28 tables in SQLite are declared in POSTGRES_SCHEMA_SQL too.
+        let sqlite_tables: Vec<String> = store
+            .with_conn(|conn| {
+                let mut stmt = conn
+                    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+                    .map_err(super::sqlite_err)?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(super::sqlite_err)?;
+                Ok(rows.filter_map(|r| r.ok()).collect())
+            })
+            .unwrap();
+        assert_eq!(sqlite_tables.len(), 28);
+        for tbl in &sqlite_tables {
+            assert!(
+                POSTGRES_SCHEMA_SQL.contains(&format!("CREATE TABLE IF NOT EXISTS {tbl} ")),
+                "M4: POSTGRES_SCHEMA_SQL missing table '{tbl}'"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase3_m7_prune_operational_tables_reclaims_expired_and_preserves_active() {
+        use super::{DaemonStore, format_ts};
+
+        let store = DaemonStore::open_in_memory().expect("in-memory daemon store");
+        let now = Utc::now();
+        let old_40d = format_ts(&(now - Duration::days(40)));
+        let old_20d = format_ts(&(now - Duration::days(20)));
+        let old_10d = format_ts(&(now - Duration::days(10)));
+        let old_2d = format_ts(&(now - Duration::days(2)));
+        let fresh = format_ts(&now);
+        let future = format_ts(&(now + Duration::days(2)));
+
+        store
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO execution_spans (span_id, building_id, status, started_at, span_json)
+                     VALUES ('sp-old', 'b1', 'completed', ?1, '{}'), ('sp-fresh', 'b1', 'running', ?2, '{}')",
+                    super::params![&old_20d, &fresh],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO idempotency_keys (key, response_json, created_at)
+                     VALUES ('ik-old', '{}', ?1), ('ik-fresh', '{}', ?2)",
+                    super::params![&old_10d, &fresh],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO pairing_codes (code, label, surface_json, scopes_json, expires_at, claimed_at)
+                     VALUES ('OLD-1', 'old', '\"mobile\"', '[]', ?1, NULL), ('NEW-1', 'new', '\"mobile\"', '[]', ?2, NULL)",
+                    super::params![&old_2d, &future],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO pending_replies (message_id, seq, destination, kind, content, choices_json, created_at, resolved)
+                     VALUES ('pr-old', 1, 'local_chat', 'q', 'c', '[]', ?1, 1), ('pr-open', 2, 'local_chat', 'q', 'c', '[]', ?1, 0)",
+                    super::params![&old_20d],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO question_prompts (prompt_id, destination, status, prompt_json, created_at, updated_at)
+                     VALUES ('qp-old', 'local_chat', 'answered', '{}', ?1, ?1), ('qp-open', 'local_chat', 'pending', '{}', ?1, ?1)",
+                    super::params![&old_40d],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO goal_dispatches (id, goal_id, status, dispatch_json, created_at, updated_at)
+                     VALUES ('gd-old', 'g1', 'completed', '{}', ?1, ?1), ('gd-open', 'g1', 'dispatched', '{}', ?1, ?1)",
+                    super::params![&old_40d],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO specialist_report_handoffs (delivery_id, project_id, packet_json, status, created_at, updated_at)
+                     VALUES ('sh-old', 'p1', '{}', 'delivered', ?1, ?1), ('sh-pend', 'p1', '{}', 'pending', ?1, ?1)",
+                    super::params![&old_20d],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO inbox_dismissals (entry_id, fingerprint, expires_at, dismissed_at)
+                     VALUES ('id-exp', 'f1', ?1, ?1), ('id-fresh', 'f2', ?2, ?3)",
+                    super::params![&old_2d, &future, &fresh],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO watcher_cooldowns (watcher_id, scope_key, fingerprint, notified_at, cooldown_until)
+                     VALUES ('w1', 'old', 'f', ?1, ?1), ('w1', 'fresh', 'f', ?2, ?3)",
+                    super::params![&old_10d, &fresh, &future],
+                )
+                .unwrap();
+                Ok(())
+            })
+            .unwrap();
+
+        let summary = store.prune_operational_tables(now).unwrap();
+        assert_eq!(summary.execution_spans, 1);
+        assert_eq!(summary.idempotency_keys, 1);
+        assert_eq!(summary.pairing_codes, 1);
+        assert_eq!(summary.pending_replies, 1);
+        assert_eq!(summary.question_prompts, 1);
+        assert_eq!(summary.goal_dispatches, 1);
+        assert_eq!(summary.specialist_report_handoffs, 1);
+        assert_eq!(summary.inbox_dismissals, 1);
+        assert_eq!(summary.watcher_cooldowns, 1);
+        assert_eq!(summary.total(), 9);
+
+        // Second pass must be a no-op (active/recent rows preserved!).
+        let second = store.prune_operational_tables(now).unwrap();
+        assert_eq!(second.total(), 0);
     }
 }

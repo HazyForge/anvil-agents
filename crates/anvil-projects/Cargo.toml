@@ -11,6 +11,7 @@ sqlite = []
 postgres = ["dep:tokio-postgres", "dep:deadpool-postgres"]
 
 [dependencies]
+anvil-protocol = { path = "../anvil-protocol" }
 anvil-tools = { path = "../anvil-tools" }
 async-trait.workspace = true
 chrono.workspace = true

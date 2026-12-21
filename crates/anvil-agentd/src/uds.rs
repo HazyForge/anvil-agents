@@ -87,9 +87,25 @@ fn cleanup_stale_socket(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Bounded outbound wire-frame queue capacity per UDS/WS client (`H11`).
+/// Stalled slow consumers that let this queue fill are cleanly disconnected instead of OOMing.
+pub(crate) const DEFAULT_OUTBOUND_WIRE_QUEUE_CAP: usize = 512;
+
+/// Maximum time a paginated replay or backfill waits for a slow consumer before disconnecting.
+pub(crate) const SLOW_CONSUMER_SEND_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(10);
+
+pub(crate) fn outbound_wire_queue_cap() -> usize {
+    std::env::var("ANVIL_WS_OUTBOUND_QUEUE_CAP")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 4)
+        .unwrap_or(DEFAULT_OUTBOUND_WIRE_QUEUE_CAP)
+}
+
 async fn handle_uds_connection(stream: UnixStream, mesh: PeerMeshManager) {
     let (mut read_half, mut write_half) = stream.into_split();
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<DaemonWireFrame>();
+    let (out_tx, mut out_rx) = mpsc::channel::<DaemonWireFrame>(outbound_wire_queue_cap());
 
     // Dedicated writer task serializing all wire frames as JSONL.
     let writer_task = tokio::spawn(async move {
@@ -115,10 +131,19 @@ async fn handle_uds_connection(stream: UnixStream, mesh: PeerMeshManager) {
                 }
             };
             line.push('\n');
-            if write_half.write_all(line.as_bytes()).await.is_err() {
+            if tokio::time::timeout(
+                SLOW_CONSUMER_SEND_TIMEOUT,
+                write_half.write_all(line.as_bytes()),
+            )
+            .await
+            .map_or(true, |r| r.is_err())
+            {
                 break;
             }
-            if write_half.flush().await.is_err() {
+            if tokio::time::timeout(SLOW_CONSUMER_SEND_TIMEOUT, write_half.flush())
+                .await
+                .map_or(true, |r| r.is_err())
+            {
                 break;
             }
         }
@@ -134,7 +159,7 @@ async fn handle_uds_connection(stream: UnixStream, mesh: PeerMeshManager) {
         if let Some(nl_pos) = pending_bytes.iter().position(|&b| b == b'\n') {
             let line_bytes: Vec<u8> = pending_bytes.drain(..=nl_pos).collect();
             if line_bytes.len() > MAX_UDS_FRAME_BYTES {
-                let _ = out_tx.send(DaemonWireFrame::err(
+                let _ = out_tx.try_send(DaemonWireFrame::err(
                     "frame-too-large",
                     WireError::new(
                         WireErrorCode::InvalidRequest,
@@ -152,7 +177,7 @@ async fn handle_uds_connection(stream: UnixStream, mesh: PeerMeshManager) {
             continue;
         }
         if pending_bytes.len() > MAX_UDS_FRAME_BYTES {
-            let _ = out_tx.send(DaemonWireFrame::err(
+            let _ = out_tx.try_send(DaemonWireFrame::err(
                 "frame-too-large",
                 WireError::new(
                     WireErrorCode::InvalidRequest,
@@ -176,7 +201,7 @@ async fn handle_uds_connection(stream: UnixStream, mesh: PeerMeshManager) {
                                 let tail = std::mem::take(&mut pending_bytes);
                                 let _ = process_uds_raw_line(&tail, &mesh, &out_tx, &mut active_sub).await;
                             } else {
-                                let _ = out_tx.send(DaemonWireFrame::err(
+                                let _ = out_tx.try_send(DaemonWireFrame::err(
                                     "frame-too-large",
                                     WireError::new(
                                         WireErrorCode::InvalidRequest,
@@ -215,21 +240,34 @@ async fn handle_uds_connection(stream: UnixStream, mesh: PeerMeshManager) {
                                 if env.event.is_durable() {
                                     sub.min_seq = sub.min_seq.max(env.cursor.seq);
                                 }
-                                if out_tx.send(DaemonWireFrame::Event { envelope: env }).is_err() {
-                                    break;
+                                match out_tx.try_send(DaemonWireFrame::Event { envelope: env }) {
+                                    Ok(()) => {}
+                                    Err(mpsc::error::TrySendError::Full(_)) => {
+                                        warn!("disconnecting slow UDS subscriber (outbound queue full)");
+                                        break;
+                                    }
+                                    Err(mpsc::error::TrySendError::Closed(_)) => break,
                                 }
                             }
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         if let Some(sub) = &mut active_sub {
-                            sub.min_seq = backfill_lagged_events(
+                            match backfill_lagged_events(
                                 mesh.runtime(),
                                 &sub.topics,
                                 sub.destination.as_deref(),
                                 sub.min_seq,
                                 &out_tx,
-                            );
+                            )
+                            .await
+                            {
+                                Ok(new_seq) => sub.min_seq = new_seq,
+                                Err(()) => {
+                                    warn!("disconnecting slow UDS subscriber during lagged backfill");
+                                    break;
+                                }
+                            }
                         }
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
@@ -242,25 +280,37 @@ async fn handle_uds_connection(stream: UnixStream, mesh: PeerMeshManager) {
     let _ = writer_task.await;
 }
 
-/// Process one newline-delimited UDS request line. Returns `false` if the outbound channel closed.
+async fn send_bounded_wire(
+    out_tx: &mpsc::Sender<DaemonWireFrame>,
+    frame: DaemonWireFrame,
+) -> bool {
+    tokio::time::timeout(SLOW_CONSUMER_SEND_TIMEOUT, out_tx.send(frame))
+        .await
+        .map_or(false, |res| res.is_ok())
+}
+
+/// Process one newline-delimited UDS request line. Returns `false` if the outbound channel closed
+/// or the subscriber stalled beyond backpressure limits.
 async fn process_uds_raw_line(
     line_bytes: &[u8],
     mesh: &PeerMeshManager,
-    out_tx: &mpsc::UnboundedSender<DaemonWireFrame>,
+    out_tx: &mpsc::Sender<DaemonWireFrame>,
     active_sub: &mut Option<ActiveSubscription>,
 ) -> bool {
     let raw = match std::str::from_utf8(line_bytes) {
         Ok(s) => s.trim(),
         Err(err) => {
-            return out_tx
-                .send(DaemonWireFrame::err(
+            return send_bounded_wire(
+                out_tx,
+                DaemonWireFrame::err(
                     "parse-error",
                     WireError::new(
                         WireErrorCode::InvalidRequest,
                         format!("invalid UTF-8 frame: {err}"),
                     ),
-                ))
-                .is_ok();
+                ),
+            )
+            .await;
         }
     };
     if raw.is_empty() {
@@ -269,15 +319,17 @@ async fn process_uds_raw_line(
     let frame: ClientRequestFrame = match serde_json::from_str(raw) {
         Ok(f) => f,
         Err(err) => {
-            return out_tx
-                .send(DaemonWireFrame::err(
+            return send_bounded_wire(
+                out_tx,
+                DaemonWireFrame::err(
                     "parse-error",
                     WireError::new(
                         WireErrorCode::InvalidRequest,
                         format!("invalid JSON frame: {err}"),
                     ),
-                ))
-                .is_ok();
+                ),
+            )
+            .await;
         }
     };
 
@@ -293,13 +345,17 @@ async fn process_uds_raw_line(
                 topics
             };
             let after_seq = since.map(|c| c.seq).unwrap_or(0);
-            let last_replayed = stream_paginated_replay(
+            let Ok(last_replayed) = stream_paginated_replay(
                 mesh.runtime(),
                 &resolved_topics,
                 destination.as_deref(),
                 after_seq,
                 out_tx,
-            );
+            )
+            .await
+            else {
+                return false;
+            };
             if out_tx.is_closed() {
                 return false;
             }
@@ -312,34 +368,35 @@ async fn process_uds_raw_line(
         }
         ClientRequest::Unsubscribe => {
             *active_sub = None;
-            out_tx
-                .send(DaemonWireFrame::ok(
+            send_bounded_wire(
+                out_tx,
+                DaemonWireFrame::ok(
                     frame.request_id,
                     anvil_protocol::ClientResponsePayload::Ack {
                         message: "unsubscribed".to_string(),
                     },
-                ))
-                .is_ok()
+                ),
+            )
+            .await
         }
         _ => {
             let resp = mesh.execute_or_forward(frame, true).await;
-            out_tx.send(resp).is_ok()
+            send_bounded_wire(out_tx, resp).await
         }
     }
 }
 
-/// Canonical paginated replay streamer shared by UDS and WebSocket transports (`ANV-08`).
+/// Canonical paginated replay streamer shared by UDS and WebSocket transports (`ANV-08`, `H11`).
 ///
-/// Streams ALL matching durable events strictly after `after_seq` across as many 500-event pages
-/// as needed (never truncating at 2,000), emitting `ReplayProgress` between pages and sending
-/// `ReplayComplete` only once every matching event up to `head_cursor` has been queued.
-pub(crate) fn stream_paginated_replay(
+/// Offloads each 500-event SQLite/Postgres page read onto `spawn_blocking` so Tokio async workers
+/// and Raft timers never stall, and applies bounded backpressure with slow-consumer disconnect.
+pub(crate) async fn stream_paginated_replay(
     runtime: &anvil_runtime::AnvilRuntime,
     topics: &[SubscriptionTopic],
     destination: Option<&str>,
     after_seq: u64,
-    out_tx: &mpsc::UnboundedSender<DaemonWireFrame>,
-) -> u64 {
+    out_tx: &mpsc::Sender<DaemonWireFrame>,
+) -> std::result::Result<u64, ()> {
     const PAGE_SIZE: usize = 500;
     const MAX_PAGES: usize = 10_000;
     let mut cursor_seq = after_seq;
@@ -348,12 +405,19 @@ pub(crate) fn stream_paginated_replay(
     let mut total_to_replay: Option<u64> = None;
     let mut final_head = runtime.head_cursor();
     let mut complete = false;
+    let store = std::sync::Arc::clone(runtime.store());
+    let topics_owned = topics.to_vec();
+    let dest_owned = destination.map(ToString::to_string);
 
     for _ in 0..MAX_PAGES {
-        let Ok(page) = runtime
-            .store()
-            .events_after_paginated(cursor_seq, topics, destination, PAGE_SIZE)
-        else {
+        let store_c = std::sync::Arc::clone(&store);
+        let topics_c = topics_owned.clone();
+        let dest_c = dest_owned.clone();
+        let page_res = tokio::task::spawn_blocking(move || {
+            store_c.events_after_paginated(cursor_seq, &topics_c, dest_c.as_deref(), PAGE_SIZE)
+        })
+        .await;
+        let Ok(Ok(page)) = page_res else {
             break;
         };
         if total_to_replay.is_none() {
@@ -363,22 +427,24 @@ pub(crate) fn stream_paginated_replay(
         for env in page.events {
             last_replayed = last_replayed.max(env.cursor.seq);
             replayed_count = replayed_count.saturating_add(1);
-            if out_tx.send(DaemonWireFrame::Event { envelope: env }).is_err() {
-                return last_replayed;
+            if !send_bounded_wire(out_tx, DaemonWireFrame::Event { envelope: env }).await {
+                return Err(());
             }
         }
         if page.has_more {
             let total = total_to_replay.unwrap_or(replayed_count).max(replayed_count);
-            if out_tx
-                .send(DaemonWireFrame::ReplayProgress {
+            if !send_bounded_wire(
+                out_tx,
+                DaemonWireFrame::ReplayProgress {
                     replayed_count,
                     total_to_replay: total,
                     last_replayed_seq: last_replayed,
                     head_cursor: final_head,
-                })
-                .is_err()
+                },
+            )
+            .await
             {
-                return last_replayed;
+                return Err(());
             }
             if page.next_after_seq <= cursor_seq {
                 complete = true;
@@ -392,18 +458,22 @@ pub(crate) fn stream_paginated_replay(
         final_head = latest_head;
         if latest_head.seq > cursor_seq && latest_head.seq > last_replayed {
             cursor_seq = last_replayed;
-            let Ok(tail_check) = runtime
-                .store()
-                .events_after_paginated(cursor_seq, topics, destination, PAGE_SIZE)
-            else {
+            let store_c = std::sync::Arc::clone(&store);
+            let topics_c = topics_owned.clone();
+            let dest_c = dest_owned.clone();
+            let tail_res = tokio::task::spawn_blocking(move || {
+                store_c.events_after_paginated(cursor_seq, &topics_c, dest_c.as_deref(), PAGE_SIZE)
+            })
+            .await;
+            let Ok(Ok(tail_check)) = tail_res else {
                 break;
             };
             if !tail_check.events.is_empty() {
                 for env in tail_check.events {
                     last_replayed = last_replayed.max(env.cursor.seq);
                     replayed_count = replayed_count.saturating_add(1);
-                    if out_tx.send(DaemonWireFrame::Event { envelope: env }).is_err() {
-                        return last_replayed;
+                    if !send_bounded_wire(out_tx, DaemonWireFrame::Event { envelope: env }).await {
+                        return Err(());
                     }
                 }
                 if tail_check.has_more && tail_check.next_after_seq > cursor_seq {
@@ -416,32 +486,46 @@ pub(crate) fn stream_paginated_replay(
         break;
     }
 
-    let _ = out_tx.send(DaemonWireFrame::ReplayComplete {
-        subscribed_topics: topics.to_vec(),
-        head_cursor: final_head,
-        replayed_count,
-        last_replayed_seq: last_replayed,
-        complete,
-    });
-    last_replayed
+    if !send_bounded_wire(
+        out_tx,
+        DaemonWireFrame::ReplayComplete {
+            subscribed_topics: topics_owned,
+            head_cursor: final_head,
+            replayed_count,
+            last_replayed_seq: last_replayed,
+            complete,
+        },
+    )
+    .await
+    {
+        return Err(());
+    }
+    Ok(last_replayed)
 }
 
-/// Automatically recover durable events dropped when the in-memory broadcast channel lagged (`ANV-08`).
-pub(crate) fn backfill_lagged_events(
+/// Automatically recover durable events dropped when the in-memory broadcast channel lagged (`ANV-08`, `H11`).
+pub(crate) async fn backfill_lagged_events(
     runtime: &anvil_runtime::AnvilRuntime,
     topics: &[SubscriptionTopic],
     destination: Option<&str>,
     after_seq: u64,
-    out_tx: &mpsc::UnboundedSender<DaemonWireFrame>,
-) -> u64 {
+    out_tx: &mpsc::Sender<DaemonWireFrame>,
+) -> std::result::Result<u64, ()> {
     const PAGE_SIZE: usize = 500;
     let mut cursor_seq = after_seq;
     let mut last_delivered = after_seq;
+    let store = std::sync::Arc::clone(runtime.store());
+    let topics_owned = topics.to_vec();
+    let dest_owned = destination.map(ToString::to_string);
     for _ in 0..10_000 {
-        let Ok(page) = runtime
-            .store()
-            .events_after_paginated(cursor_seq, topics, destination, PAGE_SIZE)
-        else {
+        let store_c = std::sync::Arc::clone(&store);
+        let topics_c = topics_owned.clone();
+        let dest_c = dest_owned.clone();
+        let page_res = tokio::task::spawn_blocking(move || {
+            store_c.events_after_paginated(cursor_seq, &topics_c, dest_c.as_deref(), PAGE_SIZE)
+        })
+        .await;
+        let Ok(Ok(page)) = page_res else {
             break;
         };
         if page.events.is_empty() {
@@ -449,8 +533,8 @@ pub(crate) fn backfill_lagged_events(
         }
         for env in page.events {
             last_delivered = last_delivered.max(env.cursor.seq);
-            if out_tx.send(DaemonWireFrame::Event { envelope: env }).is_err() {
-                return last_delivered;
+            if !send_bounded_wire(out_tx, DaemonWireFrame::Event { envelope: env }).await {
+                return Err(());
             }
         }
         if !page.has_more || page.next_after_seq <= cursor_seq {
@@ -458,5 +542,5 @@ pub(crate) fn backfill_lagged_events(
         }
         cursor_seq = page.next_after_seq;
     }
-    last_delivered
+    Ok(last_delivered)
 }

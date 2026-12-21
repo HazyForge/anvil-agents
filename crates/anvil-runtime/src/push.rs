@@ -1160,20 +1160,10 @@ fn load_apns_credentials_from_env_or_disk(
 }
 
 fn write_persisted_apns_config(data_dir: &Path, cfg: &PersistedApnsConfig) -> Result<()> {
-    std::fs::create_dir_all(data_dir)
-        .map_err(|e| RuntimeError::Storage(format!("create data_dir for APNs config: {e}")))?;
     let path = data_dir.join(APNS_CONFIG_FILENAME);
-    let tmp = data_dir.join(format!("{APNS_CONFIG_FILENAME}.tmp"));
     let body = serde_json::to_vec_pretty(cfg)
         .map_err(|e| RuntimeError::Internal(format!("serialize APNs config: {e}")))?;
-    std::fs::write(&tmp, body)
-        .map_err(|e| RuntimeError::Storage(format!("write APNs config temp file: {e}")))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
-    std::fs::rename(&tmp, &path)
+    anvil_protocol::atomic_write_secret_file(&path, &body)
         .map_err(|e| RuntimeError::Storage(format!("persist APNs config: {e}")))?;
     Ok(())
 }
@@ -1558,5 +1548,33 @@ mod tests {
             auth_header(&reqs[1]),
             "retry on TooManyProviderTokenUpdates must reuse the exact same JWT"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn phase3_h12_apns_config_written_atomically_with_0600_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-apns-h12-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let cfg = PersistedApnsConfig {
+            key_id: "KEY1234567".into(),
+            team_id: "TEAM123456".into(),
+            bundle_id: DEFAULT_IOS_BUNDLE_ID.into(),
+            default_environment: ApnsEnvironment::Production,
+            private_key_pem: generate_test_p8_pem(),
+        };
+        write_persisted_apns_config(&dir, &cfg).expect("write apns config");
+        let path = dir.join(APNS_CONFIG_FILENAME);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "H12: APNs .p8 config must have 0o600 permissions");
+        let entries: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        assert_eq!(entries, vec![APNS_CONFIG_FILENAME.to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

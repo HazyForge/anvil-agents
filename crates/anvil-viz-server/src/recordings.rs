@@ -166,15 +166,35 @@ fn meta_from_recording(rec: &RecordedSimulationDto, size_bytes: u64) -> SavedRec
     }
 }
 
-/// Persistent file-backed recording library (`<dir>/<id>.json`).
+/// Default maximum number of saved Studio recordings retained on disk (`M7`).
+pub const DEFAULT_MAX_RECORDINGS: usize = 100;
+
+fn configured_max_recordings() -> usize {
+    std::env::var("ANVIL_VIZ_MAX_RECORDINGS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_MAX_RECORDINGS)
+}
+
+/// Persistent file-backed recording library (`<dir>/<id>.json` + `<dir>/<id>.meta.json`).
 #[derive(Debug, Clone)]
 pub struct RecordingStore {
     dir: PathBuf,
+    max_retained: usize,
 }
 
 impl RecordingStore {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
+        Self {
+            dir,
+            max_retained: configured_max_recordings(),
+        }
+    }
+
+    pub fn with_max_retained(mut self, max_retained: usize) -> Self {
+        self.max_retained = max_retained.max(1);
+        self
     }
 
     pub fn dir(&self) -> &Path {
@@ -185,28 +205,66 @@ impl RecordingStore {
         self.dir.join(format!("{valid_id}.json"))
     }
 
-    /// List all saved recordings on disk sorted newest-first.
+    fn meta_path_for(&self, valid_id: &str) -> PathBuf {
+        self.dir.join(format!("{valid_id}.meta.json"))
+    }
+
+    /// List all saved recordings on disk sorted newest-first using fast `.meta.json` sidecars
+    /// (lazily backfilling sidecars for legacy `.json` recordings without parsing full logs every time).
     pub fn list(&self) -> Result<Vec<SavedRecordingMetaDto>, String> {
         if !self.dir.is_dir() {
             return Ok(Vec::new());
         }
         let entries = fs::read_dir(&self.dir)
             .map_err(|e| format!("failed reading recordings dir {}: {e}", self.dir.display()))?;
-        let mut out = Vec::new();
+        let mut by_id: std::collections::BTreeMap<String, SavedRecordingMetaDto> =
+            std::collections::BTreeMap::new();
+        let mut payload_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            if !path.is_file() {
                 continue;
             }
-            let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if fname.starts_with('.') {
+                continue;
+            }
+            if let Some(id) = fname.strip_suffix(".meta.json") {
+                if let Ok(raw) = fs::read_to_string(&path)
+                    && let Ok(meta) = serde_json::from_str::<SavedRecordingMetaDto>(&raw)
+                {
+                    by_id.insert(id.to_string(), meta);
+                }
+            } else if let Some(id) = fname.strip_suffix(".json") {
+                payload_ids.insert(id.to_string());
+            }
+        }
+
+        // Drop orphaned sidecars whose payload `.json` was manually removed, and backfill missing sidecars.
+        by_id.retain(|id, _| payload_ids.contains(id));
+        for id in payload_ids {
+            if by_id.contains_key(&id) {
+                continue;
+            }
+            let path = self.path_for(&id);
+            let size_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
             let Ok(raw) = fs::read_to_string(&path) else {
                 continue;
             };
             let Ok(rec) = serde_json::from_str::<RecordedSimulationDto>(&raw) else {
                 continue;
             };
-            out.push(meta_from_recording(&rec, size_bytes));
+            let meta = meta_from_recording(&rec, size_bytes);
+            if let Ok(meta_bytes) = serde_json::to_vec_pretty(&meta) {
+                let _ = anvil_protocol::atomic_write_file(&self.meta_path_for(&id), &meta_bytes);
+            }
+            by_id.insert(id, meta);
         }
+
+        let mut out: Vec<SavedRecordingMetaDto> = by_id.into_values().collect();
         out.sort_by(|a, b| {
             b.recorded_at_unix_ms
                 .cmp(&a.recorded_at_unix_ms)
@@ -228,35 +286,55 @@ impl RecordingStore {
             .map_err(|e| format!("corrupt recording '{id}': {e}"))
     }
 
-    /// Save (or overwrite) a recording atomically on disk and return its metadata summary.
+    /// Save (or overwrite) a recording and its `.meta.json` sidecar atomically on disk, then
+    /// enforce the configured retention cap (`M6`, `M7`).
     pub fn save(&self, rec: &RecordedSimulationDto) -> Result<SavedRecordingMetaDto, String> {
         let id = validate_recording_id(&rec.id)?;
-        fs::create_dir_all(&self.dir)
-            .map_err(|e| format!("failed creating recordings dir {}: {e}", self.dir.display()))?;
-        let payload = serde_json::to_string_pretty(rec)
+        let payload = serde_json::to_vec_pretty(rec)
             .map_err(|e| format!("failed serializing recording '{id}': {e}"))?;
         let size_bytes = payload.len() as u64;
-        let target = self.path_for(&id);
-        let tmp = self
-            .dir
-            .join(format!(".{id}.{}.tmp", uuid::Uuid::new_v4()));
-        fs::write(&tmp, payload.as_bytes())
-            .map_err(|e| format!("failed writing temp recording '{id}': {e}"))?;
-        fs::rename(&tmp, &target)
-            .map_err(|e| format!("failed finalizing recording '{id}': {e}"))?;
-        Ok(meta_from_recording(rec, size_bytes))
+        let meta = meta_from_recording(rec, size_bytes);
+        let meta_bytes = serde_json::to_vec_pretty(&meta)
+            .map_err(|e| format!("failed serializing recording metadata '{id}': {e}"))?;
+        anvil_protocol::atomic_write_file(&self.path_for(&id), &payload)
+            .map_err(|e| format!("failed saving recording '{id}': {e}"))?;
+        anvil_protocol::atomic_write_file(&self.meta_path_for(&id), &meta_bytes)
+            .map_err(|e| format!("failed saving recording metadata '{id}': {e}"))?;
+        let _ = self.prune_excess(self.max_retained);
+        Ok(meta)
     }
 
-    /// Permanently delete a saved recording file from disk (cannot be undone).
+    /// Retain at most `max_keep` newest recordings, pruning older `.json` + `.meta.json` pairs (`M7`).
+    pub fn prune_excess(&self, max_keep: usize) -> Result<usize, String> {
+        let listed = self.list()?;
+        if listed.len() <= max_keep {
+            return Ok(0);
+        }
+        let mut removed = 0usize;
+        for victim in listed.into_iter().skip(max_keep) {
+            if self.delete_permanently(&victim.id).unwrap_or(false) {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Permanently delete a saved recording file and its sidecar from disk (cannot be undone).
     pub fn delete_permanently(&self, raw_id: &str) -> Result<bool, String> {
         let id = validate_recording_id(raw_id)?;
         let path = self.path_for(&id);
-        if !path.exists() {
-            return Ok(false);
+        let meta_path = self.meta_path_for(&id);
+        let mut deleted = false;
+        if path.exists() {
+            fs::remove_file(&path)
+                .map_err(|e| format!("failed deleting recording '{id}': {e}"))?;
+            deleted = true;
         }
-        fs::remove_file(&path)
-            .map_err(|e| format!("failed deleting recording '{id}': {e}"))?;
-        Ok(true)
+        if meta_path.exists() {
+            let _ = fs::remove_file(&meta_path);
+            deleted = true;
+        }
+        Ok(deleted)
     }
 }
 
@@ -1000,6 +1078,35 @@ mod tests {
         assert!(!store.delete_permanently(&rec.id).expect("second delete is false"));
         assert!(store.list().unwrap().is_empty());
         assert!(store.load(&rec.id).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase3_m6_m7_recording_sidecars_and_retention_cap() {
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-viz-rec-cap-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let store = RecordingStore::new(dir.clone()).with_max_retained(2);
+
+        for i in 1..=4u64 {
+            let mut rec = build_remote_machine_worker_walkthrough_recording();
+            rec.id = format!("rec-cap-{i}");
+            rec.recorded_at_unix_ms = 50_000 + i * 100;
+            store.save(&rec).expect("save recording");
+            assert!(
+                dir.join(format!("rec-cap-{i}.meta.json")).is_file(),
+                "M7: save() must write .meta.json sidecar"
+            );
+        }
+
+        let listed = store.list().expect("list via sidecars");
+        assert_eq!(listed.len(), 2, "M7: RecordingStore must enforce max_retained cap");
+        assert_eq!(listed[0].id, "rec-cap-4");
+        assert_eq!(listed[1].id, "rec-cap-3");
+        assert!(!dir.join("rec-cap-1.json").exists());
+        assert!(!dir.join("rec-cap-1.meta.json").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

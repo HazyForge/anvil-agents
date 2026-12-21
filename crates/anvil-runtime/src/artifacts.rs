@@ -331,9 +331,14 @@ impl ProjectArtifactStore {
         let id = ProjectArtifact::generate_id();
         let rel_path = format!("{proj_seg}/{id}.{ext}");
         let abs_path = proj_dir.join(format!("{id}.{ext}"));
-        tokio::fs::write(&abs_path, bytes)
-            .await
-            .map_err(|e| format!("failed writing artifact file: {e}"))?;
+        let bytes_owned = bytes.to_vec();
+        let abs_clone = abs_path.clone();
+        tokio::task::spawn_blocking(move || {
+            anvil_protocol::atomic_write_file(&abs_clone, &bytes_owned)
+        })
+        .await
+        .map_err(|e| format!("artifact write worker failed: {e}"))?
+        .map_err(|e| format!("failed writing artifact file: {e}"))?;
 
         let mut hasher = Sha256::new();
         hasher.update(bytes);
@@ -399,10 +404,14 @@ impl ProjectArtifactStore {
             updated_at: now,
         };
 
-        let saved = registry
-            .upsert_artifact(artifact)
-            .await
-            .map_err(|e| format!("failed persisting artifact metadata: {e}"))?;
+        let saved = match registry.upsert_artifact(artifact).await {
+            Ok(saved) => saved,
+            Err(e) => {
+                // M6: Remove the newly written file if persisting DB metadata fails so no orphan leaks.
+                let _ = tokio::fs::remove_file(&abs_path).await;
+                return Err(format!("failed persisting artifact metadata: {e}"));
+            }
+        };
 
         // Run a fast per-project retention/quota check in the background so storage never balloons.
         let _ = self
@@ -437,22 +446,27 @@ impl ProjectArtifactStore {
         registry.upsert_artifact(art).await.map_err(|e| e.to_string())
     }
 
-    /// Delete one artifact file from disk and remove its DB metadata row.
+    /// Delete one artifact DB metadata row first and then remove its file from disk (`M6`).
     pub async fn delete_artifact(
         &self,
         registry: &ProjectRegistry,
         project_id: &ProjectId,
         artifact_id: &str,
     ) -> std::result::Result<bool, String> {
-        if let Ok(Some(art)) = registry.get_artifact(project_id, artifact_id).await
-            && let Ok(abs) = self.resolve_artifact_path(&art.storage_rel_path)
-        {
-            let _ = tokio::fs::remove_file(&abs).await;
-        }
-        registry
+        let abs_path = registry
+            .get_artifact(project_id, artifact_id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|art| self.resolve_artifact_path(&art.storage_rel_path).ok());
+        let deleted = registry
             .delete_artifact(project_id, artifact_id)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        if deleted && let Some(abs) = abs_path {
+            let _ = tokio::fs::remove_file(&abs).await;
+        }
+        Ok(deleted)
     }
 
     /// Sweep expired unpinned artifacts AND LRU-evict oldest unpinned artifacts (ephemeral first,
@@ -478,14 +492,16 @@ impl ProjectArtifactStore {
                 continue;
             }
             if art.is_expired_at(now) {
-                if let Ok(abs) = self.resolve_artifact_path(&art.storage_rel_path) {
-                    let _ = tokio::fs::remove_file(&abs).await;
-                }
-                summary.purged_expired += 1;
-                summary.bytes_reclaimed += art.size_bytes;
+                let abs_opt = self.resolve_artifact_path(&art.storage_rel_path).ok();
                 art.purged_at = Some(now);
                 art.updated_at = now;
-                let _ = registry.upsert_artifact(art).await;
+                if registry.upsert_artifact(art.clone()).await.is_ok() {
+                    if let Some(abs) = abs_opt {
+                        let _ = tokio::fs::remove_file(&abs).await;
+                    }
+                    summary.purged_expired += 1;
+                    summary.bytes_reclaimed += art.size_bytes;
+                }
             } else {
                 live_by_project
                     .entry(art.project_id.clone())
@@ -519,20 +535,82 @@ impl ProjectArtifactStore {
                 if total_bytes <= max_bytes && remaining_count <= max_items {
                     break;
                 }
-                if let Ok(abs) = self.resolve_artifact_path(&victim.storage_rel_path) {
-                    let _ = tokio::fs::remove_file(&abs).await;
-                }
-                total_bytes = total_bytes.saturating_sub(victim.size_bytes);
-                remaining_count = remaining_count.saturating_sub(1);
-                summary.purged_over_quota += 1;
-                summary.bytes_reclaimed += victim.size_bytes;
+                let abs_opt = self.resolve_artifact_path(&victim.storage_rel_path).ok();
+                let victim_bytes = victim.size_bytes;
                 victim.purged_at = Some(now);
                 victim.updated_at = now;
-                let _ = registry.upsert_artifact(victim).await;
+                if registry.upsert_artifact(victim).await.is_ok() {
+                    if let Some(abs) = abs_opt {
+                        let _ = tokio::fs::remove_file(&abs).await;
+                    }
+                    total_bytes = total_bytes.saturating_sub(victim_bytes);
+                    remaining_count = remaining_count.saturating_sub(1);
+                    summary.purged_over_quota += 1;
+                    summary.bytes_reclaimed += victim_bytes;
+                }
             }
         }
 
         summary
+    }
+
+    /// Remove stale `.staging/<run_id>` directories and leftover `.tmp` files older than `max_age`
+    /// under `<root_dir>/<project_id>/` (`M6`, `M7`).
+    pub fn cleanup_stale_staging_and_temps(&self, max_age: std::time::Duration) -> usize {
+        let mut removed = 0usize;
+        let Ok(proj_entries) = std::fs::read_dir(&self.root_dir) else {
+            return 0;
+        };
+        let now = std::time::SystemTime::now();
+        for proj_entry in proj_entries.flatten() {
+            let proj_path = proj_entry.path();
+            if !proj_path.is_dir() {
+                continue;
+            }
+            // Remove leftover atomic-write temp files older than `max_age`.
+            if let Ok(files) = std::fs::read_dir(&proj_path) {
+                for f in files.flatten() {
+                    let p = f.path();
+                    let fname = f.file_name();
+                    let name = fname.to_string_lossy();
+                    if name.starts_with('.') && name.ends_with(".tmp") && p.is_file() {
+                        let old = f
+                            .metadata()
+                            .ok()
+                            .and_then(|m| m.modified().ok())
+                            .and_then(|t| now.duration_since(t).ok())
+                            .is_some_and(|age| age >= max_age);
+                        if old && std::fs::remove_file(&p).is_ok() {
+                            removed += 1;
+                        }
+                    }
+                }
+            }
+            // Remove orphaned `.staging/<run_id>` directories older than `max_age`.
+            let staging_dir = proj_path.join(".staging");
+            if let Ok(runs) = std::fs::read_dir(&staging_dir) {
+                for run_entry in runs.flatten() {
+                    let run_path = run_entry.path();
+                    let old = run_entry
+                        .metadata()
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| now.duration_since(t).ok())
+                        .is_some_and(|age| age >= max_age);
+                    if old {
+                        let ok = if run_path.is_dir() {
+                            std::fs::remove_dir_all(&run_path).is_ok()
+                        } else {
+                            std::fs::remove_file(&run_path).is_ok()
+                        };
+                        if ok {
+                            removed += 1;
+                        }
+                    }
+                }
+            }
+        }
+        removed
     }
 }
 
@@ -550,6 +628,13 @@ pub async fn stitch_screenshots_to_mp4(screenshots: &[PathBuf]) -> Option<(Vec<u
         uuid::Uuid::new_v4().simple()
     ));
     tokio::fs::create_dir_all(&tmp_dir).await.ok()?;
+    struct TempDirCleanup(PathBuf);
+    impl Drop for TempDirCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _tmp_guard = TempDirCleanup(tmp_dir.clone());
 
     // Build an ffmpeg concat demuxer playlist (1.5s per frame so every step reads clearly).
     let mut playlist = String::new();

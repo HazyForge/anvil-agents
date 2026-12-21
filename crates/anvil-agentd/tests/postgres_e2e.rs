@@ -300,3 +300,250 @@ async fn postgres_stores_and_sqlite_migration_roundtrip_end_to_end() {
     let _ = std::fs::remove_dir_all(&data_dir);
     let _ = std::fs::remove_dir_all(&server_dir);
 }
+
+#[tokio::test]
+async fn phase3_postgres_h1_h2_h3_m4_fault_rollback_pairing_race_lock_order_and_migrate_parity() {
+    let Ok(db_url) = std::env::var("ANVIL_TEST_DATABASE_URL") else {
+        eprintln!(
+            "Skipping Phase 3 PostgreSQL E2E test (set ANVIL_TEST_DATABASE_URL=postgres://... to run)."
+        );
+        return;
+    };
+    let db_url = db_url.trim().to_string();
+    if db_url.is_empty() {
+        return;
+    }
+
+    // 0. Ensure clean initialized schema and verify M4 41-table schema parity.
+    let pg_pool = anvil_messages::store::postgres::build_pg_pool(&db_url, 16).unwrap();
+    let _pg_hist = PostgresHistoryStore::from_pool(pg_pool.clone()).await.unwrap();
+    let pg_proj = PostgresProjectStore::from_pool(pg_pool.clone()).await.unwrap();
+    let pg_daemon = DaemonStore::open_postgres(&db_url).unwrap();
+    anvil_agentd::pg_migrate::verify_postgres_schema_parity(&pg_pool)
+        .await
+        .expect("M4: all 41 tables & columns must exist in PostgreSQL");
+
+    // 1. H2: Concurrent claim_pairing_code race on PostgreSQL -> exact 1 winner, N-1 rejected!
+    let code = pg_daemon
+        .create_pairing_code(
+            "pg-racer".into(),
+            anvil_protocol::ClientSurface::Mobile,
+            300,
+            None,
+        )
+        .unwrap();
+    let threads = 12usize;
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(threads));
+    let mut handles = Vec::with_capacity(threads);
+    for i in 0..threads {
+        let st = pg_daemon.clone();
+        let b = std::sync::Arc::clone(&barrier);
+        let c = code.code.clone();
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            st.claim_pairing_code(&c, Some(format!("pg-racer-{i}")), None)
+        }));
+    }
+    let mut winners = 0usize;
+    for h in handles {
+        match h.join().unwrap() {
+            Ok(_) => winners += 1,
+            Err(anvil_runtime::RuntimeError::Unauthorized(_))
+            | Err(anvil_runtime::RuntimeError::RateLimited(_)) => {}
+            Err(other) => panic!("unexpected Postgres claim_pairing_code error: {other:?}"),
+        }
+    }
+    assert_eq!(
+        winners, 1,
+        "H2: exactly ONE concurrent claim_pairing_code must succeed on PostgreSQL"
+    );
+
+    // 2. H3: Concurrent update_work_item + settle_work_for_lease stress test -> ZERO 40P01 deadlocks!
+    let pid = ProjectId::new(format!("pg-lock-order-{}", &Uuid::new_v4().simple().to_string()[..8]));
+    pg_proj
+        .upsert_project(&Project::new(pid.clone(), "PG Lock Order"))
+        .await
+        .unwrap();
+    for round in 0..15u32 {
+        let wi = pg_proj
+            .enqueue_work(
+                &pid,
+                NewWorkItem {
+                    title: format!("Lock order task {round}"),
+                    prompt: "Verify canonical lock order".into(),
+                    priority: 5,
+                    agent_name: None,
+                    origin: Some("user".into()),
+                    required_harness: None,
+                    required_model: None,
+                    source_message_ids: Vec::new(),
+                    original_request: None,
+                    creation_reason: None,
+                    depends_on: Vec::new(),
+                    delivery_kind: None,
+                },
+            )
+            .await
+            .unwrap();
+        let active = pg_proj.activate_next_work(&pid).await.unwrap().expect("active");
+        let now = Utc::now();
+        let lease_id = format!("lease-h3-{round}");
+        let thread_id = format!("thr-h3-{round}");
+        pg_proj
+            .upsert_lease(&StackLease {
+                lease_id: lease_id.clone(),
+                project_id: pid.clone(),
+                thread_id: thread_id.clone(),
+                worker_id: WorkerId::local(),
+                harness_kind: HarnessKind::Codex,
+                stack_revision: 1,
+                claimed_work_ids: vec![active.id.clone()],
+                state: LeaseState::Active,
+                negotiation_round: 0,
+                baseline_git_head: None,
+                note: None,
+                role: None,
+                owned_paths: Vec::new(),
+                worktree_path: None,
+                access: LeaseAccess::ReadWrite,
+                skills: Vec::new(),
+                context_policy: Default::default(),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+
+        let p1 = pg_proj.clone();
+        let p2 = pg_proj.clone();
+        let mut updated_wi = wi.clone();
+        updated_wi.progress_note = Some(format!("progress-{round}"));
+        updated_wi.updated_at = Utc::now();
+        let pid_c = pid.clone();
+        let wid_c = active.id.clone();
+
+        let (r_upd, r_settle) = tokio::join!(
+            async move { p1.update_work_item(&updated_wi).await },
+            async move {
+                p2.settle_work_for_lease(
+                    &pid_c,
+                    &lease_id,
+                    Some(&thread_id),
+                    &[wid_c],
+                    WorkItemStatus::Completed,
+                    Some("settled"),
+                    Some(LeaseState::Settled),
+                )
+                .await
+            }
+        );
+        if let Err(err) = &r_upd {
+            assert!(
+                !err.to_string().contains("40P01") && !err.to_string().to_ascii_lowercase().contains("deadlock"),
+                "H3: update_work_item hit Postgres deadlock: {err}"
+            );
+        }
+        r_settle.expect("H3: settle_work_for_lease must succeed without deadlock");
+    }
+
+    // 3. H1: Fault-injected replace_runtime_state_locked on PostgreSQL -> atomic rollback across
+    //    history + projects + daemon tables AND restarted ingress/background loops!
+    let port = free_port();
+    let token = format!("pg-h1-{}", Uuid::new_v4().simple());
+    let server_dir = temp_dir("pg-h1-daemon");
+    let cfg = DaemonConfig {
+        data_dir: Some(server_dir.clone()),
+        database_url: Some(db_url.clone()),
+        socket_path: Some(server_dir.join("daemon.sock")),
+        http_bind: Some(SocketAddr::from(([127, 0, 0, 1], port))),
+        advertise_addr: Some(format!("http://127.0.0.1:{port}")),
+        node_id: Some("node-pg-h1".into()),
+        node_label: Some("pg-h1".into()),
+        mesh_provider: MeshProviderKind::Static,
+        failover_policy: FailoverPolicy::Auto,
+        cluster_token: Some(token.clone()),
+        admin_token: Some(token.clone()),
+        allow_unauthenticated_loopback: true,
+        checkpoint_interval_secs: 0,
+        enable_live_llm: false,
+        ..DaemonConfig::default()
+    };
+    let server = DaemonServer::start(cfg).await.expect("start pg daemon for H1");
+    let client = DaemonClient::remote(format!("http://127.0.0.1:{port}"), Some(token));
+
+    client
+        .call(
+            anvil_protocol::ClientRequest::RegisterProject {
+                id: "pg-snap-v1".into(),
+                name: Some("PG Snap V1".into()),
+                summary: Some("Baseline".into()),
+                aliases: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let snap = server
+        .runtime
+        .capture_snapshot(Some("pg-snap-v1".into()), None, vec![])
+        .await
+        .expect("capture pg snap");
+
+    client
+        .call(
+            anvil_protocol::ClientRequest::RegisterProject {
+                id: "pg-snap-v2-must-survive".into(),
+                name: Some("PG Snap V2".into()),
+                summary: Some("Must survive failed PG replace".into()),
+                aliases: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    for stage in ["after_projects", "before_commit"] {
+        unsafe {
+            std::env::set_var("ANVIL_TEST_FAIL_REPLACE_AT_STAGE", stage);
+        }
+        let err = server
+            .runtime
+            .restore_snapshot(&snap.id, false)
+            .await
+            .unwrap_err();
+        unsafe {
+            std::env::remove_var("ANVIL_TEST_FAIL_REPLACE_AT_STAGE");
+        }
+        assert!(
+            err.to_string().contains(stage),
+            "H1: expected injected fault '{stage}', got: {err}"
+        );
+        let projects = client.list_projects().await.unwrap();
+        assert!(
+            projects.iter().any(|p| p.project_id == "pg-snap-v2-must-survive"),
+            "H1 ({stage}): Postgres transaction must roll back completely preserving pg-snap-v2-must-survive"
+        );
+        let send_resp = client
+            .call(
+                anvil_protocol::ClientRequest::SendMessage {
+                    sender: Some("phase3-pg-test".into()),
+                    content: format!("alive after pg rollback at {stage}"),
+                    destination: Some("local_chat".into()),
+                    source_surface: Some(anvil_protocol::ClientSurface::Cli),
+                    target_worker: None,
+                    reply_context: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(send_resp, anvil_protocol::DaemonWireFrame::Response { ok: true, .. }),
+            "H1 ({stage}): ingress & loops must restart cleanly after Postgres rollback; got {send_resp:?}"
+        );
+    }
+
+    server.shutdown().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let _ = std::fs::remove_dir_all(&server_dir);
+}

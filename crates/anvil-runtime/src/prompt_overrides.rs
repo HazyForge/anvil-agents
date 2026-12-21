@@ -183,14 +183,19 @@ impl PromptOverrideManager {
         }
         let before = {
             let _g = store_lock().lock().unwrap_or_else(|e| e.into_inner());
-            let mut map = self.load_privilege_overrides_locked();
-            let prev = map
-                .get(&key)
-                .cloned()
-                .unwrap_or_else(|| default_privileges_for_builtin_entity(&key));
-            map.insert(key.clone(), deduped.clone());
-            self.save_privilege_overrides_locked(&map);
-            prev
+            self.store
+                .update_meta_json_tx::<BTreeMap<String, Vec<AgentPrivilege>>, _, _>(
+                    META_ENTITY_PRIVILEGES_JSON,
+                    |map| {
+                        let prev = map
+                            .get(&key)
+                            .cloned()
+                            .unwrap_or_else(|| default_privileges_for_builtin_entity(&key));
+                        map.insert(key.clone(), deduped.clone());
+                        Ok((true, prev))
+                    },
+                )
+                .map_err(|e| format!("failed persisting entity privileges: {e}"))?
         };
 
         let ev = ChangeEvidence {
@@ -376,32 +381,55 @@ impl PromptOverrideManager {
             .map(|e| json!({ "version": e.version, "chars": e.override_text.chars().count(), "pinned": e.pinned_by_operator }))
             .unwrap_or_else(|| json!({ "version": 0, "canonical": true }));
 
-        {
+        let persist_res: Result<(), String> = (|| {
             let _g = store_lock().lock().unwrap_or_else(|e| e.into_inner());
-            let mut active = self.load_active_locked();
-            active.insert(pid.to_string(), dto.clone());
-            self.save_active_locked(&active);
+            let dto_clone = dto.clone();
+            self.store
+                .update_meta_json_tx::<BTreeMap<String, PromptOverrideDto>, _, _>(
+                    META_PROMPT_OVERRIDES_JSON,
+                    |active| {
+                        active.insert(pid.to_string(), dto_clone);
+                        Ok((true, ()))
+                    },
+                )
+                .map_err(|e| format!("failed persisting prompt overrides: {e}"))?;
 
-            let mut revisions = self.load_revisions_locked();
-            revisions.insert(
-                0,
-                PromptOverrideRevisionDto {
-                    revision_id: format!(
-                        "prv-{}",
-                        &uuid::Uuid::new_v4().simple().to_string()[..12]
-                    ),
-                    prompt_id: pid.to_string(),
-                    version: next_version,
-                    prompt_text: Some(trimmed.to_string()),
-                    pinned_by_operator: next_pinned,
-                    actor: actor.clone(),
-                    rationale: clean_rationale.clone(),
-                    evidence: evidence.clone(),
-                    created_at: now,
-                },
-            );
-            revisions.truncate(MAX_PROMPT_REVISIONS);
-            self.save_revisions_locked(&revisions);
+            let rev = PromptOverrideRevisionDto {
+                revision_id: format!(
+                    "prv-{}",
+                    &uuid::Uuid::new_v4().simple().to_string()[..12]
+                ),
+                prompt_id: pid.to_string(),
+                version: next_version,
+                prompt_text: Some(trimmed.to_string()),
+                pinned_by_operator: next_pinned,
+                actor: actor.clone(),
+                rationale: clean_rationale.clone(),
+                evidence: evidence.clone(),
+                created_at: now,
+            };
+            self.store
+                .update_meta_json_tx::<Vec<PromptOverrideRevisionDto>, _, _>(
+                    META_PROMPT_REVISIONS_JSON,
+                    |revisions| {
+                        revisions.insert(0, rev);
+                        revisions.truncate(MAX_PROMPT_REVISIONS);
+                        Ok((true, ()))
+                    },
+                )
+                .map_err(|e| format!("failed persisting prompt revisions: {e}"))?;
+            Ok(())
+        })();
+        if let Err(err) = persist_res {
+            tracing::error!(error = %err, prompt_id = pid, "prompt override persistence failed");
+            return PromptMutationOutcomeDto {
+                status: "rejected".to_string(),
+                prompt_id: pid.to_string(),
+                message: err,
+                active_override: existing,
+                question_prompt_id: None,
+                change_id: None,
+            };
         }
 
         // Hot-reload immediately into the live prompt registry (active on next LLM turn!).
@@ -514,32 +542,54 @@ impl PromptOverrideManager {
         }
 
         let next_version = existing.as_ref().map(|e| e.version + 1).unwrap_or(1);
-        {
+        let persist_res: Result<(), String> = (|| {
             let _g = store_lock().lock().unwrap_or_else(|e| e.into_inner());
-            let mut active = self.load_active_locked();
-            active.remove(pid);
-            self.save_active_locked(&active);
+            self.store
+                .update_meta_json_tx::<BTreeMap<String, PromptOverrideDto>, _, _>(
+                    META_PROMPT_OVERRIDES_JSON,
+                    |active| {
+                        let existed = active.remove(pid).is_some();
+                        Ok((existed, ()))
+                    },
+                )
+                .map_err(|e| format!("failed persisting prompt override revert: {e}"))?;
 
-            let mut revisions = self.load_revisions_locked();
-            revisions.insert(
-                0,
-                PromptOverrideRevisionDto {
-                    revision_id: format!(
-                        "prv-{}",
-                        &uuid::Uuid::new_v4().simple().to_string()[..12]
-                    ),
-                    prompt_id: pid.to_string(),
-                    version: next_version,
-                    prompt_text: None,
-                    pinned_by_operator: false,
-                    actor: actor.clone(),
-                    rationale: clean_rationale.clone(),
-                    evidence: None,
-                    created_at: now,
-                },
-            );
-            revisions.truncate(MAX_PROMPT_REVISIONS);
-            self.save_revisions_locked(&revisions);
+            let rev = PromptOverrideRevisionDto {
+                revision_id: format!(
+                    "prv-{}",
+                    &uuid::Uuid::new_v4().simple().to_string()[..12]
+                ),
+                prompt_id: pid.to_string(),
+                version: next_version,
+                prompt_text: None,
+                pinned_by_operator: false,
+                actor: actor.clone(),
+                rationale: clean_rationale.clone(),
+                evidence: None,
+                created_at: now,
+            };
+            self.store
+                .update_meta_json_tx::<Vec<PromptOverrideRevisionDto>, _, _>(
+                    META_PROMPT_REVISIONS_JSON,
+                    |revisions| {
+                        revisions.insert(0, rev);
+                        revisions.truncate(MAX_PROMPT_REVISIONS);
+                        Ok((true, ()))
+                    },
+                )
+                .map_err(|e| format!("failed persisting prompt revision revert: {e}"))?;
+            Ok(())
+        })();
+        if let Err(err) = persist_res {
+            tracing::error!(error = %err, prompt_id = pid, "prompt override revert failed");
+            return PromptMutationOutcomeDto {
+                status: "rejected".to_string(),
+                prompt_id: pid.to_string(),
+                message: err,
+                active_override: existing,
+                question_prompt_id: None,
+                change_id: None,
+            };
         }
 
         self.live.clear_override(pid);
@@ -581,49 +631,40 @@ impl PromptOverrideManager {
     }
 
     fn load_active_locked(&self) -> BTreeMap<String, PromptOverrideDto> {
-        self.store
-            .get_meta(META_PROMPT_OVERRIDES_JSON)
-            .ok()
-            .flatten()
-            .and_then(|s| serde_json::from_str::<BTreeMap<String, PromptOverrideDto>>(&s).ok())
-            .unwrap_or_default()
-    }
-
-    fn save_active_locked(&self, map: &BTreeMap<String, PromptOverrideDto>) {
-        if let Ok(json) = serde_json::to_string(map) {
-            let _ = self.store.set_meta(META_PROMPT_OVERRIDES_JSON, &json);
+        match self
+            .store
+            .get_meta_json::<BTreeMap<String, PromptOverrideDto>>(META_PROMPT_OVERRIDES_JSON)
+        {
+            Ok(opt) => opt.unwrap_or_default(),
+            Err(err) => {
+                tracing::error!(error = %err, "failed decoding prompt overrides metadata");
+                BTreeMap::new()
+            }
         }
     }
 
     fn load_revisions_locked(&self) -> Vec<PromptOverrideRevisionDto> {
-        self.store
-            .get_meta(META_PROMPT_REVISIONS_JSON)
-            .ok()
-            .flatten()
-            .and_then(|s| serde_json::from_str::<Vec<PromptOverrideRevisionDto>>(&s).ok())
-            .unwrap_or_default()
-    }
-
-    fn save_revisions_locked(&self, list: &[PromptOverrideRevisionDto]) {
-        if let Ok(json) = serde_json::to_string(list) {
-            let _ = self.store.set_meta(META_PROMPT_REVISIONS_JSON, &json);
+        match self
+            .store
+            .get_meta_json::<Vec<PromptOverrideRevisionDto>>(META_PROMPT_REVISIONS_JSON)
+        {
+            Ok(opt) => opt.unwrap_or_default(),
+            Err(err) => {
+                tracing::error!(error = %err, "failed decoding prompt override revisions metadata");
+                Vec::new()
+            }
         }
     }
 
     fn load_privilege_overrides_locked(&self) -> BTreeMap<String, Vec<AgentPrivilege>> {
-        self.store
-            .get_meta(META_ENTITY_PRIVILEGES_JSON)
-            .ok()
-            .flatten()
-            .and_then(|s| {
-                serde_json::from_str::<BTreeMap<String, Vec<AgentPrivilege>>>(&s).ok()
-            })
-            .unwrap_or_default()
-    }
-
-    fn save_privilege_overrides_locked(&self, map: &BTreeMap<String, Vec<AgentPrivilege>>) {
-        if let Ok(json) = serde_json::to_string(map) {
-            let _ = self.store.set_meta(META_ENTITY_PRIVILEGES_JSON, &json);
+        match self.store.get_meta_json::<BTreeMap<String, Vec<AgentPrivilege>>>(
+            META_ENTITY_PRIVILEGES_JSON,
+        ) {
+            Ok(opt) => opt.unwrap_or_default(),
+            Err(err) => {
+                tracing::error!(error = %err, "failed decoding entity privilege overrides metadata");
+                BTreeMap::new()
+            }
         }
     }
 }
@@ -724,5 +765,33 @@ mod tests {
         assert_eq!(reverted.status, "reverted");
         assert_eq!(live.resolve("categorizer", "CANONICAL_CATEGORIZER"), "CANONICAL_CATEGORIZER");
         assert!(mgr.history_for("categorizer").len() >= 3);
+    }
+
+    #[test]
+    fn phase3_m5_corrupt_prompt_overrides_meta_fails_closed_without_overwriting() {
+        let store = Arc::new(DaemonStore::open_in_memory().unwrap());
+        store.set_meta(META_PROMPT_OVERRIDES_JSON, "{corrupt-overrides").unwrap();
+        let live = LivePromptRegistry::new();
+        let mgr = PromptOverrideManager::new(Arc::clone(&store), live);
+        let now = Utc::now();
+        let op = SettingActor::operator("local-operator", "studio");
+
+        let outcome = mgr.upsert_override(
+            op,
+            true,
+            "categorizer",
+            "A valid long operator prompt override that must not wipe corrupt metadata.",
+            "CANONICAL",
+            Some(true),
+            "Attempt update".into(),
+            None,
+            now,
+        );
+        assert_eq!(outcome.status, "rejected", "M5: corrupt metadata must reject write");
+        assert_eq!(
+            store.get_meta(META_PROMPT_OVERRIDES_JSON).unwrap().as_deref(),
+            Some("{corrupt-overrides"),
+            "M5: corrupt metadata must NOT be overwritten"
+        );
     }
 }

@@ -81,7 +81,12 @@ impl KnowledgeBase for MarkdownKb {
                         project.summary.trim()
                     )
                 };
-                tokio::fs::write(&overview, body).await?;
+                let overview_clone = overview.clone();
+                tokio::task::spawn_blocking(move || {
+                    anvil_protocol::atomic_write_file(&overview_clone, body.as_bytes())
+                })
+                .await
+                .map_err(|e| ProjectError::KnowledgeBase(format!("kb write task failed: {e}")))??;
             }
             Err(err) => return Err(ProjectError::Io(err)),
         }
@@ -167,7 +172,12 @@ impl KnowledgeBase for MarkdownKb {
             Err(err) => return Err(ProjectError::Io(err)),
         }
         let normalized = format_markdown(title, content);
-        tokio::fs::write(&path, &normalized).await?;
+        let path_clone = path.clone();
+        tokio::task::spawn_blocking(move || {
+            anvil_protocol::atomic_write_file(&path_clone, normalized.as_bytes())
+        })
+        .await
+        .map_err(|e| ProjectError::KnowledgeBase(format!("kb write task failed: {e}")))??;
         read_md_file(&path).await?.ok_or_else(|| {
             ProjectError::KnowledgeBase(format!("failed to read back {}", path.display()))
         })

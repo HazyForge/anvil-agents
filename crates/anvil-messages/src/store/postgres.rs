@@ -81,8 +81,17 @@ impl PostgresHistoryStore {
     }
 
     /// Synchronize the PostgreSQL `history_messages.seq` identity sequence past `MAX(seq)`.
+    ///
+    /// NOTE: PostgreSQL `setval()` is **non-transactional** — callers performing transactional
+    /// table replacement (`replace_all_in_tx`) MUST invoke this only AFTER `tx.commit()` succeeds
+    /// so a rolled-back transaction never leaves the sequence rewound behind surviving rows.
     pub async fn sync_sequence(&self) -> Result<()> {
-        let client = self.pool.get().await.map_err(pool_err)?;
+        Self::sync_sequence_on_pool(&self.pool).await
+    }
+
+    /// Synchronize `history_messages.seq` past `MAX(seq)` on any PostgreSQL pool after commit.
+    pub async fn sync_sequence_on_pool(pool: &Pool) -> Result<()> {
+        let client = pool.get().await.map_err(pool_err)?;
         client
             .execute(
                 "SELECT setval(
@@ -94,6 +103,111 @@ impl PostgresHistoryStore {
             )
             .await
             .map_err(pg_err)?;
+        Ok(())
+    }
+
+    /// Atomically clear and replace `history_messages` and `chat_stacks` inside a caller-owned
+    /// PostgreSQL transaction (`H1`) so snapshot restore / profile switch rolls back completely
+    /// on any error or crash.
+    pub async fn replace_all_in_tx(
+        tx: &tokio_postgres::Transaction<'_>,
+        mut messages: Vec<StoredMessage>,
+        chats: &[(String, String)],
+        expected_msgs: usize,
+    ) -> Result<()> {
+        messages.sort_by_key(|m| m.seq);
+        tx.execute("DELETE FROM history_messages", &[])
+            .await
+            .map_err(pg_err)?;
+        tx.execute("DELETE FROM chat_stacks", &[])
+            .await
+            .map_err(pg_err)?;
+
+        if !messages.is_empty() {
+            let upsert_msg_stmt = tx
+                .prepare(
+                    "INSERT INTO history_messages
+                        (seq, id, sender, content, created_at, metadata_json, destination)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7)
+                     ON CONFLICT (seq) DO UPDATE SET
+                        id = EXCLUDED.id,
+                        sender = EXCLUDED.sender,
+                        content = EXCLUDED.content,
+                        created_at = EXCLUDED.created_at,
+                        metadata_json = EXCLUDED.metadata_json,
+                        destination = EXCLUDED.destination",
+                )
+                .await
+                .map_err(pg_err)?;
+            let upsert_stack_stmt = tx
+                .prepare(
+                    "INSERT INTO chat_stacks (destination, title, created_at, updated_at)
+                     VALUES ($1, '', $2, $2)
+                     ON CONFLICT (destination) DO UPDATE SET
+                       created_at = CASE WHEN EXCLUDED.created_at < chat_stacks.created_at THEN EXCLUDED.created_at ELSE chat_stacks.created_at END,
+                       updated_at = CASE WHEN EXCLUDED.updated_at > chat_stacks.updated_at THEN EXCLUDED.updated_at ELSE chat_stacks.updated_at END",
+                )
+                .await
+                .map_err(pg_err)?;
+
+            for stored in &messages {
+                let seq_i = stored.seq as i64;
+                let dest = stored.destination();
+                let metadata_json = serde_json::to_string(&stored.metadata)?;
+                let created_at_str = stored.created_at.to_rfc3339();
+                let id_str = stored.id.as_str();
+                let sender_str = stored.sender.as_str();
+
+                tx.execute(
+                    &upsert_msg_stmt,
+                    &[
+                        &seq_i,
+                        &id_str,
+                        &sender_str,
+                        &stored.content,
+                        &created_at_str,
+                        &metadata_json,
+                        &dest,
+                    ],
+                )
+                .await
+                .map_err(pg_err)?;
+                tx.execute(&upsert_stack_stmt, &[&dest, &created_at_str])
+                    .await
+                    .map_err(pg_err)?;
+            }
+        }
+
+        let now_str = Utc::now().to_rfc3339();
+        for (destination, title) in chats {
+            let dest = normalize_destination(Some(destination));
+            let clean_title = title.trim();
+            tx.execute(
+                "INSERT INTO chat_stacks (destination, title, created_at, updated_at)
+                 VALUES ($1, $2, $3, $3)
+                 ON CONFLICT (destination) DO UPDATE SET
+                   title = CASE WHEN length(EXCLUDED.title) > 0 THEN EXCLUDED.title ELSE chat_stacks.title END,
+                   updated_at = EXCLUDED.updated_at",
+                &[&dest, &clean_title, &now_str],
+            )
+            .await
+            .map_err(pg_err)?;
+        }
+
+        let cnt_row = tx
+            .query_one("SELECT COUNT(*) FROM history_messages", &[])
+            .await
+            .map_err(pg_err)?;
+        let restored_count: i64 = cnt_row.get(0);
+        if restored_count.max(0) as usize != expected_msgs {
+            return Err(MessageError::Store(format!(
+                "restored postgres message count mismatch: expected {expected_msgs}, got {restored_count}"
+            )));
+        }
+
+        // Do NOT call `setval()` inside `tx`: PostgreSQL sequence updates are non-transactional,
+        // so rewinding `history_messages.seq` before commit would corrupt the sequence if the
+        // surrounding transaction rolls back. Callers must call `sync_sequence_on_pool` AFTER commit.
         Ok(())
     }
 }
@@ -339,18 +453,8 @@ impl HistoryStore for PostgresHistoryStore {
                 .map_err(pg_err)?;
         }
 
-        tx.execute(
-            "SELECT setval(
-                pg_get_serial_sequence('history_messages', 'seq'),
-                COALESCE((SELECT MAX(seq) FROM history_messages), 1),
-                (SELECT COUNT(*) > 0 FROM history_messages)
-             )",
-            &[],
-        )
-        .await
-        .map_err(pg_err)?;
-
         tx.commit().await.map_err(pg_err)?;
+        self.sync_sequence().await?;
         Ok(())
     }
 

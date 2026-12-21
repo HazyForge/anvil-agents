@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anvil_iso::VizEvent;
@@ -153,24 +154,30 @@ fn unix_now_ms() -> u64 {
 }
 
 fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed creating archive dir {}: {e}", parent.display()))?;
+    anvil_protocol::atomic_write_file(target, bytes)
+        .map_err(|e| format!("failed atomically writing {}: {e}", target.display()))
+}
+
+/// Default maximum number of compressed event archives retained on disk (`M7`).
+pub const DEFAULT_MAX_ARCHIVES: usize = 200;
+
+fn configured_max_archives() -> usize {
+    std::env::var("ANVIL_VIZ_MAX_ARCHIVES")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_MAX_ARCHIVES)
+}
+
+/// Lossless, collision-free hex encoding of arbitrary `profile_id` bytes for baseline filenames (`M5`).
+fn encode_profile_filename(profile_id: &str) -> String {
+    let mut out = String::with_capacity(2 + profile_id.len() * 2);
+    out.push_str("p-");
+    for b in profile_id.as_bytes() {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
     }
-    let tmp_name = format!(
-        ".{}.{}.tmp",
-        target
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("archive"),
-        uuid::Uuid::new_v4().simple()
-    );
-    let tmp = target.with_file_name(tmp_name);
-    fs::write(&tmp, bytes)
-        .map_err(|e| format!("failed writing temp file {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, target)
-        .map_err(|e| format!("failed finalizing file {}: {e}", target.display()))?;
-    Ok(())
+    out
 }
 
 fn gzip_bytes(raw: &[u8]) -> Result<Vec<u8>, String> {
@@ -242,11 +249,22 @@ fn has_remote_worker(rec: &RecordedSimulationDto) -> bool {
 #[derive(Debug, Clone)]
 pub struct EventArchiveStore {
     dir: PathBuf,
+    max_retained: usize,
+    state_lock: Arc<Mutex<()>>,
 }
 
 impl EventArchiveStore {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
+        Self {
+            dir,
+            max_retained: configured_max_archives(),
+            state_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    pub fn with_max_retained(mut self, max_retained: usize) -> Self {
+        self.max_retained = max_retained.max(1);
+        self
     }
 
     pub fn dir(&self) -> &Path {
@@ -270,6 +288,11 @@ impl EventArchiveStore {
     }
 
     fn baseline_path_for_profile(&self, profile_id: &str) -> PathBuf {
+        let encoded = encode_profile_filename(profile_id);
+        self.dir.join("baselines").join(format!("{encoded}.json.gz"))
+    }
+
+    fn legacy_baseline_path_for_profile(&self, profile_id: &str) -> PathBuf {
         let safe = sanitize_recording_id(profile_id);
         self.dir.join("baselines").join(format!("{safe}.json.gz"))
     }
@@ -326,7 +349,43 @@ impl EventArchiveStore {
 
         atomic_write_bytes(&self.gz_path_for(&id), &gz_bytes)?;
         atomic_write_bytes(&self.meta_path_for(&id), &meta_json)?;
+        let _ = self.prune_excess_archives(self.max_retained);
         Ok(meta)
+    }
+
+    /// Retain at most `max_keep` newest event archives, protecting any `last_archive_id`
+    /// currently referenced by an active profile watermark (`M7`).
+    pub fn prune_excess_archives(&self, max_keep: usize) -> Result<usize, String> {
+        let listed = self.list_archives()?;
+        if listed.len() <= max_keep {
+            return Ok(0);
+        }
+        let protected: BTreeSet<String> = {
+            let _g = self
+                .state_lock
+                .lock()
+                .map_err(|_| "archive state lock poisoned".to_string())?;
+            self.read_state_index_locked()
+                .map(|idx| {
+                    idx.profiles
+                        .values()
+                        .filter_map(|p| p.last_archive_id.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let mut kept = 0usize;
+        let mut removed = 0usize;
+        for meta in listed {
+            if protected.contains(&meta.id) || kept < max_keep {
+                kept += 1;
+                continue;
+            }
+            if self.delete_archive(&meta.id).unwrap_or(false) {
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 
     /// List all archived event bundles sorted newest-first using fast `.meta.json` sidecars.
@@ -455,24 +514,59 @@ impl EventArchiveStore {
         Ok(deleted)
     }
 
-    fn read_state_index(&self) -> ArchiveStateIndexFile {
+    fn read_state_index_locked(&self) -> Result<ArchiveStateIndexFile, String> {
         let path = self.state_index_path();
-        let Ok(raw) = fs::read_to_string(&path) else {
-            return ArchiveStateIndexFile::default();
-        };
-        serde_json::from_str::<ArchiveStateIndexFile>(&raw).unwrap_or_default()
+        if !path.exists() {
+            return Ok(ArchiveStateIndexFile::default());
+        }
+        let raw = fs::read_to_string(&path)
+            .map_err(|e| format!("failed reading archive state index {}: {e}", path.display()))?;
+        match serde_json::from_str::<ArchiveStateIndexFile>(&raw) {
+            Ok(idx) => Ok(idx),
+            Err(parse_err) => {
+                // M5: Quarantine corrupt state.json and fail closed instead of silently wiping watermarks.
+                let quarantine = self
+                    .dir
+                    .join(format!("state.json.corrupt.{}", unix_now_ms()));
+                let _ = fs::rename(&path, &quarantine);
+                let _ = anvil_protocol::sync_parent_dir(&quarantine);
+                Err(format!(
+                    "corrupt archive state index {} quarantined to {}: {parse_err}",
+                    path.display(),
+                    quarantine.display()
+                ))
+            }
+        }
     }
 
-    fn write_state_index(&self, idx: &ArchiveStateIndexFile) -> Result<(), String> {
+    fn write_state_index_locked(&self, idx: &ArchiveStateIndexFile) -> Result<(), String> {
         let raw = serde_json::to_vec_pretty(idx)
             .map_err(|e| format!("failed serializing archive state index: {e}"))?;
         atomic_write_bytes(&self.state_index_path(), &raw)
     }
 
+    /// Read the persisted archive state metadata for `profile_id`, surfacing corrupt `state.json` errors (`M5`).
+    pub fn load_profile_state_checked(
+        &self,
+        profile_id: &str,
+    ) -> Result<Option<ProfileArchiveStateDto>, String> {
+        let _g = self
+            .state_lock
+            .lock()
+            .map_err(|_| "archive state lock poisoned".to_string())?;
+        let idx = self.read_state_index_locked()?;
+        Ok(idx.profiles.get(profile_id).cloned())
+    }
+
     /// Read the persisted archive state metadata for `profile_id` (without reading baseline bytes).
     pub fn load_profile_state(&self, profile_id: &str) -> Option<ProfileArchiveStateDto> {
-        let idx = self.read_state_index();
-        idx.profiles.get(profile_id).cloned()
+        match self.load_profile_state_checked(profile_id) {
+            Ok(st) => st,
+            Err(err) => {
+                eprintln!("[anvil-viz] failed loading archive state index: {err}");
+                None
+            }
+        }
     }
 
     /// Load the persisted archive watermark AND compact baseline events for `profile_id`.
@@ -481,11 +575,24 @@ impl EventArchiveStore {
         profile_id: &str,
     ) -> Option<(ProfileArchiveStateDto, Vec<VizEvent>)> {
         let state = self.load_profile_state(profile_id)?;
-        let path = self.baseline_path_for_profile(profile_id);
+        let primary = self.baseline_path_for_profile(profile_id);
+        let path = if primary.is_file() {
+            primary
+        } else {
+            let legacy = self.legacy_baseline_path_for_profile(profile_id);
+            if legacy.is_file() {
+                legacy
+            } else {
+                return None;
+            }
+        };
         let compressed = fs::read(&path).ok()?;
         let raw = gunzip_bytes(&compressed).ok()?;
         let baseline = serde_json::from_slice::<StoredProfileBaseline>(&raw).ok()?;
-        if baseline.state_epoch != state.state_epoch || baseline.cutoff_seq != state.cutoff_seq {
+        if baseline.profile_id != profile_id
+            || baseline.state_epoch != state.state_epoch
+            || baseline.cutoff_seq != state.cutoff_seq
+        {
             return None;
         }
         Some((state, baseline.events))
@@ -497,6 +604,10 @@ impl EventArchiveStore {
         state: &ProfileArchiveStateDto,
         baseline_events: &[VizEvent],
     ) -> Result<(), String> {
+        let _g = self
+            .state_lock
+            .lock()
+            .map_err(|_| "archive state lock poisoned".to_string())?;
         let baseline = StoredProfileBaseline {
             profile_id: state.profile_id.clone(),
             state_epoch: state.state_epoch,
@@ -507,26 +618,34 @@ impl EventArchiveStore {
         let raw = serde_json::to_vec(&baseline)
             .map_err(|e| format!("failed serializing profile baseline: {e}"))?;
         let gz = gzip_bytes(&raw)?;
+        let mut idx = self.read_state_index_locked()?;
         atomic_write_bytes(&self.baseline_path_for_profile(&state.profile_id), &gz)?;
-
-        let mut idx = self.read_state_index();
         idx.profiles.insert(state.profile_id.clone(), state.clone());
-        self.write_state_index(&idx)?;
+        self.write_state_index_locked(&idx)?;
         Ok(())
     }
 
     /// Clear the active archive watermark and compact baseline for `profile_id` (leaving saved
     /// archive bundles intact on disk for replay/download).
     pub fn clear_profile_checkpoint(&self, profile_id: &str) -> Result<bool, String> {
-        let mut idx = self.read_state_index();
+        let _g = self
+            .state_lock
+            .lock()
+            .map_err(|_| "archive state lock poisoned".to_string())?;
+        let mut idx = self.read_state_index_locked()?;
         let existed = idx.profiles.remove(profile_id).is_some();
-        let bpath = self.baseline_path_for_profile(profile_id);
-        let b_existed = bpath.exists();
-        if b_existed {
-            let _ = fs::remove_file(&bpath);
+        let mut b_existed = false;
+        for bpath in [
+            self.baseline_path_for_profile(profile_id),
+            self.legacy_baseline_path_for_profile(profile_id),
+        ] {
+            if bpath.exists() {
+                b_existed = true;
+                let _ = fs::remove_file(&bpath);
+            }
         }
         if existed {
-            self.write_state_index(&idx)?;
+            self.write_state_index_locked(&idx)?;
         }
         Ok(existed || b_existed)
     }
@@ -655,6 +774,89 @@ mod tests {
         // Permanent delete removes payload + sidecar
         assert!(store.delete_archive("arch-main-1").expect("delete"));
         assert!(store.list_archives().expect("empty after delete").is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase3_m5_m7_corrupt_state_quarantine_lossless_profile_filenames_and_retention_cap() {
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-viz-archives-p3-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let store = EventArchiveStore::new(dir.clone()).with_max_retained(2);
+
+        // 1. Lossless profile baseline filenames: profiles that sanitize identically MUST NOT collide!
+        let st_a = ProfileArchiveStateDto {
+            profile_id: "team/alpha".into(),
+            state_epoch: 1,
+            cutoff_seq: 10,
+            total_archived_events: 10,
+            archive_count: 1,
+            baseline_event_count: 1,
+            last_archived_at_unix_ms: 1000,
+            last_archive_id: Some("arch-a".into()),
+        };
+        let st_b = ProfileArchiveStateDto {
+            profile_id: "team-alpha".into(),
+            state_epoch: 1,
+            cutoff_seq: 20,
+            total_archived_events: 20,
+            archive_count: 1,
+            baseline_event_count: 1,
+            last_archived_at_unix_ms: 2000,
+            last_archive_id: Some("arch-b".into()),
+        };
+        let ev_a = vec![VizEvent::ProjectUpserted {
+            project_id: "proj-a".into(),
+            name: "A".into(),
+            summary: "A".into(),
+            default_agent: "codex".into(),
+        }];
+        let ev_b = vec![VizEvent::ProjectUpserted {
+            project_id: "proj-b".into(),
+            name: "B".into(),
+            summary: "B".into(),
+            default_agent: "codex".into(),
+        }];
+        store.save_profile_checkpoint(&st_a, &ev_a).unwrap();
+        store.save_profile_checkpoint(&st_b, &ev_b).unwrap();
+        let (la, ba) = store.load_profile_checkpoint("team/alpha").unwrap();
+        let (lb, bb) = store.load_profile_checkpoint("team-alpha").unwrap();
+        assert_eq!(la.cutoff_seq, 10);
+        assert_eq!(lb.cutoff_seq, 20);
+        assert_eq!(ba.len(), 1);
+        assert_eq!(bb.len(), 1);
+
+        // 2. Archive retention cap prunes oldest archives beyond max_retained=2 while protecting active last_archive_id.
+        for i in 1..=4u64 {
+            let mut rec = sample_recording(&format!("arch-cap-{i}"), 5);
+            rec.recorded_at_unix_ms = 10_000 + i * 100;
+            store
+                .save_archive(&rec, ArchiveBuildMeta::default())
+                .unwrap();
+        }
+        let listed = store.list_archives().unwrap();
+        assert_eq!(listed.len(), 2, "M7: EventArchiveStore must enforce retention cap");
+        assert_eq!(listed[0].id, "arch-cap-4");
+        assert_eq!(listed[1].id, "arch-cap-3");
+
+        // 3. Corrupt archives/state.json MUST be quarantined and fail closed without overwriting!
+        let state_path = dir.join("state.json");
+        fs::write(&state_path, b"{corrupt-archive-state").unwrap();
+        let err = store.load_profile_state_checked("team/alpha").unwrap_err();
+        assert!(
+            err.contains("quarantined"),
+            "M5: corrupt state.json must quarantine and fail closed, got: {err}"
+        );
+        assert!(!state_path.exists());
+        let quarantined: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.starts_with("state.json.corrupt."))
+            .collect();
+        assert_eq!(quarantined.len(), 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

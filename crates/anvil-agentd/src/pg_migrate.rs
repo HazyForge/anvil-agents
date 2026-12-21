@@ -31,6 +31,7 @@ pub struct TableMigrationReport {
     pub source_db: &'static str,
     pub table: &'static str,
     pub sqlite_rows: u64,
+    pub postgres_rows_before: u64,
     pub postgres_rows: u64,
     pub copied_rows: u64,
 }
@@ -708,6 +709,9 @@ pub async fn run_sqlite_to_postgres_migration(
     let daemon_pg = DaemonStore::open_postgres(&opts.database_url)
         .map_err(|e| format!("init postgres daemon schema: {e}"))?;
 
+    // 1b. Verify PostgreSQL schema parity across all 41 tables & columns BEFORE migrating (`M4`).
+    verify_postgres_schema_parity(&pg_pool).await?;
+
     // 2. Optional clean slate (`--truncate`).
     if opts.truncate_first {
         println!("Truncating all {} PostgreSQL tables (--truncate)...", ALL_TABLES.len());
@@ -744,6 +748,7 @@ pub async fn run_sqlite_to_postgres_migration(
                     source_db: spec.source_db,
                     table: spec.table,
                     sqlite_rows: 0,
+                    postgres_rows_before: pg_count,
                     postgres_rows: pg_count,
                     copied_rows: 0,
                 });
@@ -790,21 +795,38 @@ pub async fn run_sqlite_to_postgres_migration(
         .sync_postgres_sequences()
         .map_err(|e| format!("sync daemon_store sequences: {e}"))?;
 
-    // 5. Final strict verification pass across all 41 tables.
+    // 5. Final strict verification pass across all 41 tables (`M4`: eliminate false-positive
+    //    checks where pre-existing rows or silent ON CONFLICT drops masked missing rows).
     let mut mismatches = Vec::new();
     for r in &reports {
         if opts.truncate_first {
-            if r.postgres_rows != r.sqlite_rows {
+            if r.postgres_rows != r.sqlite_rows || r.copied_rows != r.sqlite_rows {
                 mismatches.push(format!(
-                    "{}: sqlite={} != postgres={}",
+                    "{}: sqlite={} copied={} postgres={} (expected exact equality after --truncate)",
+                    r.table, r.sqlite_rows, r.copied_rows, r.postgres_rows
+                ));
+            }
+        } else {
+            let expected_after = r.postgres_rows_before.saturating_add(r.copied_rows);
+            if r.postgres_rows != expected_after {
+                mismatches.push(format!(
+                    "{}: postgres_before={} + copied={} != postgres_after={}",
+                    r.table, r.postgres_rows_before, r.copied_rows, r.postgres_rows
+                ));
+            }
+            if r.postgres_rows < r.sqlite_rows {
+                mismatches.push(format!(
+                    "{}: sqlite={} > postgres={}",
                     r.table, r.sqlite_rows, r.postgres_rows
                 ));
             }
-        } else if r.postgres_rows < r.sqlite_rows {
-            mismatches.push(format!(
-                "{}: sqlite={} > postgres={}",
-                r.table, r.sqlite_rows, r.postgres_rows
-            ));
+            let skipped = r.sqlite_rows.saturating_sub(r.copied_rows);
+            if skipped > r.postgres_rows_before {
+                mismatches.push(format!(
+                    "{}: skipped {} rows via ON CONFLICT but postgres only had {} pre-existing rows",
+                    r.table, skipped, r.postgres_rows_before
+                ));
+            }
         }
     }
     if !mismatches.is_empty() {
@@ -819,6 +841,51 @@ pub async fn run_sqlite_to_postgres_migration(
         total_sqlite_rows,
         total_postgres_rows,
     })
+}
+
+/// Verify that every table and every expected column in [`ALL_TABLES`] exists in PostgreSQL's
+/// `information_schema.columns` so SQLite/Postgres schema drift fails loudly before migration (`M4`).
+pub async fn verify_postgres_schema_parity(pool: &deadpool_postgres::Pool) -> Result<(), String> {
+    let client = pool
+        .get()
+        .await
+        .map_err(|e| format!("pg conn for schema parity check: {e}"))?;
+    let rows = client
+        .query(
+            "SELECT table_name, column_name
+             FROM information_schema.columns
+             WHERE table_schema = current_schema()",
+            &[],
+        )
+        .await
+        .map_err(|e| format!("query postgres information_schema.columns: {e}"))?;
+    let mut pg_cols: std::collections::HashMap<String, HashSet<String>> =
+        std::collections::HashMap::new();
+    for row in rows {
+        let t: String = row.get(0);
+        let c: String = row.get(1);
+        pg_cols.entry(t).or_default().insert(c);
+    }
+
+    let mut drift = Vec::new();
+    for spec in ALL_TABLES {
+        let Some(present) = pg_cols.get(spec.table) else {
+            drift.push(format!("missing postgres table '{}'", spec.table));
+            continue;
+        };
+        for col in spec.columns {
+            if !present.contains(*col) {
+                drift.push(format!("missing postgres column '{}.{}'", spec.table, col));
+            }
+        }
+    }
+    if !drift.is_empty() {
+        return Err(format!(
+            "PostgreSQL schema parity check failed: {}",
+            drift.join("; ")
+        ));
+    }
+    Ok(())
 }
 
 async fn count_pg_rows(pool: &deadpool_postgres::Pool, table: &str) -> Result<u64, String> {
@@ -839,8 +906,9 @@ async fn migrate_single_table(
     pg_pool: &deadpool_postgres::Pool,
     spec: &TableSpec,
     batch_size: usize,
-    _truncate_first: bool,
+    truncate_first: bool,
 ) -> Result<TableMigrationReport, String> {
+    let pg_rows_before = count_pg_rows(pg_pool, spec.table).await?;
     // Check whether the table exists in the source SQLite DB.
     let exists: i64 = sq_conn
         .query_row(
@@ -850,15 +918,22 @@ async fn migrate_single_table(
         )
         .map_err(|e| format!("check sqlite table {}: {e}", spec.table))?;
     if exists == 0 {
-        let pg_count = count_pg_rows(pg_pool, spec.table).await?;
         return Ok(TableMigrationReport {
             source_db: spec.source_db,
             table: spec.table,
             sqlite_rows: 0,
-            postgres_rows: pg_count,
+            postgres_rows_before: pg_rows_before,
+            postgres_rows: pg_rows_before,
             copied_rows: 0,
         });
     }
+
+    let sqlite_rows: i64 = sq_conn
+        .query_row(&format!("SELECT COUNT(*) FROM {}", spec.table), [], |r| {
+            r.get(0)
+        })
+        .map_err(|e| format!("count sqlite {}: {e}", spec.table))?;
+    let sqlite_rows = sqlite_rows.max(0) as u64;
 
     // Intersect target column list with actual SQLite columns (handles older SQLite schemas cleanly).
     let mut pragma = sq_conn
@@ -878,30 +953,29 @@ async fn migrate_single_table(
         .filter(|c| present_cols.contains(*c))
         .collect();
     if cols.is_empty() {
-        let pg_count = count_pg_rows(pg_pool, spec.table).await?;
+        if sqlite_rows > 0 {
+            return Err(format!(
+                "SQLite table '{}' has {sqlite_rows} rows but 0 columns matching the expected migration schema",
+                spec.table
+            ));
+        }
         return Ok(TableMigrationReport {
             source_db: spec.source_db,
             table: spec.table,
             sqlite_rows: 0,
-            postgres_rows: pg_count,
+            postgres_rows_before: pg_rows_before,
+            postgres_rows: pg_rows_before,
             copied_rows: 0,
         });
     }
 
-    let sqlite_rows: i64 = sq_conn
-        .query_row(&format!("SELECT COUNT(*) FROM {}", spec.table), [], |r| {
-            r.get(0)
-        })
-        .map_err(|e| format!("count sqlite {}: {e}", spec.table))?;
-    let sqlite_rows = sqlite_rows.max(0) as u64;
-
     if sqlite_rows == 0 {
-        let pg_count = count_pg_rows(pg_pool, spec.table).await?;
         return Ok(TableMigrationReport {
             source_db: spec.source_db,
             table: spec.table,
             sqlite_rows: 0,
-            postgres_rows: pg_count,
+            postgres_rows_before: pg_rows_before,
+            postgres_rows: pg_rows_before,
             copied_rows: 0,
         });
     }
@@ -948,7 +1022,15 @@ async fn migrate_single_table(
             break;
         }
         let chunk_len = batch.len();
-        copied_rows += flush_pg_batch(pg_pool, spec.table, &col_list, cols.len(), &batch).await?;
+        copied_rows += flush_pg_batch(
+            pg_pool,
+            spec.table,
+            &col_list,
+            cols.len(),
+            &batch,
+            !truncate_first,
+        )
+        .await?;
         if chunk_len < batch_size {
             break;
         }
@@ -959,6 +1041,7 @@ async fn migrate_single_table(
         source_db: spec.source_db,
         table: spec.table,
         sqlite_rows,
+        postgres_rows_before: pg_rows_before,
         postgres_rows,
         copied_rows,
     })
@@ -982,6 +1065,7 @@ async fn flush_pg_batch(
     col_list: &str,
     num_cols: usize,
     batch: &[Vec<CellValue>],
+    allow_conflict_skip: bool,
 ) -> Result<u64, String> {
     if batch.is_empty() {
         return Ok(0);
@@ -1032,7 +1116,9 @@ async fn flush_pg_batch(
             }
             sql.push(')');
         }
-        sql.push_str(" ON CONFLICT DO NOTHING");
+        if allow_conflict_skip {
+            sql.push_str(" ON CONFLICT DO NOTHING");
+        }
 
         let n = tx
             .execute(sql.as_str(), &refs)

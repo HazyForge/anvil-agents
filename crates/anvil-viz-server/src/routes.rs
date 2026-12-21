@@ -2912,6 +2912,11 @@ async fn reset_all(State(bridge): State<LiveBridge>) -> impl IntoResponse {
     }
 }
 
+/// Explicit WebSocket message/frame caps enforced on Studio `/ws` (`H11`).
+const STUDIO_WS_MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+const STUDIO_WS_MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+const STUDIO_WS_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 async fn ws_upgrade(
     ws: WebSocketUpgrade,
     State(bridge): State<LiveBridge>,
@@ -2927,7 +2932,9 @@ async fn ws_upgrade(
         )
             .into_response();
     }
-    ws.on_upgrade(move |socket| handle_ws(socket, bridge))
+    ws.max_message_size(STUDIO_WS_MAX_MESSAGE_BYTES)
+        .max_frame_size(STUDIO_WS_MAX_FRAME_BYTES)
+        .on_upgrade(move |socket| handle_ws(socket, bridge))
         .into_response()
 }
 
@@ -3256,7 +3263,12 @@ async fn handle_ws(mut socket: WebSocket, bridge: LiveBridge) {
 
     let snap = bridge.snapshot().await;
     if let Ok(text) = serde_json::to_string(&snap)
-        && socket.send(Message::Text(text.into())).await.is_err()
+        && tokio::time::timeout(
+            STUDIO_WS_SEND_TIMEOUT,
+            socket.send(Message::Text(text.into())),
+        )
+        .await
+        .map_or(true, |r| r.is_err())
     {
         return;
     }
@@ -3267,7 +3279,12 @@ async fn handle_ws(mut socket: WebSocket, bridge: LiveBridge) {
                 match msg {
                     Ok(wire) => {
                         if let Ok(text) = serde_json::to_string(&wire)
-                            && socket.send(Message::Text(text.into())).await.is_err()
+                            && tokio::time::timeout(
+                                STUDIO_WS_SEND_TIMEOUT,
+                                socket.send(Message::Text(text.into())),
+                            )
+                            .await
+                            .map_or(true, |r| r.is_err())
                         {
                             break;
                         }
@@ -3275,7 +3292,12 @@ async fn handle_ws(mut socket: WebSocket, bridge: LiveBridge) {
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         let snap = bridge.snapshot().await;
                         if let Ok(text) = serde_json::to_string(&snap)
-                            && socket.send(Message::Text(text.into())).await.is_err()
+                            && tokio::time::timeout(
+                                STUDIO_WS_SEND_TIMEOUT,
+                                socket.send(Message::Text(text.into())),
+                            )
+                            .await
+                            .map_or(true, |r| r.is_err())
                         {
                             break;
                         }
@@ -3285,9 +3307,15 @@ async fn handle_ws(mut socket: WebSocket, bridge: LiveBridge) {
             }
             incoming = socket.recv() => {
                 match incoming {
-                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                     Some(Ok(Message::Ping(p))) => {
-                        if socket.send(Message::Pong(p)).await.is_err() {
+                        if tokio::time::timeout(
+                            STUDIO_WS_SEND_TIMEOUT,
+                            socket.send(Message::Pong(p)),
+                        )
+                        .await
+                        .map_or(true, |r| r.is_err())
+                        {
                             break;
                         }
                     }

@@ -168,6 +168,24 @@ CREATE INDEX IF NOT EXISTS idx_project_artifacts_created
 
 CREATE INDEX IF NOT EXISTS idx_work_items_stack
     ON work_items (project_id, status, priority DESC, seq ASC);
+
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS properties_json TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS stack_revision BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE project_leases ADD COLUMN IF NOT EXISTS role TEXT;
+ALTER TABLE project_leases ADD COLUMN IF NOT EXISTS owned_paths_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE project_leases ADD COLUMN IF NOT EXISTS worktree_path TEXT;
+ALTER TABLE project_leases ADD COLUMN IF NOT EXISTS access TEXT NOT NULL DEFAULT 'read_write';
+ALTER TABLE project_leases ADD COLUMN IF NOT EXISTS skills_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE project_leases ADD COLUMN IF NOT EXISTS context_policy TEXT NOT NULL DEFAULT 'project_only';
+ALTER TABLE work_items ADD COLUMN IF NOT EXISTS origin TEXT NOT NULL DEFAULT 'user';
+ALTER TABLE work_items ADD COLUMN IF NOT EXISTS required_harness TEXT;
+ALTER TABLE work_items ADD COLUMN IF NOT EXISTS required_model TEXT;
+ALTER TABLE work_items ADD COLUMN IF NOT EXISTS metadata_json TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE project_threads ADD COLUMN IF NOT EXISTS requested_model TEXT;
+ALTER TABLE project_threads ADD COLUMN IF NOT EXISTS effective_permissions_json TEXT;
+ALTER TABLE project_threads ADD COLUMN IF NOT EXISTS active_turn_id TEXT;
+ALTER TABLE project_threads ADD COLUMN IF NOT EXISTS provider_backoff_json TEXT;
+ALTER TABLE project_threads ADD COLUMN IF NOT EXISTS paired_state_json TEXT;
 "#;
 
 /// Build a `deadpool-postgres` connection pool from a standard `postgres://` URL.
@@ -208,6 +226,393 @@ impl PostgresProjectStore {
     /// Borrow the underlying PostgreSQL connection pool.
     pub fn pool(&self) -> &Pool {
         &self.pool
+    }
+
+    /// Atomically clear and replace all project runtime tables inside a caller-owned PostgreSQL
+    /// transaction (`H1`) so snapshot restores and profile switches roll back cleanly on any fault.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn replace_all_in_tx(
+        tx: &tokio_postgres::Transaction<'_>,
+        projects: &[Project],
+        work_items: &[WorkItem],
+        leases: &[StackLease],
+        threads: &[TrackedThread],
+        harness_events: &[HarnessEventRecord],
+        agent_profiles: &[AgentProfile],
+        schedules: &[ScheduledTask],
+        contexts: &[ComposableContext],
+        watermarks: &[(String, String)],
+    ) -> Result<()> {
+        for table in [
+            "projects",
+            "project_leases",
+            "project_agent_profiles",
+            "harness_events",
+            "project_threads",
+            "work_item_counters",
+            "work_items",
+            "scheduled_tasks",
+            "composable_contexts",
+            "project_watermarks",
+            "project_artifacts",
+        ] {
+            tx.execute(&format!("DELETE FROM {table}"), &[])
+                .await
+                .map_err(pg_err)?;
+        }
+
+        for project in projects {
+            let aliases_json = serde_json::to_string(&project.aliases)?;
+            let properties_json = serde_json::to_string(&project.properties)?;
+            let repo_path = project
+                .local_repo_path()
+                .map(|p| p.to_string_lossy().into_owned());
+            let stack_rev = project.stack_revision as i64;
+            let created = format_ts(&project.created_at);
+            let updated = format_ts(&project.updated_at);
+            let last_active = format_ts(&project.last_active_at);
+            tx.execute(
+                "INSERT INTO projects (id, name, aliases_json, summary, repo_path, properties_json, stack_revision, default_agent, created_at, updated_at, last_active_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                 ON CONFLICT (id) DO UPDATE SET
+                   name = EXCLUDED.name,
+                   aliases_json = EXCLUDED.aliases_json,
+                   summary = EXCLUDED.summary,
+                   repo_path = EXCLUDED.repo_path,
+                   properties_json = EXCLUDED.properties_json,
+                   stack_revision = GREATEST(projects.stack_revision, EXCLUDED.stack_revision),
+                   default_agent = EXCLUDED.default_agent,
+                   updated_at = EXCLUDED.updated_at,
+                   last_active_at = EXCLUDED.last_active_at",
+                &[
+                    &project.id.as_str(),
+                    &project.name,
+                    &aliases_json,
+                    &project.summary,
+                    &repo_path,
+                    &properties_json,
+                    &stack_rev,
+                    &project.default_agent,
+                    &created,
+                    &updated,
+                    &last_active,
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+        }
+
+        for item in work_items {
+            let seq = item
+                .id
+                .as_str()
+                .strip_prefix("wi-")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(1);
+            let next_seq = (seq + 1) as i64;
+            tx.execute(
+                "INSERT INTO work_item_counters (project_id, next_seq) VALUES ($1, $2)
+                 ON CONFLICT (project_id) DO UPDATE SET next_seq = GREATEST(work_item_counters.next_seq, EXCLUDED.next_seq)",
+                &[&item.project_id.as_str(), &next_seq],
+            )
+            .await
+            .map_err(pg_err)?;
+            let src_json = serde_json::to_string(&item.source_message_ids)?;
+            let steer_json = serde_json::to_string(&item.steering_notes)?;
+            let metadata_json = serde_json::to_string(&WorkItemMetadata::from_item(item))?;
+            let seq_i = seq as i64;
+            let created_str = format_ts(&item.created_at);
+            let updated_str = format_ts(&item.updated_at);
+            tx.execute(
+                "INSERT INTO work_items (
+                    project_id, id, seq, title, prompt, status, priority, agent_name,
+                    source_message_ids_json, steering_notes_json, progress_note, result_summary,
+                    created_at, updated_at, origin, required_harness, required_model, metadata_json
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+                 ON CONFLICT (project_id, id) DO UPDATE SET
+                    title = EXCLUDED.title,
+                    prompt = EXCLUDED.prompt,
+                    status = EXCLUDED.status,
+                    priority = EXCLUDED.priority,
+                    agent_name = EXCLUDED.agent_name,
+                    source_message_ids_json = EXCLUDED.source_message_ids_json,
+                    steering_notes_json = EXCLUDED.steering_notes_json,
+                    progress_note = EXCLUDED.progress_note,
+                    result_summary = EXCLUDED.result_summary,
+                    updated_at = EXCLUDED.updated_at,
+                    origin = EXCLUDED.origin,
+                    required_harness = EXCLUDED.required_harness,
+                    required_model = EXCLUDED.required_model,
+                    metadata_json = EXCLUDED.metadata_json",
+                &[
+                    &item.project_id.as_str(),
+                    &item.id.as_str(),
+                    &seq_i,
+                    &item.title,
+                    &item.prompt,
+                    &item.status.as_str(),
+                    &item.priority,
+                    &item.agent_name,
+                    &src_json,
+                    &steer_json,
+                    &item.progress_note,
+                    &item.result_summary,
+                    &created_str,
+                    &updated_str,
+                    &item.origin,
+                    &item.required_harness,
+                    &item.required_model,
+                    &metadata_json,
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+        }
+
+        for lease in leases {
+            let claimed_json = serde_json::to_string(&lease.claimed_work_ids)?;
+            let owned_paths_json = serde_json::to_string(&lease.owned_paths)?;
+            let skills_json = serde_json::to_string(&lease.skills)?;
+            let stack_rev = lease.stack_revision as i64;
+            let neg_round = lease.negotiation_round as i64;
+            let created_str = format_ts(&lease.created_at);
+            let updated_str = format_ts(&lease.updated_at);
+            tx.execute(
+                "INSERT INTO project_leases (
+                    project_id, lease_id, thread_id, worker_id, harness_kind, stack_revision,
+                    claimed_work_ids_json, state, negotiation_round, baseline_git_head, note,
+                    role, owned_paths_json, worktree_path, access, skills_json, context_policy,
+                    created_at, updated_at
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+                 ON CONFLICT (project_id, lease_id) DO UPDATE SET
+                    thread_id = EXCLUDED.thread_id,
+                    worker_id = EXCLUDED.worker_id,
+                    harness_kind = EXCLUDED.harness_kind,
+                    stack_revision = EXCLUDED.stack_revision,
+                    claimed_work_ids_json = EXCLUDED.claimed_work_ids_json,
+                    state = EXCLUDED.state,
+                    negotiation_round = EXCLUDED.negotiation_round,
+                    baseline_git_head = EXCLUDED.baseline_git_head,
+                    note = EXCLUDED.note,
+                    role = EXCLUDED.role,
+                    owned_paths_json = EXCLUDED.owned_paths_json,
+                    worktree_path = EXCLUDED.worktree_path,
+                    access = EXCLUDED.access,
+                    skills_json = EXCLUDED.skills_json,
+                    context_policy = EXCLUDED.context_policy,
+                    created_at = EXCLUDED.created_at,
+                    updated_at = EXCLUDED.updated_at",
+                &[
+                    &lease.project_id.as_str(),
+                    &lease.lease_id,
+                    &lease.thread_id,
+                    &lease.worker_id.as_str(),
+                    &lease.harness_kind.as_str(),
+                    &stack_rev,
+                    &claimed_json,
+                    &lease.state.as_str(),
+                    &neg_round,
+                    &lease.baseline_git_head,
+                    &lease.note,
+                    &lease.role,
+                    &owned_paths_json,
+                    &lease.worktree_path,
+                    &lease.access.as_str(),
+                    &skills_json,
+                    &lease.context_policy.as_str(),
+                    &created_str,
+                    &updated_str,
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+        }
+
+        for thread in threads {
+            let active_ids_json = serde_json::to_string(&thread.active_work_ids)?;
+            let effective_permissions_json = thread
+                .effective_permissions
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
+            let provider_backoff_json = thread
+                .provider_backoff
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
+            let paired_state_json = thread
+                .paired_state
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
+            let cursor_i = thread.cursor as i64;
+            let ownership_str = match thread.ownership {
+                ThreadOwnership::Managed => "managed",
+                ThreadOwnership::External => "external",
+            };
+            let status_str = match thread.status {
+                ThreadStatus::Idle => "idle",
+                ThreadStatus::Busy => "busy",
+                ThreadStatus::Waiting => "waiting",
+                ThreadStatus::Error => "error",
+                ThreadStatus::External => "external",
+                ThreadStatus::Unbound => "unbound",
+            };
+            let updated = format_ts(&thread.updated_at);
+            tx.execute(
+                "INSERT INTO project_threads (
+                    project_id, thread_id, worker_id, harness_kind, session_ref, model,
+                    requested_model, effective_permissions_json,
+                    ownership, status, active_tool, active_turn_id, provider_backoff_json,
+                    paired_state_json, cursor, rolling_summary, active_work_ids_json, updated_at
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+                 ON CONFLICT (project_id, thread_id) DO UPDATE SET
+                   worker_id = EXCLUDED.worker_id,
+                   harness_kind = EXCLUDED.harness_kind,
+                   session_ref = EXCLUDED.session_ref,
+                   model = EXCLUDED.model,
+                   requested_model = EXCLUDED.requested_model,
+                   effective_permissions_json = EXCLUDED.effective_permissions_json,
+                   ownership = EXCLUDED.ownership,
+                   status = EXCLUDED.status,
+                   active_tool = EXCLUDED.active_tool,
+                   active_turn_id = EXCLUDED.active_turn_id,
+                   provider_backoff_json = EXCLUDED.provider_backoff_json,
+                   paired_state_json = EXCLUDED.paired_state_json,
+                   cursor = EXCLUDED.cursor,
+                   rolling_summary = EXCLUDED.rolling_summary,
+                   active_work_ids_json = EXCLUDED.active_work_ids_json,
+                   updated_at = EXCLUDED.updated_at",
+                &[
+                    &thread.project_id.as_str(),
+                    &thread.thread_id,
+                    &thread.worker_id.as_str(),
+                    &thread.harness_kind.as_str(),
+                    &thread.session_ref,
+                    &thread.model,
+                    &thread.requested_model,
+                    &effective_permissions_json,
+                    &ownership_str,
+                    &status_str,
+                    &thread.active_tool,
+                    &thread.active_turn_id,
+                    &provider_backoff_json,
+                    &paired_state_json,
+                    &cursor_i,
+                    &thread.rolling_summary,
+                    &active_ids_json,
+                    &updated,
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+        }
+
+        if !harness_events.is_empty() {
+            let stmt = tx
+                .prepare(
+                    "INSERT INTO harness_events (
+                        project_id, seq, thread_id, worker_id, harness_kind, lease_id,
+                        stack_revision, event_type, summary, raw_json, timestamp
+                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                     ON CONFLICT (project_id, seq) DO UPDATE SET
+                        thread_id = EXCLUDED.thread_id,
+                        worker_id = EXCLUDED.worker_id,
+                        harness_kind = EXCLUDED.harness_kind,
+                        lease_id = EXCLUDED.lease_id,
+                        stack_revision = EXCLUDED.stack_revision,
+                        event_type = EXCLUDED.event_type,
+                        summary = EXCLUDED.summary,
+                        raw_json = EXCLUDED.raw_json,
+                        timestamp = EXCLUDED.timestamp",
+                )
+                .await
+                .map_err(pg_err)?;
+            for record in harness_events {
+                let seq_i = record.seq as i64;
+                let stack_rev = record.stack_revision as i64;
+                let ts_str = format_ts(&record.timestamp);
+                tx.execute(
+                    &stmt,
+                    &[
+                        &record.project_id.as_str(),
+                        &seq_i,
+                        &record.thread_id,
+                        &record.worker_id.as_str(),
+                        &record.harness_kind.as_str(),
+                        &record.lease_id,
+                        &stack_rev,
+                        &record.event_type,
+                        &record.summary,
+                        &record.raw_json,
+                        &ts_str,
+                    ],
+                )
+                .await
+                .map_err(pg_err)?;
+            }
+        }
+
+        for profile in agent_profiles {
+            let json = serde_json::to_string(profile)?;
+            let updated = format_ts(&profile.updated_at);
+            tx.execute(
+                "INSERT INTO project_agent_profiles (project_id, profile_id, profile_json, updated_at)
+                 VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (project_id, profile_id) DO UPDATE SET
+                   profile_json = EXCLUDED.profile_json,
+                   updated_at = EXCLUDED.updated_at",
+                &[&profile.project_id.as_str(), &profile.id, &json, &updated],
+            )
+            .await
+            .map_err(pg_err)?;
+        }
+
+        for task in schedules {
+            let json = serde_json::to_string(task)?;
+            let updated = format_ts(&task.updated_at);
+            tx.execute(
+                "INSERT INTO scheduled_tasks (id, project_id, task_json, updated_at)
+                 VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (id) DO UPDATE SET
+                   project_id = EXCLUDED.project_id,
+                   task_json = EXCLUDED.task_json,
+                   updated_at = EXCLUDED.updated_at",
+                &[&task.id, &task.project_id.as_str(), &json, &updated],
+            )
+            .await
+            .map_err(pg_err)?;
+        }
+
+        for ctx in contexts {
+            let json = serde_json::to_string(ctx)?;
+            tx.execute(
+                "INSERT INTO composable_contexts (id, context_json, updated_at)
+                 VALUES ($1, $2, $3)
+                 ON CONFLICT (id) DO UPDATE SET
+                   context_json = EXCLUDED.context_json,
+                   updated_at = EXCLUDED.updated_at",
+                &[&ctx.id, &json, &ctx.updated_at],
+            )
+            .await
+            .map_err(pg_err)?;
+        }
+
+        let wm_now = format_ts(&Utc::now());
+        for (pid, wid) in watermarks {
+            tx.execute(
+                "INSERT INTO project_watermarks (project_id, last_drained_work_id, updated_at)
+                 VALUES ($1, $2, $3)
+                 ON CONFLICT (project_id) DO UPDATE SET
+                   last_drained_work_id = EXCLUDED.last_drained_work_id,
+                   updated_at = EXCLUDED.updated_at",
+                &[pid, wid, &wm_now],
+            )
+            .await
+            .map_err(pg_err)?;
+        }
+
+        Ok(())
     }
 }
 
@@ -1592,6 +1997,19 @@ impl ProjectStore for PostgresProjectStore {
     async fn update_work_item(&self, item: &WorkItem) -> Result<()> {
         let mut client = self.pool.get().await.map_err(pool_err)?;
         let tx = client.transaction().await.map_err(pg_err)?;
+        // H3: Acquire the project row lock FIRST to match the canonical lock order
+        // (`projects` -> `work_item_counters` -> `project_leases` -> `work_items`) used by
+        // `enqueue_work`, `activate_next_work`, and `settle_work_for_lease`, preventing `40P01`.
+        let locked_project = tx
+            .query_opt(
+                "SELECT 1 FROM projects WHERE id = $1 FOR UPDATE",
+                &[&item.project_id.as_str()],
+            )
+            .await
+            .map_err(pg_err)?;
+        if locked_project.is_none() {
+            return Err(ProjectError::ProjectNotFound(item.project_id.to_string()));
+        }
         let src_json = serde_json::to_string(&item.source_message_ids)?;
         let steer_json = serde_json::to_string(&item.steering_notes)?;
         let metadata_json = serde_json::to_string(&WorkItemMetadata::from_item(item))?;
@@ -2253,8 +2671,13 @@ fn map_project_row_pg(row: &Row) -> Result<Project> {
     let updated_at: String = row.get(9);
     let last_active_at: String = row.get(10);
 
-    let mut properties: ProjectProperties =
-        serde_json::from_str(&properties_json).unwrap_or_default();
+    let mut properties: ProjectProperties = if properties_json.trim().is_empty() {
+        ProjectProperties::default()
+    } else {
+        serde_json::from_str(&properties_json).map_err(|e| {
+            ProjectError::Store(format!("corrupt properties_json for project '{id}': {e}"))
+        })?
+    };
     if properties.git_repo.is_missing()
         && let Some(ref p) = repo_path
         && !p.trim().is_empty()
@@ -2429,7 +2852,15 @@ fn map_work_item_row_pg(row: &Row) -> Result<WorkItem> {
     let required_model: Option<String> = row.get(15);
     let metadata_json: String = row.get(16);
 
-    let meta: WorkItemMetadata = serde_json::from_str(&metadata_json).unwrap_or_default();
+    let meta: WorkItemMetadata = if metadata_json.trim().is_empty() {
+        WorkItemMetadata::default()
+    } else {
+        serde_json::from_str(&metadata_json).map_err(|e| {
+            ProjectError::Store(format!(
+                "corrupt metadata_json for work item '{project_id}/{id}': {e}"
+            ))
+        })?
+    };
     Ok(WorkItem {
         id: WorkItemId::new(id),
         project_id: ProjectId::new(project_id),

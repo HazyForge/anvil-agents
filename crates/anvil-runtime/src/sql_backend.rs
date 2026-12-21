@@ -608,6 +608,7 @@ pub fn sql_placeholders_to_postgres(sql: &str) -> String {
 
 #[derive(Debug, Clone, Copy)]
 pub enum DbTxBehavior {
+    #[allow(dead_code)]
     Deferred,
     Immediate,
 }
@@ -902,6 +903,16 @@ impl DbBackend {
         matches!(self, Self::Postgres(_))
     }
 
+    /// Borrow the underlying PostgreSQL connection pool (if backed by PostgreSQL) so multi-store
+    /// atomic operations such as `replace_runtime_state_locked` can run inside a single SQL
+    /// transaction (`H1`).
+    pub fn postgres_pool(&self) -> Option<&Pool> {
+        match self {
+            Self::Postgres(pg) => Some(&pg.pool),
+            Self::Sqlite(_) => None,
+        }
+    }
+
     pub fn with_conn<F, R>(&self, f: F) -> crate::error::Result<R>
     where
         F: FnOnce(&mut DbConn<'_>) -> crate::error::Result<R>,
@@ -919,6 +930,107 @@ impl DbBackend {
                 f(&mut db_conn)
             }
         }
+    }
+}
+
+/// Run an async preflight (e.g. `PostgresHistoryStore` + `PostgresProjectStore` table replacement)
+/// and a synchronous `DbTx` closure (e.g. `DaemonStore` runtime-table replacement) inside ONE
+/// single PostgreSQL ACID transaction guarded by `pg_advisory_xact_lock` (`H1`).
+///
+/// If either `preflight` or `sync_body` returns `Err(...)` (or panics/drops without committing),
+/// PostgreSQL automatically rolls back every table mutated across all stores!
+pub async fn run_combined_pg_tx<F, G, R>(
+    pool: &Pool,
+    immediate: bool,
+    preflight: F,
+    sync_body: G,
+) -> crate::error::Result<R>
+where
+    F: for<'a> FnOnce(
+        &'a tokio_postgres::Transaction<'a>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = crate::error::Result<()>> + Send + 'a>,
+    >,
+    G: FnOnce(DbTx<'static>) -> crate::error::Result<R> + Send + 'static,
+    R: Send + 'static,
+{
+    let mut client = pool
+        .get()
+        .await
+        .map_err(|e| crate::error::RuntimeError::Storage(format!("postgres pool checkout: {e}")))?;
+    let tx = client
+        .transaction()
+        .await
+        .map_err(|e| crate::error::RuntimeError::Storage(format!("postgres begin tx: {e}")))?;
+    if immediate {
+        tx.execute(
+            "SELECT pg_advisory_xact_lock($1)",
+            &[&PG_IMMEDIATE_ADVISORY_LOCK_KEY],
+        )
+        .await
+        .map_err(|e| {
+            crate::error::RuntimeError::Storage(format!("postgres advisory lock: {e}"))
+        })?;
+    }
+
+    preflight(&tx).await?;
+
+    let (op_tx, mut op_rx) = tokio_mpsc::unbounded_channel::<PgTxOp>();
+    let sync_handle = tokio::task::spawn_blocking(move || {
+        sync_body(DbTx::Postgres(PgSyncTx { tx: op_tx }))
+    });
+
+    let mut committed = false;
+    while let Some(op) = op_rx.recv().await {
+        match op {
+            PgTxOp::Execute { sql, params, reply } => {
+                let res: DbResult<usize> = async {
+                    let stmt = tx.prepare_cached(&sql).await?;
+                    let refs: Vec<&(dyn PgToSql + Sync)> =
+                        params.iter().map(|v| v as &(dyn PgToSql + Sync)).collect();
+                    let n = tx.execute(&stmt, &refs).await?;
+                    Ok(n as usize)
+                }
+                .await;
+                let _ = reply.send(res);
+            }
+            PgTxOp::ExecuteBatch { sql, reply } => {
+                let res = tx.batch_execute(&sql).await.map_err(DbError::from);
+                let _ = reply.send(res);
+            }
+            PgTxOp::Query { sql, params, reply } => {
+                let res: DbResult<Vec<PgRow>> = async {
+                    let stmt = tx.prepare_cached(&sql).await?;
+                    let refs: Vec<&(dyn PgToSql + Sync)> =
+                        params.iter().map(|v| v as &(dyn PgToSql + Sync)).collect();
+                    let rows = tx.query(&stmt, &refs).await?;
+                    Ok(rows)
+                }
+                .await;
+                let _ = reply.send(res);
+            }
+            PgTxOp::Commit { reply } => {
+                let res = tx.commit().await.map_err(DbError::from);
+                committed = res.is_ok();
+                let _ = reply.send(res);
+                break;
+            }
+        }
+    }
+
+    let body_res = sync_handle.await.map_err(|e| {
+        crate::error::RuntimeError::Storage(format!("combined postgres tx worker failed: {e}"))
+    })?;
+    match body_res {
+        Ok(val) => {
+            if !committed {
+                return Err(crate::error::RuntimeError::Storage(
+                    "combined postgres transaction ended without commit".to_string(),
+                ));
+            }
+            Ok(val)
+        }
+        Err(err) => Err(err),
     }
 }
 
@@ -984,6 +1096,7 @@ impl<'a> DbConn<'a> {
         }
     }
 
+    #[allow(dead_code)]
     pub fn transaction(&mut self) -> DbResult<DbTx<'_>> {
         self.transaction_with_behavior(DbTxBehavior::Deferred)
     }

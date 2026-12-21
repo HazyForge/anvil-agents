@@ -184,10 +184,25 @@ struct CatalogInner {
 pub struct ProfileCatalogStore {
     profiles_dir: Option<PathBuf>,
     snapshots_dir: Option<PathBuf>,
+    /// Dedicated operation lock serializing multi-step mutating profile/snapshot disk + index
+    /// workflows (`M6`) so concurrent save/update/delete/prune calls never interleave or race.
+    op_lock: Mutex<()>,
     inner: Mutex<CatalogInner>,
 }
 
 impl ProfileCatalogStore {
+    fn lock_op(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
+        self.op_lock.lock().map_err(|_| {
+            RuntimeError::Storage("profile catalog operation lock poisoned".to_string())
+        })
+    }
+
+    fn lock_inner(&self) -> Result<std::sync::MutexGuard<'_, CatalogInner>> {
+        self.inner
+            .lock()
+            .map_err(|_| RuntimeError::Storage("profile catalog lock poisoned".to_string()))
+    }
+
     /// Open (or bootstrap) the Profiles & Snapshots store under `data_dir` (or in-memory if `None`).
     pub fn open(data_dir: Option<&Path>) -> Result<Self> {
         let (profiles_dir, snapshots_dir) = match data_dir {
@@ -204,11 +219,30 @@ impl ProfileCatalogStore {
             fs::create_dir_all(pdir)?;
             let index_path = pdir.join("index.json");
             if index_path.is_file() {
-                if let Ok(raw) = fs::read_to_string(&index_path)
-                    && let Ok(parsed) = serde_json::from_str::<ProfileIndexFile>(&raw)
-                {
-                    active_profile_id = parsed.active_profile_id;
-                    profiles = parsed.profiles;
+                let raw = fs::read_to_string(&index_path).map_err(|e| {
+                    RuntimeError::Storage(format!(
+                        "failed reading profile catalog index {}: {e}",
+                        index_path.display()
+                    ))
+                })?;
+                match serde_json::from_str::<ProfileIndexFile>(&raw) {
+                    Ok(parsed) => {
+                        active_profile_id = parsed.active_profile_id;
+                        profiles = parsed.profiles;
+                    }
+                    Err(parse_err) => {
+                        // H13: Never silently wipe the profile catalog with an empty `[main]`
+                        // index on corruption! Quarantine the corrupt file and fail closed.
+                        let ts = Utc::now().timestamp();
+                        let quarantine = pdir.join(format!("index.json.corrupt.{ts}"));
+                        let _ = fs::rename(&index_path, &quarantine);
+                        let _ = anvil_protocol::sync_parent_dir(&quarantine);
+                        return Err(RuntimeError::Storage(format!(
+                            "corrupt profile catalog index {} quarantined to {}: {parse_err}",
+                            index_path.display(),
+                            quarantine.display()
+                        )));
+                    }
                 }
             }
         }
@@ -342,6 +376,7 @@ impl ProfileCatalogStore {
         let store = Self {
             profiles_dir,
             snapshots_dir,
+            op_lock: Mutex::new(()),
             inner: Mutex::new(CatalogInner {
                 active_profile_id,
                 profiles,
@@ -356,7 +391,7 @@ impl ProfileCatalogStore {
     }
 
     pub fn active_profile_info(&self) -> (String, String) {
-        let g = self.inner.lock().expect("profile catalog lock");
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let name = g
             .profiles
             .iter()
@@ -367,7 +402,7 @@ impl ProfileCatalogStore {
     }
 
     pub fn get_profile(&self, profile_id: &str) -> Option<RuntimeProfileDto> {
-        let g = self.inner.lock().expect("profile catalog lock");
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.profiles.iter().find(|p| p.id == profile_id).cloned()
     }
 
@@ -378,7 +413,7 @@ impl ProfileCatalogStore {
         state_epoch: u64,
         live_active_summary: Option<ProfileStateSummary>,
     ) -> ProfileCatalogDto {
-        let g = self.inner.lock().expect("profile catalog lock");
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let active_id = g.active_profile_id.clone();
         let mut profiles: Vec<RuntimeProfileDto> = g
             .profiles
@@ -433,6 +468,7 @@ impl ProfileCatalogStore {
         profile_id: &str,
         snapshot: &PeerRuntimeSnapshot,
     ) -> Result<ProfileStateSummary> {
+        let _op = self.lock_op()?;
         let valid_id = validate_slug(profile_id)?;
         let summary = summarize_snapshot(snapshot);
         if let Some(ref dir) = self.profiles_dir {
@@ -442,7 +478,7 @@ impl ProfileCatalogStore {
                 let _ = fs::remove_file(&legacy);
             }
         }
-        let mut g = self.inner.lock().expect("profile catalog lock");
+        let mut g = self.lock_inner()?;
         if self.profiles_dir.is_none() {
             g.profile_states.insert(valid_id.clone(), snapshot.clone());
         }
@@ -467,7 +503,7 @@ impl ProfileCatalogStore {
             })?;
             return Ok(Some(parsed));
         }
-        let g = self.inner.lock().expect("profile catalog lock");
+        let g = self.lock_inner()?;
         Ok(g.profile_states.get(&valid_id).cloned())
     }
 
@@ -481,6 +517,7 @@ impl ProfileCatalogStore {
         origin_profile_id: Option<String>,
         initial_state: PeerRuntimeSnapshot,
     ) -> Result<RuntimeProfileDto> {
+        let _op = self.lock_op()?;
         let trimmed_name = name.trim().to_string();
         if trimmed_name.is_empty() {
             return Err(RuntimeError::InvalidArgument(
@@ -490,7 +527,7 @@ impl ProfileCatalogStore {
         let summary = summarize_snapshot(&initial_state);
         let now = Utc::now();
 
-        let mut g = self.inner.lock().expect("profile catalog lock");
+        let mut g = self.lock_inner()?;
         let existing_ids: HashSet<&str> = g.profiles.iter().map(|p| p.id.as_str()).collect();
         let base_slug = sanitize_slug(&trimmed_name, "profile");
         let id = deduplicate_slug(&base_slug, &existing_ids);
@@ -522,8 +559,9 @@ impl ProfileCatalogStore {
 
     /// Mark `profile_id` as the active profile in `index.json`.
     pub fn set_active_profile(&self, profile_id: &str) -> Result<RuntimeProfileDto> {
+        let _op = self.lock_op()?;
         let valid_id = validate_slug(profile_id)?;
-        let mut g = self.inner.lock().expect("profile catalog lock");
+        let mut g = self.lock_inner()?;
         if !g.profiles.iter().any(|p| p.id == valid_id) {
             return Err(RuntimeError::NotFound(format!(
                 "profile '{valid_id}' not found"
@@ -549,7 +587,12 @@ impl ProfileCatalogStore {
         let Ok(valid_id) = validate_slug(profile_id) else {
             return;
         };
-        let mut g = self.inner.lock().expect("profile catalog lock");
+        let Ok(_op) = self.lock_op() else {
+            return;
+        };
+        let Ok(mut g) = self.lock_inner() else {
+            return;
+        };
         let now = Utc::now();
         if !g.profiles.iter().any(|p| p.id == valid_id) {
             g.profiles.push(RuntimeProfileDto {
@@ -593,8 +636,9 @@ impl ProfileCatalogStore {
         description: Option<String>,
         tags: Option<Vec<String>>,
     ) -> Result<RuntimeProfileDto> {
+        let _op = self.lock_op()?;
         let valid_id = validate_slug(profile_id)?;
-        let mut g = self.inner.lock().expect("profile catalog lock");
+        let mut g = self.lock_inner()?;
         let Some(p) = g.profiles.iter_mut().find(|p| p.id == valid_id) else {
             return Err(RuntimeError::NotFound(format!(
                 "profile '{valid_id}' not found"
@@ -623,13 +667,14 @@ impl ProfileCatalogStore {
 
     /// Delete a non-default, inactive profile and its checkpoint file.
     pub fn delete_profile(&self, profile_id: &str) -> Result<bool> {
+        let _op = self.lock_op()?;
         let valid_id = validate_slug(profile_id)?;
         if valid_id == DEFAULT_PROFILE_ID {
             return Err(RuntimeError::InvalidArgument(
                 "cannot delete the built-in 'main' profile".to_string(),
             ));
         }
-        let mut g = self.inner.lock().expect("profile catalog lock");
+        let mut g = self.lock_inner()?;
         if g.active_profile_id == valid_id {
             return Err(RuntimeError::InvalidArgument(
                 "cannot delete the currently active profile; switch to another profile first"
@@ -690,6 +735,7 @@ impl ProfileCatalogStore {
         incremental: bool,
         base_snapshot_id: Option<String>,
     ) -> Result<RuntimeSnapshotDto> {
+        let _op = self.lock_op()?;
         verify_snapshot_completeness(&state)?;
         let checksum_sha256 = compute_snapshot_sha256(&state)?;
         let now = Utc::now();
@@ -712,7 +758,7 @@ impl ProfileCatalogStore {
             let candidate_base_id = match base_snapshot_id {
                 Some(ref raw_id) if !raw_id.trim().is_empty() => Some(validate_slug(raw_id)?),
                 _ => {
-                    let g = self.inner.lock().expect("profile catalog lock");
+                    let g = self.lock_inner()?;
                     g.snapshot_metas
                         .values()
                         .filter(|m| m.source_profile_id == source_profile_id)
@@ -728,7 +774,7 @@ impl ProfileCatalogStore {
             }
         }
 
-        let mut g = self.inner.lock().expect("profile catalog lock");
+        let mut g = self.lock_inner()?;
         let existing_ids: HashSet<&str> = g.snapshot_metas.keys().map(String::as_str).collect();
         let base_slug = sanitize_slug(&display_name, "snap");
         let id = deduplicate_slug(&base_slug, &existing_ids);
@@ -797,7 +843,7 @@ impl ProfileCatalogStore {
     /// reuse the already-captured backup instead of re-exporting and writing duplicate copies.
     pub fn find_auto_backup_by_name(&self, display_name: &str) -> Option<RuntimeSnapshotDto> {
         let slug = sanitize_slug(display_name, "snap");
-        let g = self.inner.lock().expect("profile catalog lock");
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.snapshot_metas
             .get(&slug)
             .filter(|m| is_auto_backup_meta(m))
@@ -808,7 +854,12 @@ impl ProfileCatalogStore {
     /// deleting manual/named snapshots or parents referenced by incremental snapshots).
     /// Returns the number of expired auto-backup snapshots removed.
     pub fn prune_auto_backups(&self, max_keep: usize) -> usize {
-        let mut g = self.inner.lock().expect("profile catalog lock");
+        let Ok(_op) = self.lock_op() else {
+            return 0;
+        };
+        let Ok(mut g) = self.lock_inner() else {
+            return 0;
+        };
         let removed =
             Self::prune_auto_backups_locked(&mut g, self.snapshots_dir.as_deref(), max_keep);
         if removed > 0 {
@@ -879,7 +930,7 @@ impl ProfileCatalogStore {
             }
             return Ok(parsed);
         }
-        let g = self.inner.lock().expect("profile catalog lock");
+        let g = self.lock_inner()?;
         g.in_memory_snapshots
             .get(&valid_id)
             .cloned()
@@ -932,6 +983,7 @@ impl ProfileCatalogStore {
         description: Option<String>,
         tags: Option<Vec<String>>,
     ) -> Result<RuntimeSnapshotDto> {
+        let _op = self.lock_op()?;
         let valid_id = validate_slug(snapshot_id)?;
         let validated_name = match name {
             Some(raw_name) => {
@@ -969,7 +1021,7 @@ impl ProfileCatalogStore {
             None
         };
         let updated_meta = stored.meta.clone();
-        let mut g = self.inner.lock().expect("profile catalog lock");
+        let mut g = self.lock_inner()?;
         g.snapshot_metas.insert(valid_id.clone(), updated_meta.clone());
         if let Some(entry) = index_entry {
             g.snapshot_index.insert(valid_id.clone(), entry);
@@ -984,9 +1036,10 @@ impl ProfileCatalogStore {
     /// Permanently delete a saved snapshot, first promoting any direct incremental child snapshots
     /// into standalone full snapshots so no child restore point is ever orphaned (`ANV-03`).
     pub fn delete_snapshot(&self, snapshot_id: &str) -> Result<bool> {
+        let _op = self.lock_op()?;
         let valid_id = validate_slug(snapshot_id)?;
         let dependent_children: Vec<String> = {
-            let g = self.inner.lock().expect("profile catalog lock");
+            let g = self.lock_inner()?;
             g.snapshot_metas
                 .values()
                 .filter(|m| m.parent_snapshot_id.as_deref() == Some(valid_id.as_str()))
@@ -1015,7 +1068,7 @@ impl ProfileCatalogStore {
             } else {
                 None
             };
-            let mut g = self.inner.lock().expect("profile catalog lock");
+            let mut g = self.lock_inner()?;
             g.snapshot_metas
                 .insert(child_id.clone(), promoted.meta.clone());
             if let Some(entry) = index_entry {
@@ -1026,7 +1079,7 @@ impl ProfileCatalogStore {
             }
         }
 
-        let mut g = self.inner.lock().expect("profile catalog lock");
+        let mut g = self.lock_inner()?;
         let mut removed = g.snapshot_metas.remove(&valid_id).is_some();
         g.snapshot_index.remove(&valid_id);
         g.in_memory_snapshots.remove(&valid_id);
@@ -1044,7 +1097,7 @@ impl ProfileCatalogStore {
     }
 
     fn persist_index_locked_outer(&self) -> Result<()> {
-        let g = self.inner.lock().expect("profile catalog lock");
+        let g = self.lock_inner()?;
         self.persist_index(&g)
     }
 
@@ -1611,66 +1664,32 @@ fn read_snapshot_header(path: &Path, is_gzip: bool) -> Result<DiskRuntimeSnapsho
 }
 
 fn write_json_atomic<T: Serialize>(target: &Path, value: &T) -> Result<u64> {
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let file_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("state");
-    let tmp = target
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
-    let size = {
-        let f = fs::File::create(&tmp)?;
-        let mut writer = CountingWriter::new(BufWriter::with_capacity(128 * 1024, f));
+    anvil_protocol::atomic_write_with(target, false, |file| {
+        let mut writer = CountingWriter::new(BufWriter::with_capacity(128 * 1024, file));
         serde_json::to_writer(&mut writer, value)
-            .map_err(|e| RuntimeError::Storage(format!("serialize {}: {e}", target.display())))?;
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         writer.flush()?;
         let bytes = writer.bytes;
-        let inner = writer
-            .inner
-            .into_inner()
-            .map_err(|e| RuntimeError::Storage(format!("flush {}: {}", target.display(), e.error())))?;
-        inner.sync_all()?;
-        bytes
-    };
-    fs::rename(&tmp, target)?;
-    Ok(size)
+        let inner = writer.inner.into_inner().map_err(|e| e.into_error())?;
+        Ok((inner, bytes))
+    })
+    .map_err(|e| RuntimeError::Storage(format!("write {}: {e}", target.display())))
 }
 
 fn write_gzip_json_atomic<T: Serialize>(target: &Path, value: &T) -> Result<u64> {
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let file_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("state");
-    let tmp = target
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
-    let size = {
-        let f = fs::File::create(&tmp)?;
-        let gz = GzEncoder::new(BufWriter::with_capacity(128 * 1024, f), Compression::fast());
+    anvil_protocol::atomic_write_with(target, false, |file| {
+        let gz = GzEncoder::new(BufWriter::with_capacity(128 * 1024, file), Compression::fast());
         let mut writer = BufWriter::with_capacity(128 * 1024, gz);
         serde_json::to_writer(&mut writer, value)
-            .map_err(|e| RuntimeError::Storage(format!("serialize gzip {}: {e}", target.display())))?;
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         writer.flush()?;
-        let gz = writer
-            .into_inner()
-            .map_err(|e| RuntimeError::Storage(format!("flush gzip {}: {}", target.display(), e.error())))?;
+        let gz = writer.into_inner().map_err(|e| e.into_error())?;
         let buf = gz.finish()?;
-        let file = buf
-            .into_inner()
-            .map_err(|e| RuntimeError::Storage(format!("sync gzip {}: {}", target.display(), e.error())))?;
-        file.sync_all()?;
-        file.metadata().map(|m| m.len()).unwrap_or(0)
-    };
-    fs::rename(&tmp, target)?;
-    Ok(size)
+        let file = buf.into_inner().map_err(|e| e.into_error())?;
+        let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+        Ok((file, size))
+    })
+    .map_err(|e| RuntimeError::Storage(format!("write gzip {}: {e}", target.display())))
 }
 
 #[cfg(test)]
@@ -1795,6 +1814,46 @@ mod tests {
             "legacy manual snapshot must never be pruned by auto-backup retention"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase3_h13_corrupt_profiles_index_quarantines_and_fails_closed() {
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-profiles-corrupt-{}",
+            Uuid::new_v4().simple()
+        ));
+        let pdir = dir.join("profiles");
+        fs::create_dir_all(&pdir).unwrap();
+        let index_path = pdir.join("index.json");
+        fs::write(&index_path, b"{definitely-not-valid-json").unwrap();
+
+        let err = ProfileCatalogStore::open(Some(&dir))
+            .err()
+            .expect("H13: corrupt profiles/index.json must fail closed");
+        assert!(
+            err.to_string().contains("quarantined"),
+            "expected quarantine error message, got: {err}"
+        );
+        assert!(
+            !index_path.exists(),
+            "H13: corrupt index.json must be moved to quarantine, not overwritten with [main]"
+        );
+        let quarantined: Vec<String> = fs::read_dir(&pdir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| name.starts_with("index.json.corrupt."))
+            .collect();
+        assert_eq!(
+            quarantined.len(),
+            1,
+            "H13: exactly one index.json.corrupt.<ts> quarantine file must exist"
+        );
+        assert_eq!(
+            fs::read_to_string(pdir.join(&quarantined[0])).unwrap(),
+            "{definitely-not-valid-json"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

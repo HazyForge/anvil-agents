@@ -65,6 +65,11 @@ pub trait HistoryStore: Send + Sync {
         exclude_destination: Option<&str>,
         limit: usize,
     ) -> Result<Vec<ChatArchiveSearchHit>>;
+
+    /// Checkpoint the write-ahead log on SQLite-backed stores (no-op for in-memory/Postgres) (`M7`).
+    async fn checkpoint_wal(&self, _truncate: bool) -> Result<()> {
+        Ok(())
+    }
 }
 
 pub use memory::InMemoryHistoryStore;

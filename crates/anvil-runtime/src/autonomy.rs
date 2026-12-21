@@ -94,12 +94,49 @@ impl AutonomyEngine {
         now: DateTime<Utc>,
     ) -> Option<AutonomyCooldownDto> {
         let _guard = write_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let list = self.load_cooldowns_locked();
+        let list = match self.load_cooldowns_checked() {
+            Ok(v) => v,
+            Err(err) => {
+                tracing::error!(error = %err, "failed decoding autonomy cooldowns metadata");
+                return None;
+            }
+        };
         list.into_iter().find(|c| {
             c.namespace.eq_ignore_ascii_case(namespace)
                 && c.scope_key.eq_ignore_ascii_case(scope_key)
                 && c.is_active_at(now)
         })
+    }
+
+    /// Record or refresh a durable anti-oscillation cooldown marker in `daemon.db`, propagating
+    /// persistence/deserialization errors instead of silently overwriting corrupt metadata (`M5`).
+    pub fn try_set_cooldown(
+        &self,
+        namespace: &str,
+        scope_key: &str,
+        duration_secs: i64,
+        reason: impl Into<String>,
+        now: DateTime<Utc>,
+    ) -> std::result::Result<(), String> {
+        let _guard = write_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let reason_str = reason.into();
+        self.store
+            .update_meta_json_tx::<Vec<AutonomyCooldownDto>, _, _>(META_COOLDOWNS_JSON, |list| {
+                list.retain(|c| {
+                    c.is_active_at(now)
+                        && !(c.namespace.eq_ignore_ascii_case(namespace)
+                            && c.scope_key.eq_ignore_ascii_case(scope_key))
+                });
+                list.push(AutonomyCooldownDto {
+                    namespace: namespace.to_string(),
+                    scope_key: scope_key.to_string(),
+                    last_triggered_at: now,
+                    cooldown_until: now + ChronoDuration::seconds(duration_secs.max(1)),
+                    reason: reason_str,
+                });
+                Ok((true, ()))
+            })
+            .map_err(|e| e.to_string())
     }
 
     /// Record or refresh a durable anti-oscillation cooldown marker in `daemon.db`.
@@ -111,39 +148,64 @@ impl AutonomyEngine {
         reason: impl Into<String>,
         now: DateTime<Utc>,
     ) {
-        let _guard = write_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let mut list = self.load_cooldowns_locked();
-        list.retain(|c| {
-            c.is_active_at(now)
-                && !(c.namespace.eq_ignore_ascii_case(namespace)
-                    && c.scope_key.eq_ignore_ascii_case(scope_key))
-        });
-        list.push(AutonomyCooldownDto {
-            namespace: namespace.to_string(),
-            scope_key: scope_key.to_string(),
-            last_triggered_at: now,
-            cooldown_until: now + ChronoDuration::seconds(duration_secs.max(1)),
-            reason: reason.into(),
-        });
-        if let Ok(json) = serde_json::to_string(&list) {
-            let _ = self.store.set_meta(META_COOLDOWNS_JSON, &json);
+        if let Err(err) = self.try_set_cooldown(namespace, scope_key, duration_secs, reason, now) {
+            tracing::error!(error = %err, namespace, scope_key, "failed persisting autonomy cooldown");
         }
     }
 
     /// Clear an active cooldown marker early (e.g. operator override or recovery).
     pub fn clear_cooldown(&self, namespace: &str, scope_key: &str) {
         let _guard = write_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let mut list = self.load_cooldowns_locked();
-        let before = list.len();
-        list.retain(|c| {
-            !(c.namespace.eq_ignore_ascii_case(namespace)
-                && c.scope_key.eq_ignore_ascii_case(scope_key))
-        });
-        if list.len() != before
-            && let Ok(json) = serde_json::to_string(&list)
+        if let Err(err) =
+            self.store
+                .update_meta_json_tx::<Vec<AutonomyCooldownDto>, _, _>(META_COOLDOWNS_JSON, |list| {
+                    let before = list.len();
+                    list.retain(|c| {
+                        !(c.namespace.eq_ignore_ascii_case(namespace)
+                            && c.scope_key.eq_ignore_ascii_case(scope_key))
+                    });
+                    Ok((list.len() != before, ()))
+                })
         {
-            let _ = self.store.set_meta(META_COOLDOWNS_JSON, &json);
+            tracing::error!(error = %err, namespace, scope_key, "failed clearing autonomy cooldown");
         }
+    }
+
+    /// Mint a single-use, TTL-bound operator `ApprovalGrantDto` bound to `(address, patch_hash)`,
+    /// failing closed on corrupt metadata or persistence failure (`M5`).
+    pub fn try_mint_approval_grant(
+        &self,
+        address: SettingAddress,
+        patch_hash: impl Into<String>,
+        question_prompt_id: Option<String>,
+        granted_by: impl Into<String>,
+        ttl_secs: i64,
+        now: DateTime<Utc>,
+    ) -> std::result::Result<ApprovalGrantDto, String> {
+        let _guard = write_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let grant = ApprovalGrantDto {
+            grant_id: format!("agr-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
+            address,
+            patch_hash: patch_hash.into(),
+            question_prompt_id,
+            granted_by: granted_by.into(),
+            created_at: now,
+            expires_at: now + ChronoDuration::seconds(ttl_secs.clamp(60, 86_400)),
+            consumed_by_change_id: None,
+        };
+        let grant_clone = grant.clone();
+        self.store
+            .update_meta_json_tx::<Vec<ApprovalGrantDto>, _, _>(
+                META_APPROVAL_GRANTS_JSON,
+                |grants| {
+                    grants.insert(0, grant_clone.clone());
+                    // Prune expired consumed grants first, then cap length.
+                    grants.retain(|g| g.consumed_by_change_id.is_none() || now < g.expires_at);
+                    grants.truncate(MAX_RETAINED_APPROVAL_GRANTS);
+                    Ok((true, grant_clone))
+                },
+            )
+            .map_err(|e| e.to_string())
     }
 
     /// Mint a single-use, TTL-bound operator `ApprovalGrantDto` bound to `(address, patch_hash)`.
@@ -157,29 +219,35 @@ impl AutonomyEngine {
         ttl_secs: i64,
         now: DateTime<Utc>,
     ) -> ApprovalGrantDto {
-        let _guard = write_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let mut grants = self.load_grants_locked();
-        let grant = ApprovalGrantDto {
-            grant_id: format!("agr-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
-            address,
-            patch_hash: patch_hash.into(),
-            question_prompt_id,
-            granted_by: granted_by.into(),
-            created_at: now,
-            expires_at: now + ChronoDuration::seconds(ttl_secs.clamp(60, 86_400)),
-            consumed_by_change_id: None,
-        };
-        grants.insert(0, grant.clone());
-        // Prune expired consumed grants first, then cap length.
-        grants.retain(|g| g.consumed_by_change_id.is_none() || now < g.expires_at);
-        grants.truncate(MAX_RETAINED_APPROVAL_GRANTS);
-        if let Ok(json) = serde_json::to_string(&grants) {
-            let _ = self.store.set_meta(META_APPROVAL_GRANTS_JSON, &json);
+        let patch_hash_str = patch_hash.into();
+        let granted_by_str = granted_by.into();
+        match self.try_mint_approval_grant(
+            address.clone(),
+            patch_hash_str.clone(),
+            question_prompt_id.clone(),
+            granted_by_str.clone(),
+            ttl_secs,
+            now,
+        ) {
+            Ok(grant) => grant,
+            Err(err) => {
+                tracing::error!(error = %err, "failed persisting autonomy approval grant");
+                ApprovalGrantDto {
+                    grant_id: format!("agr-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
+                    address,
+                    patch_hash: patch_hash_str,
+                    question_prompt_id,
+                    granted_by: granted_by_str,
+                    created_at: now,
+                    expires_at: now + ChronoDuration::seconds(ttl_secs.clamp(60, 86_400)),
+                    consumed_by_change_id: None,
+                }
+            }
         }
-        grant
     }
 
-    /// Verify and atomically consume a server-issued `ApprovalGrantDto` for `(address, patch_hash)`.
+    /// Verify and atomically consume a server-issued `ApprovalGrantDto` for `(address, patch_hash)`
+    /// inside an `Immediate` DB transaction (`M5`).
     pub fn verify_and_consume_approval_grant(
         &self,
         grant_id: &str,
@@ -189,51 +257,71 @@ impl AutonomyEngine {
         now: DateTime<Utc>,
     ) -> std::result::Result<ApprovalGrantDto, String> {
         let _guard = write_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let mut grants = self.load_grants_locked();
-        let Some(grant) = grants
-            .iter_mut()
-            .find(|g| g.grant_id == grant_id.trim())
-        else {
-            return Err(format!(
-                "APPROVAL GRANT INVALID: grant `{grant_id}` does not exist."
-            ));
-        };
-        if let Some(ref prev_change) = grant.consumed_by_change_id {
-            return Err(format!(
-                "APPROVAL GRANT ALREADY CONSUMED: grant `{grant_id}` was already used by change `{prev_change}`."
-            ));
-        }
-        if now >= grant.expires_at {
-            return Err(format!(
-                "APPROVAL GRANT EXPIRED: grant `{grant_id}` expired at {}.",
-                grant.expires_at.to_rfc3339()
-            ));
-        }
-        if &grant.address != address {
-            return Err(format!(
-                "APPROVAL GRANT SCOPE MISMATCH: grant `{grant_id}` was issued for `{}` ({}) rather than `{}` ({}).",
-                grant.address.setting_key,
-                grant.address.canonical_scope_key(),
-                address.setting_key,
-                address.canonical_scope_key()
-            ));
-        }
-        if grant.patch_hash != patch_hash {
-            return Err(format!(
-                "APPROVAL GRANT PATCH MISMATCH: proposed setting values differ from what the operator approved in grant `{grant_id}`."
-            ));
-        }
-        grant.consumed_by_change_id = Some(change_id.to_string());
-        let consumed = grant.clone();
-        if let Ok(json) = serde_json::to_string(&grants) {
-            let _ = self.store.set_meta(META_APPROVAL_GRANTS_JSON, &json);
-        }
-        Ok(consumed)
+        let outcome = self
+            .store
+            .update_meta_json_tx::<Vec<ApprovalGrantDto>, _, std::result::Result<ApprovalGrantDto, String>>(
+                META_APPROVAL_GRANTS_JSON,
+                |grants| {
+                    let Some(grant) = grants
+                        .iter_mut()
+                        .find(|g| g.grant_id == grant_id.trim())
+                    else {
+                        return Ok((
+                            false,
+                            Err(format!(
+                                "APPROVAL GRANT INVALID: grant `{grant_id}` does not exist."
+                            )),
+                        ));
+                    };
+                    if let Some(ref prev_change) = grant.consumed_by_change_id {
+                        return Ok((
+                            false,
+                            Err(format!(
+                                "APPROVAL GRANT ALREADY CONSUMED: grant `{grant_id}` was already used by change `{prev_change}`."
+                            )),
+                        ));
+                    }
+                    if now >= grant.expires_at {
+                        return Ok((
+                            false,
+                            Err(format!(
+                                "APPROVAL GRANT EXPIRED: grant `{grant_id}` expired at {}.",
+                                grant.expires_at.to_rfc3339()
+                            )),
+                        ));
+                    }
+                    if &grant.address != address {
+                        return Ok((
+                            false,
+                            Err(format!(
+                                "APPROVAL GRANT SCOPE MISMATCH: grant `{grant_id}` was issued for `{}` ({}) rather than `{}` ({}).",
+                                grant.address.setting_key,
+                                grant.address.canonical_scope_key(),
+                                address.setting_key,
+                                address.canonical_scope_key()
+                            )),
+                        ));
+                    }
+                    if grant.patch_hash != patch_hash {
+                        return Ok((
+                            false,
+                            Err(format!(
+                                "APPROVAL GRANT PATCH MISMATCH: proposed setting values differ from what the operator approved in grant `{grant_id}`."
+                            )),
+                        ));
+                    }
+                    grant.consumed_by_change_id = Some(change_id.to_string());
+                    Ok((true, Ok(grant.clone())))
+                },
+            )
+            .map_err(|e| format!("APPROVAL GRANT STORAGE ERROR: {e}"))?;
+        outcome
     }
 
-    /// Persist a durable setting-change audit record (newest-first, capped at 250 entries).
+    /// Persist a durable setting-change audit record (newest-first, capped at 250 entries),
+    /// returning an explicit error instead of overwriting corrupt `cluster_meta` JSON (`M5`).
     #[allow(clippy::too_many_arguments)]
-    pub fn record_change(
+    pub fn try_record_change(
         &self,
         address: SettingAddress,
         actor: SettingActor,
@@ -243,9 +331,8 @@ impl AutonomyEngine {
         diff_summary: impl Into<String>,
         evidence: &ChangeEvidence,
         now: DateTime<Utc>,
-    ) -> SettingChangeRecordDto {
+    ) -> std::result::Result<SettingChangeRecordDto, String> {
         let _guard = write_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let mut records = self.load_changes_locked();
         let rec = SettingChangeRecordDto {
             change_id: format!("sc-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
             address,
@@ -266,12 +353,68 @@ impl AutonomyEngine {
             reverted_by_change_id: None,
             changed_at: now,
         };
-        records.insert(0, rec.clone());
-        records.truncate(MAX_RETAINED_SETTING_CHANGES);
-        if let Ok(json) = serde_json::to_string(&records) {
-            let _ = self.store.set_meta(META_SETTING_CHANGES_JSON, &json);
+        let rec_clone = rec.clone();
+        self.store
+            .update_meta_json_tx::<Vec<SettingChangeRecordDto>, _, _>(
+                META_SETTING_CHANGES_JSON,
+                |records| {
+                    records.insert(0, rec_clone.clone());
+                    records.truncate(MAX_RETAINED_SETTING_CHANGES);
+                    Ok((true, rec_clone))
+                },
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    /// Persist a durable setting-change audit record (newest-first, capped at 250 entries).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_change(
+        &self,
+        address: SettingAddress,
+        actor: SettingActor,
+        tier: AutonomyTier,
+        before_json: Value,
+        after_json: Value,
+        diff_summary: impl Into<String>,
+        evidence: &ChangeEvidence,
+        now: DateTime<Utc>,
+    ) -> SettingChangeRecordDto {
+        let diff_str = diff_summary.into();
+        match self.try_record_change(
+            address.clone(),
+            actor.clone(),
+            tier,
+            before_json.clone(),
+            after_json.clone(),
+            diff_str.clone(),
+            evidence,
+            now,
+        ) {
+            Ok(rec) => rec,
+            Err(err) => {
+                tracing::error!(error = %err, "failed persisting autonomy setting change record");
+                SettingChangeRecordDto {
+                    change_id: format!("sc-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
+                    address,
+                    actor,
+                    tier,
+                    before_json,
+                    after_json,
+                    diff_summary: diff_str,
+                    rationale: evidence.rationale.trim().to_string(),
+                    telemetry_evidence: evidence
+                        .telemetry_evidence
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string),
+                    proof_id: evidence.proof_id.clone(),
+                    approval_grant_id: evidence.approval_grant_id.clone(),
+                    reverted_by_change_id: None,
+                    changed_at: now,
+                }
+            }
         }
-        rec
     }
 
     /// List recent setting-change audit records, optionally filtered by `setting_key`.
@@ -281,7 +424,13 @@ impl AutonomyEngine {
         limit: usize,
     ) -> Vec<SettingChangeRecordDto> {
         let _guard = write_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let records = self.load_changes_locked();
+        let records = match self.load_changes_checked() {
+            Ok(v) => v,
+            Err(err) => {
+                tracing::error!(error = %err, "failed decoding autonomy setting changes metadata");
+                return Vec::new();
+            }
+        };
         records
             .into_iter()
             .filter(|r| {
@@ -296,53 +445,51 @@ impl AutonomyEngine {
     /// Look up one durable change record by `change_id` (e.g. for 1-click rollback).
     pub fn get_change(&self, change_id: &str) -> Option<SettingChangeRecordDto> {
         let _guard = write_lock().lock().unwrap_or_else(|e| e.into_inner());
-        self.load_changes_locked()
-            .into_iter()
-            .find(|r| r.change_id == change_id)
+        match self.load_changes_checked() {
+            Ok(records) => records.into_iter().find(|r| r.change_id == change_id),
+            Err(err) => {
+                tracing::error!(error = %err, "failed decoding autonomy setting changes metadata");
+                None
+            }
+        }
     }
 
     /// Mark an earlier `SettingChangeRecordDto` as reverted by `rollback_change_id`.
     pub fn mark_reverted(&self, original_change_id: &str, rollback_change_id: &str) -> bool {
         let _guard = write_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let mut records = self.load_changes_locked();
-        let Some(rec) = records
-            .iter_mut()
-            .find(|r| r.change_id == original_change_id)
-        else {
-            return false;
-        };
-        rec.reverted_by_change_id = Some(rollback_change_id.to_string());
-        if let Ok(json) = serde_json::to_string(&records) {
-            let _ = self.store.set_meta(META_SETTING_CHANGES_JSON, &json);
+        match self.store.update_meta_json_tx::<Vec<SettingChangeRecordDto>, _, _>(
+            META_SETTING_CHANGES_JSON,
+            |records| {
+                let Some(rec) = records
+                    .iter_mut()
+                    .find(|r| r.change_id == original_change_id)
+                else {
+                    return Ok((false, false));
+                };
+                rec.reverted_by_change_id = Some(rollback_change_id.to_string());
+                Ok((true, true))
+            },
+        ) {
+            Ok(found) => found,
+            Err(err) => {
+                tracing::error!(error = %err, "failed marking autonomy change reverted");
+                false
+            }
         }
-        true
     }
 
-    fn load_changes_locked(&self) -> Vec<SettingChangeRecordDto> {
+    fn load_changes_checked(&self) -> std::result::Result<Vec<SettingChangeRecordDto>, String> {
         self.store
-            .get_meta(META_SETTING_CHANGES_JSON)
-            .ok()
-            .flatten()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default()
+            .get_meta_json::<Vec<SettingChangeRecordDto>>(META_SETTING_CHANGES_JSON)
+            .map(|opt| opt.unwrap_or_default())
+            .map_err(|e| e.to_string())
     }
 
-    fn load_cooldowns_locked(&self) -> Vec<AutonomyCooldownDto> {
+    fn load_cooldowns_checked(&self) -> std::result::Result<Vec<AutonomyCooldownDto>, String> {
         self.store
-            .get_meta(META_COOLDOWNS_JSON)
-            .ok()
-            .flatten()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default()
-    }
-
-    fn load_grants_locked(&self) -> Vec<ApprovalGrantDto> {
-        self.store
-            .get_meta(META_APPROVAL_GRANTS_JSON)
-            .ok()
-            .flatten()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default()
+            .get_meta_json::<Vec<AutonomyCooldownDto>>(META_COOLDOWNS_JSON)
+            .map(|opt| opt.unwrap_or_default())
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -483,5 +630,32 @@ mod tests {
         assert!(budget.check_and_record("proj-a").is_ok());
         assert!(budget.check_and_record("proj-a").is_err());
         assert!(budget.check_and_record("proj-b").is_ok());
+    }
+
+    #[test]
+    fn phase3_m5_corrupt_autonomy_meta_fails_closed_without_overwriting() {
+        let store = Arc::new(DaemonStore::open_in_memory().unwrap());
+        store.set_meta(META_APPROVAL_GRANTS_JSON, "{corrupt-grants").unwrap();
+        let engine = AutonomyEngine::new(Arc::clone(&store));
+        let now = Utc::now();
+        let addr = SettingAddress::new(
+            "model.building",
+            SettingScope::BuildingSlot {
+                slot: "project_manager".into(),
+            },
+        );
+
+        let err = engine
+            .try_mint_approval_grant(addr.clone(), "hash-1", None, "operator", 300, now)
+            .unwrap_err();
+        assert!(
+            err.contains("corrupt cluster_meta JSON"),
+            "M5: try_mint_approval_grant must fail closed on corrupt JSON, got: {err}"
+        );
+        assert_eq!(
+            store.get_meta(META_APPROVAL_GRANTS_JSON).unwrap().as_deref(),
+            Some("{corrupt-grants"),
+            "M5: corrupt approval_grants metadata must NOT be overwritten"
+        );
     }
 }

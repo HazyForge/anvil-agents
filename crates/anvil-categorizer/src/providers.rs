@@ -572,14 +572,9 @@ impl LocalCodexOAuth {
                 obj.insert("id_token".into(), Value::String(idt.clone()));
             }
         }
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&root).unwrap_or_default())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-        }
-        std::fs::rename(&tmp, &self.path)
+        let bytes = serde_json::to_vec_pretty(&root)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        anvil_protocol::atomic_write_secret_file(&self.path, &bytes)
     }
 }
 
@@ -4158,5 +4153,40 @@ echo '{{"event":"result","result":{{"status":"SUCCESS","response":"ok_agy","usag
             !aargs.contains(":low"),
             "effort suffix must not be passed inside --model: {aargs}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn phase3_h12_codex_oauth_tokens_written_atomically_with_0600_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-codex-oauth-h12-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let auth_path = dir.join("auth.json");
+        let tokens = LocalCodexTokens {
+            access_token: "tok-access-secret".into(),
+            refresh_token: Some("tok-refresh-secret".into()),
+            account_id: Some("acct-1".into()),
+            id_token: None,
+            nested_tokens_object: true,
+        };
+        let oauth = LocalCodexOAuth {
+            path: auth_path.clone(),
+            cached: Arc::new(Mutex::new(tokens.clone())),
+        };
+        oauth
+            .persist_tokens(&tokens)
+            .expect("persist codex oauth tokens");
+        let mode = std::fs::metadata(&auth_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "H12: Codex OAuth token file must have 0o600 mode");
+        let entries: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        assert_eq!(entries, vec!["auth.json".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

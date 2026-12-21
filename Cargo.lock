@@ -175,6 +175,7 @@ dependencies = [
 name = "anvil-projects"
 version = "0.1.0"
 dependencies = [
+ "anvil-protocol",
  "anvil-tools",
  "async-trait",
  "chrono",

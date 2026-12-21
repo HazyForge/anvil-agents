@@ -74,10 +74,8 @@ pub fn load_or_create_node_identity(
 }
 
 fn write_identity_atomic(path: &Path, identity: &NodeIdentity) -> Result<()> {
-    let tmp = path.with_extension("json.tmp");
-    let json = serde_json::to_string_pretty(identity)?;
-    std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, path)?;
+    let json = serde_json::to_vec_pretty(identity)?;
+    anvil_protocol::atomic_write_file(path, &json)?;
     Ok(())
 }
 
@@ -103,4 +101,32 @@ fn detect_hostname() -> String {
         return raw.trim().to_string();
     }
     "anvil-host".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phase3_m6_corrupt_node_json_fails_closed_without_overwriting() {
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-identity-corrupt-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("node.json");
+        std::fs::write(&path, b"{corrupt-node-identity").unwrap();
+
+        let err = load_or_create_node_identity(Some(&dir), None, None).unwrap_err();
+        assert!(
+            err.to_string().contains("corrupt node identity"),
+            "M6: corrupt node.json must fail closed, got: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "{corrupt-node-identity",
+            "M6: corrupt node.json must never be overwritten"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

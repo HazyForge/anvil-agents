@@ -199,7 +199,10 @@ impl HistoryStore for SqliteHistoryStore {
             let metadata_json = serde_json::to_string(&message.metadata)?;
             let sender_wire = message.sender.as_str().to_string();
             let created_at_str = message.created_at.to_rfc3339();
-            conn.execute(
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
+            tx.execute(
                 "INSERT INTO history_messages (id, sender, content, created_at, metadata_json, destination)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
@@ -212,19 +215,22 @@ impl HistoryStore for SqliteHistoryStore {
                 ],
             )
             .map_err(sqlite_err)?;
-            let seq = conn.last_insert_rowid() as u64;
+            let seq = tx.last_insert_rowid() as u64;
             if fts_enabled {
-                let _ = conn.execute(
+                tx.execute(
                     "INSERT INTO history_messages_fts (rowid, content) VALUES (?1, ?2)",
                     params![seq as i64, &message.content],
-                );
+                )
+                .map_err(sqlite_err)?;
             }
-            let _ = conn.execute(
+            tx.execute(
                 "INSERT INTO chat_stacks (destination, title, created_at, updated_at)
                  VALUES (?1, '', ?2, ?2)
                  ON CONFLICT(destination) DO UPDATE SET updated_at = excluded.updated_at",
                 params![&dest, &created_at_str],
-            );
+            )
+            .map_err(sqlite_err)?;
+            tx.commit().map_err(sqlite_err)?;
             Ok(StoredMessage {
                 seq,
                 id: message.id,
@@ -634,6 +640,16 @@ impl HistoryStore for SqliteHistoryStore {
             }
 
             Ok(hits)
+        })
+        .await
+    }
+
+    async fn checkpoint_wal(&self, truncate: bool) -> Result<()> {
+        self.with_conn(move |conn| {
+            let mode = if truncate { "TRUNCATE" } else { "PASSIVE" };
+            conn.execute_batch(&format!("PRAGMA wal_checkpoint({mode});"))
+                .map_err(sqlite_err)?;
+            Ok(())
         })
         .await
     }

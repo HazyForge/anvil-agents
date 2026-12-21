@@ -1316,6 +1316,10 @@ async fn list_projects(
     .await
 }
 
+/// Explicit WebSocket message/frame caps enforced on all daemon WS upgrades (`H11`).
+const WS_MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+const WS_MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
 async fn ws_upgrade(
     ws: WebSocketUpgrade,
     State(state): State<Arc<HttpState>>,
@@ -1334,7 +1338,9 @@ async fn ws_upgrade(
     let initial_auth = authorize_client(&state, remote, &headers).ok();
     // Allow upgrade even if token will be presented in the first `Hello` frame,
     // or enforce immediately when no loopback/header auth is present on non-Hello frames.
-    ws.on_upgrade(move |socket| handle_ws(socket, state, remote, initial_auth))
+    ws.max_message_size(WS_MAX_MESSAGE_BYTES)
+        .max_frame_size(WS_MAX_FRAME_BYTES)
+        .on_upgrade(move |socket| handle_ws(socket, state, remote, initial_auth))
         .into_response()
 }
 
@@ -1345,19 +1351,81 @@ struct WsSubscription {
     min_seq: u64,
 }
 
+async fn send_ws_frame_bounded(
+    out_tx: &mpsc::Sender<DaemonWireFrame>,
+    frame: DaemonWireFrame,
+) -> bool {
+    tokio::time::timeout(crate::uds::SLOW_CONSUMER_SEND_TIMEOUT, out_tx.send(frame))
+        .await
+        .map_or(false, |r| r.is_ok())
+}
+
 async fn handle_ws(
-    mut socket: WebSocket,
+    socket: WebSocket,
     state: Arc<HttpState>,
     remote: SocketAddr,
     mut caller: Option<AuthenticatedCaller>,
 ) {
+    use futures_util::{SinkExt, StreamExt};
+
     let mut sub_rx = state.mesh.runtime().subscribe();
     let mut active_sub: Option<WsSubscription> = None;
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<DaemonWireFrame>();
+    let (out_tx, mut out_rx) =
+        mpsc::channel::<DaemonWireFrame>(crate::uds::outbound_wire_queue_cap());
+    let (pong_tx, mut pong_rx) = mpsc::channel::<axum::body::Bytes>(16);
     let session_id = format!("ws-{}", uuid::Uuid::new_v4().simple());
     let (disconnect_tx, mut disconnect_rx) = tokio::sync::oneshot::channel::<()>();
     let mut disconnect_tx_opt = Some(disconnect_tx);
     let mut session_registered = false;
+
+    let (mut ws_sink, mut ws_stream) = socket.split();
+    let writer_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                maybe_pong = pong_rx.recv() => {
+                    match maybe_pong {
+                        Some(payload) => {
+                            if tokio::time::timeout(
+                                crate::uds::SLOW_CONSUMER_SEND_TIMEOUT,
+                                ws_sink.send(Message::Pong(payload)),
+                            )
+                            .await
+                            .map_or(true, |r| r.is_err())
+                            {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                maybe_frame = out_rx.recv() => {
+                    match maybe_frame {
+                        Some(frame) => {
+                            if let Ok(text) = serde_json::to_string(&frame)
+                                && tokio::time::timeout(
+                                    crate::uds::SLOW_CONSUMER_SEND_TIMEOUT,
+                                    ws_sink.send(Message::Text(text.into())),
+                                )
+                                .await
+                                .map_or(true, |r| r.is_err())
+                            {
+                                break;
+                            }
+                        }
+                        None => {
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_secs(2),
+                                ws_sink.send(Message::Close(None)),
+                            )
+                            .await;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
 
     if let Some(ref c) = caller {
         let now = Utc::now();
@@ -1382,15 +1450,7 @@ async fn handle_ws(
     loop {
         tokio::select! {
             _ = &mut disconnect_rx => {
-                let _ = socket.send(Message::Close(None)).await;
                 break;
-            }
-            Some(frame) = out_rx.recv() => {
-                if let Ok(text) = serde_json::to_string(&frame)
-                    && socket.send(Message::Text(text.into())).await.is_err()
-                {
-                    break;
-                }
             }
             ev_res = sub_rx.recv(), if active_sub.is_some() => {
                 match ev_res {
@@ -1411,35 +1471,65 @@ async fn handle_ws(
                                 if env.event.is_durable() {
                                     sub.min_seq = sub.min_seq.max(env.cursor.seq);
                                 }
-                                let _ = out_tx.send(DaemonWireFrame::Event { envelope: env });
+                                match out_tx.try_send(DaemonWireFrame::Event { envelope: env }) {
+                                    Ok(()) => {}
+                                    Err(mpsc::error::TrySendError::Full(_)) => {
+                                        tracing::warn!(
+                                            session_id = %session_id,
+                                            remote = %remote,
+                                            "disconnecting slow WS subscriber (outbound queue full)"
+                                        );
+                                        break;
+                                    }
+                                    Err(mpsc::error::TrySendError::Closed(_)) => break,
+                                }
                             }
                         }
                     }
                     // ANV-08: Automatically backfill lagged durable events from SQLite.
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         if let Some(sub) = &mut active_sub {
-                            sub.min_seq = crate::uds::backfill_lagged_events(
+                            match crate::uds::backfill_lagged_events(
                                 state.mesh.runtime(),
                                 &sub.topics,
                                 sub.destination.as_deref(),
                                 sub.min_seq,
                                 &out_tx,
-                            );
+                            )
+                            .await
+                            {
+                                Ok(new_seq) => sub.min_seq = new_seq,
+                                Err(()) => {
+                                    tracing::warn!(
+                                        session_id = %session_id,
+                                        remote = %remote,
+                                        "disconnecting slow WS subscriber during lagged backfill"
+                                    );
+                                    break;
+                                }
+                            }
                         }
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
-            incoming = socket.recv() => {
+            incoming = ws_stream.next() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
                         let frame: ClientRequestFrame = match serde_json::from_str(&text) {
                             Ok(f) => f,
                             Err(err) => {
-                                let _ = out_tx.send(DaemonWireFrame::err(
-                                    "parse-error",
-                                    WireError::new(WireErrorCode::InvalidRequest, format!("invalid frame: {err}")),
-                                ));
+                                if !send_ws_frame_bounded(
+                                    &out_tx,
+                                    DaemonWireFrame::err(
+                                        "parse-error",
+                                        WireError::new(WireErrorCode::InvalidRequest, format!("invalid frame: {err}")),
+                                    ),
+                                )
+                                .await
+                                {
+                                    break;
+                                }
                                 continue;
                             }
                         };
@@ -1487,10 +1577,17 @@ async fn handle_ws(
                                 }
                             }
                             let Some(ref c) = caller else {
-                                let _ = out_tx.send(DaemonWireFrame::err(
-                                    frame.request_id,
-                                    WireError::new(WireErrorCode::Unauthorized, "missing or invalid device bearer token"),
-                                ));
+                                if !send_ws_frame_bounded(
+                                    &out_tx,
+                                    DaemonWireFrame::err(
+                                        frame.request_id,
+                                        WireError::new(WireErrorCode::Unauthorized, "missing or invalid device bearer token"),
+                                    ),
+                                )
+                                .await
+                                {
+                                    break;
+                                }
                                 continue;
                             };
                             if !session_registered {
@@ -1519,15 +1616,24 @@ async fn handle_ws(
                                 .runtime()
                                 .execute_request_with_scopes(frame, &c.scopes, c.device_id.as_deref())
                                 .await;
-                            let _ = out_tx.send(ack);
+                            if !send_ws_frame_bounded(&out_tx, ack).await {
+                                break;
+                            }
                             continue;
                         }
 
                         let Some(ref c) = caller else {
-                            let _ = out_tx.send(DaemonWireFrame::err(
-                                frame.request_id,
-                                WireError::new(WireErrorCode::Unauthorized, "unauthorized: send Hello with valid token or Authorization header"),
-                            ));
+                            if !send_ws_frame_bounded(
+                                &out_tx,
+                                DaemonWireFrame::err(
+                                    frame.request_id,
+                                    WireError::new(WireErrorCode::Unauthorized, "unauthorized: send Hello with valid token or Authorization header"),
+                                ),
+                            )
+                            .await
+                            {
+                                break;
+                            }
                             continue;
                         };
                         if session_registered {
@@ -1546,13 +1652,22 @@ async fn handle_ws(
                                     topics
                                 };
                                 let after_seq = since.map(|c| c.seq).unwrap_or(0);
-                                let last_seq = crate::uds::stream_paginated_replay(
+                                let Ok(last_seq) = crate::uds::stream_paginated_replay(
                                     state.mesh.runtime(),
                                     &resolved,
                                     destination.as_deref(),
                                     after_seq,
                                     &out_tx,
-                                );
+                                )
+                                .await
+                                else {
+                                    tracing::warn!(
+                                        session_id = %session_id,
+                                        remote = %remote,
+                                        "disconnecting slow WS subscriber during replay"
+                                    );
+                                    break;
+                                };
                                 active_sub = Some(WsSubscription {
                                     topics: resolved,
                                     destination,
@@ -1561,24 +1676,38 @@ async fn handle_ws(
                             }
                             ClientRequest::Unsubscribe => {
                                 active_sub = None;
-                                let _ = out_tx.send(DaemonWireFrame::ok(
-                                    frame.request_id,
-                                    ClientResponsePayload::Ack {
-                                        message: "unsubscribed".to_string(),
-                                    },
-                                ));
+                                if !send_ws_frame_bounded(
+                                    &out_tx,
+                                    DaemonWireFrame::ok(
+                                        frame.request_id,
+                                        ClientResponsePayload::Ack {
+                                            message: "unsubscribed".to_string(),
+                                        },
+                                    ),
+                                )
+                                .await
+                                {
+                                    break;
+                                }
                             }
                             _ => {
                                 let is_claim =
                                     matches!(frame.request, ClientRequest::ClaimPairingCode { .. });
                                 if is_claim && !check_pair_ip_rate_limit(&state, remote.ip()) {
-                                    let _ = out_tx.send(DaemonWireFrame::err(
-                                        frame.request_id,
-                                        WireError::new(
-                                            WireErrorCode::Unauthorized,
-                                            "too many failed pairing attempts; try again later",
+                                    if !send_ws_frame_bounded(
+                                        &out_tx,
+                                        DaemonWireFrame::err(
+                                            frame.request_id,
+                                            WireError::new(
+                                                WireErrorCode::Unauthorized,
+                                                "too many failed pairing attempts; try again later",
+                                            ),
                                         ),
-                                    ));
+                                    )
+                                    .await
+                                    {
+                                        break;
+                                    }
                                     continue;
                                 }
                                 let live_scopes = if c.device_id.is_some() {
@@ -1608,21 +1737,35 @@ async fn handle_ws(
                                     );
                                     record_pair_ip_outcome(&state, remote.ip(), ok);
                                 }
-                                let _ = out_tx.send(resp);
+                                if !send_ws_frame_bounded(&out_tx, resp).await {
+                                    break;
+                                }
                             }
                         }
                     }
                     Some(Ok(Message::Ping(p))) => {
-                        if socket.send(Message::Pong(p)).await.is_err() {
+                        if pong_tx.try_send(p).is_err() {
                             break;
                         }
                     }
                     Some(Ok(Message::Close(_))) | None => break,
+                    Some(Err(err)) => {
+                        tracing::debug!(
+                            session_id = %session_id,
+                            remote = %remote,
+                            error = %err,
+                            "closing WS session after transport error"
+                        );
+                        break;
+                    }
                     _ => {}
                 }
             }
         }
     }
+    drop(out_tx);
+    drop(pong_tx);
+    let _ = writer_task.await;
     if session_registered {
         state.mesh.runtime().unregister_active_session(&session_id);
     }
@@ -1885,8 +2028,23 @@ async fn peer_events(
     let rt = state.mesh.runtime();
     let head_cursor = rt.head_cursor();
     let state_epoch = rt.state_epoch();
-    let term_at_after_seq = rt.store().event_term_at_seq(q.after_seq).ok().flatten();
-    let min_retained_seq = rt.store().min_event_seq().ok().flatten().unwrap_or(0);
+    let store = Arc::clone(rt.store());
+    let after_seq = q.after_seq;
+    let limit = q.limit;
+    let db_res = tokio::task::spawn_blocking(move || {
+        let term_at_after_seq = store.event_term_at_seq(after_seq).ok().flatten();
+        let min_retained_seq = store.min_event_seq().ok().flatten().unwrap_or(0);
+        let events = store.all_events_after(after_seq, limit);
+        (term_at_after_seq, min_retained_seq, events)
+    })
+    .await;
+    let Ok((term_at_after_seq, min_retained_seq, events_res)) = db_res else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "event replication worker aborted" })),
+        )
+            .into_response();
+    };
     let term_diverged = q.after_seq > 0
         && q.after_seq_term
             .is_some_and(|ft| term_at_after_seq.is_some_and(|lt| lt != ft));
@@ -1897,7 +2055,7 @@ async fn peer_events(
         || q.state_epoch.is_some_and(|e| e != state_epoch)
         || term_diverged;
     let chat_activities = rt.active_chat_activities();
-    match rt.store().all_events_after(q.after_seq, q.limit) {
+    match events_res {
         Ok(events) => {
             let last_seq = events.last().map(|e| e.cursor.seq).unwrap_or(q.after_seq);
             let has_more = !events.is_empty() && last_seq < head_cursor.seq;
@@ -2057,7 +2215,9 @@ async fn peer_worker_ws(
         return code.into_response();
     }
     let rt = state.mesh.runtime().clone();
-    ws.on_upgrade(move |socket| serve_peer_worker_events_ws(rt, socket))
+    ws.max_message_size(WS_MAX_MESSAGE_BYTES)
+        .max_frame_size(WS_MAX_FRAME_BYTES)
+        .on_upgrade(move |socket| serve_peer_worker_events_ws(rt, socket))
 }
 
 async fn peer_ops_ws(
@@ -2073,7 +2233,9 @@ async fn peer_ops_ws(
     }
     let rt = state.mesh.runtime().clone();
     let has_token = state.mesh.cluster_token().is_some();
-    ws.on_upgrade(move |socket| serve_peer_ops_exec_ws(rt, has_token, socket))
+    ws.max_message_size(WS_MAX_MESSAGE_BYTES)
+        .max_frame_size(WS_MAX_FRAME_BYTES)
+        .on_upgrade(move |socket| serve_peer_ops_exec_ws(rt, has_token, socket))
 }
 
 async fn peer_ops_events_ws(
@@ -2085,7 +2247,9 @@ async fn peer_ops_events_ws(
         return code.into_response();
     }
     let rt = state.mesh.runtime().clone();
-    ws.on_upgrade(move |socket| serve_peer_ops_events_ws(rt, socket))
+    ws.max_message_size(WS_MAX_MESSAGE_BYTES)
+        .max_frame_size(WS_MAX_FRAME_BYTES)
+        .on_upgrade(move |socket| serve_peer_ops_events_ws(rt, socket))
 }
 
 async fn peer_browser_rpc(

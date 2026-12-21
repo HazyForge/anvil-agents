@@ -2582,8 +2582,13 @@ fn map_project_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Project>>
     let last_active_at: String = row.get(10)?;
 
     Ok((|| -> Result<Project> {
-        let mut properties: ProjectProperties = serde_json::from_str(&properties_json)
-            .unwrap_or_default();
+        let mut properties: ProjectProperties = if properties_json.trim().is_empty() {
+            ProjectProperties::default()
+        } else {
+            serde_json::from_str(&properties_json).map_err(|e| {
+                ProjectError::Store(format!("corrupt properties_json for project '{id}': {e}"))
+            })?
+        };
         if properties.git_repo.is_missing()
             && let Some(ref p) = repo_path
             && !p.trim().is_empty()
@@ -2766,7 +2771,15 @@ fn map_work_item_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<WorkIte
     let metadata_json: String = row.get(16).unwrap_or_else(|_| "{}".to_string());
 
     Ok((|| -> Result<WorkItem> {
-        let meta: WorkItemMetadata = serde_json::from_str(&metadata_json).unwrap_or_default();
+        let meta: WorkItemMetadata = if metadata_json.trim().is_empty() {
+            WorkItemMetadata::default()
+        } else {
+            serde_json::from_str(&metadata_json).map_err(|e| {
+                ProjectError::Store(format!(
+                    "corrupt metadata_json for work item '{project_id}/{id}': {e}"
+                ))
+            })?
+        };
         Ok(WorkItem {
             id: WorkItemId::new(id),
             project_id: ProjectId::new(project_id),
@@ -2924,5 +2937,185 @@ mod tests {
         assert_eq!(total_b, 5);
         assert_eq!(tail_b.first().unwrap().seq, 1);
         store.checkpoint_wal(true).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn phase3_m4_legacy_projects_db_schema_backfill() {
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-legacy-projects-db-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("projects.db");
+
+        // Pre-migration schema missing backfilled columns on projects, project_leases, work_items, project_threads.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE projects (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    aliases_json TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    repo_path TEXT,
+                    default_agent TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    last_active_at TEXT NOT NULL
+                );
+                CREATE TABLE project_leases (
+                    project_id TEXT NOT NULL,
+                    lease_id TEXT NOT NULL,
+                    thread_id TEXT NOT NULL,
+                    worker_id TEXT NOT NULL,
+                    harness_kind TEXT NOT NULL,
+                    stack_revision INTEGER NOT NULL,
+                    claimed_work_ids_json TEXT NOT NULL DEFAULT '[]',
+                    state TEXT NOT NULL,
+                    negotiation_round INTEGER NOT NULL DEFAULT 0,
+                    baseline_git_head TEXT,
+                    note TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (project_id, lease_id)
+                );
+                CREATE TABLE work_items (
+                    project_id TEXT NOT NULL,
+                    id TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    title TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    priority INTEGER NOT NULL,
+                    agent_name TEXT NOT NULL,
+                    source_message_ids_json TEXT NOT NULL DEFAULT '[]',
+                    steering_notes_json TEXT NOT NULL DEFAULT '[]',
+                    progress_note TEXT,
+                    result_summary TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (project_id, id)
+                );
+                CREATE TABLE project_threads (
+                    project_id TEXT NOT NULL,
+                    thread_id TEXT NOT NULL,
+                    worker_id TEXT NOT NULL,
+                    harness_kind TEXT NOT NULL,
+                    session_ref TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    ownership TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    active_tool TEXT,
+                    cursor INTEGER NOT NULL DEFAULT 0,
+                    rolling_summary TEXT NOT NULL DEFAULT '',
+                    active_work_ids_json TEXT NOT NULL DEFAULT '[]',
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (project_id, thread_id)
+                );",
+            )
+            .unwrap();
+        }
+
+        let store = SqliteProjectStore::open(&db_path).expect("backfill legacy projects.db");
+        let pid = ProjectId::new("legacy-app");
+        store
+            .upsert_project(&Project::new(pid.clone(), "Legacy App"))
+            .await
+            .unwrap();
+        let wi = store
+            .enqueue_work(
+                &pid,
+                NewWorkItem {
+                    title: "Verify backfilled schema".into(),
+                    prompt: "Works cleanly".into(),
+                    priority: 5,
+                    agent_name: None,
+                    origin: Some("user".into()),
+                    required_harness: Some("codex".into()),
+                    required_model: None,
+                    source_message_ids: Vec::new(),
+                    original_request: None,
+                    creation_reason: None,
+                    depends_on: Vec::new(),
+                    delivery_kind: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(wi.id.as_str(), "wi-1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn phase3_m5_corrupt_properties_and_metadata_json_fail_closed() {
+        let store = SqliteProjectStore::in_memory().unwrap();
+        let pid = ProjectId::new("corrupt-check");
+        store
+            .upsert_project(&Project::new(pid.clone(), "Corrupt Check"))
+            .await
+            .unwrap();
+        let wi = store
+            .enqueue_work(
+                &pid,
+                NewWorkItem {
+                    title: "Task".into(),
+                    prompt: "Body".into(),
+                    priority: 5,
+                    agent_name: None,
+                    origin: None,
+                    required_harness: None,
+                    required_model: None,
+                    source_message_ids: Vec::new(),
+                    original_request: None,
+                    creation_reason: None,
+                    depends_on: Vec::new(),
+                    delivery_kind: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        // Corrupt work_items.metadata_json -> MUST return Err instead of .unwrap_or_default().
+        store
+            .with_conn({
+                let pid_s = pid.to_string();
+                let wid_s = wi.id.to_string();
+                move |conn| {
+                    conn.execute(
+                        "UPDATE work_items SET metadata_json = '{corrupt' WHERE project_id = ?1 AND id = ?2",
+                        params![pid_s, wid_s],
+                    )
+                    .map_err(sqlite_err)?;
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+        let wi_err = store.get_work_item(&pid, &wi.id).await.unwrap_err();
+        assert!(
+            wi_err.to_string().contains("corrupt metadata_json"),
+            "M5: corrupt metadata_json must fail closed, got: {wi_err}"
+        );
+
+        // Corrupt projects.properties_json -> MUST return Err instead of .unwrap_or_default().
+        store
+            .with_conn({
+                let pid_s = pid.to_string();
+                move |conn| {
+                    conn.execute(
+                        "UPDATE projects SET properties_json = '{not-json' WHERE id = ?1",
+                        params![pid_s],
+                    )
+                    .map_err(sqlite_err)?;
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+        let proj_err = store.get_project(&pid).await.unwrap_err();
+        assert!(
+            proj_err.to_string().contains("corrupt properties_json"),
+            "M5: corrupt properties_json must fail closed, got: {proj_err}"
+        );
     }
 }

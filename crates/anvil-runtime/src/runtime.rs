@@ -2650,6 +2650,9 @@ impl AnvilRuntime {
         };
 
         // 3. Stop running builders, ingress/outbound buses, and background loops.
+        //    From this point onward, ANY error MUST execute the unified recovery block below to
+        //    roll back state AND unconditionally restart ingress, outbound bus, and background
+        //    loops so the daemon never stays wedged with torn-down tasks (`H1`).
         if let Ok(projects) = old_registry.list_projects().await {
             for p in projects {
                 let wid = p
@@ -2680,171 +2683,204 @@ impl AnvilRuntime {
             conflicts.clear();
         }
 
-        // Drop staged handles before moving staged files on disk (or hydrate live Postgres tables).
-        let (history, registry, rollback_dir) = if using_postgres {
-            let rdir_opt = if let (Some(dir), Some(sdir)) = (&self.data_dir, &staging_dir) {
-                let rdir = dir.join(format!(".restore-rollback-{}", uuid::Uuid::new_v4().simple()));
-                std::fs::create_dir_all(&rdir)?;
-                let cur_kb = dir.join("projects");
-                let bak_kb = rdir.join("projects");
-                if cur_kb.exists() {
-                    let _ = std::fs::rename(&cur_kb, &bak_kb);
-                }
-                let staged_kb = sdir.join("projects");
-                if staged_kb.exists() {
-                    std::fs::rename(&staged_kb, &cur_kb)?;
-                }
-                let _ = std::fs::remove_dir_all(sdir);
-                Some(rdir)
-            } else {
-                if let Some(ref sdir) = staging_dir {
+        let mut rollback_dir: Option<PathBuf> = None;
+        let mut sqlite_daemon_mutated = false;
+
+        let restore_outcome: Result<(
+            Arc<dyn HistoryStore>,
+            ProjectRegistry,
+            MessageIngress,
+            mpsc::UnboundedReceiver<anvil_messages::MessageBurst>,
+            BuiltPipelineStack,
+            BurstConfig,
+            u64,
+            BTreeMap<String, String>,
+        )> = async {
+            // 3b & 4. Swap disk/Postgres state and hydrate daemon runtime tables atomically.
+            let (history, registry, effective_conflicts) = if using_postgres {
+                let pg_pool = self.daemon_store.postgres_pool().ok_or_else(|| {
+                    RuntimeError::Storage(
+                        "postgres pool unavailable during atomic runtime restore".into(),
+                    )
+                })?;
+
+                let chats_pairs: Vec<(String, String)> = parsed_chats
+                    .iter()
+                    .map(|c| (c.destination.clone(), c.title.clone()))
+                    .collect();
+                let watermarks_pairs: Vec<(String, String)> = snapshot
+                    .watermarks
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                let ev_owned = snapshot.events.clone();
+                let pr_owned = snapshot.pending_replies.clone();
+                let qp_owned = parsed_qprompts.clone();
+                let idem_owned = parsed_idem_keys.clone();
+                let goals_owned = parsed_goals.clone();
+                let disp_owned = parsed_dispatches.clone();
+                let cp_owned = parsed_checkpoints.clone();
+                let sp_owned = parsed_spans.clone();
+                let iv_owned = parsed_interventions.clone();
+                let pd_owned = parsed_placements.clone();
+                let cn_owned = parsed_completion_notifs.clone();
+                let conf_owned = parsed_conflicts.clone();
+
+                // H1: Run history + projects + daemon table replacement inside ONE PostgreSQL
+                // ACID transaction. Any SQL error or injected fault automatically rolls back ALL
+                // 29 tables with zero partial state.
+                let effective_conflicts = crate::sql_backend::run_combined_pg_tx(
+                    pg_pool,
+                    true,
+                    move |tx| {
+                        Box::pin(async move {
+                            anvil_messages::PostgresHistoryStore::replace_all_in_tx(
+                                tx,
+                                parsed_msgs,
+                                &chats_pairs,
+                                expected_msgs,
+                            )
+                            .await
+                            .map_err(|e| {
+                                RuntimeError::Storage(format!("replace postgres history: {e}"))
+                            })?;
+                            anvil_projects::PostgresProjectStore::replace_all_in_tx(
+                                tx,
+                                &parsed_projects,
+                                &parsed_work_items,
+                                &parsed_leases,
+                                &parsed_threads,
+                                &parsed_harness_events,
+                                &parsed_agent_profiles,
+                                &parsed_schedules,
+                                &parsed_contexts,
+                                &watermarks_pairs,
+                            )
+                            .await
+                            .map_err(|e| {
+                                RuntimeError::Storage(format!("replace postgres projects: {e}"))
+                            })?;
+                            if std::env::var("ANVIL_TEST_FAIL_REPLACE_AT_STAGE")
+                                .ok()
+                                .as_deref()
+                                == Some("after_projects")
+                            {
+                                return Err(RuntimeError::Storage(
+                                    "injected fault at stage 'after_projects'".to_string(),
+                                ));
+                            }
+                            Ok(())
+                        })
+                    },
+                    move |tx| {
+                        let effective = DaemonStore::replace_runtime_tables_on_tx(
+                            &tx,
+                            &ev_owned,
+                            expected_events as u64,
+                            &pr_owned,
+                            &qp_owned,
+                            &idem_owned,
+                            &goals_owned,
+                            &disp_owned,
+                            &cp_owned,
+                            &sp_owned,
+                            &iv_owned,
+                            &pd_owned,
+                            &cn_owned,
+                            &conf_owned,
+                        )?;
+                        tx.commit()
+                            .map_err(|e| RuntimeError::Storage(format!("commit postgres restore: {e}")))?;
+                        Ok(effective)
+                    },
+                )
+                .await?;
+
+                // Sync PostgreSQL identity sequences strictly AFTER the ACID transaction commits
+                // (PostgreSQL `setval` is non-transactional and must never run before commit).
+                anvil_messages::PostgresHistoryStore::sync_sequence_on_pool(pg_pool)
+                    .await
+                    .map_err(|e| {
+                        RuntimeError::Storage(format!("sync postgres history sequence: {e}"))
+                    })?;
+                self.daemon_store.sync_postgres_sequences()?;
+
+                // Swap KB markdown directory only AFTER Postgres ACID commit succeeds.
+                if let (Some(dir), Some(sdir)) = (&self.data_dir, &staging_dir) {
+                    let rdir =
+                        dir.join(format!(".restore-rollback-{}", uuid::Uuid::new_v4().simple()));
+                    std::fs::create_dir_all(&rdir)?;
+                    rollback_dir = Some(rdir.clone());
+                    let cur_kb = dir.join("projects");
+                    let bak_kb = rdir.join("projects");
+                    if cur_kb.exists() {
+                        std::fs::rename(&cur_kb, &bak_kb)?;
+                    }
+                    let staged_kb = sdir.join("projects");
+                    if staged_kb.exists() {
+                        std::fs::rename(&staged_kb, &cur_kb)?;
+                    }
+                    let _ = std::fs::remove_dir_all(sdir);
+                } else if let Some(ref sdir) = staging_dir {
                     let _ = std::fs::remove_dir_all(sdir);
                 }
-                None
-            };
 
-            let pg_history = self.history();
-            let pg_project_store = Arc::clone(old_registry.store());
-            let kb: Arc<dyn KnowledgeBase> = match &self.data_dir {
-                Some(dir) => Arc::new(MarkdownKb::new(dir)),
-                None => Arc::new(InMemoryKnowledgeBase::new()),
-            };
-            let git = Arc::new(LocalGitLogReader::new());
-            let reg = ProjectRegistry::new(Arc::clone(&pg_project_store), kb, git);
-
-            pg_history
-                .clear_all()
-                .await
-                .map_err(|e| RuntimeError::Storage(format!("clear postgres history: {e}")))?;
-            pg_history
-                .bulk_restore(parsed_msgs)
-                .await
-                .map_err(|e| RuntimeError::Storage(format!("restore postgres messages: {e}")))?;
-            let restored_msg_count = pg_history
-                .count()
-                .await
-                .map_err(|e| RuntimeError::Storage(format!("verify postgres messages: {e}")))?;
-            if restored_msg_count as usize != expected_msgs {
-                return Err(RuntimeError::Storage(format!(
-                    "restored message count mismatch: expected {expected_msgs}, got {restored_msg_count}"
-                )));
-            }
-            for chat in parsed_chats {
-                let title = if chat.title.trim().is_empty() {
-                    None
-                } else {
-                    Some(chat.title.as_str())
+                let pg_history = self.history();
+                let pg_project_store = Arc::clone(old_registry.store());
+                let kb: Arc<dyn KnowledgeBase> = match &self.data_dir {
+                    Some(dir) => Arc::new(MarkdownKb::new(dir)),
+                    None => Arc::new(InMemoryKnowledgeBase::new()),
                 };
-                pg_history
-                    .register_chat_stack(&chat.destination, title)
-                    .await
-                    .map_err(|e| RuntimeError::Storage(format!("restore postgres chat_stack: {e}")))?;
-            }
-            pg_project_store
-                .clear_all()
-                .await
-                .map_err(|e| RuntimeError::Storage(format!("clear postgres projects: {e}")))?;
-            for proj in &parsed_projects {
-                pg_project_store
-                    .upsert_project(proj)
-                    .await
-                    .map_err(|e| RuntimeError::Storage(format!("restore postgres project: {e}")))?;
-            }
-            for wi in &parsed_work_items {
-                pg_project_store
-                    .upsert_work_item(wi)
-                    .await
-                    .map_err(|e| RuntimeError::Storage(format!("restore postgres work_item: {e}")))?;
-            }
-            for lease in &parsed_leases {
-                pg_project_store
-                    .upsert_lease_replicated(lease)
-                    .await
-                    .map_err(|e| RuntimeError::Storage(format!("restore postgres lease: {e}")))?;
-            }
-            for thread in &parsed_threads {
-                pg_project_store
-                    .upsert_thread(thread)
-                    .await
-                    .map_err(|e| RuntimeError::Storage(format!("restore postgres thread: {e}")))?;
-            }
-            pg_project_store
-                .upsert_harness_events_batch(&parsed_harness_events)
-                .await
-                .map_err(|e| RuntimeError::Storage(format!("restore postgres harness_events: {e}")))?;
-            for profile in &parsed_agent_profiles {
-                pg_project_store
-                    .upsert_agent_profile(profile)
-                    .await
-                    .map_err(|e| RuntimeError::Storage(format!("restore postgres agent_profile: {e}")))?;
-            }
-            for task in &parsed_schedules {
-                pg_project_store
-                    .upsert_scheduled_task(task)
-                    .await
-                    .map_err(|e| RuntimeError::Storage(format!("restore postgres schedule: {e}")))?;
-            }
-            for ctx in &parsed_contexts {
-                pg_project_store
-                    .upsert_composable_context(ctx)
-                    .await
-                    .map_err(|e| RuntimeError::Storage(format!("restore postgres context: {e}")))?;
-            }
-            for (pid, wid) in &snapshot.watermarks {
-                pg_project_store
-                    .set_stack_drain_watermark(&ProjectId::new(pid.clone()), wid)
-                    .await
-                    .map_err(|e| RuntimeError::Storage(format!("restore postgres watermark: {e}")))?;
-            }
-            (pg_history, reg, rdir_opt)
-        } else {
-            let (staged_history, staged_registry) = staged_pair.ok_or_else(|| {
-                RuntimeError::Internal(
-                    "unexpected empty staging state during snapshot restore".into(),
-                )
-            })?;
-            if let (Some(dir), Some(sdir)) = (&self.data_dir, &staging_dir) {
-                drop(staged_history);
-                drop(staged_registry);
-                let rdir = dir.join(format!(".restore-rollback-{}", uuid::Uuid::new_v4().simple()));
-                std::fs::create_dir_all(&rdir)?;
-                let move_files = |src_root: &std::path::Path, dst_root: &std::path::Path| -> std::io::Result<()> {
-                    for rel in [
-                        "messages.db",
-                        "messages.db-wal",
-                        "messages.db-shm",
-                        "projects.db",
-                        "projects.db-wal",
-                        "projects.db-shm",
-                        "projects",
-                    ] {
-                        let src = src_root.join(rel);
-                        let dst = dst_root.join(rel);
-                        if src.exists() {
-                            if dst.exists() {
-                                if dst.is_dir() {
-                                    let _ = std::fs::remove_dir_all(&dst);
-                                } else {
-                                    let _ = std::fs::remove_file(&dst);
+                let git = Arc::new(LocalGitLogReader::new());
+                let reg = ProjectRegistry::new(pg_project_store, kb, git);
+                (pg_history, reg, effective_conflicts)
+            } else {
+                let (staged_history, staged_registry) = staged_pair.ok_or_else(|| {
+                    RuntimeError::Internal(
+                        "unexpected empty staging state during snapshot restore".into(),
+                    )
+                })?;
+                let (history, registry) = if let (Some(dir), Some(sdir)) =
+                    (&self.data_dir, &staging_dir)
+                {
+                    drop(staged_history);
+                    drop(staged_registry);
+                    let rdir =
+                        dir.join(format!(".restore-rollback-{}", uuid::Uuid::new_v4().simple()));
+                    std::fs::create_dir_all(&rdir)?;
+                    rollback_dir = Some(rdir.clone());
+                    let move_files =
+                        |src_root: &std::path::Path, dst_root: &std::path::Path| -> std::io::Result<()> {
+                            for rel in [
+                                "messages.db",
+                                "messages.db-wal",
+                                "messages.db-shm",
+                                "projects.db",
+                                "projects.db-wal",
+                                "projects.db-shm",
+                                "projects",
+                            ] {
+                                let src = src_root.join(rel);
+                                let dst = dst_root.join(rel);
+                                if src.exists() {
+                                    if dst.exists() {
+                                        if dst.is_dir() {
+                                            let _ = std::fs::remove_dir_all(&dst);
+                                        } else {
+                                            let _ = std::fs::remove_file(&dst);
+                                        }
+                                    }
+                                    std::fs::rename(&src, &dst)?;
                                 }
                             }
-                            std::fs::rename(&src, &dst)?;
-                        }
-                    }
-                    Ok(())
-                };
-                move_files(dir, &rdir)?;
-                if let Err(swap_err) = move_files(sdir, dir) {
-                    let _ = move_files(&rdir, dir);
-                    let _ = std::fs::remove_dir_all(&rdir);
+                            Ok(())
+                        };
+                    move_files(dir, &rdir)?;
+                    move_files(sdir, dir).map_err(|swap_err| {
+                        RuntimeError::Storage(format!("atomic snapshot swap failed: {swap_err}"))
+                    })?;
                     let _ = std::fs::remove_dir_all(sdir);
-                    return Err(RuntimeError::Storage(format!(
-                        "atomic snapshot swap failed (previous state restored): {swap_err}"
-                    )));
-                }
-                let _ = std::fs::remove_dir_all(sdir);
 
-                let open_res: Result<(Arc<dyn HistoryStore>, ProjectRegistry)> = (|| {
                     let h: Arc<dyn HistoryStore> = Arc::new(
                         SqliteHistoryStore::open(dir.join("messages.db"))
                             .map_err(|e| RuntimeError::Storage(format!("reopen messages.db: {e}")))?,
@@ -2855,258 +2891,246 @@ impl AnvilRuntime {
                     );
                     let kb: Arc<dyn KnowledgeBase> = Arc::new(MarkdownKb::new(dir));
                     let git = Arc::new(LocalGitLogReader::new());
-                    Ok((h, ProjectRegistry::new(ps, kb, git)))
-                })();
-                match open_res {
-                    Ok((h, reg)) => (h, reg, Some(rdir)),
-                    Err(open_err) => {
-                        let _ = move_files(&rdir, dir);
-                        let _ = std::fs::remove_dir_all(&rdir);
-                        return Err(open_err);
-                    }
-                }
-            } else {
-                (staged_history, staged_registry, None)
-            }
-        };
+                    (h, ProjectRegistry::new(ps, kb, git))
+                } else {
+                    (staged_history, staged_registry)
+                };
 
-        // 4. Hydrate daemon_store tables (rolling back everything cleanly if any error occurs).
-        let daemon_restore_res: Result<()> = (|| {
-            self.daemon_store.clear_runtime_tables()?;
-            let _ = self.daemon_store.insert_replicated_events_batch(&snapshot.events)?;
-            let restored_ev_count = self.daemon_store.count_events()?;
-            if restored_ev_count != expected_events {
-                return Err(RuntimeError::Storage(format!(
-                    "restored event count mismatch: expected {expected_events}, got {restored_ev_count}"
-                )));
-            }
-            for pending in snapshot.pending_replies {
-                self.daemon_store.upsert_pending_reply(&pending)?;
-            }
-            for qp_row in parsed_qprompts {
-                self.daemon_store
-                    .upsert_question_prompt(&qp_row.prompt, qp_row.message_id.as_deref())?;
-            }
-            self.daemon_store.restore_idempotency_keys(&parsed_idem_keys)?;
-            self.daemon_store.replace_global_goals(&parsed_goals)?;
-            self.daemon_store.replace_goal_dispatches(&parsed_dispatches)?;
-            for cp in &parsed_checkpoints {
-                self.daemon_store.upsert_execution_checkpoint(cp)?;
-            }
-            for sp in &parsed_spans {
-                self.daemon_store.upsert_execution_span(sp)?;
-            }
-            for iv in &parsed_interventions {
-                self.daemon_store.upsert_intervention(iv)?;
-            }
-            for pd in &parsed_placements {
-                self.daemon_store.insert_placement_decision(pd)?;
-            }
-            for notif in &parsed_completion_notifs {
-                if let (Some(pid), Some(wid)) = (
-                    notif.get("project_id").and_then(|v| v.as_str()),
-                    notif.get("work_item_id").and_then(|v| v.as_str()),
-                ) {
-                    let mid = notif.get("message_id").and_then(|v| v.as_str());
-                    let ts = notif
-                        .get("delivered_at")
-                        .and_then(|v| v.as_str())
-                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                        .map(|d| d.with_timezone(&Utc))
-                        .unwrap_or_else(Utc::now);
-                    let _ = self
-                        .daemon_store
-                        .record_completion_notification(pid, wid, mid, ts);
-                }
-            }
-            let effective_conflicts = if parsed_conflicts.is_empty() {
-                self.daemon_store
-                    .rebuild_open_workspace_sync_conflicts_from_events()
-                    .unwrap_or_default()
-            } else {
-                parsed_conflicts.clone()
+                let effective_conflicts = self.daemon_store.replace_runtime_tables_atomic(
+                    &snapshot.events,
+                    expected_events as u64,
+                    &snapshot.pending_replies,
+                    &parsed_qprompts,
+                    &parsed_idem_keys,
+                    &parsed_goals,
+                    &parsed_dispatches,
+                    &parsed_checkpoints,
+                    &parsed_spans,
+                    &parsed_interventions,
+                    &parsed_placements,
+                    &parsed_completion_notifs,
+                    &parsed_conflicts,
+                )?;
+                sqlite_daemon_mutated = true;
+                (history, registry, effective_conflicts)
             };
-            self.daemon_store
-                .replace_workspace_sync_conflicts(&effective_conflicts)?;
+
             if let Ok(mut map) = self.workspace_sync_conflicts.write() {
                 map.clear();
                 for conflict in &effective_conflicts {
                     map.insert(conflict.conflict_id.clone(), conflict.clone());
                 }
             }
-            Ok(())
-        })();
 
-        if let Err(daemon_err) = daemon_restore_res {
-            let _ = self.daemon_store.clear_runtime_tables();
-            let _ = self.daemon_store.insert_replicated_events_batch(&prev_events);
-            for p in prev_pending_replies {
-                let _ = self.daemon_store.upsert_pending_reply(&p);
+            let next_gd_cfg = snapshot
+                .goal_director_config
+                .unwrap_or_default()
+                .clamped();
+            let _ = self.update_goal_director_config(next_gd_cfg);
+            if let Some(kb) = snapshot.model_expertise_kb {
+                self.persist_model_expertise_kb_local(&kb);
             }
-            for qp in prev_qprompts {
-                let _ = self
-                    .daemon_store
-                    .upsert_question_prompt(&qp.prompt, qp.message_id.as_deref());
-            }
-            let _ = self.daemon_store.restore_idempotency_keys(&prev_idem_keys);
-            let _ = self.daemon_store.replace_global_goals(&prev_goals);
-            let _ = self.daemon_store.replace_goal_dispatches(&prev_dispatches);
-            for cp in &prev_checkpoints {
-                let _ = self.daemon_store.upsert_execution_checkpoint(cp);
-            }
-            if let Ok(mut map) = self.workspace_sync_conflicts.write() {
-                map.clear();
-                for conflict in &prev_conflicts {
-                    let _ = self.daemon_store.upsert_workspace_sync_conflict(conflict);
-                    map.insert(conflict.conflict_id.clone(), conflict.clone());
+
+            // 5. Restore building models, burst config, and build new ingress/pipeline stack BEFORE
+            //    committing the swap to `self.core` so even a respawn error rolls back cleanly (`H1`).
+            let restored_models = self.apply_building_models_state(snapshot.building_models);
+            let (next_burst, next_chk) = match snapshot.burst_config {
+                Some(bc) => {
+                    let candidate = BurstConfig {
+                        quiet_window: Duration::from_millis(bc.quiet_window_ms),
+                        max_window: Duration::from_millis(bc.max_window_ms),
+                        max_messages: bc.max_messages,
+                    };
+                    if candidate.validate().is_ok() {
+                        (candidate, bc.checkpoint_interval_secs)
+                    } else {
+                        (default_burst.clone(), default_chk)
+                    }
                 }
-            }
-            drop(history);
-            drop(registry);
-            if let (Some(dir), Some(rdir)) = (&self.data_dir, &rollback_dir) {
-                for rel in [
-                    "messages.db",
-                    "messages.db-wal",
-                    "messages.db-shm",
-                    "projects.db",
-                    "projects.db-wal",
-                    "projects.db-shm",
-                    "projects",
-                ] {
-                    let cur = dir.join(rel);
-                    if cur.exists() {
-                        if cur.is_dir() {
-                            let _ = std::fs::remove_dir_all(&cur);
-                        } else {
-                            let _ = std::fs::remove_file(&cur);
+                None => (default_burst.clone(), default_chk),
+            };
+
+            let (ingress, burst_rx) =
+                MessageIngress::spawn(Arc::clone(&history), next_burst.clone())
+                    .map_err(|e| RuntimeError::Internal(format!("respawn ingress: {e}")))?;
+
+            let stack = match build_pipeline_stack(
+                self,
+                &self.identity.node_id,
+                self.enable_live_llm,
+                self.outbound_batch_config,
+                &self.ai_components,
+                Arc::clone(&history),
+                registry.clone(),
+                old_workers.clone(),
+            ) {
+                Ok(s) => s,
+                Err(err) => {
+                    let _ = ingress.shutdown().await;
+                    return Err(err);
+                }
+            };
+
+            Ok((
+                history,
+                registry,
+                ingress,
+                burst_rx,
+                stack,
+                next_burst,
+                next_chk,
+                restored_models,
+            ))
+        }
+        .await;
+
+        let (
+            history,
+            registry,
+            ingress,
+            burst_rx,
+            BuiltPipelineStack {
+                outbound_bus,
+                pipeline,
+                final_organizer,
+            },
+            next_burst,
+            next_chk,
+            restored_models,
+        ) = match restore_outcome {
+            Ok(ok) => ok,
+            Err(restore_err) => {
+                // H1: Guaranteed cleanup, rollback, and loop restart on EVERY post-teardown error!
+                if let Some(ref sdir) = staging_dir {
+                    let _ = std::fs::remove_dir_all(sdir);
+                }
+                if !using_postgres && sqlite_daemon_mutated {
+                    let _ = self.daemon_store.replace_runtime_tables_atomic(
+                        &prev_events,
+                        prev_events.len() as u64,
+                        &prev_pending_replies,
+                        &prev_qprompts,
+                        &prev_idem_keys,
+                        &prev_goals,
+                        &prev_dispatches,
+                        &prev_checkpoints,
+                        &[],
+                        &[],
+                        &[],
+                        &[],
+                        &prev_conflicts,
+                    );
+                }
+                if let Ok(mut map) = self.workspace_sync_conflicts.write() {
+                    map.clear();
+                    for conflict in &prev_conflicts {
+                        map.insert(conflict.conflict_id.clone(), conflict.clone());
+                    }
+                }
+                if let (Some(dir), Some(rdir)) = (&self.data_dir, &rollback_dir) {
+                    let rels: &[&str] = if using_postgres {
+                        &["projects"]
+                    } else {
+                        &[
+                            "messages.db",
+                            "messages.db-wal",
+                            "messages.db-shm",
+                            "projects.db",
+                            "projects.db-wal",
+                            "projects.db-shm",
+                            "projects",
+                        ]
+                    };
+                    for rel in rels {
+                        let bak = rdir.join(rel);
+                        if bak.exists() {
+                            let cur = dir.join(rel);
+                            if cur.exists() {
+                                if cur.is_dir() {
+                                    let _ = std::fs::remove_dir_all(&cur);
+                                } else {
+                                    let _ = std::fs::remove_file(&cur);
+                                }
+                            }
+                            let _ = std::fs::rename(&bak, &cur);
                         }
                     }
-                    let bak = rdir.join(rel);
-                    if bak.exists() {
-                        let _ = std::fs::rename(&bak, &cur);
-                    }
+                    let _ = std::fs::remove_dir_all(rdir);
                 }
-                let _ = std::fs::remove_dir_all(rdir);
-            }
-            let prev_history: Arc<dyn HistoryStore> = if using_postgres {
-                self.history()
-            } else {
-                match &self.data_dir {
-                    Some(dir) => Arc::new(
-                        SqliteHistoryStore::open(dir.join("messages.db")).unwrap_or_else(|_| {
-                            SqliteHistoryStore::in_memory().expect("fallback history")
-                        }),
-                    ),
-                    None => self.history(),
-                }
-            };
-            let prev_reg = if using_postgres {
-                old_registry.clone()
-            } else {
-                match &self.data_dir {
-                    Some(dir) => {
-                        let ps: Arc<dyn ProjectStore> = Arc::new(
-                            SqliteProjectStore::open(dir.join("projects.db")).unwrap_or_else(|_| {
-                                SqliteProjectStore::in_memory().expect("fallback projects")
+                let prev_history: Arc<dyn HistoryStore> = if using_postgres {
+                    self.history()
+                } else {
+                    match &self.data_dir {
+                        Some(dir) => Arc::new(
+                            SqliteHistoryStore::open(dir.join("messages.db")).unwrap_or_else(|_| {
+                                SqliteHistoryStore::in_memory().expect("fallback history")
                             }),
-                        );
-                        ProjectRegistry::new(
-                            ps,
-                            Arc::new(MarkdownKb::new(dir)),
-                            Arc::new(LocalGitLogReader::new()),
-                        )
+                        ),
+                        None => self.history(),
                     }
-                    None => old_registry.clone(),
-                }
-            };
-            if let Ok((rb_ingress, rb_burst_rx)) =
-                MessageIngress::spawn(Arc::clone(&prev_history), default_burst.clone())
-                && let Ok(rb_stack) = build_pipeline_stack(
-                    self,
-                    &self.identity.node_id,
-                    self.enable_live_llm,
-                    self.outbound_batch_config,
-                    &self.ai_components,
-                    Arc::clone(&prev_history),
-                    prev_reg.clone(),
-                    old_workers.clone(),
-                )
-            {
-                let (ftx, frx) = mpsc::unbounded_channel();
-                let (atx, arx) = mpsc::unbounded_channel();
+                };
+                let prev_reg = if using_postgres {
+                    old_registry.clone()
+                } else {
+                    match &self.data_dir {
+                        Some(dir) => {
+                            let ps: Arc<dyn ProjectStore> = Arc::new(
+                                SqliteProjectStore::open(dir.join("projects.db")).unwrap_or_else(
+                                    |_| SqliteProjectStore::in_memory().expect("fallback projects"),
+                                ),
+                            );
+                            ProjectRegistry::new(
+                                ps,
+                                Arc::new(MarkdownKb::new(dir)),
+                                Arc::new(LocalGitLogReader::new()),
+                            )
+                        }
+                        None => old_registry.clone(),
+                    }
+                };
+                if let Ok((rb_ingress, rb_burst_rx)) =
+                    MessageIngress::spawn(Arc::clone(&prev_history), default_burst.clone())
+                    && let Ok(rb_stack) = build_pipeline_stack(
+                        self,
+                        &self.identity.node_id,
+                        self.enable_live_llm,
+                        self.outbound_batch_config,
+                        &self.ai_components,
+                        Arc::clone(&prev_history),
+                        prev_reg.clone(),
+                        old_workers.clone(),
+                    )
                 {
-                    let mut g = self.core.write().expect("runtime core lock");
-                    g.history = prev_history;
-                    g.registry = prev_reg;
-                    g.ingress = rb_ingress;
-                    g.outbound_bus = rb_stack.outbound_bus;
-                    g.floor_tx = ftx;
-                    g.agent_wake_tx = atx;
+                    let (ftx, frx) = mpsc::unbounded_channel();
+                    let (atx, arx) = mpsc::unbounded_channel();
+                    {
+                        let mut g = self.core.write().expect("runtime core lock");
+                        g.history = prev_history;
+                        g.registry = prev_reg;
+                        g.ingress = rb_ingress;
+                        g.outbound_bus = rb_stack.outbound_bus;
+                        g.floor_tx = ftx;
+                        g.agent_wake_tx = atx;
+                    }
+                    self.spawn_background_loops(
+                        rb_burst_rx,
+                        frx,
+                        arx,
+                        rb_stack.pipeline,
+                        rb_stack.final_organizer,
+                        default_chk,
+                    )
+                    .await;
                 }
-                self.spawn_background_loops(
-                    rb_burst_rx,
-                    frx,
-                    arx,
-                    rb_stack.pipeline,
-                    rb_stack.final_organizer,
-                    default_chk,
-                )
-                .await;
+                return Err(RuntimeError::Storage(format!(
+                    "snapshot restoration failed and rolled back cleanly to previous state: {restore_err}"
+                )));
             }
-            return Err(RuntimeError::Storage(format!(
-                "snapshot restoration failed and rolled back cleanly to previous state: {daemon_err}"
-            )));
-        }
+        };
 
         if let Some(ref rdir) = rollback_dir {
             let _ = std::fs::remove_dir_all(rdir);
         }
-
-        let next_gd_cfg = snapshot
-            .goal_director_config
-            .unwrap_or_default()
-            .clamped();
-        let _ = self.update_goal_director_config(next_gd_cfg);
-        if let Some(kb) = snapshot.model_expertise_kb {
-            self.persist_model_expertise_kb_local(&kb);
-        }
-
-        // 5. Restore building models & burst config.
-        let restored_models = self.apply_building_models_state(snapshot.building_models);
-        let (next_burst, next_chk) = match snapshot.burst_config {
-            Some(bc) => {
-                let candidate = BurstConfig {
-                    quiet_window: Duration::from_millis(bc.quiet_window_ms),
-                    max_window: Duration::from_millis(bc.max_window_ms),
-                    max_messages: bc.max_messages,
-                };
-                if candidate.validate().is_ok() {
-                    (candidate, bc.checkpoint_interval_secs)
-                } else {
-                    (default_burst, default_chk)
-                }
-            }
-            None => (default_burst, default_chk),
-        };
-
-        let (ingress, burst_rx) =
-            MessageIngress::spawn(Arc::clone(&history), next_burst.clone())
-                .map_err(|e| RuntimeError::Internal(format!("respawn ingress: {e}")))?;
-
-        let BuiltPipelineStack {
-            outbound_bus,
-            pipeline,
-            final_organizer,
-        } = build_pipeline_stack(
-            self,
-            &self.identity.node_id,
-            self.enable_live_llm,
-            self.outbound_batch_config,
-            &self.ai_components,
-            Arc::clone(&history),
-            registry.clone(),
-            old_workers.clone(),
-        )?;
         let (floor_tx, floor_rx) = mpsc::unbounded_channel();
         let (agent_wake_tx, agent_wake_rx) = mpsc::unbounded_channel();
 
@@ -3242,8 +3266,11 @@ impl AnvilRuntime {
                             "source profile '{src_id}' not found"
                         )));
                     }
-                    self.profiles
-                        .load_profile_state(&src_id)?
+                    let profiles = Arc::clone(&self.profiles);
+                    let src_c = src_id.clone();
+                    tokio::task::spawn_blocking(move || profiles.load_profile_state(&src_c))
+                        .await
+                        .map_err(|e| RuntimeError::Internal(format!("load profile task: {e}")))??
                         .unwrap_or_else(|| {
                             build_empty_snapshot(
                                 &self.identity.node_id,
@@ -3269,19 +3296,29 @@ impl AnvilRuntime {
                         )
                     })?
                     .to_string();
-                let stored = self.profiles.load_snapshot(&snap_id)?;
+                let profiles = Arc::clone(&self.profiles);
+                let snap_c = snap_id.clone();
+                let stored = tokio::task::spawn_blocking(move || profiles.load_snapshot(&snap_c))
+                    .await
+                    .map_err(|e| RuntimeError::Internal(format!("load snapshot task: {e}")))??;
                 (stored.state, Some(snap_id), Some(stored.meta.source_profile_id))
             }
         };
 
-        let created = self.profiles.create_profile(
-            name,
-            description.unwrap_or_default(),
-            tags,
-            origin_snapshot_id,
-            origin_profile_id,
-            initial_state,
-        )?;
+        let profiles = Arc::clone(&self.profiles);
+        let desc_owned = description.unwrap_or_default();
+        let created = tokio::task::spawn_blocking(move || {
+            profiles.create_profile(
+                name,
+                desc_owned,
+                tags,
+                origin_snapshot_id,
+                origin_profile_id,
+                initial_state,
+            )
+        })
+        .await
+        .map_err(|e| RuntimeError::Internal(format!("create profile task: {e}")))??;
 
         if switch_immediately {
             self.switch_profile_locked(&created.id).await?;
@@ -3323,24 +3360,33 @@ impl AnvilRuntime {
         // 1. Auto-checkpoint the outgoing active profile and verify completeness BEFORE switching (`ANV-03`).
         let outgoing_snapshot = self.export_snapshot_inner().await?;
         verify_snapshot_completeness(&outgoing_snapshot)?;
-        self.profiles
-            .save_profile_state(&current_id, &outgoing_snapshot)?;
+        {
+            let profiles = Arc::clone(&self.profiles);
+            let cur_c = current_id.clone();
+            tokio::task::spawn_blocking(move || profiles.save_profile_state(&cur_c, &outgoing_snapshot))
+                .await
+                .map_err(|e| RuntimeError::Internal(format!("save profile task: {e}")))??;
+        }
 
         // 2. Load and verify the target profile's saved runtime state (or clean empty snapshot if brand-new).
         let target_epoch = self.state_epoch().saturating_add(1);
-        let mut target_state = self
-            .profiles
-            .load_profile_state(&target_meta.id)?
-            .unwrap_or_else(|| {
-                build_empty_snapshot(
-                    &self.identity.node_id,
-                    self.leadership.current_term(),
-                    target_epoch,
-                    Some(target_meta.id.clone()),
-                    Some(target_meta.name.clone()),
-                    Some(self.current_burst_snapshot()),
-                )
-            });
+        let loaded_target = {
+            let profiles = Arc::clone(&self.profiles);
+            let tid_c = target_meta.id.clone();
+            tokio::task::spawn_blocking(move || profiles.load_profile_state(&tid_c))
+                .await
+                .map_err(|e| RuntimeError::Internal(format!("load target profile task: {e}")))??
+        };
+        let mut target_state = loaded_target.unwrap_or_else(|| {
+            build_empty_snapshot(
+                &self.identity.node_id,
+                self.leadership.current_term(),
+                target_epoch,
+                Some(target_meta.id.clone()),
+                Some(target_meta.name.clone()),
+                Some(self.current_burst_snapshot()),
+            )
+        });
         verify_snapshot_completeness(&target_state)?;
         target_state.state_epoch = target_epoch;
         target_state.active_profile_id = Some(target_meta.id.clone());
@@ -3359,7 +3405,13 @@ impl AnvilRuntime {
             )),
         )
         .await?;
-        self.profiles.set_active_profile(&target_meta.id)?;
+        {
+            let profiles = Arc::clone(&self.profiles);
+            let tid_c = target_meta.id.clone();
+            tokio::task::spawn_blocking(move || profiles.set_active_profile(&tid_c))
+                .await
+                .map_err(|e| RuntimeError::Internal(format!("set active profile task: {e}")))??;
+        }
         Ok(())
     }
 
@@ -3382,7 +3434,11 @@ impl AnvilRuntime {
 
     pub async fn delete_profile(&self, profile_id: &str) -> Result<ProfileCatalogDto> {
         let _lifecycle = self.lifecycle_lock.lock().await;
-        let removed = self.profiles.delete_profile(profile_id)?;
+        let profiles = Arc::clone(&self.profiles);
+        let pid_c = profile_id.to_string();
+        let removed = tokio::task::spawn_blocking(move || profiles.delete_profile(&pid_c))
+            .await
+            .map_err(|e| RuntimeError::Internal(format!("delete profile task: {e}")))??;
         if !removed {
             return Err(RuntimeError::NotFound(format!(
                 "profile '{profile_id}' not found"
@@ -3417,17 +3473,22 @@ impl AnvilRuntime {
     ) -> Result<RuntimeSnapshotDto> {
         let (active_id, active_name) = self.profiles.active_profile_info();
         let state = self.export_snapshot().await?;
-        let _ = self.profiles.save_profile_state(&active_id, &state);
-        let meta = self.profiles.save_snapshot_with_options(
-            name,
-            description,
-            tags,
-            active_id,
-            active_name,
-            state,
-            incremental,
-            base_snapshot_id,
-        )?;
+        let profiles = Arc::clone(&self.profiles);
+        let meta = tokio::task::spawn_blocking(move || {
+            let _ = profiles.save_profile_state(&active_id, &state);
+            profiles.save_snapshot_with_options(
+                name,
+                description,
+                tags,
+                active_id,
+                active_name,
+                state,
+                incremental,
+                base_snapshot_id,
+            )
+        })
+        .await
+        .map_err(|e| RuntimeError::Internal(format!("capture snapshot task: {e}")))??;
         let _ = self.emit_event(DaemonEvent::ProfilesCatalogChanged);
         Ok(meta)
     }
@@ -3441,23 +3502,37 @@ impl AnvilRuntime {
         backup_current: bool,
     ) -> Result<ProfileCatalogDto> {
         let _lifecycle = self.lifecycle_lock.lock().await;
-        let stored = self.profiles.load_snapshot(snapshot_id)?;
+        let stored = {
+            let profiles = Arc::clone(&self.profiles);
+            let sid_c = snapshot_id.to_string();
+            tokio::task::spawn_blocking(move || profiles.load_snapshot(&sid_c))
+                .await
+                .map_err(|e| RuntimeError::Internal(format!("load snapshot task: {e}")))??
+        };
         verify_snapshot_completeness(&stored.state)?;
         let (active_id, active_name) = self.profiles.active_profile_info();
 
         if backup_current {
             let current_state = self.export_snapshot_inner().await?;
-            self.profiles.save_snapshot(
-                Some(format!("Auto-backup ({active_name}) before {}", stored.meta.name)),
-                Some(format!(
-                    "Automatic safety backup captured before revisiting snapshot '{}'",
-                    stored.meta.id
-                )),
-                vec!["auto-backup".to_string(), "recovery".to_string()],
-                active_id.clone(),
-                active_name.clone(),
-                current_state,
-            )?;
+            let profiles = Arc::clone(&self.profiles);
+            let aid_c = active_id.clone();
+            let aname_c = active_name.clone();
+            let sname_c = stored.meta.name.clone();
+            let sid_c = stored.meta.id.clone();
+            tokio::task::spawn_blocking(move || {
+                profiles.save_snapshot(
+                    Some(format!("Auto-backup ({aname_c}) before {sname_c}")),
+                    Some(format!(
+                        "Automatic safety backup captured before revisiting snapshot '{sid_c}'"
+                    )),
+                    vec!["auto-backup".to_string(), "recovery".to_string()],
+                    aid_c,
+                    aname_c,
+                    current_state,
+                )
+            })
+            .await
+            .map_err(|e| RuntimeError::Internal(format!("auto-backup snapshot task: {e}")))??;
         }
 
         let target_epoch = self.state_epoch().saturating_add(1);
@@ -3478,8 +3553,13 @@ impl AnvilRuntime {
             )),
         )
         .await?;
-        self.profiles
-            .save_profile_state(&active_id, &checkpoint_copy)?;
+        {
+            let profiles = Arc::clone(&self.profiles);
+            let aid_c = active_id.clone();
+            tokio::task::spawn_blocking(move || profiles.save_profile_state(&aid_c, &checkpoint_copy))
+                .await
+                .map_err(|e| RuntimeError::Internal(format!("save profile state task: {e}")))??;
+        }
 
         let live_summary = self.live_profile_summary().await;
         Ok(self
@@ -3494,15 +3574,23 @@ impl AnvilRuntime {
         description: Option<String>,
         tags: Option<Vec<String>>,
     ) -> Result<RuntimeSnapshotDto> {
-        let updated = self
-            .profiles
-            .update_snapshot(snapshot_id, name, description, tags)?;
+        let profiles = Arc::clone(&self.profiles);
+        let sid_c = snapshot_id.to_string();
+        let updated = tokio::task::spawn_blocking(move || {
+            profiles.update_snapshot(&sid_c, name, description, tags)
+        })
+        .await
+        .map_err(|e| RuntimeError::Internal(format!("update snapshot task: {e}")))??;
         let _ = self.emit_event(DaemonEvent::ProfilesCatalogChanged);
         Ok(updated)
     }
 
     pub async fn delete_snapshot(&self, snapshot_id: &str) -> Result<ProfileCatalogDto> {
-        let removed = self.profiles.delete_snapshot(snapshot_id)?;
+        let profiles = Arc::clone(&self.profiles);
+        let sid_c = snapshot_id.to_string();
+        let removed = tokio::task::spawn_blocking(move || profiles.delete_snapshot(&sid_c))
+            .await
+            .map_err(|e| RuntimeError::Internal(format!("delete snapshot task: {e}")))??;
         if !removed {
             return Err(RuntimeError::NotFound(format!(
                 "snapshot '{snapshot_id}' not found"
@@ -18822,46 +18910,122 @@ impl AnvilRuntime {
         }
     }
 
-    /// Truncate SQLite WAL files cleanly during daemon shutdown so `-wal` files don't grow across restarts.
+    /// Truncate SQLite WAL files cleanly during daemon shutdown so `-wal` files don't grow across
+    /// restarts (`daemon.db`, `projects.db`, and `messages.db`) (`M7`).
     pub async fn checkpoint_wal_for_shutdown(&self) {
-        let _ = self.daemon_store.checkpoint_wal(true);
+        let store = Arc::clone(&self.daemon_store);
+        let _ = tokio::task::spawn_blocking(move || store.checkpoint_wal(true)).await;
         let _ = self.registry().checkpoint_wal(true).await;
+        let _ = self.history().checkpoint_wal(true).await;
     }
 
-    /// Periodic long-term storage hygiene pass:
+    /// Periodic long-term storage hygiene pass (`M7`):
     /// - Caps automatic recovery snapshots (`auto-backup`) without touching manual snapshots.
     /// - Caps per-project `harness_events` and global `daemon_events` tail (protecting any online
     ///   follower's `last_applied_seq` so live peers never get forced to full-snapshot).
-    /// - Checkpoints SQLite WAL files (`daemon.db` and `projects.db`) so `-wal` stays small.
+    /// - Prunes expired/capped rows across high-churn operational tables (`execution_spans`,
+    ///   `idempotency_keys`, `pairing_codes`, `pending_replies`, `question_prompts`,
+    ///   `goal_dispatches`, `specialist_report_handoffs`, `inbox_dismissals`, `watcher_cooldowns`).
+    /// - Cleans orphaned `.staging/` artifact dirs and stale `.restore-*` / `.restore-rollback-*` dirs.
+    /// - Checkpoints SQLite WAL files (`daemon.db`, `projects.db`, and `messages.db`) so `-wal` stays bounded.
     pub async fn run_storage_maintenance_pass(&self) {
         const MAX_RETAINED_HARNESS_EVENTS_PER_PROJECT: usize = 5_000;
         const MAX_RETAINED_DAEMON_EVENTS: usize = 25_000;
 
-        let pruned_backups = self
-            .profiles
-            .prune_auto_backups(crate::profiles::DEFAULT_MAX_AUTO_BACKUPS);
+        let profiles = Arc::clone(&self.profiles);
+        let pruned_backups = tokio::task::spawn_blocking(move || {
+            profiles.prune_auto_backups(crate::profiles::DEFAULT_MAX_AUTO_BACKUPS)
+        })
+        .await
+        .unwrap_or(0);
+
         let pruned_harness = self
             .registry()
             .prune_harness_events(MAX_RETAINED_HARNESS_EVENTS_PER_PROJECT)
             .await
             .unwrap_or(0);
         let protected_seq = self.leadership.min_online_voting_peer_seq();
-        let pruned_events = self
-            .daemon_store
-            .prune_old_events(MAX_RETAINED_DAEMON_EVENTS, protected_seq)
-            .unwrap_or(0);
+        let store = Arc::clone(&self.daemon_store);
+        let (pruned_events, pruned_ops) = tokio::task::spawn_blocking(move || {
+            let evs = store
+                .prune_old_events(MAX_RETAINED_DAEMON_EVENTS, protected_seq)
+                .unwrap_or(0);
+            let ops = store
+                .prune_operational_tables(Utc::now())
+                .unwrap_or_default();
+            let _ = store.checkpoint_wal(true);
+            (evs, ops)
+        })
+        .await
+        .unwrap_or_default();
 
-        let _ = self.daemon_store.checkpoint_wal(true);
+        let artifact_store = self.artifact_store.clone();
+        let data_dir_opt = self.data_dir.clone();
+        let pruned_orphan_dirs = tokio::task::spawn_blocking(move || {
+            let mut count =
+                artifact_store.cleanup_stale_staging_and_temps(Duration::from_secs(24 * 3600));
+            if let Some(ref dir) = data_dir_opt {
+                count += Self::cleanup_stale_restore_dirs(dir, Duration::from_secs(3600));
+            }
+            count
+        })
+        .await
+        .unwrap_or(0);
+
         let _ = self.registry().checkpoint_wal(true).await;
+        let _ = self.history().checkpoint_wal(true).await;
 
-        if pruned_backups > 0 || pruned_harness > 0 || pruned_events > 0 {
+        if pruned_backups > 0
+            || pruned_harness > 0
+            || pruned_events > 0
+            || pruned_ops.total() > 0
+            || pruned_orphan_dirs > 0
+        {
             tracing::info!(
                 pruned_backups,
                 pruned_harness,
                 pruned_events,
-                "storage maintenance sweeper reclaimed old telemetry & auto-backups"
+                pruned_operational = pruned_ops.total(),
+                pruned_orphan_dirs,
+                "storage maintenance sweeper reclaimed old telemetry, operational rows, orphan dirs & auto-backups"
             );
         }
+    }
+
+    /// Clean orphaned `.restore-*` / `.restore-rollback-*` / `.staging-*` directories left in
+    /// `data_dir` by interrupted snapshot restores (`M7`), never touching directories newer than `max_age`.
+    pub(crate) fn cleanup_stale_restore_dirs(data_dir: &std::path::Path, max_age: Duration) -> usize {
+        let Ok(entries) = std::fs::read_dir(data_dir) else {
+            return 0;
+        };
+        let now = std::time::SystemTime::now();
+        let mut removed = 0usize;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if !(name_str.starts_with(".restore-") || name_str.starts_with(".staging-")) {
+                continue;
+            }
+            let path = entry.path();
+            let is_old = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| now.duration_since(t).ok())
+                .is_some_and(|age| age >= max_age);
+            if !is_old {
+                continue;
+            }
+            let ok = if path.is_dir() {
+                std::fs::remove_dir_all(&path).is_ok()
+            } else {
+                std::fs::remove_file(&path).is_ok()
+            };
+            if ok {
+                removed += 1;
+            }
+        }
+        removed
     }
 
     async fn spawn_background_loops(
@@ -31127,6 +31291,74 @@ mod builder_error_tests {
         );
         rt.leadership().set_takeover_reconciliation(false);
 
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn phase3_m7_storage_maintenance_truncates_messages_wal_prunes_tables_and_orphan_dirs() {
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-rt-m7-maint-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rt = AnvilRuntime::start(AnvilRuntimeConfig {
+            data_dir: Some(dir.clone()),
+            node_id: Some("node-m7".into()),
+            enable_live_llm: false,
+            ..AnvilRuntimeConfig::default()
+        })
+        .await
+        .expect("start runtime");
+
+        // Write messages so messages.db-wal is populated.
+        for i in 0..10 {
+            rt.history()
+                .append(anvil_messages::InboundMessage::user(format!(
+                    "WAL checkpoint test message #{i}"
+                )))
+                .await
+                .unwrap();
+        }
+        let wal_path = dir.join("messages.db-wal");
+        assert!(
+            std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0) > 0,
+            "messages.db-wal should have uncheckpointed frames before maintenance"
+        );
+
+        // Seed an expired idempotency key in daemon.db.
+        let old_ts = (Utc::now() - chrono::Duration::days(15)).to_rfc3339();
+        rt.store()
+            .restore_idempotency_keys(&[crate::event_log::StoredIdempotencyRow {
+                key: "expired-idem-m7".into(),
+                response_json: "{}".into(),
+                created_at: old_ts,
+            }])
+            .unwrap();
+
+        // Seed an orphan .restore-old dir (verified via helper with 0s max_age).
+        let orphan_restore = dir.join(".restore-rollback-orphan");
+        std::fs::create_dir_all(&orphan_restore).unwrap();
+        assert_eq!(
+            AnvilRuntime::cleanup_stale_restore_dirs(&dir, Duration::from_secs(0)),
+            1,
+            "M7: stale .restore-* orphan directory must be cleaned"
+        );
+        assert!(!orphan_restore.exists());
+
+        // Run full storage maintenance pass -> truncates messages.db-wal and prunes expired rows!
+        rt.run_storage_maintenance_pass().await;
+        let wal_len_after = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(
+            wal_len_after, 0,
+            "M7: run_storage_maintenance_pass must truncate messages.db-wal (got {wal_len_after} bytes)"
+        );
+        assert!(
+            rt.store().get_idempotency("expired-idem-m7").unwrap().is_none(),
+            "M7: run_storage_maintenance_pass must prune expired idempotency_keys"
+        );
+
+        rt.checkpoint_wal_for_shutdown().await;
         rt.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }

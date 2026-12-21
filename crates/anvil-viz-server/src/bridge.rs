@@ -3207,11 +3207,18 @@ impl LiveBridge {
             (guard.events.len(), guard.baseline_count, approx)
         };
         let active_new_event_count = active_event_count.saturating_sub(baseline_event_count);
-        let archive_state = self.archive_state.read().await.clone().or_else(|| {
-            self.archives
-                .load_profile_state(&profile_id)
-                .filter(|st| st.state_epoch == state_epoch)
-        });
+        let archive_state = match self.archive_state.read().await.clone() {
+            Some(st) => Some(st),
+            None => {
+                let store = self.archives.clone();
+                let pid = profile_id.clone();
+                tokio::task::spawn_blocking(move || store.load_profile_state(&pid))
+                    .await
+                    .ok()
+                    .flatten()
+                    .filter(|st| st.state_epoch == state_epoch)
+            }
+        };
         let archives = self.list_event_archives().await?;
         Ok(EventArchiveOverviewDto {
             active_event_count,
@@ -3421,13 +3428,18 @@ impl LiveBridge {
             event_offsets_ms: archived_offsets,
         };
 
-        let prev_state = self
-            .archive_state
-            .read()
-            .await
-            .clone()
-            .or_else(|| self.archives.load_profile_state(&profile_id))
-            .filter(|s| s.state_epoch == state_epoch);
+        let prev_state = match self.archive_state.read().await.clone() {
+            Some(st) => Some(st),
+            None => {
+                let store = self.archives.clone();
+                let pid = profile_id.clone();
+                tokio::task::spawn_blocking(move || store.load_profile_state(&pid))
+                    .await
+                    .ok()
+                    .flatten()
+            }
+        }
+        .filter(|s| s.state_epoch == state_epoch);
 
         let store = self.archives.clone();
         let pid_clone = profile_id.clone();
