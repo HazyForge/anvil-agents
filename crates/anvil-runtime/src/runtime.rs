@@ -40,9 +40,10 @@ use anvil_messages::{
 use anvil_project_manager::{
     AgentQuestionAdmission, HarnessProjectOrganizer, ProjectArtifactFeedbackRequest,
     ProjectArtifactIngestRequest, ProjectArtifactPort, ProjectArtifactProducerPort,
-    ProjectArtifactProducerRequest, ProjectBuilderQuestionAction, ProjectBuilderQuestionPort,
-    ProjectHumanTrierPort, ProjectSystemOpsPort, ProjectSystemOpsReport, ProjectSystemOpsRequest,
-    compose_project_contexts_for_agent, sync_all_projects_stack_contracts,
+    ProjectArtifactProducerRequest, ProjectAttachedToolsPort, ProjectBuilderQuestionAction,
+    ProjectBuilderQuestionPort, ProjectHumanTrierPort, ProjectSystemOpsPort,
+    ProjectSystemOpsReport, ProjectSystemOpsRequest, compose_project_contexts_for_agent,
+    sync_all_projects_stack_contracts,
 };
 use anvil_projects::{
     AgentProfile, AgentTrigger, ArtifactPurgeSummary, ArtifactRetentionPolicy, ArtifactSourceKind,
@@ -444,6 +445,8 @@ pub struct AnvilRuntime {
     ai_components: ResolvedAiComponents,
     daemon_store: Arc<DaemonStore>,
     prompt_overrides: crate::prompt_overrides::PromptOverrideManager,
+    attached_tools: crate::attached_tools::EntityAttachedToolManager,
+    self_build_info: Arc<std::sync::RwLock<Option<anvil_protocol::NodeBuildInfo>>>,
     profiles: Arc<ProfileCatalogStore>,
     core: Arc<std::sync::RwLock<RuntimeCore>>,
     lifecycle_lock: Arc<Mutex<()>>,
@@ -729,6 +732,8 @@ impl AnvilRuntime {
             Arc::clone(&daemon_store),
             live_prompt_registry.clone(),
         );
+        let attached_tools =
+            crate::attached_tools::EntityAttachedToolManager::new(Arc::clone(&daemon_store));
 
         // Resolve live LLM components or injected test overrides once (reused across fast resets).
         let ai_components = resolve_ai_components(
@@ -837,6 +842,8 @@ impl AnvilRuntime {
             ai_components: ai_components.clone(),
             daemon_store,
             prompt_overrides,
+            attached_tools,
+            self_build_info: Arc::new(std::sync::RwLock::new(None)),
             profiles,
             core: Arc::new(std::sync::RwLock::new(core)),
             lifecycle_lock: Arc::new(Mutex::new(())),
@@ -4967,6 +4974,31 @@ impl AnvilRuntime {
     /// Durable live system prompt override & entity privilege governance manager.
     pub fn prompt_overrides(&self) -> &crate::prompt_overrides::PromptOverrideManager {
         &self.prompt_overrides
+    }
+
+    pub fn attached_tools(&self) -> &crate::attached_tools::EntityAttachedToolManager {
+        &self.attached_tools
+    }
+
+    /// Running daemon build metadata (`git_sha`, version, build timestamp, target triple),
+    /// populated by `anvil-agentd` on startup.
+    pub fn self_build_info(&self) -> Option<anvil_protocol::NodeBuildInfo> {
+        self.self_build_info.read().ok().and_then(|g| g.clone())
+    }
+
+    /// Register the running daemon's compile-time build identity and verify any pending
+    /// self-update receipt from a prior detached restart.
+    pub async fn register_self_build_info(&self, build: anvil_protocol::NodeBuildInfo) {
+        if let Ok(mut guard) = self.self_build_info.write() {
+            *guard = Some(build.clone());
+        }
+        crate::attached_tools::verify_pending_self_update_on_boot(self, &build).await;
+    }
+
+    pub fn project_attached_tools_bridge(&self) -> Arc<dyn ProjectAttachedToolsPort> {
+        Arc::new(crate::attached_tools::RuntimeProjectAttachedToolsPort::new(
+            self.clone(),
+        ))
     }
 
     /// Resolve a system prompt ID against active hot-reloaded overrides, falling back cleanly
@@ -11461,6 +11493,9 @@ impl AnvilRuntime {
             | ClientRequest::InvokeEfficiencyArchitect { .. }
             | ClientRequest::CreateCustomEntity { .. }
             | ClientRequest::UpdateEntityPrivileges { .. }
+            | ClientRequest::ListEntityAttachedTools { .. }
+            | ClientRequest::UpsertEntityAttachedTool { .. }
+            | ClientRequest::DeleteEntityAttachedTool { .. }
             | ClientRequest::SendChatAside { .. }
             | ClientRequest::ListChatAsides { .. }
             | ClientRequest::ClearChatAside { .. }) => {
@@ -15515,6 +15550,62 @@ impl AnvilRuntime {
                     ),
                 }
             }
+            ClientRequest::ListEntityAttachedTools { entity_id } => {
+                let tools = match entity_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(eid) => self.attached_tools.list_for_entity(eid),
+                    None => self.attached_tools.list_all(),
+                };
+                DaemonWireFrame::ok(
+                    req_id,
+                    ClientResponsePayload::Json(json!({
+                        "ok": true,
+                        "entity_id": entity_id,
+                        "tools": tools,
+                        "builtin_attachable_tools": crate::attached_tools::builtin_attachable_tools_catalog(),
+                    })),
+                )
+            }
+            ClientRequest::UpsertEntityAttachedTool { request } => {
+                match self.attached_tools.upsert_tool(
+                    anvil_protocol::SettingActor::operator("operator", "studio"),
+                    request,
+                    Utc::now(),
+                ) {
+                    Ok(saved) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::Json(json!({
+                            "ok": true,
+                            "tool": saved,
+                        })),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::InvalidRequest, err),
+                    ),
+                }
+            }
+            ClientRequest::DeleteEntityAttachedTool {
+                entity_id,
+                tool_name,
+            } => match self.attached_tools.delete_tool(
+                anvil_protocol::SettingActor::operator("operator", "studio"),
+                &entity_id,
+                &tool_name,
+            ) {
+                Ok(deleted) => DaemonWireFrame::ok(
+                    req_id,
+                    ClientResponsePayload::Json(json!({
+                        "ok": true,
+                        "entity_id": entity_id,
+                        "tool_name": tool_name,
+                        "deleted": deleted,
+                    })),
+                ),
+                Err(err) => DaemonWireFrame::err(
+                    req_id,
+                    WireError::new(WireErrorCode::InvalidRequest, err),
+                ),
+            },
             ClientRequest::SendChatAside {
                 destination,
                 thread_id,
@@ -22780,6 +22871,8 @@ fn build_pipeline_on_existing_bus(
     let pm_artifact_bridge: Arc<dyn ProjectArtifactPort> = runtime.project_artifact_bridge();
     let pm_producer_bridge: Arc<dyn ProjectArtifactProducerPort> =
         runtime.project_artifact_producer_bridge(ai.building_models.clone());
+    let pm_attached_tools_bridge: Arc<dyn ProjectAttachedToolsPort> =
+        runtime.project_attached_tools_bridge();
 
     let final_organizer: Option<Arc<dyn ProjectStackOrganizer>> =
         ai.organizer.clone().or_else(|| {
@@ -22795,6 +22888,7 @@ fn build_pipeline_on_existing_bus(
                             .with_builder_questions(Arc::clone(&pm_builder_q_bridge))
                             .with_artifacts(Arc::clone(&pm_artifact_bridge))
                             .with_artifact_producer(Arc::clone(&pm_producer_bridge))
+                            .with_attached_tools(Arc::clone(&pm_attached_tools_bridge))
                             .with_browser_mcp(Arc::new(
                                 crate::browser::RuntimeSpecialistBrowserMcpPort,
                             ))
@@ -23302,6 +23396,7 @@ pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
         | ClientRequest::GetClusterCapacityReport { .. }
         | ClientRequest::GetClusterUpdateStatus
         | ClientRequest::ListAgentDirectory
+        | ClientRequest::ListEntityAttachedTools { .. }
         | ClientRequest::ListPromptOverrides
         | ClientRequest::GetPromptHistory { .. }
         | ClientRequest::ListInterAgentMessages { .. }
@@ -23423,7 +23518,9 @@ pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
         | ClientRequest::UpsertPromptOverride { .. }
         | ClientRequest::RevertPromptOverride { .. }
         | ClientRequest::CreateCustomEntity { .. }
-        | ClientRequest::UpdateEntityPrivileges { .. } => AuthScope::Admin,
+        | ClientRequest::UpdateEntityPrivileges { .. }
+        | ClientRequest::UpsertEntityAttachedTool { .. }
+        | ClientRequest::DeleteEntityAttachedTool { .. } => AuthScope::Admin,
     }
 }
 
@@ -23560,6 +23657,9 @@ pub fn request_requires_leader(req: &ClientRequest) -> bool {
             | ClientRequest::InvokeEfficiencyArchitect { .. }
             | ClientRequest::CreateCustomEntity { .. }
             | ClientRequest::UpdateEntityPrivileges { .. }
+            | ClientRequest::ListEntityAttachedTools { .. }
+            | ClientRequest::UpsertEntityAttachedTool { .. }
+            | ClientRequest::DeleteEntityAttachedTool { .. }
             | ClientRequest::SendChatAside { .. }
             | ClientRequest::ListChatAsides { .. }
             | ClientRequest::ClearChatAside { .. }

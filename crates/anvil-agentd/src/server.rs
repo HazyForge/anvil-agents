@@ -126,6 +126,9 @@ impl DaemonServer {
             .workers()
             .attach_workspace_replicator(Arc::new(mesh.clone()))
             .await;
+        runtime
+            .register_self_build_info(crate::peer_update::current_node_build_info())
+            .await;
 
         let mut tasks = mesh.spawn_background_loops();
 

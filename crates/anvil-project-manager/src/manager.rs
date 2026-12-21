@@ -131,6 +131,53 @@ pub struct ProjectSystemOpsReport {
     pub tool_calls_executed: usize,
 }
 
+/// Resolved operator-attached tool dynamically exposed to a single Project Manager entity
+/// (e.g. `project_manager:anvil-agents`) along with its entity-specific usage context.
+#[derive(Debug, Clone)]
+pub struct ResolvedAttachedTool {
+    pub tool_name: String,
+    pub display_name: String,
+    pub description: String,
+    pub usage_context: String,
+    pub parameters_schema: Value,
+    pub scopes: Vec<String>,
+}
+
+impl ResolvedAttachedTool {
+    /// True if this attached tool should be exposed under `scope_name` (`"full"`, `"checkpoint"`,
+    /// or `"stack_dispatch"`). Empty `scopes` defaults to `["full", "checkpoint"]`.
+    pub fn matches_scope(&self, scope_name: &str) -> bool {
+        if self.scopes.is_empty() {
+            return matches!(scope_name, "full" | "checkpoint");
+        }
+        self.scopes
+            .iter()
+            .any(|s| s.trim().eq_ignore_ascii_case(scope_name) || s.trim() == "*")
+    }
+}
+
+/// Pluggable generic bridge connecting a Project Manager (`anvil-project-manager`) to Anvil's
+/// operator-governed Entity Attached Tool registry (wired by `anvil-runtime`).
+///
+/// Keeps `anvil-project-manager` completely generic with zero project-specific hardcoding.
+#[async_trait]
+pub trait ProjectAttachedToolsPort: Send + Sync {
+    async fn list_attached_tools(
+        &self,
+        entity_id: &str,
+        project_id: &ProjectId,
+    ) -> Vec<ResolvedAttachedTool>;
+
+    async fn invoke_attached_tool(
+        &self,
+        entity_id: &str,
+        project_id: &ProjectId,
+        tool_name: &str,
+        args: Value,
+        events: &broadcast::Sender<CategorizerEvent>,
+    ) -> std::result::Result<String, String>;
+}
+
 /// Pluggable bridge connecting a Project Manager (`anvil-project-manager`) to the live
 /// System Ops & Cluster Gate (`lane_ops`, wired by `anvil-runtime`).
 #[async_trait]
@@ -731,6 +778,7 @@ pub struct HarnessProjectOrganizer<M: Model + Clone + 'static> {
     builder_questions: Option<Arc<dyn ProjectBuilderQuestionPort>>,
     artifacts: Option<Arc<dyn ProjectArtifactPort>>,
     artifact_producer: Option<Arc<dyn ProjectArtifactProducerPort>>,
+    attached_tools: Option<Arc<dyn ProjectAttachedToolsPort>>,
     browser_mcp: Option<Arc<dyn SpecialistBrowserMcpPort>>,
     history: Option<Arc<dyn HistoryStore>>,
     last_chat_destination: Mutex<HashMap<ProjectId, String>>,
@@ -753,6 +801,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             builder_questions: None,
             artifacts: None,
             artifact_producer: None,
+            attached_tools: None,
             browser_mcp: None,
             history: None,
             last_chat_destination: Mutex::new(HashMap::new()),
@@ -942,6 +991,13 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
         self
     }
 
+    /// Attach the generic operator-governed Entity Attached Tool registry so individual Project
+    /// Manager entities can receive project-specific tools + custom usage context dynamically.
+    pub fn with_attached_tools(mut self, attached_tools: Arc<dyn ProjectAttachedToolsPort>) -> Self {
+        self.attached_tools = Some(attached_tools);
+        self
+    }
+
     /// Attach the durable [`HistoryStore`] so Specialist Agents with the `"chat-archive"` Process
     /// Context can search archived past chat stacks on demand via `search_past_chats`.
     pub fn with_history(mut self, history: Arc<dyn HistoryStore>) -> Self {
@@ -1034,11 +1090,56 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             Some(reg) => reg.resolve("project_manager", PROJECT_FLOOR_SYSTEM_PROMPT),
             None => PROJECT_FLOOR_SYSTEM_PROMPT.to_string(),
         };
-        let pm_system_prompt = if pm_composed.prompt_markdown.is_empty() {
+        let pm_entity_id = format!("project_manager:{project_id}");
+        let builtin_pm_tool_names: std::collections::HashSet<&'static str> =
+            ProjectManagerTool::ALL.iter().map(|t| t.name()).collect();
+        let active_attached_tools: Vec<ResolvedAttachedTool> = match &self.attached_tools {
+            Some(port) => {
+                let mut seen_attached = std::collections::HashSet::<String>::new();
+                port.list_attached_tools(&pm_entity_id, &project_id)
+                    .await
+                    .into_iter()
+                    .filter(|t| {
+                        let name = t.tool_name.trim();
+                        !name.is_empty()
+                            && !builtin_pm_tool_names.contains(name)
+                            && t.matches_scope(tool_scope.as_str())
+                            && seen_attached.insert(name.to_string())
+                    })
+                    .collect()
+            }
+            None => Vec::new(),
+        };
+        let attached_tools_prompt_markdown = if active_attached_tools.is_empty() {
+            String::new()
+        } else {
+            let mut md = String::from(
+                "## Attached Entity Tools (Scoped Exclusively to This Project Manager)\n\
+                 The human operator attached the following specialized tool(s) specifically to this Project Manager entity. Follow each tool's usage guidance closely:\n",
+            );
+            for tool in &active_attached_tools {
+                md.push_str(&format!(
+                    "\n### `{}` — {}\n",
+                    tool.tool_name, tool.display_name
+                ));
+                if !tool.description.trim().is_empty() {
+                    md.push_str(&format!("**Summary:** {}\n", tool.description.trim()));
+                }
+                if !tool.usage_context.trim().is_empty() {
+                    md.push_str(&format!("{}\n", tool.usage_context.trim()));
+                }
+            }
+            md
+        };
+        let mut pm_system_prompt = if pm_composed.prompt_markdown.is_empty() {
             base_pm_prompt
         } else {
             format!("{base_pm_prompt}\n\n{}", pm_composed.prompt_markdown)
         };
+        if !attached_tools_prompt_markdown.is_empty() {
+            pm_system_prompt.push_str("\n\n");
+            pm_system_prompt.push_str(&attached_tools_prompt_markdown);
+        }
 
         let active_pm_model = self.active_pm_model(&project_id);
         let active_pm_model_name = active_pm_model.name().trim().to_string();
@@ -6468,6 +6569,42 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             }
         }
 
+        if let Some(ref attached_port) = self.attached_tools {
+            for tool in &active_attached_tools {
+                let port = Arc::clone(attached_port);
+                let entity_id_for_tool = pm_entity_id.clone();
+                let pid = project_id.clone();
+                let tool_name = tool.tool_name.clone();
+                let ev = events.clone();
+                let serialized = serde_json::to_string(&tool.parameters_schema).unwrap_or_default();
+                tool_schema_chars += tool.tool_name.len() + tool.description.len() + serialized.len();
+                tool_schema_hasher_buf.push_str(&tool.tool_name);
+                tool_schema_hasher_buf.push(':');
+                tool_schema_hasher_buf.push_str(&serialized);
+                let spec = ToolSpec::new(
+                    tool.tool_name.clone(),
+                    tool.description.clone(),
+                    tool.parameters_schema.clone(),
+                );
+                builder = builder.tool_fn(spec, move |args: Value, _ctx: RunContext| {
+                    let port = Arc::clone(&port);
+                    let entity_id = entity_id_for_tool.clone();
+                    let pid = pid.clone();
+                    let tname = tool_name.clone();
+                    let ev = ev.clone();
+                    async move {
+                        match port
+                            .invoke_attached_tool(&entity_id, &pid, &tname, args, &ev)
+                            .await
+                        {
+                            Ok(output) => Ok(ToolOutput::text(output)),
+                            Err(err) => Ok(ToolOutput::error(err)),
+                        }
+                    }
+                });
+            }
+        }
+
         if tool_scope == PmToolScope::Full && self.workers.is_some() && self.outbound.is_some() {
             debug_assert_eq!(
                 registered_tools.len(),
@@ -6664,20 +6801,59 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
             json!({
                 "id": "pm:tool_schemas",
                 "category": "instructions",
-                "title": format!("Registered PM tool schemas ({}, scope={})", registered_tools.len(), tool_scope.as_str()),
+                "title": format!(
+                    "Registered PM tool schemas ({} built-in + {} attached, scope={})",
+                    registered_tools.len(),
+                    active_attached_tools.len(),
+                    tool_scope.as_str()
+                ),
                 "source": "anvil-project-manager/tools",
                 "chars": tool_schema_chars,
                 "estimated_tokens": tool_tok,
-                "selection_reason": "Trigger-scoped callable PM control-plane tools",
-                "preview": registered_tools.iter().map(|t| t.name()).collect::<Vec<_>>().join(", "),
-                "full_content": registered_tools.iter().map(|t| format!("- `{}`: {}", t.name(), t.description())).collect::<Vec<_>>().join("\n"),
+                "selection_reason": "Trigger-scoped callable PM control-plane tools plus operator-attached entity tools",
+                "preview": registered_tools
+                    .iter()
+                    .map(|t| t.name().to_string())
+                    .chain(active_attached_tools.iter().map(|t| t.tool_name.clone()))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                "full_content": registered_tools
+                    .iter()
+                    .map(|t| format!("- `{}`: {}", t.name(), t.description()))
+                    .chain(active_attached_tools.iter().map(|t| format!(
+                        "- `{}` [attached]: {}",
+                        t.tool_name, t.description
+                    )))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
                 "origin_kind": "tool_schema",
                 "origin_label": "PM Tool Registry",
-                "origin_location": "crates/anvil-tools/src/lib.rs :: ProjectManagerTool",
+                "origin_location": "crates/anvil-tools/src/lib.rs :: ProjectManagerTool + EntityAttachedTools",
                 "injection_channel": "tools[] JSON schemas (stable prefix)",
                 "source_node_id": format!("project:{project_id}"),
             }),
         ];
+        for tool in &active_attached_tools {
+            if !tool.usage_context.trim().is_empty() {
+                let chars = tool.usage_context.chars().count();
+                active_inst_json.push(json!({
+                    "id": format!("attached_tool:{}", tool.tool_name),
+                    "category": "instructions",
+                    "title": format!("Attached Tool Context: {}", tool.display_name),
+                    "source": format!("attached_tools/{}/{}", pm_entity_id, tool.tool_name),
+                    "chars": chars,
+                    "estimated_tokens": est_tokens(chars),
+                    "selection_reason": format!("Operator-attached entity tool `{}` scoped to `{}`", tool.tool_name, pm_entity_id),
+                    "preview": truncate_str(&tool.usage_context, 220),
+                    "full_content": tool.usage_context,
+                    "origin_kind": "attached_tool",
+                    "origin_label": "Entity Attached Tool",
+                    "origin_location": format!("entity:{} :: tool:{}", pm_entity_id, tool.tool_name),
+                    "injection_channel": "system_prompt (attached entity tools)",
+                    "source_node_id": format!("project:{project_id}"),
+                }));
+            }
+        }
         let active_ctx_ids: std::collections::HashSet<&str> =
             pm_composed.active.iter().map(|c| c.id.as_str()).collect();
         for ctx in &pm_composed.active {

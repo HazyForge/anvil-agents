@@ -9991,3 +9991,224 @@ async fn phase2_native_specialist_emits_unique_call_id_per_run() {
         "concurrent/repeated native specialist runs MUST have unique call_ids"
     );
 }
+
+#[tokio::test]
+async fn attached_entity_tools_and_usage_context_are_scoped_only_to_target_pm() {
+    use std::sync::Mutex;
+    use anvil_project_manager::{ProjectAttachedToolsPort, ResolvedAttachedTool};
+    use harness::prelude::{Model, ModelRequest, ModelResponse, RunContext, ToolCall};
+    use serde_json::Value;
+
+    struct ScopedMockAttachedTools {
+        invocations: Arc<Mutex<Vec<(String, String, Value)>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ProjectAttachedToolsPort for ScopedMockAttachedTools {
+        async fn list_attached_tools(
+            &self,
+            entity_id: &str,
+            _project_id: &ProjectId,
+        ) -> Vec<ResolvedAttachedTool> {
+            if entity_id == "project_manager:anvil-agents" {
+                vec![ResolvedAttachedTool {
+                    tool_name: "self_update_from_source".into(),
+                    display_name: "Self-Update From Source".into(),
+                    description: "Self-update daemon from committed repo HEAD".into(),
+                    usage_context: "UNIQUE_SELF_UPDATE_PLAYBOOK_MARKER: check status then cooperatively drain.".into(),
+                    parameters_schema: json!({
+                        "type": "object",
+                        "properties": { "action": { "type": "string" } },
+                        "required": ["action"],
+                        "additionalProperties": false
+                    }),
+                    scopes: vec!["full".into(), "checkpoint".into()],
+                }]
+            } else {
+                Vec::new()
+            }
+        }
+
+        async fn invoke_attached_tool(
+            &self,
+            entity_id: &str,
+            _project_id: &ProjectId,
+            tool_name: &str,
+            args: Value,
+            _events: &broadcast::Sender<CategorizerEvent>,
+        ) -> std::result::Result<String, String> {
+            self.invocations
+                .lock()
+                .unwrap()
+                .push((entity_id.to_string(), tool_name.to_string(), args));
+            Ok(r#"{"ok":true,"status":"already_up_to_date"}"#.into())
+        }
+    }
+
+    #[derive(Clone)]
+    struct CapturingToolModel {
+        seen_system_prompts: Arc<Mutex<Vec<String>>>,
+        seen_tool_names: Arc<Mutex<Vec<Vec<String>>>>,
+        call_attached_tool_once: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl Model for CapturingToolModel {
+        fn name(&self) -> &str {
+            "capturing-pm-test-model"
+        }
+
+        async fn complete(
+            &self,
+            req: ModelRequest,
+            _ctx: &RunContext,
+        ) -> harness::Result<ModelResponse> {
+            self.seen_system_prompts
+                .lock()
+                .unwrap()
+                .push(req.system_prompt.clone().unwrap_or_default());
+            let names: Vec<String> = req.tools.iter().map(|t| t.name.clone()).collect();
+            let has_self_upd = names.iter().any(|n| n == "self_update_from_source");
+            self.seen_tool_names.lock().unwrap().push(names);
+            if has_self_upd
+                && self
+                    .call_attached_tool_once
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Ok(ModelResponse::tool_calls(
+                    "",
+                    vec![ToolCall::new(
+                        "tc-attached-1",
+                        "self_update_from_source",
+                        json!({ "action": "status" }),
+                    )],
+                ));
+            }
+            Ok(ModelResponse::text("Done."))
+        }
+    }
+
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    registry
+        .register_project(Project::new("anvil-agents", "Anvil Agents"))
+        .await
+        .unwrap();
+    registry
+        .register_project(Project::new("sibling-app", "Sibling App"))
+        .await
+        .unwrap();
+
+    let invocations = Arc::new(Mutex::new(Vec::new()));
+    let attached_port = Arc::new(ScopedMockAttachedTools {
+        invocations: Arc::clone(&invocations),
+    });
+
+    // 1. Run PM for `anvil-agents`: MUST see tool schema, MUST see usage_context, and CAN invoke it!
+    let seen_sys_anvil = Arc::new(Mutex::new(Vec::new()));
+    let seen_tools_anvil = Arc::new(Mutex::new(Vec::new()));
+    let model_anvil = CapturingToolModel {
+        seen_system_prompts: Arc::clone(&seen_sys_anvil),
+        seen_tool_names: Arc::clone(&seen_tools_anvil),
+        call_attached_tool_once: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    };
+    let organizer_anvil =
+        HarnessProjectOrganizer::new(model_anvil).with_attached_tools(attached_port.clone());
+    let (ev_tx, _ev_rx) = broadcast::channel(64);
+    organizer_anvil
+        .organize(
+            ProjectOrganizeRequest {
+                call_id: "call-att-1".into(),
+                burst_id: BurstId::generate(),
+                project_id: ProjectId::new("anvil-agents"),
+                intent: ClauseIntent::NewWork,
+                title: "Check self-update status".into(),
+                directive: "Check self-update status".into(),
+                priority: 5,
+                source_message_ids: vec![],
+                target_work_id: None,
+                history_tail: vec![],
+                global_context: registry.global_context().await.unwrap(),
+                project_context: String::new(),
+            },
+            &registry,
+            &ev_tx,
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        seen_sys_anvil
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.contains("UNIQUE_SELF_UPDATE_PLAYBOOK_MARKER")),
+        "target PM system prompt must include attached tool usage_context"
+    );
+    assert!(
+        seen_tools_anvil
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|list| list.iter().any(|n| n == "self_update_from_source")),
+        "target PM must receive attached tool schema"
+    );
+    {
+        let calls = invocations.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "project_manager:anvil-agents");
+        assert_eq!(calls[0].1, "self_update_from_source");
+        assert_eq!(calls[0].2["action"], "status");
+    }
+
+    // 2. Run PM for `sibling-app`: MUST NOT see either the tool schema OR usage_context!
+    let seen_sys_sib = Arc::new(Mutex::new(Vec::new()));
+    let seen_tools_sib = Arc::new(Mutex::new(Vec::new()));
+    let model_sib = CapturingToolModel {
+        seen_system_prompts: Arc::clone(&seen_sys_sib),
+        seen_tool_names: Arc::clone(&seen_tools_sib),
+        call_attached_tool_once: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    };
+    let organizer_sib = HarnessProjectOrganizer::new(model_sib).with_attached_tools(attached_port);
+    organizer_sib
+        .organize(
+            ProjectOrganizeRequest {
+                call_id: "call-att-2".into(),
+                burst_id: BurstId::generate(),
+                project_id: ProjectId::new("sibling-app"),
+                intent: ClauseIntent::NewWork,
+                title: "Status check".into(),
+                directive: "Status check".into(),
+                priority: 5,
+                source_message_ids: vec![],
+                target_work_id: None,
+                history_tail: vec![],
+                global_context: registry.global_context().await.unwrap(),
+                project_context: String::new(),
+            },
+            &registry,
+            &ev_tx,
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        seen_sys_sib
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|p| !p.contains("UNIQUE_SELF_UPDATE_PLAYBOOK_MARKER")),
+        "sibling PM system prompt must NOT receive anvil-agents attached tool context"
+    );
+    assert!(
+        seen_tools_sib
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|list| list.iter().all(|n| n != "self_update_from_source")),
+        "sibling PM must NOT receive anvil-agents attached tool schema"
+    );
+}

@@ -356,6 +356,14 @@ pub fn build_router_with_static_dir(bridge: LiveBridge, static_dir: Option<PathB
         .route("/api/agents/efficiency/invoke", post(invoke_efficiency_architect_api))
         .route("/api/agents/entities", post(create_custom_entity_api))
         .route("/api/agents/entities/{id}/privileges", post(update_entity_privileges_api))
+        .route(
+            "/api/agents/entities/{id}/tools",
+            get(list_entity_attached_tools_api).post(upsert_entity_attached_tool_api),
+        )
+        .route(
+            "/api/agents/entities/{id}/tools/delete",
+            post(delete_entity_attached_tool_api),
+        )
         .route("/api/traces/messages", get(list_message_traces_api))
         .route("/api/traces/messages/{message_id}", get(get_message_trace_api))
         .route("/api/inbox", get(get_execution_inbox_api))
@@ -4498,6 +4506,61 @@ async fn update_entity_privileges_api(
     };
     match cli
         .update_entity_privileges(&entity_id, body.privileges)
+        .await
+    {
+        Ok(result) => (StatusCode::OK, Json(result)),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct DeleteEntityAttachedToolBody {
+    tool_name: String,
+}
+
+async fn list_entity_attached_tools_api(
+    State(bridge): State<LiveBridge>,
+    Path(entity_id): Path<String>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli.list_entity_attached_tools(Some(entity_id)).await {
+        Ok(result) => (StatusCode::OK, Json(result)),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+    }
+}
+
+async fn upsert_entity_attached_tool_api(
+    State(bridge): State<LiveBridge>,
+    Path(entity_id): Path<String>,
+    Json(mut req): Json<anvil_protocol::UpsertEntityAttachedToolRequestDto>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if req.entity_id.trim().is_empty() {
+        req.entity_id = entity_id;
+    }
+    match cli.upsert_entity_attached_tool(req).await {
+        Ok(result) => (StatusCode::OK, Json(result)),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+    }
+}
+
+async fn delete_entity_attached_tool_api(
+    State(bridge): State<LiveBridge>,
+    Path(entity_id): Path<String>,
+    Json(body): Json<DeleteEntityAttachedToolBody>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli
+        .delete_entity_attached_tool(&entity_id, &body.tool_name)
         .await
     {
         Ok(result) => (StatusCode::OK, Json(result)),

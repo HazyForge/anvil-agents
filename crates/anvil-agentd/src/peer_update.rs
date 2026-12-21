@@ -1622,6 +1622,7 @@ impl PeerUpdateManager {
         {
             let _ = std::fs::remove_file(&staged_path);
             self.draining.store(false, Ordering::SeqCst);
+            self.runtime.workers().set_draining_for_update(false);
             let mut st = self.local_status();
             st.state = PeerUpdateStateKind::Idle;
             st.detail = Some(e);
@@ -1643,6 +1644,7 @@ impl PeerUpdateManager {
             exe.clone()
         } else {
             self.draining.store(false, Ordering::SeqCst);
+            self.runtime.workers().set_draining_for_update(false);
             let _ = std::fs::remove_file(&staged_path);
             self.fail_update("cannot determine current executable for .prev backup");
             return;
@@ -1651,6 +1653,7 @@ impl PeerUpdateManager {
         {
             let _ = std::fs::remove_file(&staged_path);
             self.draining.store(false, Ordering::SeqCst);
+            self.runtime.workers().set_draining_for_update(false);
             self.fail_update(&e);
             return;
         }
@@ -1682,6 +1685,7 @@ impl PeerUpdateManager {
         };
         if let Err(e) = write_pending_verify(&pending_file, &pending_state) {
             self.draining.store(false, Ordering::SeqCst);
+            self.runtime.workers().set_draining_for_update(false);
             self.fail_update(&format!("write pending-verify marker: {e}"));
             return;
         }
@@ -1711,6 +1715,7 @@ impl PeerUpdateManager {
             }
             let _ = std::fs::remove_file(&pending_file);
             self.draining.store(false, Ordering::SeqCst);
+            self.runtime.workers().set_draining_for_update(false);
             self.set_state(
                 PeerUpdateStateKind::Succeeded,
                 Some("binary swapped and verified (test mode)".to_string()),
@@ -1751,6 +1756,7 @@ impl PeerUpdateManager {
             .await
         {
             self.draining.store(false, Ordering::SeqCst);
+            self.runtime.workers().set_draining_for_update(false);
             let mut st = self.local_status();
             st.state = PeerUpdateStateKind::Idle;
             st.detail = Some(e);
@@ -1764,6 +1770,7 @@ impl PeerUpdateManager {
         );
         if let Err(e) = restore_backup_atomically(&backup_bin, &target_bin) {
             self.draining.store(false, Ordering::SeqCst);
+            self.runtime.workers().set_draining_for_update(false);
             self.fail_update(&e);
             return;
         }
@@ -1800,6 +1807,7 @@ impl PeerUpdateManager {
         );
         if self.disable_exec_restart {
             self.draining.store(false, Ordering::SeqCst);
+            self.runtime.workers().set_draining_for_update(false);
             self.set_state(
                 PeerUpdateStateKind::RolledBack,
                 Some("restored .prev binary (test mode)".to_string()),
@@ -1879,6 +1887,7 @@ impl PeerUpdateManager {
 
     async fn drain_active_builders(&self, timeout_secs: u64, force: bool) -> Result<(), String> {
         self.draining.store(true, Ordering::SeqCst);
+        self.runtime.workers().set_draining_for_update(true);
         let deadline = Instant::now() + Duration::from_secs(timeout_secs);
         loop {
             let live_snaps = self.runtime.workers().list_local_active_snapshots().await;
@@ -1904,6 +1913,7 @@ impl PeerUpdateManager {
                 return Ok(());
             }
             if Instant::now() >= deadline {
+                self.runtime.workers().set_draining_for_update(false);
                 return Err(format!(
                     "deferred: {active} active builder(s) still running after {timeout_secs}s drain timeout"
                 ));

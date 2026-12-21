@@ -186,6 +186,10 @@ pub struct AgentEntityDescriptorDto {
     pub capabilities: Vec<String>,
     #[serde(default)]
     pub tools: Vec<String>,
+    /// Operator-attached entity-specific tools (with per-entity usage context) bound exclusively
+    /// to this entity (e.g. `self_update_from_source` attached to `project_manager:anvil-agents`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attached_tools: Vec<EntityAttachedToolDto>,
     #[serde(default)]
     pub skills: Vec<String>,
     #[serde(default)]
@@ -219,7 +223,107 @@ pub struct AgentEntityDescriptorDto {
 pub struct AgentDirectoryDto {
     #[serde(default)]
     pub entities: Vec<AgentEntityDescriptorDto>,
+    /// Canonical catalog of built-in attachable runtime tools that operators can attach to any
+    /// entity with custom usage context.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub builtin_attachable_tools: Vec<BuiltinAttachedToolCatalogEntryDto>,
     pub generated_at: DateTime<Utc>,
+}
+
+/// Execution backend for an operator-attached, entity-scoped tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EntityAttachedToolKind {
+    /// Built-in runtime handler registered in Anvil's canonical attachable-tool registry
+    /// (e.g. `handler_id = "self_update_from_source"`).
+    Builtin {
+        handler_id: String,
+        #[serde(default)]
+        config: Value,
+    },
+    /// Operator-configured command/script tool scoped to the entity's project workspace.
+    /// Executed directly via `Command::new(command).args(args)` (no shell interpolation), passing
+    /// validated JSON arguments via `ANVIL_TOOL_ARGS_JSON` and safe `ANVIL_ARG_*` env vars.
+    Command {
+        command: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default = "default_attached_command_timeout_secs")]
+        timeout_secs: u64,
+        #[serde(default)]
+        detached: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parameters_schema: Option<Value>,
+    },
+}
+
+/// Durable attachment binding one specialized tool + rich usage context exclusively to a single
+/// agent entity (e.g. `project_manager:anvil-agents`).
+///
+/// Security invariant: only the human operator (`SettingActor::Operator`) or a built-in default
+/// seed may attach, modify, toggle, or remove entity tools — autonomous agents can NEVER
+/// self-attach or edit executable tools.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntityAttachedToolDto {
+    /// Stable snake_case tool name exposed in the entity's LLM tool schema.
+    pub tool_name: String,
+    /// Target entity ID (e.g. `project_manager:anvil-agents`).
+    pub entity_id: String,
+    /// Human-friendly display title shown in Studio Cockpit.
+    pub display_name: String,
+    /// Concise tool schema description passed to the model.
+    pub description: String,
+    /// Rich Markdown/plain-text guidance injected ONLY into this entity's system prompt explaining
+    /// when and how to invoke the tool, safety rules, and coordination workflows.
+    #[serde(default)]
+    pub usage_context: String,
+    /// Execution backend (`builtin` or `command`).
+    pub backend: EntityAttachedToolKind,
+    /// PM trigger scopes where this tool is exposed (`"full"`, `"checkpoint"`, `"stack_dispatch"`).
+    /// Empty defaults to `["full", "checkpoint"]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+    /// Whether the attachment is currently active for this entity.
+    #[serde(default = "default_true_entities")]
+    pub enabled: bool,
+    /// `true` when seeded by a built-in default attachment policy (operator can still edit/disable/delete).
+    #[serde(default)]
+    pub builtin_default: bool,
+    pub updated_by: SettingActor,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Operator request payload to attach or update one entity-scoped tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpsertEntityAttachedToolRequestDto {
+    pub entity_id: String,
+    pub tool_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub usage_context: String,
+    pub backend: EntityAttachedToolKind,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+    #[serde(default = "default_true_entities")]
+    pub enabled: bool,
+}
+
+/// Catalog metadata for a built-in attachable runtime tool handler available to attach to any entity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuiltinAttachedToolCatalogEntryDto {
+    pub handler_id: String,
+    pub default_tool_name: String,
+    pub display_name: String,
+    pub description: String,
+    pub default_usage_context: String,
+    pub parameters_schema: Value,
+    #[serde(default)]
+    pub default_scopes: Vec<String>,
 }
 
 /// Request sent through the central hybrid Inter-Agent Router / Switchboard.
@@ -315,4 +419,8 @@ pub struct CreateCustomEntityRequestDto {
 
 fn default_true_entities() -> bool {
     true
+}
+
+fn default_attached_command_timeout_secs() -> u64 {
+    300
 }

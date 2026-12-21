@@ -49,9 +49,11 @@ pub use chat::{
 pub use cursor::{ClientIdentity, ClientSurface, EventCursor, SubscriptionTopic};
 pub use doctor::{ClusterDoctorReport, DoctorCheckDto, DoctorOverallStatus, DoctorSeverity};
 pub use entities::{
-    AgentDirectoryDto, AgentEntityDescriptorDto, AgentPrivilege, CreateCustomEntityRequestDto,
-    InterAgentMessageDto, InterAgentRouteRequestDto, PromptMutationOutcomeDto, PromptOverrideDto,
-    PromptOverrideRevisionDto,
+    AgentDirectoryDto, AgentEntityDescriptorDto, AgentPrivilege,
+    BuiltinAttachedToolCatalogEntryDto, CreateCustomEntityRequestDto, EntityAttachedToolDto,
+    EntityAttachedToolKind, InterAgentMessageDto, InterAgentRouteRequestDto,
+    PromptMutationOutcomeDto, PromptOverrideDto, PromptOverrideRevisionDto,
+    UpsertEntityAttachedToolRequestDto,
 };
 pub use events::{DaemonEvent, DaemonEventEnvelope, PmInboxItemDto, WorkspaceHostStatus};
 pub use goals::{

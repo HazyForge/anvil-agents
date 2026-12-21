@@ -2685,6 +2685,46 @@ impl DaemonClient {
         .await
     }
 
+    pub async fn list_entity_attached_tools(
+        &self,
+        entity_id: Option<String>,
+    ) -> Result<serde_json::Value, String> {
+        self.call_json(
+            ClientRequest::ListEntityAttachedTools { entity_id },
+            "list_entity_attached_tools",
+            false,
+        )
+        .await
+    }
+
+    pub async fn upsert_entity_attached_tool(
+        &self,
+        request: anvil_protocol::UpsertEntityAttachedToolRequestDto,
+    ) -> Result<serde_json::Value, String> {
+        self.call_json(
+            ClientRequest::UpsertEntityAttachedTool { request },
+            "upsert_entity_attached_tool",
+            true,
+        )
+        .await
+    }
+
+    pub async fn delete_entity_attached_tool(
+        &self,
+        entity_id: &str,
+        tool_name: &str,
+    ) -> Result<serde_json::Value, String> {
+        self.call_json(
+            ClientRequest::DeleteEntityAttachedTool {
+                entity_id: entity_id.to_string(),
+                tool_name: tool_name.to_string(),
+            },
+            "delete_entity_attached_tool",
+            true,
+        )
+        .await
+    }
+
     pub async fn send_chat_aside(
         &self,
         destination: Option<String>,

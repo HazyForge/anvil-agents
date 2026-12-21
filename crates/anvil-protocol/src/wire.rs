@@ -17,6 +17,7 @@ use crate::chat::{
 use crate::cursor::{ClientIdentity, ClientSurface, EventCursor, SubscriptionTopic};
 use crate::entities::{
     AgentDirectoryDto, AgentPrivilege, CreateCustomEntityRequestDto, InterAgentRouteRequestDto,
+    UpsertEntityAttachedToolRequestDto,
     PromptOverrideDto,
 };
 use crate::events::{DaemonEventEnvelope, WorkspaceHostStatus};
@@ -1247,6 +1248,20 @@ pub enum ClientRequest {
         entity_id: String,
         privileges: Vec<AgentPrivilege>,
     },
+    /// List entity-attached tools (optionally filtered to one `entity_id`) plus built-in catalog.
+    ListEntityAttachedTools {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        entity_id: Option<String>,
+    },
+    /// Attach or update an entity-scoped tool and its usage context (operator-only).
+    UpsertEntityAttachedTool {
+        request: UpsertEntityAttachedToolRequestDto,
+    },
+    /// Remove an attached tool from an agent entity (operator-only).
+    DeleteEntityAttachedTool {
+        entity_id: String,
+        tool_name: String,
+    },
     /// Send a turn inside an in-chat Aside discussion with the omniscient read-only `aside_advisor`
     /// (never fires Categorizer, mutates stacks, or closes open Question Cards).
     SendChatAside {
@@ -1527,6 +1542,7 @@ mod entity_wire_roundtrip_tests {
                 "r1",
                 ClientResponsePayload::AgentDirectory(AgentDirectoryDto {
                     entities: Vec::new(),
+                    builtin_attachable_tools: Vec::new(),
                     generated_at: Utc::now(),
                 }),
             ),

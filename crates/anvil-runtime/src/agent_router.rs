@@ -329,10 +329,16 @@ pub async fn build_agent_directory(runtime: &AnvilRuntime) -> AgentDirectoryDto 
         let pinned = prompt_ids
             .iter()
             .any(|p| active_overrides.get(p).is_some_and(|o| o.pinned_by_operator));
-        let tools: Vec<String> = spec
+        let mut tools: Vec<String> = spec
             .factory
             .map(|f| f.catalog().iter().map(|d| d.name.to_string()).collect())
             .unwrap_or_default();
+        let attached_tools = runtime.attached_tools().list_for_entity(spec.entity_id);
+        for at in &attached_tools {
+            if at.enabled && !tools.contains(&at.tool_name) {
+                tools.push(at.tool_name.clone());
+            }
+        }
         let privileges = runtime
             .prompt_overrides()
             .resolve_privileges(spec.entity_id, &[]);
@@ -355,6 +361,7 @@ pub async fn build_agent_directory(runtime: &AnvilRuntime) -> AgentDirectoryDto 
             privileges,
             capabilities: spec.capabilities.iter().map(|s| (*s).to_string()).collect(),
             tools,
+            attached_tools,
             skills: Vec::new(),
             process_contexts: Vec::new(),
             prompt_ids,
@@ -389,6 +396,14 @@ pub async fn build_agent_directory(runtime: &AnvilRuntime) -> AgentDirectoryDto 
                 .iter()
                 .any(|p| active_overrides.get(p).is_some_and(|o| o.pinned_by_operator));
 
+            let pm_attached_tools = runtime.attached_tools().list_for_entity(&pm_entity_id);
+            let mut this_pm_tools = pm_tools.clone();
+            for at in &pm_attached_tools {
+                if at.enabled && !this_pm_tools.contains(&at.tool_name) {
+                    this_pm_tools.push(at.tool_name.clone());
+                }
+            }
+
             entities.push(AgentEntityDescriptorDto {
                 entity_id: pm_entity_id.clone(),
                 display_name: format!("PM · {}", proj.name),
@@ -415,7 +430,8 @@ pub async fn build_agent_directory(runtime: &AnvilRuntime) -> AgentDirectoryDto 
                     "kb_stewardship".to_string(),
                     pid.clone(),
                 ],
-                tools: pm_tools.clone(),
+                tools: this_pm_tools,
+                attached_tools: pm_attached_tools,
                 skills: Vec::new(),
                 process_contexts: Vec::new(),
                 prompt_ids: pm_prompt_ids,
@@ -443,6 +459,7 @@ pub async fn build_agent_directory(runtime: &AnvilRuntime) -> AgentDirectoryDto 
             } else {
                 "builder"
             };
+            let bld_attached_tools = runtime.attached_tools().list_for_entity(&bld_entity_id);
             entities.push(AgentEntityDescriptorDto {
                 entity_id: bld_entity_id.clone(),
                 display_name: format!("Builder · {}", proj.name),
@@ -463,6 +480,7 @@ pub async fn build_agent_directory(runtime: &AnvilRuntime) -> AgentDirectoryDto 
                 privileges: Vec::new(),
                 capabilities: vec!["coding".to_string(), "git_edits".to_string(), pid.clone()],
                 tools: vec!["stack-contract.md".to_string()],
+                attached_tools: bld_attached_tools,
                 skills: Vec::new(),
                 process_contexts: Vec::new(),
                 prompt_ids: vec!["builder_stack_contract".to_string()],
@@ -515,6 +533,14 @@ pub async fn build_agent_directory(runtime: &AnvilRuntime) -> AgentDirectoryDto 
                 .prompt_overrides()
                 .resolve_privileges(&entity_id, &prof.privileges);
 
+            let attached_tools = runtime.attached_tools().list_for_entity(&entity_id);
+            let mut profile_tools = prof.allowed_tools.clone();
+            for at in &attached_tools {
+                if at.enabled && !profile_tools.contains(&at.tool_name) {
+                    profile_tools.push(at.tool_name.clone());
+                }
+            }
+
             entities.push(AgentEntityDescriptorDto {
                 entity_id: entity_id.clone(),
                 display_name: prof.name.clone(),
@@ -539,7 +565,8 @@ pub async fn build_agent_directory(runtime: &AnvilRuntime) -> AgentDirectoryDto 
                     .or_else(|| Some("harness-core".to_string())),
                 privileges,
                 capabilities: vec![prof.agent_kind.as_str().to_string(), prof.id.clone()],
-                tools: prof.allowed_tools.clone(),
+                tools: profile_tools,
+                attached_tools,
                 skills: prof.skills.clone(),
                 process_contexts: prof.process_contexts.clone(),
                 prompt_ids: vec![prompt_id],
@@ -558,6 +585,7 @@ pub async fn build_agent_directory(runtime: &AnvilRuntime) -> AgentDirectoryDto 
 
     AgentDirectoryDto {
         entities,
+        builtin_attachable_tools: crate::attached_tools::builtin_attachable_tools_catalog(),
         generated_at: now,
     }
 }

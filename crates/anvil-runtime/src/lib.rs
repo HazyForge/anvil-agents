@@ -8,6 +8,7 @@
 pub mod agent_router;
 pub mod artifact_producer;
 pub mod artifacts;
+pub mod attached_tools;
 pub mod autonomy;
 pub mod browser;
 pub mod capabilities;
@@ -47,6 +48,13 @@ pub use artifact_producer::{
 };
 pub use artifacts::{
     NewArtifactInput, ProjectArtifactStore, probe_media_duration_ms, stitch_screenshots_to_mp4,
+};
+pub use attached_tools::{
+    DEFAULT_SELF_UPDATE_USAGE_CONTEXT, EntityAttachedToolManager, HANDLER_SELF_UPDATE_FROM_SOURCE,
+    PendingSelfUpdateReceipt, RuntimeProjectAttachedToolsPort, SelfUpdateInterruptedCheckpoint,
+    SelfUpdateOutcomeRecord, builtin_attachable_tools_catalog, default_attached_tools_for_entity,
+    extract_do_not_interrupt_reason, find_builtin_attachable_tool, git_sha_matches,
+    self_update_parameters_schema, validate_attached_tool_name, verify_pending_self_update_on_boot,
 };
 pub use autonomy::{AutonomyEngine, SlidingWindowBudget};
 pub use browser::{

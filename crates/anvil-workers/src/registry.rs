@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anvil_projects::{
     HarnessKind, LOCAL_WORKER_ID, ProjectId, TrackedThread, WorkerId, WorkspaceBinding,
@@ -107,6 +108,10 @@ pub struct WorkerRegistry {
     replicator: Arc<RwLock<Option<Arc<dyn WorkspaceReplicationPort>>>>,
     /// AA-013: Deduplicate unchanged `configure_launch_scope` RPCs across dispatches.
     launch_scope_cache: Arc<RwLock<HashMap<(ProjectId, WorkerId, HarnessKind), BuilderLaunchScope>>>,
+    /// Transient local self-update drain gate: blocks new `Prompt`/`FollowUp` builder turns on
+    /// local adapters without flipping persistent `builder_paused` flags, while still allowing
+    /// cooperative `Steer` stopping-point notices and `abort()`.
+    draining_for_update: Arc<AtomicBool>,
 }
 
 impl WorkerRegistry {
@@ -128,7 +133,18 @@ impl WorkerRegistry {
             scratch_workspaces_root,
             replicator: Arc::new(RwLock::new(None)),
             launch_scope_cache: Arc::new(RwLock::new(HashMap::new())),
+            draining_for_update: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Enable or disable the transient local self-update drain gate.
+    pub fn set_draining_for_update(&self, draining: bool) {
+        self.draining_for_update.store(draining, Ordering::SeqCst);
+    }
+
+    /// True while this node is transiently draining local builders for a daemon self-update.
+    pub fn is_draining_for_update(&self) -> bool {
+        self.draining_for_update.load(Ordering::SeqCst)
     }
 
     /// Build a default local registry pre-wired with [`PiLocalAdapter`] on `worker_id = "local"`.
@@ -851,6 +867,14 @@ impl WorkerRegistry {
         mode: DispatchMode,
         message: &str,
     ) -> Result<String> {
+        if self.is_draining_for_update()
+            && matches!(mode, DispatchMode::Prompt | DispatchMode::FollowUp)
+            && self.is_local_worker(worker_id).await
+        {
+            return Err(WorkerError::Process(
+                "node is transiently draining for a daemon self-update; new builder turns are deferred until restart completes (cooperative Steer remains permitted)".to_string(),
+            ));
+        }
         self.adapter_for(worker_id, harness)
             .await?
             .dispatch(project_id, mode, message)
@@ -1112,6 +1136,62 @@ mod tests {
         assert!(
             saw_settled,
             "WorkerRegistry forwarder must survive RecvError::Lagged and continue forwarding AgentSettled"
+        );
+    }
+
+    #[tokio::test]
+    async fn draining_for_update_blocks_prompt_and_followup_but_allows_cooperative_steer() {
+        let reg = WorkerRegistry::new(std::env::temp_dir());
+        let adapter = Arc::new(BurstMockAdapter::new());
+        reg.register(adapter).await;
+
+        let pid = ProjectId::new("sibling-proj");
+        let wid = WorkerId::local();
+
+        // While not draining, Prompt succeeds.
+        assert!(
+            reg.dispatch(&pid, &wid, HarnessKind::Codex, DispatchMode::Prompt, "start")
+                .await
+                .is_ok()
+        );
+
+        // Enable transient update drain: Prompt & FollowUp are deferred, Steer still gets through!
+        reg.set_draining_for_update(true);
+        assert!(reg.is_draining_for_update());
+        let prompt_err = reg
+            .dispatch(&pid, &wid, HarnessKind::Codex, DispatchMode::Prompt, "new work")
+            .await
+            .unwrap_err();
+        assert!(prompt_err.to_string().contains("draining"));
+        let fup_err = reg
+            .dispatch(
+                &pid,
+                &wid,
+                HarnessKind::Codex,
+                DispatchMode::FollowUp,
+                "follow up",
+            )
+            .await
+            .unwrap_err();
+        assert!(fup_err.to_string().contains("draining"));
+        assert!(
+            reg.dispatch(
+                &pid,
+                &wid,
+                HarnessKind::Codex,
+                DispatchMode::Steer,
+                "Please reach a safe stopping point"
+            )
+            .await
+            .is_ok()
+        );
+
+        // Clearing drain re-enables Prompt immediately.
+        reg.set_draining_for_update(false);
+        assert!(
+            reg.dispatch(&pid, &wid, HarnessKind::Codex, DispatchMode::Prompt, "resumed")
+                .await
+                .is_ok()
         );
     }
 }

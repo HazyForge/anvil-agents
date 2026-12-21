@@ -28,6 +28,9 @@ import type {
   ContextCompositionReportDto,
   CreateCustomEntityRequestDto,
   EfficiencyArchitectResultDto,
+  EntityAttachedToolDto,
+  BuiltinAttachedToolCatalogEntryDto,
+  UpsertEntityAttachedToolRequestDto,
   InterAgentMessageDto,
   InterAgentRouteRequestDto,
   PromptMutationOutcomeDto,
@@ -1123,6 +1126,23 @@ export const bridgeApi = {
     postJson<{ ok: boolean; entity_id: string; privileges: AgentPrivilege[] }>(
       `/api/agents/entities/${encodeURIComponent(entityId)}/privileges`,
       { privileges }
+    ),
+  listEntityAttachedTools: (entityId: string) =>
+    getJson<{
+      ok: boolean;
+      entity_id?: string | null;
+      tools: EntityAttachedToolDto[];
+      builtin_attachable_tools: BuiltinAttachedToolCatalogEntryDto[];
+    }>(`/api/agents/entities/${encodeURIComponent(entityId)}/tools`),
+  upsertEntityAttachedTool: (entityId: string, req: UpsertEntityAttachedToolRequestDto) =>
+    postJson<{ ok: boolean; tool: EntityAttachedToolDto }>(
+      `/api/agents/entities/${encodeURIComponent(entityId)}/tools`,
+      req
+    ),
+  deleteEntityAttachedTool: (entityId: string, toolName: string) =>
+    postJson<{ ok: boolean; entity_id: string; tool_name: string; deleted: boolean }>(
+      `/api/agents/entities/${encodeURIComponent(entityId)}/tools/delete`,
+      { tool_name: toolName }
     ),
   reset: () =>
     postJson<{ ok: boolean; recovery_snapshot_id?: string | null }>("/api/reset"),

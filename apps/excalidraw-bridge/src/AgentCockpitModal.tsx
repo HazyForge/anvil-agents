@@ -5,10 +5,13 @@ import type {
   AgentEntityDescriptorDto,
   AgentPrivilege,
   BuildingDebugSnapshotDto,
+  BuiltinAttachedToolCatalogEntryDto,
   ContextCompositionReportDto,
   ContextExclusionItemDto,
   ContextSelectionItemDto,
   EfficiencyArchitectResultDto,
+  EntityAttachedToolDto,
+  EntityAttachedToolKind,
   InterAgentMessageDto,
   ModelExpertiseEntryDto,
   PromptOverrideRevisionDto,
@@ -227,6 +230,24 @@ export const AgentCockpitModal: React.FC<AgentCockpitModalProps> = ({
   const [draftModel, setDraftModel] = useState("");
   const [savingModel, setSavingModel] = useState(false);
   const [savingPrivKey, setSavingPrivKey] = useState<string | null>(null);
+
+  // Entity-Attached Tools state (operator-governed per-entity tools + usage context)
+  const [attachedToolEditorOpen, setAttachedToolEditorOpen] = useState(false);
+  const [editingAttachedToolName, setEditingAttachedToolName] = useState<string | null>(null);
+  const [toolDraftKind, setToolDraftKind] = useState<"builtin" | "command">("builtin");
+  const [toolDraftHandlerId, setToolDraftHandlerId] = useState("self_update_from_source");
+  const [toolDraftName, setToolDraftName] = useState("");
+  const [toolDraftDisplayName, setToolDraftDisplayName] = useState("");
+  const [toolDraftDescription, setToolDraftDescription] = useState("");
+  const [toolDraftUsageContext, setToolDraftUsageContext] = useState("");
+  const [toolDraftCommand, setToolDraftCommand] = useState("");
+  const [toolDraftArgs, setToolDraftArgs] = useState("");
+  const [toolDraftCwd, setToolDraftCwd] = useState("");
+  const [toolDraftTimeoutSecs, setToolDraftTimeoutSecs] = useState("300");
+  const [toolDraftDetached, setToolDraftDetached] = useState(false);
+  const [toolDraftEnabled, setToolDraftEnabled] = useState(true);
+  const [savingAttachedTool, setSavingAttachedTool] = useState(false);
+  const [busyAttachedToolKey, setBusyAttachedToolKey] = useState<string | null>(null);
 
   // Prompt workbench state
   const [selectedPromptId, setSelectedPromptId] = useState<string>("");
@@ -507,6 +528,153 @@ export const AgentCockpitModal: React.FC<AgentCockpitModalProps> = ({
       });
     } finally {
       setSavingModel(false);
+    }
+  };
+
+  const builtinAttachableTools: BuiltinAttachedToolCatalogEntryDto[] =
+    directory?.builtin_attachable_tools ?? [];
+
+  const openNewAttachedToolEditor = (kind: "builtin" | "command") => {
+    setEditingAttachedToolName(null);
+    setToolDraftKind(kind);
+    setToolDraftEnabled(true);
+    if (kind === "builtin") {
+      const first = builtinAttachableTools[0];
+      setToolDraftHandlerId(first?.handler_id ?? "self_update_from_source");
+      setToolDraftName(first?.default_tool_name ?? "self_update_from_source");
+      setToolDraftDisplayName(first?.display_name ?? "Self-Update From Source");
+      setToolDraftDescription(first?.description ?? "");
+      setToolDraftUsageContext(first?.default_usage_context ?? "");
+    } else {
+      setToolDraftName("");
+      setToolDraftDisplayName("");
+      setToolDraftDescription("");
+      setToolDraftUsageContext("");
+      setToolDraftCommand("");
+      setToolDraftArgs("");
+      setToolDraftCwd("");
+      setToolDraftTimeoutSecs("300");
+      setToolDraftDetached(false);
+    }
+    setAttachedToolEditorOpen(true);
+  };
+
+  const openEditAttachedTool = (tool: EntityAttachedToolDto) => {
+    setEditingAttachedToolName(tool.tool_name);
+    setToolDraftName(tool.tool_name);
+    setToolDraftDisplayName(tool.display_name);
+    setToolDraftDescription(tool.description);
+    setToolDraftUsageContext(tool.usage_context);
+    setToolDraftEnabled(tool.enabled);
+    if (tool.backend.kind === "builtin") {
+      setToolDraftKind("builtin");
+      setToolDraftHandlerId(tool.backend.handler_id);
+    } else {
+      setToolDraftKind("command");
+      setToolDraftCommand(tool.backend.command);
+      setToolDraftArgs((tool.backend.args ?? []).join(" "));
+      setToolDraftCwd(tool.backend.cwd ?? "");
+      setToolDraftTimeoutSecs(String(tool.backend.timeout_secs ?? 300));
+      setToolDraftDetached(Boolean(tool.backend.detached));
+    }
+    setAttachedToolEditorOpen(true);
+  };
+
+  const handleSaveAttachedTool = async () => {
+    if (!selectedEntity) return;
+    setSavingAttachedTool(true);
+    setBanner(null);
+    try {
+      const backend: EntityAttachedToolKind =
+        toolDraftKind === "builtin"
+          ? { kind: "builtin", handler_id: toolDraftHandlerId.trim(), config: {} }
+          : {
+              kind: "command",
+              command: toolDraftCommand.trim(),
+              args: toolDraftArgs
+                .trim()
+                .split(/\s+/)
+                .filter(Boolean),
+              cwd: toolDraftCwd.trim() || null,
+              timeout_secs: Math.max(1, Number(toolDraftTimeoutSecs) || 300),
+              detached: toolDraftDetached,
+            };
+      await bridgeApi.upsertEntityAttachedTool(selectedEntity.entity_id, {
+        entity_id: selectedEntity.entity_id,
+        tool_name: toolDraftName.trim(),
+        display_name: toolDraftDisplayName.trim() || null,
+        description: toolDraftDescription.trim() || null,
+        usage_context: toolDraftUsageContext,
+        backend,
+        enabled: toolDraftEnabled,
+      });
+      setBanner({
+        kind: "ok",
+        text: `Saved attached tool \`${toolDraftName.trim()}\` on \`${selectedEntity.entity_id}\`.`,
+      });
+      setAttachedToolEditorOpen(false);
+      await refreshCore(selectedEntity.entity_id);
+      onDirectoryChanged?.();
+    } catch (err) {
+      setBanner({
+        kind: "err",
+        text: `Attach tool failed: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    } finally {
+      setSavingAttachedTool(false);
+    }
+  };
+
+  const handleToggleAttachedTool = async (tool: EntityAttachedToolDto) => {
+    if (!selectedEntity) return;
+    setBusyAttachedToolKey(tool.tool_name);
+    setBanner(null);
+    try {
+      await bridgeApi.upsertEntityAttachedTool(selectedEntity.entity_id, {
+        entity_id: selectedEntity.entity_id,
+        tool_name: tool.tool_name,
+        display_name: tool.display_name,
+        description: tool.description,
+        usage_context: tool.usage_context,
+        backend: tool.backend,
+        scopes: tool.scopes,
+        enabled: !tool.enabled,
+      });
+      setBanner({
+        kind: "ok",
+        text: `${tool.enabled ? "Disabled" : "Enabled"} \`${tool.tool_name}\` on \`${selectedEntity.entity_id}\`.`,
+      });
+      await refreshCore(selectedEntity.entity_id);
+      onDirectoryChanged?.();
+    } catch (err) {
+      setBanner({
+        kind: "err",
+        text: `Toggle tool failed: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    } finally {
+      setBusyAttachedToolKey(null);
+    }
+  };
+
+  const handleDeleteAttachedTool = async (toolName: string) => {
+    if (!selectedEntity) return;
+    setBusyAttachedToolKey(toolName);
+    setBanner(null);
+    try {
+      await bridgeApi.deleteEntityAttachedTool(selectedEntity.entity_id, toolName);
+      setBanner({
+        kind: "ok",
+        text: `Removed attached tool \`${toolName}\` from \`${selectedEntity.entity_id}\`.`,
+      });
+      await refreshCore(selectedEntity.entity_id);
+      onDirectoryChanged?.();
+    } catch (err) {
+      setBanner({
+        kind: "err",
+        text: `Remove tool failed: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    } finally {
+      setBusyAttachedToolKey(null);
     }
   };
 
@@ -1350,6 +1518,304 @@ export const AgentCockpitModal: React.FC<AgentCockpitModalProps> = ({
                             );
                           })}
                         </div>
+                      </div>
+
+                      {/* ATTACHED ENTITY TOOLS (PER-ENTITY TOOLS + USAGE CONTEXT) */}
+                      <div className="fd-plate">
+                        <div className="fd-plate-head">
+                          <div>
+                            <div className="fd-plate-kicker">
+                              ATTACHED ENTITY TOOLS // SCOPED CAPABILITIES &amp; USAGE CONTEXT
+                            </div>
+                            <p className="fd-prose-sm">
+                              Attach specialized built-in runtime tools (like{" "}
+                              <code>self_update_from_source</code>) or custom project commands
+                              exclusively to <code>{selectedEntity.entity_id}</code> with custom
+                              usage instructions injected only into this entity&apos;s prompt.
+                            </p>
+                          </div>
+                          <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
+                            <button
+                              type="button"
+                              className="fd-btn fd-btn-ghost"
+                              onClick={() => openNewAttachedToolEditor("builtin")}
+                            >
+                              + Attach Built-in
+                            </button>
+                            <button
+                              type="button"
+                              className="fd-btn fd-btn-ghost"
+                              onClick={() => openNewAttachedToolEditor("command")}
+                            >
+                              + Attach Command
+                            </button>
+                          </div>
+                        </div>
+
+                        {(selectedEntity.attached_tools ?? []).length === 0 &&
+                        !attachedToolEditorOpen ? (
+                          <p className="fd-prose-sm" style={{ opacity: 0.72, marginTop: "6px" }}>
+                            No entity-specific tools attached to <code>{selectedEntity.entity_id}</code>.
+                          </p>
+                        ) : (
+                          <div style={{ display: "flex", flexDirection: "column", gap: "8px", marginTop: "8px" }}>
+                            {(selectedEntity.attached_tools ?? []).map((tool) => {
+                              const busy = busyAttachedToolKey === tool.tool_name;
+                              return (
+                                <div
+                                  key={tool.tool_name}
+                                  style={{
+                                    border: "1px solid rgba(255,255,255,0.12)",
+                                    borderRadius: "8px",
+                                    padding: "10px 12px",
+                                    background: "rgba(15,23,42,0.45)",
+                                  }}
+                                >
+                                  <div
+                                    style={{
+                                      display: "flex",
+                                      alignItems: "center",
+                                      justifyContent: "space-between",
+                                      gap: "8px",
+                                      flexWrap: "wrap",
+                                    }}
+                                  >
+                                    <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                                      <span className="fd-chip fd-chip-mono">{tool.tool_name}</span>
+                                      <strong style={{ fontSize: "13px" }}>{tool.display_name}</strong>
+                                      <span className="fd-chip">
+                                        {tool.backend.kind === "builtin"
+                                          ? `builtin:${tool.backend.handler_id}`
+                                          : `cmd:${tool.backend.command}`}
+                                      </span>
+                                      <span className={`fd-priv-state ${tool.enabled ? "on" : "off"}`}>
+                                        {tool.enabled ? "ENABLED" : "DISABLED"}
+                                      </span>
+                                    </div>
+                                    <div style={{ display: "flex", gap: "6px" }}>
+                                      <button
+                                        type="button"
+                                        className="fd-btn fd-btn-ghost"
+                                        disabled={busy}
+                                        onClick={() => openEditAttachedTool(tool)}
+                                      >
+                                        Edit Context
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="fd-btn fd-btn-ghost"
+                                        disabled={busy}
+                                        onClick={() => void handleToggleAttachedTool(tool)}
+                                      >
+                                        {busy ? "…" : tool.enabled ? "Disable" : "Enable"}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="fd-btn fd-btn-ghost"
+                                        disabled={busy}
+                                        onClick={() => void handleDeleteAttachedTool(tool.tool_name)}
+                                      >
+                                        Remove
+                                      </button>
+                                    </div>
+                                  </div>
+                                  <p className="fd-prose-sm" style={{ marginTop: "6px", marginBottom: "4px" }}>
+                                    {tool.description}
+                                  </p>
+                                  {tool.usage_context && (
+                                    <details style={{ marginTop: "4px" }}>
+                                      <summary style={{ cursor: "pointer", fontSize: "12px", opacity: 0.85 }}>
+                                        Usage context injected into prompt ({tool.usage_context.length} chars)
+                                      </summary>
+                                      <pre
+                                        style={{
+                                          whiteSpace: "pre-wrap",
+                                          fontSize: "11px",
+                                          marginTop: "6px",
+                                          padding: "8px",
+                                          borderRadius: "6px",
+                                          background: "rgba(0,0,0,0.3)",
+                                          maxHeight: "220px",
+                                          overflow: "auto",
+                                        }}
+                                      >
+                                        {tool.usage_context}
+                                      </pre>
+                                    </details>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        {attachedToolEditorOpen && (
+                          <div
+                            style={{
+                              marginTop: "10px",
+                              padding: "12px",
+                              borderRadius: "8px",
+                              border: "1px solid rgba(45,212,191,0.35)",
+                              background: "rgba(15,23,42,0.7)",
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: "8px",
+                            }}
+                          >
+                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                              <strong style={{ fontSize: "13px" }}>
+                                {editingAttachedToolName
+                                  ? `Edit Attached Tool: ${editingAttachedToolName}`
+                                  : `Attach ${toolDraftKind === "builtin" ? "Built-in" : "Command"} Tool to ${selectedEntity.entity_id}`}
+                              </strong>
+                              <button
+                                type="button"
+                                className="fd-btn fd-btn-ghost"
+                                onClick={() => setAttachedToolEditorOpen(false)}
+                              >
+                                Cancel
+                              </button>
+                            </div>
+
+                            {toolDraftKind === "builtin" && (
+                              <label style={{ display: "flex", flexDirection: "column", gap: "4px", fontSize: "12px" }}>
+                                Built-in Handler
+                                <select
+                                  className="fd-input"
+                                  value={toolDraftHandlerId}
+                                  onChange={(e) => {
+                                    const hid = e.target.value;
+                                    setToolDraftHandlerId(hid);
+                                    const found = builtinAttachableTools.find((b) => b.handler_id === hid);
+                                    if (found && !editingAttachedToolName) {
+                                      setToolDraftName(found.default_tool_name);
+                                      setToolDraftDisplayName(found.display_name);
+                                      setToolDraftDescription(found.description);
+                                      setToolDraftUsageContext(found.default_usage_context);
+                                    }
+                                  }}
+                                >
+                                  {builtinAttachableTools.map((b) => (
+                                    <option key={b.handler_id} value={b.handler_id}>
+                                      {b.display_name} ({b.handler_id})
+                                    </option>
+                                  ))}
+                                </select>
+                              </label>
+                            )}
+
+                            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px" }}>
+                              <label style={{ display: "flex", flexDirection: "column", gap: "4px", fontSize: "12px" }}>
+                                Tool Name (snake_case)
+                                <input
+                                  className="fd-input"
+                                  value={toolDraftName}
+                                  disabled={Boolean(editingAttachedToolName)}
+                                  placeholder="e.g. deploy_staging"
+                                  onChange={(e) => setToolDraftName(e.target.value)}
+                                />
+                              </label>
+                              <label style={{ display: "flex", flexDirection: "column", gap: "4px", fontSize: "12px" }}>
+                                Display Name
+                                <input
+                                  className="fd-input"
+                                  value={toolDraftDisplayName}
+                                  placeholder="e.g. Deploy Staging"
+                                  onChange={(e) => setToolDraftDisplayName(e.target.value)}
+                                />
+                              </label>
+                            </div>
+
+                            <label style={{ display: "flex", flexDirection: "column", gap: "4px", fontSize: "12px" }}>
+                              Tool Description (schema summary)
+                              <input
+                                className="fd-input"
+                                value={toolDraftDescription}
+                                placeholder="Concise description shown in the tool schema"
+                                onChange={(e) => setToolDraftDescription(e.target.value)}
+                              />
+                            </label>
+
+                            {toolDraftKind === "command" && (
+                              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px" }}>
+                                <label style={{ display: "flex", flexDirection: "column", gap: "4px", fontSize: "12px" }}>
+                                  Executable Command
+                                  <input
+                                    className="fd-input"
+                                    value={toolDraftCommand}
+                                    placeholder="./scripts/deploy.sh"
+                                    onChange={(e) => setToolDraftCommand(e.target.value)}
+                                  />
+                                </label>
+                                <label style={{ display: "flex", flexDirection: "column", gap: "4px", fontSize: "12px" }}>
+                                  Default Args (space-separated)
+                                  <input
+                                    className="fd-input"
+                                    value={toolDraftArgs}
+                                    placeholder="--env staging"
+                                    onChange={(e) => setToolDraftArgs(e.target.value)}
+                                  />
+                                </label>
+                                <label style={{ display: "flex", flexDirection: "column", gap: "4px", fontSize: "12px" }}>
+                                  Working Directory (optional, relative to repo)
+                                  <input
+                                    className="fd-input"
+                                    value={toolDraftCwd}
+                                    placeholder="leave blank for repo root"
+                                    onChange={(e) => setToolDraftCwd(e.target.value)}
+                                  />
+                                </label>
+                                <label style={{ display: "flex", flexDirection: "column", gap: "4px", fontSize: "12px" }}>
+                                  Timeout (seconds)
+                                  <input
+                                    className="fd-input"
+                                    type="number"
+                                    value={toolDraftTimeoutSecs}
+                                    onChange={(e) => setToolDraftTimeoutSecs(e.target.value)}
+                                  />
+                                </label>
+                                <label style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "12px" }}>
+                                  <input
+                                    type="checkbox"
+                                    checked={toolDraftDetached}
+                                    onChange={(e) => setToolDraftDetached(e.target.checked)}
+                                  />
+                                  Launch detached (fire-and-forget)
+                                </label>
+                              </div>
+                            )}
+
+                            <label style={{ display: "flex", flexDirection: "column", gap: "4px", fontSize: "12px" }}>
+                              Usage Context (injected ONLY into {selectedEntity.entity_id}&apos;s system prompt)
+                              <textarea
+                                className="fd-input"
+                                rows={6}
+                                value={toolDraftUsageContext}
+                                placeholder="Explain when and how this entity should use this tool, safety constraints, and caveats..."
+                                onChange={(e) => setToolDraftUsageContext(e.target.value)}
+                              />
+                            </label>
+
+                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                              <label style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "12px" }}>
+                                <input
+                                  type="checkbox"
+                                  checked={toolDraftEnabled}
+                                  onChange={(e) => setToolDraftEnabled(e.target.checked)}
+                                />
+                                Enabled immediately
+                              </label>
+                              <button
+                                type="button"
+                                className="fd-btn fd-btn-primary"
+                                disabled={savingAttachedTool || !toolDraftName.trim()}
+                                onClick={() => void handleSaveAttachedTool()}
+                              >
+                                {savingAttachedTool ? "Saving…" : "Save Attached Tool"}
+                              </button>
+                            </div>
+                          </div>
+                        )}
                       </div>
                     </div>
                   )}

@@ -3344,6 +3344,7 @@ export interface AgentEntityDescriptorDto {
   privileges: AgentPrivilege[];
   capabilities: string[];
   tools: string[];
+  attached_tools?: EntityAttachedToolDto[];
   skills: string[];
   process_contexts: string[];
   prompt_ids: string[];
@@ -3358,8 +3359,60 @@ export interface AgentEntityDescriptorDto {
   removable: boolean;
 }
 
+export type EntityAttachedToolKind =
+  | {
+      kind: "builtin";
+      handler_id: string;
+      config?: Record<string, unknown>;
+    }
+  | {
+      kind: "command";
+      command: string;
+      args?: string[];
+      cwd?: string | null;
+      timeout_secs?: number;
+      detached?: boolean;
+      parameters_schema?: Record<string, unknown> | null;
+    };
+
+export interface EntityAttachedToolDto {
+  tool_name: string;
+  entity_id: string;
+  display_name: string;
+  description: string;
+  usage_context: string;
+  backend: EntityAttachedToolKind;
+  scopes?: string[];
+  enabled: boolean;
+  builtin_default?: boolean;
+  updated_by: SettingActorDto;
+  updated_at: string;
+}
+
+export interface UpsertEntityAttachedToolRequestDto {
+  entity_id: string;
+  tool_name: string;
+  display_name?: string | null;
+  description?: string | null;
+  usage_context: string;
+  backend: EntityAttachedToolKind;
+  scopes?: string[];
+  enabled: boolean;
+}
+
+export interface BuiltinAttachedToolCatalogEntryDto {
+  handler_id: string;
+  default_tool_name: string;
+  display_name: string;
+  description: string;
+  default_usage_context: string;
+  parameters_schema: Record<string, unknown>;
+  default_scopes: string[];
+}
+
 export interface AgentDirectoryDto {
   entities: AgentEntityDescriptorDto[];
+  builtin_attachable_tools?: BuiltinAttachedToolCatalogEntryDto[];
   generated_at: string;
 }
 
