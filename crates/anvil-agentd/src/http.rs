@@ -1630,23 +1630,37 @@ async fn handle_ws(
 
 // --- Symmetric Peer Mesh Routes (`/v1/peer/*`) ---
 
-/// Reject stale-term or obsolete-leader mutating peer execution RPCs (AA-003).
+/// Reject un-fenced, stale-term, or obsolete-leader mutating peer execution RPCs (`C7` / `AA-003`).
+///
+/// Strictly fails closed:
+/// - Requires both `x-anvil-leader-term` (positive u64) and non-empty `x-anvil-leader-id`.
+/// - When `Leader`: rejects any caller whose `leader_id != self_id` regardless of `caller_term`,
+///   and rejects stale/mismatched self terms.
+/// - When `Follower`: requires exact `caller_term == term && caller_id == leader_id`.
+/// - When `Electing`: rejects unconditionally (`409 Conflict`).
 fn authorize_leader_fencing(state: &HttpState, headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
     let leadership = state.mesh.runtime().leadership();
     let local_term = leadership.current_term();
     let caller_term = headers
         .get(crate::peer_mesh::LEADER_TERM_HEADER)
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u64>().ok());
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&t| t > 0);
     let caller_id = headers
         .get(crate::peer_mesh::LEADER_ID_HEADER)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    if let Some(ct) = caller_term
-        && ct < local_term
-    {
+    let (Some(ct), Some(cid)) = (caller_term, caller_id) else {
+        return Err((
+            StatusCode::CONFLICT,
+            "fenced mutating RPC: missing required x-anvil-leader-term or x-anvil-leader-id header"
+                .to_string(),
+        ));
+    };
+
+    if ct < local_term {
         return Err((
             StatusCode::CONFLICT,
             format!("fenced obsolete leader: caller term {ct} < local term {local_term}"),
@@ -1657,28 +1671,30 @@ fn authorize_leader_fencing(state: &HttpState, headers: &HeaderMap) -> Result<()
         anvil_protocol::NodeRole::Follower {
             term, leader_id, ..
         } => {
-            if let (Some(ct), Some(cid)) = (caller_term, caller_id)
-                && ct == term
-                && cid != leader_id.as_str()
-            {
+            if ct != term || cid != leader_id.as_str() {
                 return Err((
                     StatusCode::CONFLICT,
                     format!(
-                        "fenced obsolete leader: caller '{cid}' is not current leader '{leader_id}' for term {term}"
+                        "fenced obsolete leader: caller ('{cid}', term {ct}) does not match active leader ('{leader_id}', term {term})"
                     ),
                 ));
             }
         }
         anvil_protocol::NodeRole::Leader { term, .. } => {
             let self_id = state.mesh.runtime().identity().node_id.as_str();
-            if let Some(cid) = caller_id
-                && cid != self_id
-                && caller_term.is_none_or(|ct| ct <= term)
-            {
+            if cid != self_id {
                 return Err((
                     StatusCode::CONFLICT,
                     format!(
-                        "fenced obsolete leader: this node '{self_id}' holds leadership at term {term}"
+                        "fenced obsolete leader: caller '{cid}' (term {ct}) rejected because this node '{self_id}' holds leadership at term {term}"
+                    ),
+                ));
+            }
+            if ct != term {
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!(
+                        "fenced stale self-leader RPC: caller term {ct} != current leader term {term}"
                     ),
                 ));
             }
@@ -1744,10 +1760,28 @@ async fn peer_announce(
         .leadership()
         .record_peer_announce(req);
     if !peer_addr.trim().is_empty() {
+        // C8: Persist dynamically announced peer URL immediately before awaiting health probe,
+        // then update if `resolve_effective_peer_addr` resolves a better reachable fallback.
+        state.mesh.runtime().record_persisted_peer_endpoint(
+            &peer_id,
+            &peer_label,
+            &peer_addr,
+            peer_platform.is_worker_only(),
+            peer_platform.is_sandbox(),
+        );
         let effective_addr = state
             .mesh
             .resolve_effective_peer_addr(&peer_id, &peer_addr)
             .await;
+        if effective_addr != peer_addr.trim().trim_end_matches('/') {
+            state.mesh.runtime().record_persisted_peer_endpoint(
+                &peer_id,
+                &peer_label,
+                &effective_addr,
+                peer_platform.is_worker_only(),
+                peer_platform.is_sandbox(),
+            );
+        }
         state.mesh.clear_missed_heartbeats(&effective_addr).await;
         state
             .mesh
@@ -2350,6 +2384,9 @@ async fn peer_workspace_checkpoint(
 ) -> impl IntoResponse {
     if let Err(code) = authorize_peer(&state, &headers) {
         return (code, Json(json!({ "ok": false, "error": "unauthorized peer" })));
+    }
+    if let Err((code, msg)) = authorize_leader_fencing(&state, &headers) {
+        return (code, Json(json!({ "ok": false, "error": msg })));
     }
     let resolved = match resolve_peer_repo_path(&state, &req.project_id, Some(req.path.as_str())) {
         Ok(p) => p,

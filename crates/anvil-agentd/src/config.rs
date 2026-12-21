@@ -71,6 +71,9 @@ pub struct DaemonConfig {
     pub election_timeout: Duration,
     pub replication_interval: Duration,
     pub mesh_discovery_interval: Duration,
+    /// Grace window on Leader startup before releasing open leases belonging to remote/dynamic
+    /// worker peers (allows returning `--worker-only` peers to announce or be probed first, `C8`).
+    pub remote_lease_startup_grace: Duration,
     pub burst_config: BurstConfig,
     pub outbound_batch_config: OutboundBatchConfig,
     pub checkpoint_interval_secs: u64,
@@ -117,6 +120,7 @@ impl Default for DaemonConfig {
             election_timeout: Duration::from_millis(5000),
             replication_interval: Duration::from_millis(500),
             mesh_discovery_interval: Duration::from_secs(30),
+            remote_lease_startup_grace: Duration::from_secs(15),
             burst_config: BurstConfig {
                 quiet_window: Duration::from_millis(1800),
                 max_window: Duration::from_millis(6000),
@@ -213,6 +217,11 @@ impl DaemonConfig {
                 .map(PathBuf::from),
             worker_only: env_bool_flag("ANVIL_WORKER_ONLY"),
             disable_self_update: env_bool_flag("ANVIL_DISABLE_SELF_UPDATE"),
+            remote_lease_startup_grace: std::env::var("ANVIL_REMOTE_LEASE_STARTUP_GRACE_MS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map(Duration::from_millis)
+                .unwrap_or_else(|| Duration::from_secs(15)),
             ..Self::default()
         }
     }

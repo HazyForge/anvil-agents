@@ -135,6 +135,7 @@ impl PeerWorkerRpcRequest {
                 | Self::InitGitWorkspace { .. }
                 | Self::SyncStackContract { .. }
                 | Self::ConfigureLaunchScope { .. }
+                | Self::ConsultSideThread { .. }
                 | Self::RunEphemeralSpecialist { .. }
                 | Self::EnsureManagedThread { .. }
                 | Self::Dispatch { .. }

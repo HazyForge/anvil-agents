@@ -57,6 +57,7 @@ pub struct LeadershipController {
     self_node: NodeIdentity,
     self_advertise_addr: Option<String>,
     failover_policy: FailoverPolicy,
+    was_previously_leader_at_boot: bool,
     store: Arc<DaemonStore>,
     state: Arc<RwLock<LeadershipState>>,
 }
@@ -75,6 +76,12 @@ impl LeadershipController {
         store: Arc<DaemonStore>,
     ) -> Self {
         let (persisted_term, persisted_vote) = store.load_election_state().unwrap_or((0, None));
+        let was_previously_leader_at_boot = store
+            .get_meta("last_role")
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("leader");
         let is_non_voting = self_platform.is_non_voting();
         let single_node = configured_peer_addrs.is_empty() && !is_non_voting;
         let persisted_reconciliation = if single_node || is_non_voting {
@@ -86,6 +93,7 @@ impl LeadershipController {
         let initial_term = persisted_term.max(1);
         let role = if single_node {
             let _ = store.save_election_state(initial_term, Some(&self_node.node_id));
+            let _ = store.set_meta("last_role", "leader");
             NodeRole::Leader {
                 term: initial_term,
                 elected_at: Utc::now(),
@@ -110,6 +118,7 @@ impl LeadershipController {
             self_node,
             self_advertise_addr,
             failover_policy,
+            was_previously_leader_at_boot,
             store,
             state: Arc::new(RwLock::new(LeadershipState {
                 role,
@@ -141,6 +150,12 @@ impl LeadershipController {
 
     pub fn self_advertise_addr(&self) -> Option<&str> {
         self.self_advertise_addr.as_deref()
+    }
+
+    /// True if persisted election metadata before this boot indicated this node itself held
+    /// leadership/self-vote (distinguishes Leader restarts from cold single-node Follower takeovers).
+    pub fn was_previously_leader_at_boot(&self) -> bool {
+        self.was_previously_leader_at_boot
     }
 
     pub fn self_platform(&self) -> NodePlatform {
@@ -297,7 +312,15 @@ impl LeadershipController {
     /// reconciliation phase before `is_writable_leader()` opens to normal writes).
     pub fn is_leader_for_takeover_reconciliation(&self) -> bool {
         let guard = self.state.read().expect("leadership lock");
-        guard.role.is_leader() && guard.pending_reconciliation.is_none()
+        guard.role.is_leader()
+            && !guard.self_platform.is_non_voting()
+            && guard.pending_reconciliation.is_none()
+            && !matches!(
+                guard.cluster_health,
+                ClusterHealthState::PartitionedSuspended
+                    | ClusterHealthState::DegradedNoQuorum
+                    | ClusterHealthState::Reconciling
+            )
     }
 
     /// Block autonomous execution & mutating writes while takeover ownership reconciliation runs (ANV-27).
@@ -568,11 +591,147 @@ impl LeadershipController {
     }
 
     pub fn configured_peer_addrs(&self) -> Vec<String> {
-        self.state
-            .read()
-            .expect("leadership lock")
+        let guard = self.state.read().expect("leadership lock");
+        let self_norm = self.self_advertise_addr.as_deref().map(normalize_addr);
+        let mut seen_addrs = std::collections::HashSet::new();
+        let mut seen_nodes = std::collections::HashSet::new();
+        let mut out = Vec::with_capacity(guard.configured_peer_addrs.len());
+        for addr in &guard.configured_peer_addrs {
+            let norm = normalize_addr(addr);
+            if norm.is_empty() || self_norm.as_deref() == Some(norm.as_str()) {
+                continue;
+            }
+            if !seen_addrs.insert(norm.clone()) {
+                continue;
+            }
+            if let Some(nid) = guard.peers_by_addr.get(&norm) {
+                if nid == &self.self_node.node_id || !seen_nodes.insert(nid.clone()) {
+                    continue;
+                }
+            }
+            out.push(norm);
+        }
+        out
+    }
+
+    /// Return configured peer URLs that have not yet been bound to a resolved `NodeId`.
+    pub fn unmapped_configured_peer_addrs(&self) -> Vec<String> {
+        let guard = self.state.read().expect("leadership lock");
+        let self_norm = self.self_advertise_addr.as_deref().map(normalize_addr);
+        let mut seen = std::collections::HashSet::new();
+        guard
             .configured_peer_addrs
-            .clone()
+            .iter()
+            .filter_map(|addr| {
+                let norm = normalize_addr(addr);
+                if norm.is_empty()
+                    || self_norm.as_deref() == Some(norm.as_str())
+                    || guard.peers_by_addr.contains_key(&norm)
+                    || !seen.insert(norm.clone())
+                {
+                    None
+                } else {
+                    Some(norm)
+                }
+            })
+            .collect()
+    }
+
+    /// Bind a dialed/configured peer URL alias (and optional advertised URL) to its resolved
+    /// `NodeId` and deduplicate `configured_peer_addrs` by `NodeId` (`H7`), ensuring mismatched
+    /// `--peer` vs `advertise_addr` endpoints never double-count `total_voting_nodes()`.
+    pub fn bind_peer_addr_alias(
+        &self,
+        dialed_addr: &str,
+        node_id: NodeId,
+        advertise_addr: Option<&str>,
+    ) {
+        let mut guard = self.state.write().expect("leadership lock");
+        let dialed_norm = normalize_addr(dialed_addr);
+        let adv_norm = advertise_addr.map(normalize_addr).filter(|s| !s.is_empty());
+
+        if !dialed_norm.is_empty() {
+            guard
+                .peers_by_addr
+                .insert(dialed_norm.clone(), node_id.clone());
+        }
+        if let Some(ref adv) = adv_norm {
+            guard.peers_by_addr.insert(adv.clone(), node_id.clone());
+        }
+        if node_id != self.self_node.node_id
+            && let Some(peer) = guard.peers_by_id.get_mut(&node_id)
+            && peer.advertise_addr.is_empty()
+        {
+            peer.advertise_addr = adv_norm.unwrap_or(dialed_norm);
+        }
+        dedup_configured_peer_addrs_for_state(
+            &mut guard,
+            self.self_advertise_addr.as_deref(),
+            &self.self_node.node_id,
+        );
+    }
+
+    /// Record leader identity/term returned in a `/v1/peer/announce` response for non-voting
+    /// (`--worker-only` / `--sandbox`) peers so fail-closed leader fencing recognizes the active
+    /// leader immediately even before the first periodic heartbeat arrives (`C7`).
+    pub fn record_non_voting_leader_discovery(&self, resp: &PeerAnnounceResponse) -> bool {
+        if !resp.accepted || resp.term == 0 {
+            return false;
+        }
+        let Some(ref leader_id) = resp.leader_id else {
+            return false;
+        };
+        let mut guard = self.state.write().expect("leadership lock");
+        if !guard.self_platform.is_non_voting() || resp.term < guard.term {
+            return false;
+        }
+        let prev_term = guard.term;
+        let prev_leader = match &guard.role {
+            NodeRole::Follower { leader_id, .. } => Some(leader_id.clone()),
+            _ => None,
+        };
+        let leader_addr = resp
+            .leader_addr
+            .as_deref()
+            .map(normalize_addr)
+            .filter(|s| !s.is_empty());
+        if resp.term != guard.term {
+            guard.term = resp.term;
+            guard.voted_for = None;
+            let _ = self.store.save_election_state(guard.term, None);
+        }
+        guard.role = NodeRole::Follower {
+            term: resp.term,
+            leader_id: leader_id.clone(),
+            leader_label: resp
+                .leader_label
+                .clone()
+                .unwrap_or_else(|| leader_id.to_string()),
+            leader_addr: leader_addr.clone(),
+        };
+        guard.last_leader_contact = Instant::now();
+        if let Some(addr) = leader_addr {
+            guard.peers_by_addr.insert(addr.clone(), leader_id.clone());
+            if !guard
+                .configured_peer_addrs
+                .iter()
+                .any(|a| normalize_addr(a) == addr)
+                && self
+                    .self_advertise_addr
+                    .as_deref()
+                    .map(normalize_addr)
+                    .as_deref()
+                    != Some(addr.as_str())
+            {
+                guard.configured_peer_addrs.push(addr);
+            }
+            dedup_configured_peer_addrs_for_state(
+                &mut guard,
+                self.self_advertise_addr.as_deref(),
+                &self.self_node.node_id,
+            );
+        }
+        prev_leader.as_ref() != Some(leader_id) || prev_term != resp.term
     }
 
     pub fn merge_discovered_peer_addrs(&self, addrs: Vec<String>) {
@@ -586,10 +745,26 @@ impl LeadershipController {
             if norm.is_empty() || self_norm.as_deref() == Some(norm.as_str()) {
                 continue;
             }
+            if let Some(existing_nid) = guard.peers_by_addr.get(&norm) {
+                if existing_nid == &self.self_node.node_id {
+                    continue;
+                }
+                let node_already_configured = guard.configured_peer_addrs.iter().any(|a| {
+                    guard.peers_by_addr.get(&normalize_addr(a)) == Some(existing_nid)
+                });
+                if node_already_configured {
+                    continue;
+                }
+            }
             if !guard.configured_peer_addrs.iter().any(|a| normalize_addr(a) == norm) {
                 guard.configured_peer_addrs.push(norm);
             }
         }
+        dedup_configured_peer_addrs_for_state(
+            &mut guard,
+            self.self_advertise_addr.as_deref(),
+            &self.self_node.node_id,
+        );
     }
 
     /// Remove a configured peer by URL, node ID, or label. Returns the removed peer summary if found.
@@ -607,16 +782,28 @@ impl LeadershipController {
                     || p.label.eq_ignore_ascii_case(&needle)
                     || normalize_addr(&p.advertise_addr) == needle
             })
-            .cloned();
+            .cloned()
+            .or_else(|| {
+                guard
+                    .peers_by_addr
+                    .get(&needle)
+                    .and_then(|nid| guard.peers_by_id.get(nid))
+                    .cloned()
+            });
 
         let mut removed_any = false;
         let before_len = guard.configured_peer_addrs.len();
+        let matched_id = matched_node.as_ref().map(|p| p.node_id.clone());
+        let peer_addr_map = guard.peers_by_addr.clone();
         guard.configured_peer_addrs.retain(|a| {
             let norm = normalize_addr(a);
             let matches_raw = norm == needle;
             let matches_peer = matched_node
                 .as_ref()
-                .is_some_and(|p| normalize_addr(&p.advertise_addr) == norm);
+                .is_some_and(|p| normalize_addr(&p.advertise_addr) == norm)
+                || matched_id
+                    .as_ref()
+                    .is_some_and(|id| peer_addr_map.get(&norm) == Some(id));
             !(matches_raw || matches_peer)
         });
         if guard.configured_peer_addrs.len() != before_len {
@@ -625,8 +812,7 @@ impl LeadershipController {
 
         if let Some(peer) = matched_node {
             guard.peers_by_id.remove(&peer.node_id);
-            let norm = normalize_addr(&peer.advertise_addr);
-            guard.peers_by_addr.remove(&norm);
+            guard.peers_by_addr.retain(|_, nid| nid != &peer.node_id);
             return Some(format!("{} ({})", peer.label, peer.advertise_addr));
         }
         if removed_any {
@@ -698,28 +884,63 @@ impl LeadershipController {
 
     pub fn total_known_nodes(&self) -> usize {
         let guard = self.state.read().expect("leadership lock");
-        let peer_count = guard.configured_peer_addrs.len().max(guard.peers_by_id.len());
-        1 + peer_count
+        let mut known_ids: std::collections::HashSet<&NodeId> = guard
+            .peers_by_id
+            .keys()
+            .filter(|id| *id != &self.self_node.node_id)
+            .collect();
+        let self_norm = self.self_advertise_addr.as_deref().map(normalize_addr);
+        let mut uncontacted = std::collections::HashSet::new();
+        for addr in &guard.configured_peer_addrs {
+            let norm = normalize_addr(addr);
+            if norm.is_empty() || self_norm.as_deref() == Some(norm.as_str()) {
+                continue;
+            }
+            if let Some(nid) = guard.peers_by_addr.get(&norm) {
+                if nid != &self.self_node.node_id {
+                    known_ids.insert(nid);
+                }
+            } else {
+                uncontacted.insert(norm);
+            }
+        }
+        1 + known_ids.len() + uncontacted.len()
     }
 
     /// Total voting nodes participating in Raft elections & quorum (excludes non-voting worker/Sandbox nodes).
     pub fn total_voting_nodes(&self) -> usize {
         let guard = self.state.read().expect("leadership lock");
         let self_vote = usize::from(!guard.self_platform.is_non_voting());
-        let known_voting_peers = guard
+        let mut voting_peer_ids: std::collections::HashSet<&NodeId> = guard
             .peers_by_id
             .values()
             .filter(|p| p.node_id != self.self_node.node_id && !p.platform.is_non_voting())
-            .count();
-        let uncontacted_configured_peers = guard
-            .configured_peer_addrs
-            .iter()
-            .filter(|addr| {
-                let norm = normalize_addr(addr);
-                !guard.peers_by_addr.contains_key(&norm)
-            })
-            .count();
-        self_vote + known_voting_peers + uncontacted_configured_peers
+            .map(|p| &p.node_id)
+            .collect();
+        let self_norm = self.self_advertise_addr.as_deref().map(normalize_addr);
+        let mut uncontacted_configured_peers = std::collections::HashSet::new();
+        for addr in &guard.configured_peer_addrs {
+            let norm = normalize_addr(addr);
+            if norm.is_empty() || self_norm.as_deref() == Some(norm.as_str()) {
+                continue;
+            }
+            if let Some(nid) = guard.peers_by_addr.get(&norm) {
+                if nid != &self.self_node.node_id
+                    && !guard
+                        .peers_by_id
+                        .get(nid)
+                        .is_some_and(|p| p.platform.is_non_voting())
+                {
+                    // Mapped by alias/health probe before full PeerInfo arrived: still counts
+                    // once (deduplicated by NodeId!) as a voting peer so total_voting_nodes()
+                    // never under-counts a 2-node cluster as 1.
+                    voting_peer_ids.insert(nid);
+                }
+            } else {
+                uncontacted_configured_peers.insert(norm);
+            }
+        }
+        self_vote + voting_peer_ids.len() + uncontacted_configured_peers.len()
     }
 
     /// Record that a peer responding to an election vote request is non-voting (`--worker-only` or
@@ -766,6 +987,11 @@ impl LeadershipController {
                     update_status: None,
                 }
             });
+        dedup_configured_peer_addrs_for_state(
+            &mut guard,
+            self.self_advertise_addr.as_deref(),
+            &self.self_node.node_id,
+        );
     }
 
     pub fn effective_failover_policy(&self) -> FailoverPolicy {
@@ -888,6 +1114,7 @@ impl LeadershipController {
                 term: election_term,
                 elected_at: Utc::now(),
             };
+            let _ = self.store.set_meta("last_role", "leader");
             guard.last_leader_contact = Instant::now();
             guard.missed_quorum_rounds = 0;
             guard.lease_valid_until = Some(Instant::now() + lease_dur);
@@ -981,6 +1208,7 @@ impl LeadershipController {
         }
 
         let mut stepped_down = false;
+        let prev_voted_for = guard.voted_for.clone();
         if req.term > guard.term {
             guard.term = req.term;
             guard.voted_for = None;
@@ -990,27 +1218,43 @@ impl LeadershipController {
             stepped_down = was_leader;
         }
 
+        // C5 (Raft §5.4.1): Compare candidate log term BEFORE sequence number so a candidate
+        // with an older term can never win over a voter with newer-term committed entries.
         let can_vote = !guard.role.is_leader()
             && guard
                 .voted_for
                 .as_ref()
                 .is_none_or(|v| v == &req.candidate_id);
-        let candidate_up_to_date =
-            req.last_cursor.seq > my_cursor.seq
-                || (req.last_cursor.seq == my_cursor.seq
-                    && req.last_cursor.term >= my_cursor.term);
+        let candidate_up_to_date = cursor_is_at_least_as_fresh(req.last_cursor, my_cursor);
 
-        let vote_granted = can_vote && candidate_up_to_date;
+        let mut vote_granted = can_vote && candidate_up_to_date;
         if vote_granted {
             guard.voted_for = Some(req.candidate_id.clone());
-            guard.last_leader_contact = Instant::now();
-            let _ = self
+            // C5: Persist (term, voted_for) durably BEFORE granting the vote; fail closed on storage error.
+            if let Err(err) = self
                 .store
-                .save_election_state(guard.term, guard.voted_for.as_ref());
-        } else {
-            let _ = self
-                .store
-                .save_election_state(guard.term, guard.voted_for.as_ref());
+                .save_election_state(guard.term, guard.voted_for.as_ref())
+            {
+                tracing::error!(
+                    term = guard.term,
+                    candidate = %req.candidate_id,
+                    error = %err,
+                    "refusing vote grant: failed to persist election state durably"
+                );
+                guard.voted_for = if stepped_down { None } else { prev_voted_for };
+                vote_granted = false;
+            } else {
+                guard.last_leader_contact = Instant::now();
+            }
+        } else if let Err(err) = self
+            .store
+            .save_election_state(guard.term, guard.voted_for.as_ref())
+        {
+            tracing::warn!(
+                term = guard.term,
+                error = %err,
+                "failed persisting updated election term state"
+            );
         }
 
         if !req.candidate_addr.is_empty() {
@@ -1041,7 +1285,29 @@ impl LeadershipController {
                     build: None,
                     update_status: None,
                 });
+            dedup_configured_peer_addrs_for_state(
+                &mut guard,
+                self.self_advertise_addr.as_deref(),
+                &self.self_node.node_id,
+            );
         }
+
+        let (cur_leader_id, cur_leader_addr) = if vote_granted {
+            (None, None)
+        } else {
+            match &guard.role {
+                NodeRole::Leader { .. } => (
+                    Some(self.self_node.node_id.clone()),
+                    self.self_advertise_addr.clone(),
+                ),
+                NodeRole::Follower {
+                    leader_id,
+                    leader_addr,
+                    ..
+                } => (Some(leader_id.clone()), leader_addr.clone()),
+                NodeRole::Electing { .. } => (None, None),
+            }
+        };
 
         (
             PeerVoteResponse {
@@ -1049,12 +1315,90 @@ impl LeadershipController {
                 vote_granted,
                 voter_id: self.self_node.node_id.clone(),
                 voter_label: self.self_node.label.clone(),
-                current_leader_id: None,
-                current_leader_addr: None,
+                current_leader_id: cur_leader_id,
+                current_leader_addr: cur_leader_addr,
                 voter_non_voting: false,
             },
             stepped_down,
         )
+    }
+
+    /// Immediately adopt an already-active cluster Leader reported by a rejected `PeerVoteResponse`
+    /// (`term >= guard.term`) so a newly joining peer transitions out of `Electing` to `Follower`
+    /// without waiting an extra heartbeat round before accepting fail-closed C7 fenced RPCs.
+    pub fn adopt_discovered_leader_from_vote(
+        &self,
+        resp: &PeerVoteResponse,
+        responder_addr: &str,
+    ) -> bool {
+        if resp.vote_granted || resp.term == 0 {
+            return false;
+        }
+        let Some(ref leader_id) = resp.current_leader_id else {
+            return false;
+        };
+        if leader_id == &self.self_node.node_id {
+            return false;
+        }
+        let mut guard = self.state.write().expect("leadership lock");
+        if guard.role.is_leader()
+            || guard.pending_reconciliation.is_some()
+            || resp.term < guard.term
+        {
+            return false;
+        }
+        let prev_term = guard.term;
+        let prev_leader = match &guard.role {
+            NodeRole::Follower { leader_id, .. } => Some(leader_id.clone()),
+            _ => None,
+        };
+        if resp.term > guard.term {
+            guard.term = resp.term;
+            guard.voted_for = None;
+            let _ = self.store.save_election_state(guard.term, None);
+        }
+        let effective_addr = resp
+            .current_leader_addr
+            .as_deref()
+            .map(normalize_addr)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let norm = normalize_addr(responder_addr);
+                (!norm.is_empty()).then_some(norm)
+            });
+        let leader_label = if leader_id == &resp.voter_id && !resp.voter_label.trim().is_empty() {
+            resp.voter_label.clone()
+        } else {
+            leader_id.to_string()
+        };
+        guard.role = NodeRole::Follower {
+            term: resp.term,
+            leader_id: leader_id.clone(),
+            leader_label,
+            leader_addr: effective_addr.clone(),
+        };
+        let _ = self.store.set_meta("last_role", "follower");
+        guard.last_leader_contact = Instant::now();
+        guard.lease_valid_until = None;
+        guard.lease_valid_until_utc = None;
+        guard.missed_quorum_rounds = 0;
+        if guard.pending_reconciliation.is_none() {
+            guard.cluster_health = ClusterHealthState::Healthy;
+            guard.degraded_reason = None;
+        }
+        if let Some(addr) = effective_addr {
+            guard.peers_by_addr.insert(addr.clone(), leader_id.clone());
+            let norm_resp = normalize_addr(responder_addr);
+            if !norm_resp.is_empty() && leader_id == &resp.voter_id {
+                guard.peers_by_addr.insert(norm_resp, leader_id.clone());
+            }
+            dedup_configured_peer_addrs_for_state(
+                &mut guard,
+                self.self_advertise_addr.as_deref(),
+                &self.self_node.node_id,
+            );
+        }
+        prev_leader.as_ref() != Some(leader_id) || prev_term != resp.term
     }
 
     /// Handle an incoming Leader heartbeat. Returns `(response, leadership_changed)`.
@@ -1067,21 +1411,46 @@ impl LeadershipController {
         let requires_quorum = self.requires_quorum();
         let mut guard = self.state.write().expect("leadership lock");
 
+        // M3: Deterministic same-term dual-leader collision tie-break so two simultaneous Leaders
+        // at the exact same term never mutually depose each other into an oscillation loop.
+        // Prefer strictly fresher `(term, seq)` log cursor, breaking exact cursor ties by a strict
+        // total order on `(deterministic_priority(node_id), node_id)`.
+        // Exception: a standalone node with no configured peers that was NOT previously Leader at
+        // boot yields on an exact cursor tie to an inviting/existing cluster Leader at the same
+        // term (covers both `connect_peer_node` onto a fresh node and an isolated former Follower
+        // re-receiving heartbeats from its Leader), while still winning if it has a strictly
+        // fresher log cursor.
+        let is_unpaired_non_prior_leader = guard.configured_peer_addrs.is_empty()
+            && guard.peers_by_id.is_empty()
+            && !self.was_previously_leader_at_boot;
+        let same_term_dual_leader_self_wins = !guard.self_platform.is_non_voting()
+            && guard.role.is_leader()
+            && req.leader_id != self.self_node.node_id
+            && req.term == guard.term
+            && (cursor_is_strictly_fresher(my_applied_cursor, req.head_cursor)
+                || (!is_unpaired_non_prior_leader
+                    && my_applied_cursor == req.head_cursor
+                    && self_wins_same_term_tiebreak(&self.self_node.node_id, &req.leader_id)));
+
         // AA-003 / AA-007: In 2-node Availability/Auto mode, prevent a partitioned node with a
         // strictly stale log that self-promoted at `term + 1` from deposing the surviving leader
         // that actually completed work. Bump our term above the stale caller so it steps down
         // and reconciles from us!
         let stale_two_node_takeover = !requires_quorum
+            && !guard.self_platform.is_non_voting()
             && guard.role.is_leader()
             && req.leader_id != self.self_node.node_id
-            && req.term >= guard.term
-            && my_applied_cursor.seq > req.head_cursor.seq;
+            && req.term > guard.term
+            && cursor_is_strictly_fresher(my_applied_cursor, req.head_cursor);
+
+        let keep_self_leader_and_bump =
+            same_term_dual_leader_self_wins || stale_two_node_takeover;
 
         let accepted = guard.self_platform.is_non_voting()
-            || (req.term >= guard.term && !stale_two_node_takeover);
+            || (req.term >= guard.term && !keep_self_leader_and_bump);
         let mut role_changed = false;
 
-        if stale_two_node_takeover && !guard.self_platform.is_non_voting() {
+        if keep_self_leader_and_bump {
             let new_term = req.term.saturating_add(1);
             guard.term = new_term;
             guard.voted_for = Some(self.self_node.node_id.clone());
@@ -1089,9 +1458,44 @@ impl LeadershipController {
                 term: new_term,
                 elected_at: Utc::now(),
             };
-            let _ = self
+            guard.last_leader_contact = Instant::now();
+            // Record the deposed peer's address so our very next bumped-term heartbeat converges it
+            // cleanly into Follower instead of leaving it stranded in Electing.
+            let peer_addr = normalize_addr(&req.leader_addr);
+            if !peer_addr.is_empty()
+                && self
+                    .self_advertise_addr
+                    .as_deref()
+                    .map(normalize_addr)
+                    .as_deref()
+                    != Some(peer_addr.as_str())
+            {
+                guard
+                    .peers_by_addr
+                    .insert(peer_addr.clone(), req.leader_id.clone());
+                let already_cfg = guard.configured_peer_addrs.iter().any(|a| {
+                    let n = normalize_addr(a);
+                    n == peer_addr || guard.peers_by_addr.get(&n) == Some(&req.leader_id)
+                });
+                if !already_cfg {
+                    guard.configured_peer_addrs.push(peer_addr);
+                }
+                dedup_configured_peer_addrs_for_state(
+                    &mut guard,
+                    self.self_advertise_addr.as_deref(),
+                    &self.self_node.node_id,
+                );
+            }
+            if let Err(err) = self
                 .store
-                .save_election_state(guard.term, guard.voted_for.as_ref());
+                .save_election_state(guard.term, guard.voted_for.as_ref())
+            {
+                tracing::warn!(
+                    term = guard.term,
+                    error = %err,
+                    "failed persisting bumped term during dual-leader/stale-takeover defense"
+                );
+            }
             role_changed = true;
         } else if accepted {
             let prev_leader = match &guard.role {
@@ -1116,6 +1520,9 @@ impl LeadershipController {
                 leader_label: req.leader_label.clone(),
                 leader_addr: leader_addr.clone(),
             };
+            if prev_leader.as_ref() != Some(&req.leader_id) || prev_term != req.term {
+                let _ = self.store.set_meta("last_role", "follower");
+            }
             guard.last_leader_contact = Instant::now();
             guard.lease_valid_until = None;
             guard.lease_valid_until_utc = None;
@@ -1130,10 +1537,11 @@ impl LeadershipController {
                 guard
                     .peers_by_addr
                     .insert(addr.clone(), req.leader_id.clone());
-                if !guard
-                    .configured_peer_addrs
-                    .iter()
-                    .any(|a| normalize_addr(a) == addr)
+                let leader_already_configured = guard.configured_peer_addrs.iter().any(|a| {
+                    let norm = normalize_addr(a);
+                    norm == addr || guard.peers_by_addr.get(&norm) == Some(&req.leader_id)
+                });
+                if !leader_already_configured
                     && self
                         .self_advertise_addr
                         .as_deref()
@@ -1174,6 +1582,11 @@ impl LeadershipController {
                 }
                 guard.peers_by_id.insert(p.node_id.clone(), p);
             }
+            dedup_configured_peer_addrs_for_state(
+                &mut guard,
+                self.self_advertise_addr.as_deref(),
+                &self.self_node.node_id,
+            );
         }
 
         let resp = PeerHeartbeatResponse {
@@ -1271,6 +1684,21 @@ impl LeadershipController {
         ack: PeerHeartbeatResponse,
         my_head_seq: u64,
     ) -> (Option<PeerInfo>, bool) {
+        let term = self.current_term();
+        self.record_peer_heartbeat_ack_with_cursor(
+            peer_addr,
+            ack,
+            EventCursor::new(term, my_head_seq),
+        )
+    }
+
+    /// Record a heartbeat acknowledgment comparing full `(term, seq)` log freshness (`C5`/`M3`).
+    pub fn record_peer_heartbeat_ack_with_cursor(
+        &self,
+        peer_addr: &str,
+        ack: PeerHeartbeatResponse,
+        my_head_cursor: EventCursor,
+    ) -> (Option<PeerInfo>, bool) {
         let requires_quorum = self.requires_quorum();
         let mut guard = self.state.write().expect("leadership lock");
         let addr = normalize_addr(peer_addr);
@@ -1279,7 +1707,7 @@ impl LeadershipController {
         if ack.term > guard.term && !ack.follower_platform.is_non_voting() {
             let stale_two_node_peer = !requires_quorum
                 && guard.role.is_leader()
-                && my_head_seq > ack.last_applied_cursor.seq;
+                && cursor_is_strictly_fresher(my_head_cursor, ack.last_applied_cursor);
             if stale_two_node_peer {
                 let new_term = ack.term.saturating_add(1);
                 guard.term = new_term;
@@ -1288,6 +1716,7 @@ impl LeadershipController {
                     term: new_term,
                     elected_at: Utc::now(),
                 };
+                guard.last_leader_contact = Instant::now();
                 let _ = self
                     .store
                     .save_election_state(guard.term, guard.voted_for.as_ref());
@@ -1337,6 +1766,11 @@ impl LeadershipController {
         guard
             .peers_by_id
             .insert(ack.follower_id.clone(), info.clone());
+        dedup_configured_peer_addrs_for_state(
+            &mut guard,
+            self.self_advertise_addr.as_deref(),
+            &self.self_node.node_id,
+        );
         let changed = if !was_online { Some(info) } else { None };
         (changed, stepped_down)
     }
@@ -1354,14 +1788,14 @@ impl LeadershipController {
                 .as_deref()
                 != Some(addr.as_str())
         {
-            if !guard
-                .configured_peer_addrs
-                .iter()
-                .any(|a| normalize_addr(a) == addr)
-            {
+            guard.peers_by_addr.insert(addr.clone(), req.node_id.clone());
+            let peer_already_configured = guard.configured_peer_addrs.iter().any(|a| {
+                let norm = normalize_addr(a);
+                norm == addr || guard.peers_by_addr.get(&norm) == Some(&req.node_id)
+            });
+            if !peer_already_configured {
                 guard.configured_peer_addrs.push(addr.clone());
             }
-            guard.peers_by_addr.insert(addr.clone(), req.node_id.clone());
         }
         let role_str = if req.platform.is_sandbox() {
             "sandbox".to_string()
@@ -1386,6 +1820,11 @@ impl LeadershipController {
             update_status: None,
         };
         guard.peers_by_id.insert(req.node_id, info.clone());
+        dedup_configured_peer_addrs_for_state(
+            &mut guard,
+            self.self_advertise_addr.as_deref(),
+            &self.self_node.node_id,
+        );
 
         let (leader_id, leader_label, leader_addr) = match &guard.role {
             NodeRole::Leader { .. } => (
@@ -1601,6 +2040,52 @@ impl LeadershipController {
 
 fn normalize_addr(raw: &str) -> String {
     raw.trim().trim_end_matches('/').to_string()
+}
+
+/// Raft §5.4.1 log freshness predicate: compares `term` strictly before `seq`.
+fn cursor_is_at_least_as_fresh(candidate: EventCursor, local: EventCursor) -> bool {
+    candidate.term > local.term
+        || (candidate.term == local.term && candidate.seq >= local.seq)
+}
+
+/// Strict Raft log freshness order: `a` has strictly fresher `(term, seq)` than `b`.
+fn cursor_is_strictly_fresher(a: EventCursor, b: EventCursor) -> bool {
+    a.term > b.term || (a.term == b.term && a.seq > b.seq)
+}
+
+/// Deterministic strict total order for breaking exact same-term, equal-cursor dual-leader ties.
+fn self_wins_same_term_tiebreak(self_id: &NodeId, other_id: &NodeId) -> bool {
+    (deterministic_priority(self_id), self_id.as_str())
+        > (deterministic_priority(other_id), other_id.as_str())
+}
+
+/// Deduplicate `configured_peer_addrs` by normalized address and resolved `NodeId`,
+/// excluding empty strings and `self_advertise_addr` / `self_node_id` aliases (`H7`).
+fn dedup_configured_peer_addrs_for_state(
+    guard: &mut LeadershipState,
+    self_advertise_addr: Option<&str>,
+    self_node_id: &NodeId,
+) {
+    let self_norm = self_advertise_addr.map(normalize_addr);
+    let mut seen_addrs = std::collections::HashSet::new();
+    let mut seen_nodes = std::collections::HashSet::new();
+    let mut deduped = Vec::with_capacity(guard.configured_peer_addrs.len());
+    for raw in &guard.configured_peer_addrs {
+        let norm = normalize_addr(raw);
+        if norm.is_empty() || self_norm.as_deref() == Some(norm.as_str()) {
+            continue;
+        }
+        if !seen_addrs.insert(norm.clone()) {
+            continue;
+        }
+        if let Some(nid) = guard.peers_by_addr.get(&norm) {
+            if nid == self_node_id || !seen_nodes.insert(nid.clone()) {
+                continue;
+            }
+        }
+        deduped.push(norm);
+    }
+    guard.configured_peer_addrs = deduped;
 }
 
 fn deterministic_priority(node_id: &NodeId) -> u32 {
@@ -1928,5 +2413,243 @@ mod tests {
         assert!(restarted.pending_reconciliation().is_none());
         assert_eq!(restarted.cluster_health(), ClusterHealthState::Healthy);
         assert_eq!(store.load_pending_reconciliation().unwrap(), None);
+    }
+
+    #[test]
+    fn c5_raft_vote_log_freshness_compares_term_before_seq_and_persists_vote_across_restart() {
+        let store = Arc::new(DaemonStore::open_in_memory().unwrap());
+        let voter = LeadershipController::new(
+            test_identity("node-voter", "voter"),
+            Some("http://127.0.0.1:4181".into()),
+            FailoverPolicy::Auto,
+            vec!["http://127.0.0.1:4180".into()],
+            vec!["codex".into()],
+            NodePlatform::default(),
+            Arc::clone(&store),
+        );
+
+        let mk_vote = |term: u64, cid: &str, cursor: EventCursor| PeerVoteRequest {
+            term,
+            candidate_id: NodeId::new(cid),
+            candidate_label: cid.to_string(),
+            candidate_addr: format!("http://127.0.0.1:419{}", cid.len()),
+            last_cursor: cursor,
+            priority: 0,
+        };
+
+        // 1. Candidate has LOWER term (2) but HIGHER seq (500) vs voter's (term=3, seq=10): MUST DENY!
+        let r1 = voter.handle_vote_request(
+            mk_vote(4, "cand-stale-term", EventCursor::new(2, 500)),
+            EventCursor::new(3, 10),
+        );
+        assert!(
+            !r1.vote_granted,
+            "C5: candidate with older log term must NEVER win vote even with higher seq"
+        );
+        assert_eq!(r1.term, 4);
+
+        // 2. Candidate has HIGHER term (4) but LOWER seq (1) vs voter's (term=3, seq=500): MUST GRANT!
+        let r2 = voter.handle_vote_request(
+            mk_vote(4, "cand-newer-term", EventCursor::new(4, 1)),
+            EventCursor::new(3, 500),
+        );
+        assert!(
+            r2.vote_granted,
+            "C5: candidate with higher log term must win vote even with lower seq"
+        );
+
+        // 3. Restart voter against the same DaemonStore: persisted (term=4, voted_for=cand-newer-term)
+        //    must reject a different candidate in term 4, while remaining idempotent for cand-newer-term.
+        drop(voter);
+        let restarted = LeadershipController::new(
+            test_identity("node-voter", "voter"),
+            Some("http://127.0.0.1:4181".into()),
+            FailoverPolicy::Auto,
+            vec!["http://127.0.0.1:4180".into()],
+            vec!["codex".into()],
+            NodePlatform::default(),
+            Arc::clone(&store),
+        );
+        let r_dup = restarted.handle_vote_request(
+            mk_vote(4, "cand-other", EventCursor::new(4, 999)),
+            EventCursor::new(3, 1),
+        );
+        assert!(
+            !r_dup.vote_granted,
+            "C5: restarted voter must not double-vote for a second candidate in term 4"
+        );
+        let r_same = restarted.handle_vote_request(
+            mk_vote(4, "cand-newer-term", EventCursor::new(4, 1)),
+            EventCursor::new(3, 500),
+        );
+        assert!(
+            r_same.vote_granted,
+            "C5: restarted voter may idempotently re-confirm vote for same candidate in term 4"
+        );
+
+        // 4. Equal term: lower seq denies, higher/equal seq grants in new term 5.
+        let r_eq_low = restarted.handle_vote_request(
+            mk_vote(5, "cand-eq-low", EventCursor::new(4, 9)),
+            EventCursor::new(4, 10),
+        );
+        assert!(!r_eq_low.vote_granted);
+        let r_eq_hi = restarted.handle_vote_request(
+            mk_vote(5, "cand-eq-hi", EventCursor::new(4, 10)),
+            EventCursor::new(4, 10),
+        );
+        assert!(r_eq_hi.vote_granted);
+    }
+
+    #[test]
+    fn h7_aliased_peer_addresses_deduplicate_total_voting_nodes_and_preserve_two_node_availability() {
+        let store = Arc::new(DaemonStore::open_in_memory().unwrap());
+        let node_a = LeadershipController::new(
+            test_identity("node-a", "ubuntu-wsl"),
+            Some("http://100.64.0.1:4180".into()),
+            FailoverPolicy::Auto,
+            vec!["http://10.0.0.2:4181".into()], // dialed LAN alias
+            vec!["codex".into()],
+            NodePlatform::default(),
+            store,
+        );
+        assert_eq!(node_a.total_voting_nodes(), 2);
+        assert!(!node_a.requires_quorum());
+
+        // Node B sends a heartbeat advertising its Tailscale/NetBird overlay address instead of LAN alias.
+        let (hb, _) = node_a.handle_heartbeat(
+            PeerHeartbeatRequest {
+                term: 2,
+                leader_id: NodeId::new("node-b"),
+                leader_label: "archlinux".into(),
+                leader_addr: "http://100.64.0.2:4181".into(),
+                head_cursor: EventCursor::new(2, 1),
+                known_peers: Vec::new(),
+                leader_harnesses: vec!["codex".into()],
+                mesh_provider: None,
+                leader_platform: NodePlatform::default(),
+                state_epoch: 0,
+                quorum_size: 1,
+                lease_duration_ms: 4000,
+                leader_build: None,
+                staged_releases: Vec::new(),
+                auto_update_enabled: None,
+            },
+            EventCursor::new(0, 0),
+            None,
+        );
+        assert!(hb.accepted);
+
+        // Once the dialed alias URL resolves to `node-b`, total_voting_nodes MUST collapse back to 2
+        // (never inflated to 3!) and Auto policy MUST remain 2-node Availability (requires_quorum=false).
+        node_a.bind_peer_addr_alias(
+            "http://10.0.0.2:4181",
+            NodeId::new("node-b"),
+            Some("http://100.64.0.2:4181"),
+        );
+        assert_eq!(node_a.total_voting_nodes(), 2);
+        assert_eq!(node_a.total_known_nodes(), 2);
+        assert!(!node_a.requires_quorum());
+        assert_eq!(node_a.quorum_size(), 1);
+        assert_eq!(node_a.configured_peer_addrs().len(), 1);
+        assert!(node_a.unmapped_configured_peer_addrs().is_empty());
+
+        // Removing the peer by either alias cleans both addresses cleanly.
+        assert!(node_a.remove_peer("http://10.0.0.2:4181").is_some());
+        assert_eq!(node_a.total_voting_nodes(), 1);
+        assert!(node_a.configured_peer_addrs().is_empty());
+    }
+
+    #[test]
+    fn m3_same_term_dual_leader_tiebreak_is_deterministic_and_avoids_mutual_stepdown() {
+        let store_a = Arc::new(DaemonStore::open_in_memory().unwrap());
+        let store_b = Arc::new(DaemonStore::open_in_memory().unwrap());
+
+        // Both nodes promote independently at term 2 (symmetric 2-node Availability partition).
+        let a = LeadershipController::new(
+            test_identity("node-alpha", "alpha"),
+            Some("http://127.0.0.1:4180".into()),
+            FailoverPolicy::Availability,
+            vec!["http://127.0.0.1:4181".into()],
+            vec!["codex".into()],
+            NodePlatform::default(),
+            store_a,
+        );
+        let b = LeadershipController::new(
+            test_identity("node-beta", "beta"),
+            Some("http://127.0.0.1:4181".into()),
+            FailoverPolicy::Availability,
+            vec!["http://127.0.0.1:4180".into()],
+            vec!["codex".into()],
+            NodePlatform::default(),
+            store_b,
+        );
+        let ta = a.begin_election(EventCursor::new(1, 5)).term;
+        let tb = b.begin_election(EventCursor::new(1, 5)).term;
+        assert_eq!(ta, tb);
+        assert_eq!(a.complete_election(ta, 1, 0, ta), Some(ta));
+        assert_eq!(b.complete_election(tb, 1, 0, tb), Some(tb));
+        assert!(a.is_leader() && b.is_leader());
+
+        let hb_from_a = a
+            .build_heartbeat_request(EventCursor::new(1, 5), None, 0)
+            .unwrap();
+        let hb_from_b = b
+            .build_heartbeat_request(EventCursor::new(1, 5), None, 0)
+            .unwrap();
+
+        // Exact cursor tie at same term: strictly ONE stays Leader (and bumps term) while the OTHER steps down!
+        let (resp_a, _) = a.handle_heartbeat(hb_from_b, EventCursor::new(1, 5), None);
+        let (resp_b, _) = b.handle_heartbeat(hb_from_a, EventCursor::new(1, 5), None);
+        assert_ne!(
+            resp_a.accepted, resp_b.accepted,
+            "M3: exactly one leader must win same-term equal-cursor tie-break"
+        );
+        assert_ne!(
+            a.is_leader(),
+            b.is_leader(),
+            "M3: leaders must not both stay Leader or both step down"
+        );
+        let winner_term = if a.is_leader() {
+            a.current_term()
+        } else {
+            b.current_term()
+        };
+        assert_eq!(winner_term, ta + 1);
+    }
+
+    #[test]
+    fn c7_non_voting_announce_discovery_sets_follower_role_immediately() {
+        let store = Arc::new(DaemonStore::open_in_memory().unwrap());
+        let mut plat = NodePlatform::default();
+        plat.worker_only = true;
+        let worker = LeadershipController::new(
+            test_identity("node-worker", "archlinux"),
+            Some("http://127.0.0.1:4181".into()),
+            FailoverPolicy::Auto,
+            vec!["http://127.0.0.1:4180".into()],
+            vec!["codex".into()],
+            plat,
+            store,
+        );
+        assert!(matches!(worker.role(), NodeRole::Electing { .. }));
+
+        let changed = worker.record_non_voting_leader_discovery(&PeerAnnounceResponse {
+            accepted: true,
+            term: 7,
+            responder_id: NodeId::new("node-leader"),
+            responder_label: "ubuntu-wsl".into(),
+            leader_id: Some(NodeId::new("node-leader")),
+            leader_label: Some("ubuntu-wsl".into()),
+            leader_addr: Some("http://127.0.0.1:4180".into()),
+        });
+        assert!(changed);
+        assert!(matches!(
+            worker.role(),
+            NodeRole::Follower {
+                term: 7,
+                ref leader_id,
+                ..
+            } if leader_id.as_str() == "node-leader"
+        ));
     }
 }

@@ -278,26 +278,24 @@ impl AnvilRuntime {
                             ));
                         }
                         // Detect conflicting / unrecorded local drift on the replica relative to
-                        // the last synchronized baseline.
+                        // the last synchronized baseline (fail-closed if expected commit/tree is
+                        // missing on disk).
                         if state.exists && state.is_git_repo {
-                            if let (Some(expected_head), Some(live_head)) =
-                                (rep.head_commit.as_deref(), state.head_commit.as_deref())
-                                && expected_head != live_head
+                            if let Some(expected_head) = rep.head_commit.as_deref()
+                                && state.head_commit.as_deref() != Some(expected_head)
                             {
                                 blockers.push(format!(
-                                    "replica on '{label}' has diverged local commits (on-disk HEAD {} != synced baseline {})",
-                                    short_oid(Some(live_head)),
+                                    "replica on '{label}' has diverged or missing local HEAD commit (on-disk HEAD {} != synced baseline {})",
+                                    short_oid(state.head_commit.as_deref()),
                                     short_oid(Some(expected_head))
                                 ));
                             }
-                            if let (Some(expected_tree), Some(live_tree)) = (
-                                rep.working_tree_oid.as_deref(),
-                                state.working_tree_oid.as_deref(),
-                            ) && expected_tree != live_tree
+                            if let Some(expected_tree) = rep.working_tree_oid.as_deref()
+                                && state.working_tree_oid.as_deref() != Some(expected_tree)
                             {
                                 blockers.push(format!(
                                     "replica working tree on '{label}' drifted from synced baseline ({} != {}) — resolve conflicting local edits before promotion",
-                                    short_oid(Some(live_tree)),
+                                    short_oid(state.working_tree_oid.as_deref()),
                                     short_oid(Some(expected_tree))
                                 ));
                             } else if !rep.has_dirty_snapshot
@@ -494,6 +492,12 @@ impl AnvilRuntime {
         target_worker: Option<&str>,
         force: bool,
     ) -> Result<(WorkspaceReplica, ReplicaRecoveryAssessmentDto)> {
+        if !self.leadership().is_writable_leader() {
+            return Err(RuntimeError::NotLeader(
+                "cannot promote workspace replica: this node is not the writable cluster leader"
+                    .to_string(),
+            ));
+        }
         let assessment = self.assess_replica_recovery(project_id).await?;
         if !assessment.primary_offline && !force {
             return Err(RuntimeError::InvalidArgument(format!(

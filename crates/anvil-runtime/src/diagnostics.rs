@@ -822,21 +822,22 @@ async fn build_project_diagnostics_with_probe(
 
     for wi in &active_items_raw {
         let age_secs = now.signed_duration_since(wi.updated_at).num_seconds().max(0);
-        let claimed_by_waiting = open_leases_raw.iter().any(|l| {
-            matches!(l.state, LeaseState::WaitingForUser | LeaseState::Negotiating)
-                && (l.claimed_work_ids.is_empty() || l.claimed_work_ids.contains(&wi.id))
-        });
         let claimed_by_live = open_leases_raw.iter().any(|l| {
-            l.state == LeaseState::Active
-                && (l.claimed_work_ids.is_empty() || l.claimed_work_ids.contains(&wi.id))
+            (l.claimed_work_ids.is_empty() || l.claimed_work_ids.contains(&wi.id))
                 && live_busy_map.contains_key(&(
                     pid.clone(),
                     canonicalize_worker_id(l.worker_id.as_str(), &self_nid),
                     l.harness_kind,
                 ))
         });
+        let claimed_by_waiting_within_grace = open_leases_raw.iter().any(|l| {
+            matches!(l.state, LeaseState::WaitingForUser | LeaseState::Negotiating)
+                && (l.claimed_work_ids.is_empty() || l.claimed_work_ids.contains(&wi.id))
+                && now.signed_duration_since(l.updated_at).num_seconds().max(0)
+                    < DEFAULT_LIMBO_LEASE_GRACE_SECS
+        });
         if !claimed_by_live
-            && !claimed_by_waiting
+            && !claimed_by_waiting_within_grace
             && proj_live_builders.is_empty()
             && probe_failed_nodes.is_empty()
             && age_secs >= DEFAULT_LIMBO_LEASE_GRACE_SECS
@@ -1496,7 +1497,6 @@ pub async fn reconcile_limbo_projects_once(
             .await
             .unwrap_or_default();
 
-        let has_pending_builder_question = rt.has_pending_builder_question_for_project(pid).await;
         let mut surviving_work_ids: HashSet<WorkItemId> = HashSet::new();
         let mut surviving_unscoped_lease = false;
         let mut released_work_ids: Vec<WorkItemId> = Vec::new();
@@ -1513,7 +1513,9 @@ pub async fn reconcile_limbo_projects_once(
             let is_live = live_busy.contains_key(&key);
             let age_secs = now.signed_duration_since(lease.updated_at).num_seconds().max(0);
 
-            if probe_failed && owner_online {
+            if (probe_failed && owner_online)
+                || rt.is_deferred_startup_remote_owner(&owner_wid).await
+            {
                 project_had_probe_failure = true;
                 if lease.claimed_work_ids.is_empty() {
                     surviving_unscoped_lease = true;
@@ -1525,13 +1527,20 @@ pub async fn reconcile_limbo_projects_once(
                 continue;
             }
 
-            // Never clobber WaitingForUser / Negotiating leases, live busy builders,
-            // leases waiting on a pending builder question, or freshly-dispatched leases
-            // still within the startup grace window.
-            let keep = lease.state != LeaseState::Active
-                || is_live
-                || has_pending_builder_question
-                || age_secs < grace_secs;
+            // H5: Only preserve `WaitingForUser` leases when BOTH `is_live` and a matching open
+            // `BuilderHarness` question exist (or still within startup grace), and reap dead
+            // `Negotiating` leases once past `grace_secs` so dead non-Active leases never wedge
+            // a project forever.
+            let keep = match lease.state {
+                LeaseState::Active | LeaseState::Negotiating => is_live || age_secs < grace_secs,
+                LeaseState::WaitingForUser => {
+                    let has_open_slot_question = rt
+                        .has_open_builder_question_for_slot(pid, lease.harness_kind)
+                        .await;
+                    (is_live && has_open_slot_question) || age_secs < grace_secs
+                }
+                _ => false,
+            };
             if keep {
                 if lease.claimed_work_ids.is_empty() {
                     surviving_unscoped_lease = true;
@@ -1575,6 +1584,9 @@ pub async fn reconcile_limbo_projects_once(
                 project_leases_released += 1;
                 report.leases_released += 1;
             }
+            // H5: Expire any orphaned interactive builder prompts bound to this released lease.
+            rt.prune_pending_builder_questions(pid, Some(released_hk))
+                .await;
             rt.finish_builder_span(
                 pid.as_str(),
                 released_hk.as_str(),

@@ -136,6 +136,8 @@ pub struct IncrementalSnapshotDelta {
     pub placement_decisions_json: Vec<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub completion_notifications_json: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revoked_device_ids: Vec<String>,
 }
 
 /// On-disk record for an immutable snapshot (full or incremental delta, backward-compatible with legacy full files).
@@ -1167,6 +1169,7 @@ pub fn build_empty_snapshot(
         interventions_json: Vec::new(),
         placement_decisions_json: Vec::new(),
         completion_notifications_json: Vec::new(),
+        revoked_device_ids: Vec::new(),
     }
 }
 
@@ -1277,6 +1280,7 @@ fn build_incremental_delta(
         interventions_json: next.interventions_json.clone(),
         placement_decisions_json: next.placement_decisions_json.clone(),
         completion_notifications_json: next.completion_notifications_json.clone(),
+        revoked_device_ids: next.revoked_device_ids.clone(),
     })
 }
 
@@ -1336,6 +1340,7 @@ fn apply_incremental_delta(
         interventions_json: delta.interventions_json,
         placement_decisions_json: delta.placement_decisions_json,
         completion_notifications_json: delta.completion_notifications_json,
+        revoked_device_ids: delta.revoked_device_ids,
     })
 }
 

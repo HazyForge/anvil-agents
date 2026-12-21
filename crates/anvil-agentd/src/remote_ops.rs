@@ -23,7 +23,7 @@ use tokio_tungstenite::tungstenite::Message as TungsteniteMsg;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tracing::{debug, warn};
 
-use crate::peer_mesh::{CLUSTER_TOKEN_HEADER, PeerMeshManager};
+use crate::peer_mesh::{CLUSTER_TOKEN_HEADER, LEADER_ID_HEADER, LEADER_TERM_HEADER, PeerMeshManager};
 
 /// Serve one streaming remote ops execution session on this peer host (`GET /v1/peer/ops/ws`).
 pub async fn serve_peer_ops_exec_ws(
@@ -154,9 +154,12 @@ pub async fn serve_peer_ops_exec_ws(
 
 /// Connect from Leader to a target peer's `GET /v1/peer/ops/ws`, stream live chunks into
 /// `frame_tx`, relay cancellation from `cancel_rx`, and return the peer's [`OpsCodeNodeResult`].
+#[allow(clippy::too_many_arguments)]
 pub async fn stream_ops_code_over_peer_ws(
     peer_base_url: &str,
     cluster_token: Option<&str>,
+    leader_term: u64,
+    leader_id: &str,
     target_node_id: &str,
     target_node_label: &str,
     request: OpsCodeExecRequest,
@@ -197,6 +200,14 @@ pub async fn stream_ops_code_over_peer_ws(
         && let Ok(val) = tok.parse()
     {
         ws_req.headers_mut().insert(CLUSTER_TOKEN_HEADER, val);
+    }
+    if let Ok(term_val) = leader_term.to_string().parse() {
+        ws_req.headers_mut().insert(LEADER_TERM_HEADER, term_val);
+    }
+    if !leader_id.trim().is_empty()
+        && let Ok(id_val) = leader_id.trim().parse()
+    {
+        ws_req.headers_mut().insert(LEADER_ID_HEADER, id_val);
     }
 
     let (ws_stream, _) = match tokio::time::timeout(

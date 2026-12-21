@@ -1396,7 +1396,10 @@ impl DaemonStore {
         let cap = limit.clamp(1, 5000);
         self.with_conn(|conn| {
             let head_cursor = Self::head_cursor_on_conn(conn)?;
-            let mut where_clauses = vec!["seq > ?1".to_string()];
+            let mut where_clauses = vec![
+                "seq > ?1".to_string(),
+                "event_kind != 'idempotency_recorded'".to_string(),
+            ];
             let mut sql_params: Vec<DbValue> = vec![DbValue::Int(after_seq as i64)];
 
             if !topics.is_empty() {
@@ -2386,13 +2389,18 @@ impl DaemonStore {
     /// Record an idempotent wire response so retries return the exact original outcome.
     pub fn put_idempotency(&self, key: &str, frame: &DaemonWireFrame) -> Result<()> {
         let json = serde_json::to_string(frame)?;
+        self.put_idempotency_raw(key, &json)
+    }
+
+    /// Record a pre-serialized idempotent wire response JSON (used by Leader commit + Follower replication).
+    pub fn put_idempotency_raw(&self, key: &str, response_json: &str) -> Result<()> {
         let now = format_ts(&Utc::now());
         self.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO idempotency_keys (key, response_json, created_at)
                  VALUES (?1, ?2, ?3)
                  ON CONFLICT(key) DO NOTHING",
-                params![key, json, now],
+                params![key, response_json, now],
             )
             .map_err(sqlite_err)?;
             Ok(())
@@ -2761,6 +2769,47 @@ impl DaemonStore {
                 params![device_id],
             );
             Ok(changed > 0)
+        })
+    }
+
+    /// Insert or mirror a paired device record by raw bearer token (stored exclusively as its
+    /// SHA-256 hash) so multi-node peers holding the same device credentials can validate
+    /// cluster-wide `DeviceRevoked` replication (`M1`).
+    pub fn upsert_paired_device_for_replication(
+        &self,
+        device: &PairedDeviceDto,
+        raw_token: &str,
+    ) -> Result<()> {
+        let token_hash = hash_token(raw_token);
+        let surface_json = serde_json::to_string(&device.surface)?;
+        let scopes_json = serde_json::to_string(&device.scopes)?;
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO paired_devices (
+                    device_id, label, surface_json, scopes_json, token_hash,
+                    created_at, last_used_at, expires_at, revoked_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(device_id) DO UPDATE SET
+                    label = excluded.label,
+                    surface_json = excluded.surface_json,
+                    scopes_json = excluded.scopes_json,
+                    token_hash = excluded.token_hash,
+                    expires_at = excluded.expires_at,
+                    revoked_at = excluded.revoked_at",
+                params![
+                    &device.device_id,
+                    &device.label,
+                    surface_json,
+                    scopes_json,
+                    token_hash,
+                    format_ts(&device.created_at),
+                    device.last_used_at.as_ref().map(format_ts),
+                    device.expires_at.as_ref().map(format_ts),
+                    device.revoked_at.as_ref().map(format_ts),
+                ],
+            )
+            .map_err(sqlite_err)?;
+            Ok(())
         })
     }
 
@@ -5960,6 +6009,8 @@ fn event_kind_name(event: &DaemonEvent) -> &'static str {
         DaemonEvent::InboxEntryDismissed { .. } => "inbox_entry_dismissed",
         DaemonEvent::InboxCurationUpdated { .. } => "inbox_curation_updated",
         DaemonEvent::InboxStewardConfigUpdated { .. } => "inbox_steward_config_updated",
+        DaemonEvent::IdempotencyRecorded { .. } => "idempotency_recorded",
+        DaemonEvent::DeviceRevoked { .. } => "device_revoked",
     }
 }
 

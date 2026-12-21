@@ -261,6 +261,9 @@ pub struct PeerRuntimeSnapshot {
     /// Persisted outbound completion notifications (Cross-Node #2).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub completion_notifications_json: Vec<Value>,
+    /// Revoked paired device IDs replicated across snapshot catch-up (`M1` — contains IDs only, never bearer tokens).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revoked_device_ids: Vec<String>,
 }
 
 /// Request sent to `POST /v1/peer/repo/state` to inspect a peer's local git state and

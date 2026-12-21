@@ -208,6 +208,16 @@ impl DaemonServer {
             let _ = std::fs::write(pid_path, format!("{}\n", std::process::id()));
         }
 
+        // C8: Seed persisted peer endpoints and run deferred remote-owner lease reconciliation
+        // AFTER PeerMeshManager + peer_ops + HTTP bind are live so surviving `--worker-only` peers
+        // (`archlinux`, etc.) announce or respond to probes before any remote lease is released.
+        mesh.seed_persisted_peer_endpoints().await;
+        if let Some(handle) =
+            mesh.spawn_startup_remote_lease_reconciliation(config.remote_lease_startup_grace)
+        {
+            tasks.push(handle);
+        }
+
         // Mark any in-flight self-update verified now that HTTP/UDS/runtime started cleanly!
         updater.mark_verified_on_boot();
 

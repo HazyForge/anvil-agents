@@ -283,28 +283,96 @@ struct TrackedActiveSession {
     disconnect_tx: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
+/// Persisted last-known reachable peer endpoint stored in `cluster_meta` so Leader restarts
+/// (`refresh-prod.sh` / crash recovery) can immediately probe or await returning `--worker-only`
+/// / dynamic peers before releasing their open execution leases (`C8`).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct PersistedPeerEndpoint {
+    pub node_id: String,
+    pub label: String,
+    pub advertise_addr: String,
+    #[serde(default)]
+    pub worker_only: bool,
+    #[serde(default)]
+    pub sandbox: bool,
+    pub last_seen_at: chrono::DateTime<Utc>,
+}
+
+/// Persistent `cluster_meta` key storing known peer endpoints across Leader restarts (`C8`).
+const META_KNOWN_PEER_ENDPOINTS: &str = "runtime:known_peer_endpoints_json";
+/// Persistent `cluster_meta` key tracking in-flight `OneShot` scheduled tasks so crashes mid-turn
+/// recover cleanly across restarts/failover (`M2`).
+const META_IN_FLIGHT_ONE_SHOT_TASKS: &str = "runtime:in_flight_one_shot_tasks_json";
+
+/// RAII cleanup guard for an active leader-side in-flight idempotency slot (`H6`).
+/// Guarantees the slot is removed on normal completion, error, cancellation, or panic.
+struct InFlightIdemGuard {
+    map: Arc<std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<Option<DaemonWireFrame>>>>>,
+    key: String,
+    tx: Option<tokio::sync::watch::Sender<Option<DaemonWireFrame>>>,
+}
+
+impl InFlightIdemGuard {
+    fn finish(mut self, response: DaemonWireFrame) {
+        {
+            let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&self.key);
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(response));
+        }
+    }
+}
+
+impl Drop for InFlightIdemGuard {
+    fn drop(&mut self) {
+        if self.tx.is_some() {
+            let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&self.key);
+        }
+    }
+}
+
 /// Ref-counted single-flight tracker for scheduled tasks with RAII `Drop` release so early
 /// `continue` branches (`!is_writable_leader`, `HostOffline`, `builder_paused`) or task panics
 /// never permanently leak an in-flight schedule key.
 #[derive(Clone, Default)]
 struct ScheduleInFlightTracker {
     counts: Arc<std::sync::Mutex<HashMap<String, usize>>>,
+    daemon_store: Option<Arc<DaemonStore>>,
 }
 
 impl ScheduleInFlightTracker {
+    fn with_store(store: Arc<DaemonStore>) -> Self {
+        Self {
+            counts: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            daemon_store: Some(store),
+        }
+    }
+
     fn enter(&self, key: &str) {
         let mut guard = self.counts.lock().unwrap_or_else(|e| e.into_inner());
         *guard.entry(key.to_string()).or_insert(0) += 1;
     }
 
     fn leave(&self, key: &str) {
-        let mut guard = self.counts.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(count) = guard.get_mut(key) {
-            if *count <= 1 {
-                guard.remove(key);
-            } else {
-                *count -= 1;
+        let drained_task_id = {
+            let mut guard = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(count) = guard.get_mut(key) {
+                if *count <= 1 {
+                    guard.remove(key);
+                } else {
+                    *count -= 1;
+                }
             }
+            key.split_once("::").and_then(|(task_id, _)| {
+                let prefix = format!("{task_id}::");
+                let still_running = guard.keys().any(|k| k.starts_with(&prefix));
+                (!still_running).then(|| task_id.to_string())
+            })
+        };
+        if let (Some(task_id), Some(store)) = (drained_task_id, self.daemon_store.as_ref()) {
+            clear_in_flight_one_shot_marker(store, &task_id);
         }
     }
 
@@ -498,6 +566,16 @@ pub struct AnvilRuntime {
     workspace_sync_conflicts: Arc<std::sync::RwLock<HashMap<String, WorkspaceSyncConflictDto>>>,
     burst_destinations: Arc<std::sync::RwLock<HashMap<String, (String, Vec<String>)>>>,
     active_spans: Arc<std::sync::RwLock<HashMap<String, ExecutionSpanDto>>>,
+    /// UTC timestamp when this runtime instance booted (used for M2 pre-boot recovery).
+    booted_at: chrono::DateTime<Utc>,
+    /// Barrier channel to deterministically drain `ProjectRegistry` -> `daemon_events` forwarding (`C6`).
+    proj_flush_tx: Arc<std::sync::RwLock<Option<mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>>>,
+    /// Leader-side in-flight idempotency request coalescing map (`H6`).
+    in_flight_idempotency:
+        Arc<std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<Option<DaemonWireFrame>>>>>,
+    /// Remote worker `NodeId`s whose open leases are preserved across startup until PeerMesh + HTTP bind
+    /// and the bounded announce/probe grace window complete (`C8`).
+    deferred_startup_remote_owners: Arc<Mutex<HashSet<String>>>,
 }
 
 impl AnvilRuntime {
@@ -840,7 +918,7 @@ impl AnvilRuntime {
             worker_only: config.worker_only,
             outbound_batch_config: config.outbound_batch_config,
             ai_components: ai_components.clone(),
-            daemon_store,
+            daemon_store: Arc::clone(&daemon_store),
             prompt_overrides,
             attached_tools,
             self_build_info: Arc::new(std::sync::RwLock::new(None)),
@@ -863,7 +941,7 @@ impl AnvilRuntime {
             stack_drained_watermarks: Arc::new(Mutex::new(HashMap::new())),
             timer_last_fired: Arc::new(Mutex::new(HashMap::new())),
             has_timer_profiles: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            in_flight_schedules: ScheduleInFlightTracker::default(),
+            in_flight_schedules: ScheduleInFlightTracker::with_store(Arc::clone(&daemon_store)),
             in_flight_specialist_deliveries: Arc::new(std::sync::Mutex::new(HashMap::new())),
             chat_activity_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
             quota_cache: Arc::new(tokio::sync::RwLock::new(None)),
@@ -897,6 +975,10 @@ impl AnvilRuntime {
             workspace_sync_conflicts: Arc::new(std::sync::RwLock::new(persisted_sync_conflicts)),
             burst_destinations: Arc::new(std::sync::RwLock::new(HashMap::new())),
             active_spans: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            booted_at: Utc::now(),
+            proj_flush_tx: Arc::new(std::sync::RwLock::new(None)),
+            in_flight_idempotency: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            deferred_startup_remote_owners: Arc::new(Mutex::new(HashSet::new())),
         };
 
         let (pipeline, final_organizer) = build_pipeline_on_existing_bus(
@@ -910,16 +992,8 @@ impl AnvilRuntime {
             outbound_bus,
         );
 
-        runtime.reconcile_stale_local_busy_threads_on_startup().await;
-        if config.static_peers.is_empty()
-            && runtime.leadership.is_leader_for_takeover_reconciliation()
-        {
-            runtime.reconcile_workers_on_leadership_takeover().await;
-            runtime.reconcile_stale_pending_replies_and_emit();
-        }
-
         // Idempotently seed built-in Shared Agent Hall profiles (`human-trier`, `videographer`)
-        // before background event forwarders start so fresh daemons keep a clean 0-event log while
+        // BEFORE background event forwarders start so fresh daemons keep a clean 0-event log while
         // built-in profiles are immediately live in SQLite & `ProjectRegistry` (and hydrated into
         // Iso Studio via `ListAgentProfiles` on attach).
         if let Err(err) = runtime.registry().ensure_builtin_agent_profiles().await {
@@ -935,6 +1009,16 @@ impl AnvilRuntime {
             );
         }
 
+        // C6: Attach project event forwarding (`proj_rx` inside `spawn_background_loops`) BEFORE
+        // running startup takeover reconciliation so every takeover `LeaseChanged`,
+        // `BuilderThreadChanged`, and `WorkItemChanged` persists to `daemon_events` and replicates
+        // cleanly to followers. Arm takeover reconciliation barrier while local startup cleanup runs.
+        let run_single_node_startup_reconcile = config.static_peers.is_empty()
+            && runtime.leadership.is_leader_for_takeover_reconciliation();
+        if run_single_node_startup_reconcile {
+            runtime.leadership.set_takeover_reconciliation(true);
+        }
+
         runtime
             .spawn_background_loops(
                 burst_rx,
@@ -946,8 +1030,22 @@ impl AnvilRuntime {
             )
             .await;
 
+        runtime.reconcile_stale_local_busy_threads_on_startup().await;
+        if run_single_node_startup_reconcile {
+            // C8: Defer releasing open remote-owner leases until PeerMeshManager + HTTP bind and
+            // the startup announce/probe grace window complete (preventing premature release of
+            // live `--worker-only` peer leases like `archlinux` across Leader restarts).
+            runtime
+                .reconcile_workers_on_leadership_takeover_with_options(true)
+                .await;
+            runtime.reconcile_stale_pending_replies_and_emit();
+            runtime.flush_project_events().await;
+            runtime.leadership.set_takeover_reconciliation(false);
+        }
+
         if config.static_peers.is_empty() && runtime.leadership.is_writable_leader() {
             let _ = runtime.resume_failover_requeued_projects().await;
+            let _ = runtime.replay_pending_specialist_handoffs().await;
         }
 
         Ok(runtime)
@@ -3531,12 +3629,133 @@ impl AnvilRuntime {
         self.leadership.peers_snapshot()
     }
 
-    pub(crate) async fn has_pending_builder_question_for_project(&self, pid: &ProjectId) -> bool {
-        self.pending_builder_questions
+    /// True if `(pid, harness)` has an open `BuilderHarness` interactive question prompt in memory
+    /// or durable storage (`H5`).
+    pub(crate) async fn has_open_builder_question_for_slot(
+        &self,
+        pid: &ProjectId,
+        harness: HarnessKind,
+    ) -> bool {
+        if self
+            .pending_builder_questions
             .lock()
             .await
             .values()
-            .any(|q| &q.project_id == pid)
+            .any(|q| &q.project_id == pid && q.harness_kind == harness)
+        {
+            return true;
+        }
+        self.daemon_store
+            .list_question_prompts(None, false)
+            .unwrap_or_default()
+            .into_iter()
+            .any(|q| {
+                q.source == QuestionPromptSource::BuilderHarness
+                    && q.status.is_open()
+                    && q.project_id
+                        .as_deref()
+                        .is_some_and(|p| p.eq_ignore_ascii_case(pid.as_str()))
+                    && q.harness
+                        .as_deref()
+                        .and_then(HarnessKind::parse_loose)
+                        == Some(harness)
+            })
+    }
+
+    /// Persist a known peer's reachable HTTP endpoint in `cluster_meta` so Leader restarts can
+    /// actively probe or await returning dynamic/`--worker-only` peers before releasing open leases (`C8`).
+    pub fn record_persisted_peer_endpoint(
+        &self,
+        node_id: &str,
+        label: &str,
+        advertise_addr: &str,
+        worker_only: bool,
+        sandbox: bool,
+    ) {
+        let clean_id = node_id.trim();
+        let clean_addr = advertise_addr.trim().trim_end_matches('/');
+        if clean_id.is_empty()
+            || clean_addr.is_empty()
+            || clean_id == self.identity.node_id.as_str()
+        {
+            return;
+        }
+        let mut map = self.persisted_peer_endpoints();
+        let next = PersistedPeerEndpoint {
+            node_id: clean_id.to_string(),
+            label: if label.trim().is_empty() {
+                clean_id.to_string()
+            } else {
+                label.trim().to_string()
+            },
+            advertise_addr: clean_addr.to_string(),
+            worker_only,
+            sandbox,
+            last_seen_at: Utc::now(),
+        };
+        let unchanged = map.get(clean_id).is_some_and(|prev| {
+            prev.label == next.label
+                && prev.advertise_addr == next.advertise_addr
+                && prev.worker_only == next.worker_only
+                && prev.sandbox == next.sandbox
+        });
+        if unchanged {
+            return;
+        }
+        map.insert(clean_id.to_string(), next);
+        if let Ok(raw) = serde_json::to_string(&map) {
+            let _ = self.daemon_store.set_meta(META_KNOWN_PEER_ENDPOINTS, &raw);
+        }
+    }
+
+    /// Read persisted known peer endpoints from `cluster_meta` (`C8`).
+    pub fn persisted_peer_endpoints(&self) -> HashMap<String, PersistedPeerEndpoint> {
+        self.daemon_store
+            .get_meta(META_KNOWN_PEER_ENDPOINTS)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    /// Return remote worker node IDs whose open leases are currently protected by the startup
+    /// remote-peer announce/probe grace window (`C8`).
+    pub async fn deferred_startup_remote_owners(&self) -> Vec<String> {
+        self.deferred_startup_remote_owners
+            .lock()
+            .await
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// True if `owner_wid` is currently within the startup grace window awaiting peer re-announce (`C8`).
+    pub async fn is_deferred_startup_remote_owner(&self, owner_wid: &str) -> bool {
+        self.deferred_startup_remote_owners
+            .lock()
+            .await
+            .contains(owner_wid)
+    }
+
+    /// Clear all deferred startup remote owners once the startup grace window completes (`C8`).
+    pub async fn clear_deferred_startup_remote_owners(&self) {
+        self.deferred_startup_remote_owners.lock().await.clear();
+    }
+
+    /// Deterministically drain all queued `ProjectRegistry` broadcast events through
+    /// `forward_project_event()` into `daemon_events` (`C6`).
+    pub async fn flush_project_events(&self) {
+        let tx_opt = self
+            .proj_flush_tx
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        if let Some(tx) = tx_opt {
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            if tx.send(ack_tx).is_ok() {
+                let _ = tokio::time::timeout(Duration::from_secs(5), ack_rx).await;
+            }
+        }
     }
 
     /// Build the canonical [`ProjectSystemOpsPort`] bridge connecting a Project Manager
@@ -7325,12 +7544,12 @@ impl AnvilRuntime {
     /// been stalled/blocked with no active builder on the target project (e.g. login/auth blocker
     /// rolled the lease back to `Queued`), so a blocked dispatch never deadlocks the autopilot.
     pub async fn reconcile_stale_or_blocked_goal_dispatches(&self) -> usize {
+        let mut resolved = self.reconcile_pre_boot_goal_dispatches().await;
         let Ok(in_flight) = self.daemon_store.active_or_pending_goal_dispatches() else {
-            return 0;
+            return resolved;
         };
         let now = Utc::now();
         let active_handoffs = self.browser.list_handoffs().await;
-        let mut resolved = 0usize;
 
         for mut dispatch in in_flight {
             if dispatch.status != GoalDispatchStatus::Dispatched {
@@ -10179,7 +10398,7 @@ impl AnvilRuntime {
                 }
                 if let Ok(threads) = self.registry().list_threads(&p.id).await {
                     for mut t in threads {
-                        if t.status == ThreadStatus::Busy {
+                        if t.status.is_active_turn() {
                             let key = (p.id.clone(), t.worker_id.clone(), t.harness_kind);
                             if aborted.insert(key) {
                                 let _ = self
@@ -10189,6 +10408,9 @@ impl AnvilRuntime {
                             }
                             if self.workers().is_local_worker(&t.worker_id).await {
                                 t.status = ThreadStatus::Idle;
+                                t.active_tool = None;
+                                t.active_turn_id = None;
+                                t.provider_backoff = None;
                                 t.updated_at = Utc::now();
                                 let _ = self.registry().store().upsert_thread(&t).await;
                             }
@@ -10431,7 +10653,10 @@ impl AnvilRuntime {
             }
         }
         let term = self.leadership.current_term().max(1);
-        let env = if event.is_durable() && self.leadership.is_writable_leader() {
+        // C6: Persist durable events during takeover reconciliation as well as normal writable
+        // leadership so failover/restart cleanup events always enter `daemon_events` and replicate
+        // cleanly to followers with zero lag-0 divergence.
+        let env = if event.is_durable() && self.leadership.is_leader_for_takeover_reconciliation() {
             self.daemon_store
                 .append_event(term, &self.identity.node_id, event)?
         } else {
@@ -10445,9 +10670,11 @@ impl AnvilRuntime {
                 event,
             }
         };
-        let _ = self.events_tx.send(env.clone());
-        // Notify the coalescing Inbox Steward on inbox-mutating events (Leader only; 0-LLM pre-gate
-        // skips trivially unchanged or single-item inboxes).
+        if !env.event.is_peer_internal() {
+            let _ = self.events_tx.send(env.clone());
+        }
+        // Notify the coalescing Inbox Steward on inbox-mutating events (writable Leader only; 0-LLM
+        // pre-gate skips trivially unchanged or single-item inboxes).
         if self.leadership.is_writable_leader() {
             match &env.event {
                 DaemonEvent::QuestionPromptUpdated { prompt, .. } => {
@@ -10759,6 +10986,21 @@ impl AnvilRuntime {
     ///    orphaned `Active` work items with lifecycle history & stack revision bump.
     /// 4. Abort any rogue busy worker process running with no matching open `StackLease`.
     pub async fn reconcile_workers_on_leadership_takeover(&self) {
+        self.reconcile_workers_on_leadership_takeover_with_options(false)
+            .await;
+    }
+
+    /// Reconcile live worker processes across local and online peer nodes upon leadership takeover
+    /// BEFORE dispatching replacements (AA-003 / ANV-27 / C6 / C8 / H5 / H8 / M2).
+    ///
+    /// When `defer_remote_owners` is `true` (initial single-node daemon boot before HTTP bind /
+    /// PeerMesh announce grace completes), open leases belonging to remote worker hosts
+    /// (`owner_wid != self_nid`) are preserved untouched and recorded in
+    /// `deferred_startup_remote_owners` until the startup announce/probe grace window runs.
+    pub async fn reconcile_workers_on_leadership_takeover_with_options(
+        &self,
+        defer_remote_owners: bool,
+    ) {
         if !self.leadership.is_leader_for_takeover_reconciliation() {
             return;
         }
@@ -10831,6 +11073,13 @@ impl AnvilRuntime {
 
         let mut adopted_keys: HashSet<(ProjectId, String, HarnessKind)> = HashSet::new();
         let mut adopted_work_ids: HashSet<(ProjectId, WorkItemId)> = HashSet::new();
+        let mut deferred_remote_owners: HashSet<String> = HashSet::new();
+        let persisted_peer_endpoints = if defer_remote_owners {
+            self.persisted_peer_endpoints()
+        } else {
+            HashMap::new()
+        };
+        let was_prev_leader = self.leadership.was_previously_leader_at_boot();
 
         if let Ok(projects) = self.registry().list_projects().await {
             for proj in projects {
@@ -10848,7 +11097,20 @@ impl AnvilRuntime {
                     };
                     let key = (proj.id.clone(), owner_wid.clone(), lease.harness_kind);
                     let owner_online = online_node_ids.contains(&owner_wid);
-                    if owner_online && probe_failed_nodes.contains(&owner_wid) {
+                    let should_defer_remote = defer_remote_owners
+                        && owner_wid != self_nid
+                        && !owner_online
+                        && (was_prev_leader || persisted_peer_endpoints.contains_key(&owner_wid));
+                    if should_defer_remote {
+                        // C8: Startup before HTTP bind / peer announce grace — preserve open
+                        // remote-owner leases untouched so returning `--worker-only` peers never
+                        // get prematurely released and double-dispatched.
+                        adopted_keys.insert(key);
+                        for wid in &lease.claimed_work_ids {
+                            adopted_work_ids.insert((proj.id.clone(), wid.clone()));
+                        }
+                        deferred_remote_owners.insert(owner_wid);
+                    } else if owner_online && probe_failed_nodes.contains(&owner_wid) {
                         // ANV-27: Peer is online but transient probe failed — DO NOT release lease
                         // or dispatch duplicate work! Keep ownership suspended until verified.
                         adopted_keys.insert(key);
@@ -10899,12 +11161,17 @@ impl AnvilRuntime {
                         } else {
                             Some(lease.thread_id.clone())
                         };
+                        let released_hk = lease.harness_kind;
                         lease.state = anvil_projects::LeaseState::Released;
                         lease.note = Some(reason.clone());
                         lease.updated_at = Utc::now();
-                        let _ = self.registry().upsert_lease(lease.clone()).await;
+                        let _ = self.registry().upsert_lease(lease).await;
 
-                        // Clear stale Busy thread status for this dead lease
+                        // H5: Expire any orphaned interactive builder prompts bound to the released lease.
+                        self.prune_pending_builder_questions(&proj.id, Some(released_hk))
+                            .await;
+
+                        // H8: Clear stale Busy/Waiting thread status and turn metadata for this dead lease.
                         if let Ok(threads) = self.registry().list_threads(&proj.id).await {
                             for mut t in threads {
                                 let t_wid = if t.worker_id.is_local() {
@@ -10912,11 +11179,14 @@ impl AnvilRuntime {
                                 } else {
                                     t.worker_id.as_str().to_string()
                                 };
-                                if t.status == ThreadStatus::Busy
+                                if t.status.is_active_turn()
                                     && t_wid == owner_wid
-                                    && t.harness_kind == lease.harness_kind
+                                    && t.harness_kind == released_hk
                                 {
                                     t.status = ThreadStatus::Idle;
+                                    t.active_tool = None;
+                                    t.active_turn_id = None;
+                                    t.provider_backoff = None;
                                     t.updated_at = Utc::now();
                                     let _ = self.registry().upsert_thread(t).await;
                                 }
@@ -10995,7 +11265,8 @@ impl AnvilRuntime {
                     }
                 }
 
-                // Also reconcile any stale Busy thread rows that have no live busy process.
+                // H8: Also reconcile any stale Busy/Waiting thread rows that have no live busy
+                // process (skipping remote owners protected by startup grace or probe failure).
                 if let Ok(threads) = self.registry().list_threads(&proj.id).await {
                     for mut t in threads {
                         let t_wid = if t.worker_id.is_local() {
@@ -11003,16 +11274,30 @@ impl AnvilRuntime {
                         } else {
                             t.worker_id.as_str().to_string()
                         };
-                        if t.status == ThreadStatus::Busy
+                        if deferred_remote_owners.contains(&t_wid)
+                            || probe_failed_nodes.contains(&t_wid)
+                        {
+                            continue;
+                        }
+                        if t.status.is_active_turn()
                             && !live_busy.contains_key(&(proj.id.clone(), t_wid, t.harness_kind))
                         {
                             t.status = ThreadStatus::Idle;
+                            t.active_tool = None;
+                            t.active_turn_id = None;
+                            t.provider_backoff = None;
                             t.updated_at = Utc::now();
                             let _ = self.registry().upsert_thread(t).await;
                         }
                     }
                 }
             }
+        }
+
+        if defer_remote_owners {
+            *self.deferred_startup_remote_owners.lock().await = deferred_remote_owners;
+        } else {
+            self.deferred_startup_remote_owners.lock().await.clear();
         }
 
         // Abort any orphaned live busy processes that have NO matching adopted open lease!
@@ -11026,6 +11311,370 @@ impl AnvilRuntime {
                 let _ = self.workers().abort(&pid, &target_wid, hk).await;
             }
         }
+
+        // H5: Rehydrate surviving open `BuilderHarness` prompts into `pending_builder_questions`
+        // and expire any orphaned prompts whose lease was released or is absent.
+        self.rehydrate_pending_builder_questions().await;
+
+        // M2: Recover interrupted in-flight `OneShot` schedules and pre-boot `Dispatched`
+        // `GoalDispatch`es so restart/failover never silently drops or permanently wedges them.
+        let _ = self.reconcile_recovered_one_shot_schedules().await;
+        let _ = self.reconcile_pre_boot_goal_dispatches().await;
+
+        // C6: Flush all ProjectRegistry events emitted above into `daemon_events` before returning.
+        self.flush_project_events().await;
+    }
+
+    /// Rehydrate in-memory `pending_builder_questions` from durable open `BuilderHarness`
+    /// `question_prompts` matching surviving open leases, and expire any orphaned prompts (`H5`).
+    pub async fn rehydrate_pending_builder_questions(&self) {
+        if !self.leadership.is_leader_for_takeover_reconciliation() {
+            return;
+        }
+        let prompts = self
+            .daemon_store
+            .list_question_prompts(None, false)
+            .unwrap_or_default();
+        for mut prompt in prompts {
+            if prompt.source != QuestionPromptSource::BuilderHarness || !prompt.status.is_open() {
+                continue;
+            }
+            let pid_opt = prompt
+                .project_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ProjectId::new);
+            let harness_opt = prompt
+                .harness
+                .as_deref()
+                .and_then(HarnessKind::parse_loose);
+
+            let matching_lease = match (pid_opt.as_ref(), harness_opt) {
+                (Some(pid), Some(hk)) => self
+                    .registry()
+                    .get_active_lease_for_harness(pid, hk)
+                    .await
+                    .ok()
+                    .flatten(),
+                _ => None,
+            };
+
+            if let (Some(pid), Some(hk), Some(lease)) = (pid_opt, harness_opt, matching_lease) {
+                let mut map = self.pending_builder_questions.lock().await;
+                map.entry(prompt.prompt_id.clone()).or_insert_with(|| {
+                    let worker_id = prompt
+                        .worker_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(WorkerId::new)
+                        .unwrap_or_else(|| lease.worker_id.clone());
+                    let thread_id = prompt
+                        .thread_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| lease.thread_id.clone());
+                    PendingBuilderQuestion {
+                        request_id: prompt.prompt_id.clone(),
+                        project_id: pid,
+                        thread_id,
+                        worker_id,
+                        harness_kind: hk,
+                        title: prompt.title.clone(),
+                        questions: prompt.questions.clone(),
+                        destination: prompt
+                            .destination
+                            .clone()
+                            .unwrap_or_else(|| "local_chat".to_string()),
+                        state: BuilderQuestionState::ProxiedToUser,
+                        created_at: prompt.created_at,
+                    }
+                });
+            } else {
+                // Orphaned BuilderHarness prompt with no matching open lease -> expire cleanly.
+                self.pending_builder_questions
+                    .lock()
+                    .await
+                    .remove(&prompt.prompt_id);
+                prompt.status = QuestionPromptStatus::Expired;
+                prompt.resolved_at = Some(Utc::now());
+                prompt.resolved_by = Some("takeover_orphaned_lease".to_string());
+                let dest = prompt
+                    .destination
+                    .clone()
+                    .unwrap_or_else(|| "local_chat".to_string());
+                let _ = self.daemon_store.upsert_question_prompt(&prompt, None);
+                let _ = self.emit_event(DaemonEvent::QuestionPromptUpdated {
+                    destination: dest,
+                    prompt,
+                });
+            }
+        }
+    }
+
+    /// Re-enable any `OneShot` scheduled tasks that were durably marked in-flight before this
+    /// daemon booted (crash/restart/failover mid-dispatch) so they fire cleanly instead of being
+    /// lost (`M2`).
+    pub async fn reconcile_recovered_one_shot_schedules(&self) -> usize {
+        if !self.leadership.is_leader_for_takeover_reconciliation() {
+            return 0;
+        }
+        let markers = load_in_flight_one_shot_markers(&self.daemon_store);
+        if markers.is_empty() {
+            return 0;
+        }
+        let mut recovered = 0usize;
+        for (task_id, fired_at) in markers {
+            if fired_at >= self.booted_at {
+                continue;
+            }
+            clear_in_flight_one_shot_marker(&self.daemon_store, &task_id);
+            if let Ok(Some(mut task)) = self.registry().get_scheduled_task(&task_id).await
+                && matches!(task.schedule, ScheduleKind::OneShot { .. })
+                && !task.enabled
+            {
+                task.enabled = true;
+                task.updated_at = Utc::now();
+                if self
+                    .registry()
+                    .upsert_scheduled_task_with_action(task, "recovered_restart")
+                    .await
+                    .is_ok()
+                {
+                    recovered += 1;
+                }
+            }
+        }
+        recovered
+    }
+
+    /// Recover pre-boot `Dispatched` `GoalDispatch`es whose in-memory specialist task or PM signal
+    /// was interrupted by a daemon crash/restart or leadership failover (`M2`).
+    pub async fn reconcile_pre_boot_goal_dispatches(&self) -> usize {
+        if !self.leadership.is_leader_for_takeover_reconciliation() {
+            return 0;
+        }
+        let Ok(in_flight) = self.daemon_store.active_or_pending_goal_dispatches() else {
+            return 0;
+        };
+        let pending_handoff_dispatch_ids: HashSet<String> = self
+            .daemon_store
+            .list_pending_specialist_handoffs()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|h| h.quota_dispatch_id)
+            .collect();
+
+        let now = Utc::now();
+        let mut recovered = 0usize;
+
+        for mut dispatch in in_flight {
+            if dispatch.status != GoalDispatchStatus::Dispatched {
+                continue;
+            }
+            let started_at = dispatch.dispatched_at.unwrap_or(dispatch.created_at);
+            if started_at >= self.booted_at {
+                continue;
+            }
+            if pending_handoff_dispatch_ids.contains(&dispatch.id) {
+                // Durable specialist report handoff survived restart and will be replayed cleanly.
+                continue;
+            }
+
+            if dispatch.dispatch_mode.is_direct_agent_pass() {
+                let note = "Interrupted by daemon restart / leadership failover before direct agent pass completed; releasing Quota Strategist slot".to_string();
+                dispatch.status = GoalDispatchStatus::Failed;
+                dispatch.resolved_at = Some(now);
+                dispatch.resolution_note = Some(note.clone());
+                let _ = self.daemon_store.upsert_goal_dispatch(&dispatch);
+                let _ = self.emit_event(DaemonEvent::GoalDispatchUpdated {
+                    dispatch: dispatch.clone(),
+                });
+                if let Ok(Some(mut goal)) = self.daemon_store.get_global_goal(&dispatch.goal_id) {
+                    goal.push_note(GoalProgressNoteDto {
+                        id: format!("gn-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+                        timestamp: now,
+                        kind: "failed".to_string(),
+                        project_id: Some(dispatch.project_id.clone()),
+                        provider: Some(dispatch.provider.clone()),
+                        harness: Some(dispatch.required_harness.clone()),
+                        model: dispatch.required_model.clone(),
+                        summary: format!(
+                            "Released interrupted {} `{}` on `{}` after restart/failover",
+                            dispatch.dispatch_mode.as_str(),
+                            dispatch.title,
+                            dispatch.project_id
+                        ),
+                    });
+                    if let Ok(saved) = self.daemon_store.upsert_global_goal(goal) {
+                        let _ = self.emit_event(DaemonEvent::GlobalGoalUpdated { goal: saved });
+                    }
+                }
+                recovered += 1;
+                continue;
+            }
+
+            // PmReviewBrief: check if PM already queued/completed a matching work item before restart.
+            let pid = ProjectId::new(dispatch.project_id.clone());
+            let snap = self.registry().project_snapshot(&pid).await.ok().flatten();
+            let match_item = |wi: &WorkItem| -> bool {
+                let tag = format!("[goal_dispatch:{}]", dispatch.id);
+                let alt_tag = format!("Dispatch: {}", dispatch.id);
+                wi.prompt.contains(&tag)
+                    || wi.prompt.contains(&alt_tag)
+                    || wi.prompt.contains(&dispatch.id)
+                    || wi.title.eq_ignore_ascii_case(&dispatch.title)
+                    || dispatch.work_item_id.as_deref() == Some(wi.id.as_str())
+            };
+
+            if let Some(ref snap) = snap {
+                if let Some(done) = snap
+                    .stack
+                    .recent_terminal
+                    .iter()
+                    .find(|wi| match_item(wi) && wi.updated_at >= started_at)
+                {
+                    let succeeded = done.status == anvil_projects::WorkItemStatus::Completed;
+                    dispatch.status = if succeeded {
+                        GoalDispatchStatus::Completed
+                    } else {
+                        GoalDispatchStatus::Failed
+                    };
+                    dispatch.work_item_id = Some(done.id.to_string());
+                    dispatch.resolved_at = Some(now);
+                    dispatch.resolution_note = Some(
+                        done.result_summary
+                            .clone()
+                            .unwrap_or_else(|| format!("Recovered terminal work item `{}`", done.title)),
+                    );
+                    let _ = self.daemon_store.upsert_goal_dispatch(&dispatch);
+                    let _ = self.emit_event(DaemonEvent::GoalDispatchUpdated {
+                        dispatch: dispatch.clone(),
+                    });
+                    if let Ok(Some(mut goal)) = self.daemon_store.get_global_goal(&dispatch.goal_id) {
+                        if succeeded {
+                            goal.completed_count = goal.completed_count.saturating_add(1);
+                        }
+                        if let Ok(saved) = self.daemon_store.upsert_global_goal(goal) {
+                            let _ = self.emit_event(DaemonEvent::GlobalGoalUpdated { goal: saved });
+                        }
+                    }
+                    recovered += 1;
+                    continue;
+                }
+                let has_live_or_queued_work = snap
+                    .stack
+                    .all_active()
+                    .into_iter()
+                    .chain(snap.stack.queued.iter())
+                    .any(match_item);
+                if has_live_or_queued_work {
+                    // PM already persisted the work item before restart; keep tracking it.
+                    continue;
+                }
+            }
+
+            // No work item was persisted before crash: in-memory floor_tx packet was lost.
+            let parent_active = self
+                .daemon_store
+                .get_global_goal(&dispatch.goal_id)
+                .ok()
+                .flatten()
+                .is_some_and(|g| g.status == GlobalGoalStatus::Active);
+            let can_redeliver = parent_active
+                && self.enable_live_llm
+                && snap
+                    .as_ref()
+                    .is_some_and(|s| !s.project.properties.builder_paused);
+            if can_redeliver {
+                let signal_id = format!("sig-gd-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+                let packet_summary = format!(
+                    "[Global Goal: {} ({}) | Dispatch: {} | Recovered after restart/failover]\n\
+                     Focus: {}\n\n\
+                     Brief:\n{}\n\n\
+                     Include `[goal_dispatch:{}]` in any queued work item prompt so completion automatically updates the Global Goal ledger.",
+                    dispatch.goal_title,
+                    dispatch.goal_id,
+                    dispatch.id,
+                    dispatch.title,
+                    dispatch.prompt,
+                    dispatch.id,
+                );
+                let (source_kind, source_label, trigger_reason) = match dispatch.effective_origin() {
+                    GoalDispatchOrigin::GoalDirector => (
+                        ProjectSignalSourceKind::GoalDirector,
+                        format!("Goal Director: {}", dispatch.goal_title),
+                        "goal_director_quota_dispatch_recovered",
+                    ),
+                    GoalDispatchOrigin::QuotaStrategist => (
+                        ProjectSignalSourceKind::QuotaStrategist,
+                        format!("Quota Strategist: {}", dispatch.goal_title),
+                        "quota_strategist_review_brief_recovered",
+                    ),
+                };
+                let mut packet = ProjectSignalPacket::new(
+                    signal_id.clone(),
+                    pid,
+                    source_kind,
+                    dispatch.goal_id.clone(),
+                    source_label,
+                    trigger_reason,
+                    packet_summary,
+                );
+                packet.required_harness = Some(dispatch.required_harness.clone());
+                packet.required_model = dispatch.required_model.clone();
+                if self
+                    .floor_tx()
+                    .send(ProjectFloorTrigger::InternalSignal {
+                        project_id: ProjectId::new(dispatch.project_id.clone()),
+                        signal: Box::new(packet),
+                    })
+                    .is_ok()
+                {
+                    dispatch.signal_id = Some(signal_id);
+                    dispatch.dispatched_at = Some(now);
+                    dispatch.resolution_note =
+                        Some("Re-delivered to PM after daemon restart/failover".to_string());
+                    let _ = self.daemon_store.upsert_goal_dispatch(&dispatch);
+                    let _ = self.emit_event(DaemonEvent::GoalDispatchUpdated { dispatch });
+                    recovered += 1;
+                    continue;
+                }
+            }
+
+            let note = "Interrupted by daemon restart / leadership failover before PM queued work; releasing Goal Director slot".to_string();
+            dispatch.status = GoalDispatchStatus::Failed;
+            dispatch.resolved_at = Some(now);
+            dispatch.resolution_note = Some(note.clone());
+            let _ = self.daemon_store.upsert_goal_dispatch(&dispatch);
+            let _ = self.emit_event(DaemonEvent::GoalDispatchUpdated {
+                dispatch: dispatch.clone(),
+            });
+            if let Ok(Some(mut goal)) = self.daemon_store.get_global_goal(&dispatch.goal_id) {
+                goal.push_note(GoalProgressNoteDto {
+                    id: format!("gn-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+                    timestamp: now,
+                    kind: "failed".to_string(),
+                    project_id: Some(dispatch.project_id.clone()),
+                    provider: Some(dispatch.provider.clone()),
+                    harness: Some(dispatch.required_harness.clone()),
+                    model: dispatch.required_model.clone(),
+                    summary: format!(
+                        "Released interrupted PM brief `{}` on `{}` after restart/failover",
+                        dispatch.title, dispatch.project_id
+                    ),
+                });
+                if let Ok(saved) = self.daemon_store.upsert_global_goal(goal) {
+                    let _ = self.emit_event(DaemonEvent::GlobalGoalUpdated { goal: saved });
+                }
+            }
+            recovered += 1;
+        }
+
+        recovered
     }
 
     /// Probe workspaces on a newly reconnected peer for conflicting local edits made while
@@ -11400,6 +12049,51 @@ impl AnvilRuntime {
             );
         }
 
+        // H6: Leader-side in-flight coalescing map so concurrent retries sharing an idempotency
+        // key execute exactly once and all receive the identical response.
+        let mut in_flight_guard: Option<InFlightIdemGuard> = None;
+        if let Some(ref idem_storage_key) = scoped_idem {
+            loop {
+                let maybe_waiter = {
+                    let mut map = self
+                        .in_flight_idempotency
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Ok(Some(cached)) = self.daemon_store.get_idempotency(idem_storage_key) {
+                        return retag_cached_response(cached, req_id);
+                    }
+                    if let Some(existing_tx) = map.get(idem_storage_key) {
+                        Some(existing_tx.subscribe())
+                    } else {
+                        let (tx, _rx) = tokio::sync::watch::channel(None);
+                        map.insert(idem_storage_key.clone(), tx.clone());
+                        in_flight_guard = Some(InFlightIdemGuard {
+                            map: Arc::clone(&self.in_flight_idempotency),
+                            key: idem_storage_key.clone(),
+                            tx: Some(tx),
+                        });
+                        None
+                    }
+                };
+                match maybe_waiter {
+                    None => break,
+                    Some(mut rx) => {
+                        if let Ok(val) = rx.wait_for(|v| v.is_some()).await
+                            && let Some(frame) = val.as_ref()
+                        {
+                            return retag_cached_response(frame.clone(), req_id);
+                        }
+                        // Owner dropped without delivering (panic/cancel); re-check durable cache & retry.
+                        if let Ok(Some(cached)) =
+                            self.daemon_store.get_idempotency(idem_storage_key)
+                        {
+                            return retag_cached_response(cached, req_id);
+                        }
+                    }
+                }
+            }
+        }
+
         let response = self
             .dispatch_request_inner(
                 &req_id,
@@ -11412,8 +12106,23 @@ impl AnvilRuntime {
 
         if let Some(ref idem_storage_key) = scoped_idem
             && matches!(&response, DaemonWireFrame::Response { ok: true, .. })
+            && let Ok(response_json) = serde_json::to_string(&response)
         {
-            let _ = self.daemon_store.put_idempotency(idem_storage_key, &response);
+            if self
+                .daemon_store
+                .put_idempotency_raw(idem_storage_key, &response_json)
+                .is_ok()
+            {
+                // H6: Replicate committed idempotency receipt to followers via peer-internal durable event.
+                let _ = self.emit_event(DaemonEvent::IdempotencyRecorded {
+                    key: idem_storage_key.clone(),
+                    response_json,
+                });
+            }
+        }
+
+        if let Some(guard) = in_flight_guard {
+            guard.finish(response.clone());
         }
 
         response
@@ -15258,6 +15967,9 @@ impl AnvilRuntime {
                 match self.daemon_store.revoke_device(&device_id) {
                     Ok(true) => {
                         let dropped = self.disconnect_device_sessions(&device_id);
+                        let _ = self.emit_event(DaemonEvent::DeviceRevoked {
+                            device_id: device_id.clone(),
+                        });
                         DaemonWireFrame::ok(
                             req_id,
                             ClientResponsePayload::Ack {
@@ -16845,6 +17557,14 @@ impl AnvilRuntime {
                 "delivered_at": ts.to_rfc3339(),
             }));
         }
+        let revoked_device_ids: Vec<String> = self
+            .daemon_store
+            .list_devices()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|d| d.revoked_at.is_some())
+            .map(|d| d.device_id)
+            .collect();
         let workspace_sync_conflicts = self.list_workspace_sync_conflicts(None);
 
         let mut messages_json = Vec::with_capacity(messages.len());
@@ -16894,6 +17614,7 @@ impl AnvilRuntime {
             interventions_json,
             placement_decisions_json,
             completion_notifications_json,
+            revoked_device_ids,
         })
     }
 
@@ -17122,6 +17843,11 @@ impl AnvilRuntime {
         if !snapshot.building_models.is_empty() {
             let restored = self.apply_building_models_state(snapshot.building_models);
             let _ = self.emit_event(DaemonEvent::BuildingModelsUpdated { models: restored });
+        }
+
+        for device_id in snapshot.revoked_device_ids {
+            let _ = self.daemon_store.revoke_device(&device_id);
+            let _ = self.disconnect_device_sessions(&device_id);
         }
 
         self.refresh_workspace_host_statuses().await;
@@ -18066,10 +18792,19 @@ impl AnvilRuntime {
                         .await;
                 }
             }
+            DaemonEvent::IdempotencyRecorded { key, response_json } => {
+                let _ = self.daemon_store.put_idempotency_raw(key, response_json);
+            }
+            DaemonEvent::DeviceRevoked { device_id } => {
+                let _ = self.daemon_store.revoke_device(device_id);
+                let _ = self.disconnect_device_sessions(device_id);
+            }
             _ => {}
         }
 
-        let _ = self.events_tx.send(envelope);
+        if !envelope.event.is_peer_internal() {
+            let _ = self.events_tx.send(envelope);
+        }
         Ok(true)
     }
 
@@ -20349,6 +21084,11 @@ impl AnvilRuntime {
                                 }
                                 let reason = match task.schedule {
                                     ScheduleKind::OneShot { .. } => {
+                                        record_in_flight_one_shot_marker(
+                                            &rt.daemon_store,
+                                            &task.id,
+                                            now_utc,
+                                        );
                                         "scheduled_one_shot".to_string()
                                     }
                                     ScheduleKind::Interval { interval_secs, .. } => {
@@ -20419,12 +21159,21 @@ impl AnvilRuntime {
                                 continue;
                             }
 
+                            let is_one_shot_async = matches!(task.schedule, ScheduleKind::OneShot { .. })
+                                && !matches!(task.target, ScheduleTarget::AskProjectQuestion { .. });
                             let reason = match task.schedule {
                                 ScheduleKind::OneShot { .. } => "scheduled_one_shot".to_string(),
                                 ScheduleKind::Interval { interval_secs, .. } => {
                                     format!("scheduled_interval:{interval_secs}s")
                                 }
                             };
+                            if is_one_shot_async {
+                                record_in_flight_one_shot_marker(
+                                    &rt.daemon_store,
+                                    &task.id,
+                                    now_utc,
+                                );
+                            }
                             task.advance_after_fire(now_utc);
                             let _ = rt.registry().upsert_scheduled_task(task.clone()).await;
                             for target_pid in to_dispatch {
@@ -20599,21 +21348,27 @@ impl AnvilRuntime {
             }));
         }
 
-        // 5d. Zero-LLM Pre-Flight Veto Countdown Executor (Leader-only):
+        // 5d. Zero-LLM Pre-Flight Veto Countdown Executor & Stale GoalDispatch Sweeper (Leader-only):
         //     Executes staged `PendingVeto` Goal Director dispatches once their countdown expires,
-        //     re-checking project idle state & provider reserve floor immediately before dispatching.
+        //     and periodically reconciles stale/blocked `Dispatched` rows even when Goal Director
+        //     or live LLMs are disabled (`M2`).
         {
             let rt = self.clone();
             tasks.push(tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(Duration::from_secs(5));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 ticker.tick().await;
+                let mut stale_sweep_ticks: u32 = 0;
                 loop {
                     ticker.tick().await;
                     if !rt.leadership.is_writable_leader() {
                         continue;
                     }
                     let _ = rt.process_due_pending_veto_dispatches(Utc::now()).await;
+                    stale_sweep_ticks = stale_sweep_ticks.wrapping_add(1);
+                    if stale_sweep_ticks % 12 == 0 {
+                        let _ = rt.reconcile_stale_or_blocked_goal_dispatches().await;
+                    }
                 }
             }));
         }
@@ -21254,21 +22009,35 @@ impl AnvilRuntime {
             }));
         }
 
-        // 9. ProjectRegistry -> durable `Projects` topic events.
+        // 9. ProjectRegistry -> durable `Projects` topic events (with deterministic flush barrier `C6`).
         {
             let mut proj_rx = self.registry().subscribe();
+            let (flush_tx, mut flush_rx) =
+                mpsc::unbounded_channel::<tokio::sync::oneshot::Sender<()>>();
+            if let Ok(mut slot) = self.proj_flush_tx.write() {
+                *slot = Some(flush_tx);
+            }
             let rt = self.clone();
             tasks.push(tokio::spawn(async move {
                 loop {
-                    match proj_rx.recv().await {
-                        Ok(ev) => rt.forward_project_event(ev).await,
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                            tracing::warn!(
-                                skipped,
-                                "ANV-27/CN-2: ProjectRegistry event forwarder lagged; continuing without dropping replication task"
-                            );
+                    tokio::select! {
+                        biased;
+                        recv = proj_rx.recv() => match recv {
+                            Ok(ev) => rt.forward_project_event(ev).await,
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                tracing::warn!(
+                                    skipped,
+                                    "ANV-27/CN-2: ProjectRegistry event forwarder lagged; continuing without dropping replication task"
+                                );
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        },
+                        Some(ack) = flush_rx.recv() => {
+                            while let Ok(ev) = proj_rx.try_recv() {
+                                rt.forward_project_event(ev).await;
+                            }
+                            let _ = ack.send(());
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }
             }));
@@ -21809,9 +22578,12 @@ impl AnvilRuntime {
     }
 
     async fn forward_project_event(&self, ev: ProjectEvent) {
-        if !self.leadership.is_writable_leader() {
+        // C6: Persist durable project/lease/thread events during takeover reconciliation as well
+        // as writable leadership; autonomous listeners/reconciliations remain gated on `is_writable_leader()`.
+        if !self.leadership.is_leader_for_takeover_reconciliation() {
             return;
         }
+        let allow_autonomous_triggers = self.leadership.is_writable_leader();
         match ev {
             ProjectEvent::ProjectUpserted { project } => {
                 self.emit_project_upserted(&project);
@@ -21874,7 +22646,7 @@ impl AnvilRuntime {
                     origin: work_item.origin,
                     work_item_json: wi_json,
                 });
-                if is_completed {
+                if is_completed && allow_autonomous_triggers {
                     self.reconcile_goal_dispatch_from_work_event(
                         &project_id,
                         &wi_id_str,
@@ -21910,15 +22682,17 @@ impl AnvilRuntime {
                     origin: work_item.origin,
                     work_item_json: wi_json,
                 });
-                self.reconcile_goal_dispatch_from_work_event(
-                    &project_id,
-                    &wi_id_str,
-                    &wi_title,
-                    &wi_prompt,
-                    false,
-                    &reason,
-                )
-                .await;
+                if allow_autonomous_triggers {
+                    self.reconcile_goal_dispatch_from_work_event(
+                        &project_id,
+                        &wi_id_str,
+                        &wi_title,
+                        &wi_prompt,
+                        false,
+                        &reason,
+                    )
+                    .await;
+                }
             }
             ProjectEvent::WorkFailed {
                 project_id,
@@ -21943,15 +22717,17 @@ impl AnvilRuntime {
                     origin: work_item.origin,
                     work_item_json: wi_json,
                 });
-                self.reconcile_goal_dispatch_from_work_event(
-                    &project_id,
-                    &wi_id_str,
-                    &wi_title,
-                    &wi_prompt,
-                    false,
-                    &error,
-                )
-                .await;
+                if allow_autonomous_triggers {
+                    self.reconcile_goal_dispatch_from_work_event(
+                        &project_id,
+                        &wi_id_str,
+                        &wi_title,
+                        &wi_prompt,
+                        false,
+                        &error,
+                    )
+                    .await;
+                }
             }
             ProjectEvent::WorkProgressUpdated {
                 project_id,
@@ -22133,7 +22909,7 @@ impl AnvilRuntime {
                     context_policy: lease.context_policy.as_str().to_string(),
                     lease_json,
                 });
-                if lease_closed {
+                if lease_closed && allow_autonomous_triggers {
                     self.check_stack_drained_listeners(&lease_pid).await;
                 }
             }
@@ -25009,9 +25785,9 @@ impl AnvilRuntime {
     }
 
     /// Remove stale in-memory interactive builder questions when a turn finishes, errors, aborts,
-    /// or is cancelled, and expire any corresponding still-open DB question prompts so orphaned
-    /// entries never permanently disable fast-dispatch.
-    async fn prune_pending_builder_questions(
+    /// or is cancelled, and expire any corresponding still-open DB question prompts (even when not
+    /// present in memory, e.g. after restart/failover) so orphaned entries never wedge leases (`H5`).
+    pub(crate) async fn prune_pending_builder_questions(
         &self,
         project_id: &ProjectId,
         harness: Option<HarnessKind>,
@@ -25028,16 +25804,57 @@ impl AnvilRuntime {
                 .collect();
             keys.into_iter().filter_map(|k| guard.remove(&k)).collect()
         };
+        let mut expired_ids = HashSet::new();
         for q in removed {
             if let Ok(Some(mut prompt)) = self.daemon_store.get_question_prompt(&q.request_id)
                 && prompt.status.is_open()
             {
+                expired_ids.insert(prompt.prompt_id.clone());
                 prompt.status = QuestionPromptStatus::Expired;
                 prompt.resolved_at = Some(Utc::now());
                 prompt.resolved_by = Some("builder_turn_ended".to_string());
                 let _ = self.daemon_store.upsert_question_prompt(&prompt, None);
                 let _ = self.emit_event(DaemonEvent::QuestionPromptUpdated {
                     destination: q.destination,
+                    prompt,
+                });
+            }
+        }
+        // Also scan durable open BuilderHarness prompts for `(project_id, harness)` in case the
+        // prompt predated a restart and was never loaded into memory.
+        for mut prompt in self
+            .daemon_store
+            .list_question_prompts(None, false)
+            .unwrap_or_default()
+        {
+            if prompt.source != QuestionPromptSource::BuilderHarness
+                || !prompt.status.is_open()
+                || expired_ids.contains(&prompt.prompt_id)
+            {
+                continue;
+            }
+            let pid_matches = prompt
+                .project_id
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(project_id.as_str()));
+            let harness_matches = harness.is_none_or(|h| {
+                prompt
+                    .harness
+                    .as_deref()
+                    .and_then(HarnessKind::parse_loose)
+                    == Some(h)
+            });
+            if pid_matches && harness_matches {
+                prompt.status = QuestionPromptStatus::Expired;
+                prompt.resolved_at = Some(Utc::now());
+                prompt.resolved_by = Some("builder_turn_ended".to_string());
+                let dest = prompt
+                    .destination
+                    .clone()
+                    .unwrap_or_else(|| "local_chat".to_string());
+                let _ = self.daemon_store.upsert_question_prompt(&prompt, None);
+                let _ = self.emit_event(DaemonEvent::QuestionPromptUpdated {
+                    destination: dest,
                     prompt,
                 });
             }
@@ -26080,6 +26897,36 @@ impl BuilderErrorDeduper {
 
 fn schedule_in_flight_key(task_id: &str, project_id: &ProjectId) -> String {
     format!("{task_id}::{}", project_id.as_str())
+}
+
+fn load_in_flight_one_shot_markers(store: &DaemonStore) -> HashMap<String, chrono::DateTime<Utc>> {
+    store
+        .get_meta(META_IN_FLIGHT_ONE_SHOT_TASKS)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn record_in_flight_one_shot_marker(
+    store: &DaemonStore,
+    task_id: &str,
+    fired_at: chrono::DateTime<Utc>,
+) {
+    let mut map = load_in_flight_one_shot_markers(store);
+    map.insert(task_id.to_string(), fired_at);
+    if let Ok(raw) = serde_json::to_string(&map) {
+        let _ = store.set_meta(META_IN_FLIGHT_ONE_SHOT_TASKS, &raw);
+    }
+}
+
+fn clear_in_flight_one_shot_marker(store: &DaemonStore, task_id: &str) {
+    let mut map = load_in_flight_one_shot_markers(store);
+    if map.remove(task_id).is_some()
+        && let Ok(raw) = serde_json::to_string(&map)
+    {
+        let _ = store.set_meta(META_IN_FLIGHT_ONE_SHOT_TASKS, &raw);
+    }
 }
 
 fn actionable_hint_for_llm_error(err: &str) -> String {
@@ -29534,6 +30381,751 @@ mod builder_error_tests {
                 other => panic!("expected Unauthorized for paired edit, got {other:?}"),
             }
         }
+
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn c6_and_h8_takeover_persists_durable_events_during_barrier_and_cold_restart_clears_waiting_threads() {
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-phase2-c6-h8-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let rt1 = AnvilRuntime::start(AnvilRuntimeConfig {
+            data_dir: Some(dir.clone()),
+            node_id: Some("node-c6-leader".into()),
+            node_label: Some("c6-leader".into()),
+            enable_live_llm: false,
+            ..AnvilRuntimeConfig::default()
+        })
+        .await
+        .expect("start rt1");
+
+        let pid = ProjectId::new("c6-proj");
+        rt1.registry()
+            .register_project(Project::new(pid.clone(), "C6 Proj"))
+            .await
+            .unwrap();
+        let wi = rt1
+            .registry()
+            .enqueue(
+                &pid,
+                anvil_projects::NewWorkItem::new("Implement C6", "Persist takeover events")
+                    .with_priority(10),
+            )
+            .await
+            .unwrap();
+        let mut active_wi = wi.clone();
+        active_wi.status = anvil_projects::WorkItemStatus::Active;
+        rt1.registry().store().upsert_work_item(&active_wi).await.unwrap();
+
+        let lease = StackLease::new(
+            "lease-c6-1",
+            pid.clone(),
+            "thr-c6-1",
+            WorkerId::new("node-c6-leader"),
+            HarnessKind::Codex,
+            1,
+            vec![wi.id.clone()],
+        );
+        rt1.registry().upsert_lease(lease).await.unwrap();
+
+        let mut thread = TrackedThread::new_managed(
+            "thr-c6-1",
+            pid.clone(),
+            WorkerId::new("node-c6-leader"),
+            HarnessKind::Codex,
+            "sess-c6",
+            "gpt-5",
+        );
+        thread.status = ThreadStatus::Waiting;
+        thread.active_tool = Some("shell".into());
+        thread.active_turn_id = Some("turn-42".into());
+        thread.provider_backoff = Some(ProviderBackoffState {
+            reason: "rate_limited".into(),
+            attempt: Some(1),
+            max_attempts: Some(3),
+            retry_delay_ms: Some(5000),
+            next_retry_at: Some(Utc::now() + chrono::Duration::seconds(30)),
+            updated_at: Utc::now(),
+        });
+        rt1.registry().upsert_thread(thread).await.unwrap();
+        rt1.flush_project_events().await;
+
+        let seq_before = rt1.head_cursor().seq;
+
+        // 1. Failover takeover while `reconciling_takeover == true` (so `is_writable_leader() == false`):
+        //    durable LeaseChanged + BuilderThreadChanged + WorkItemChanged MUST still append!
+        rt1.leadership().set_takeover_reconciliation(true);
+        assert!(!rt1.is_writable_leader());
+        assert!(rt1.leadership().is_leader_for_takeover_reconciliation());
+        rt1.reconcile_workers_on_leadership_takeover().await;
+        rt1.leadership().set_takeover_reconciliation(false);
+
+        let seq_after = rt1.head_cursor().seq;
+        assert!(
+            seq_after > seq_before,
+            "C6: takeover reconciliation must persist durable events while barrier is armed"
+        );
+        let takeover_events = rt1.store().all_events_after(seq_before, 100).unwrap();
+        assert!(
+            takeover_events
+                .iter()
+                .any(|e| matches!(e.event, DaemonEvent::LeaseChanged { ref state, .. } if state == "released")),
+            "C6: LeaseChanged(released) must be durably persisted in daemon_events"
+        );
+        assert!(
+            takeover_events
+                .iter()
+                .any(|e| matches!(e.event, DaemonEvent::WorkItemChanged { ref status, .. } if status == "queued")),
+            "C6: WorkItemChanged(queued) must be durably persisted in daemon_events"
+        );
+        assert!(
+            takeover_events
+                .iter()
+                .any(|e| matches!(e.event, DaemonEvent::BuilderThreadChanged { ref status, .. } if status == "idle")),
+            "C6/H8: BuilderThreadChanged(idle) must be durably persisted for Waiting thread"
+        );
+
+        let cleared_thr = rt1
+            .registry()
+            .list_threads(&pid)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|t| t.thread_id == "thr-c6-1")
+            .unwrap();
+        assert_eq!(cleared_thr.status, ThreadStatus::Idle);
+        assert!(cleared_thr.active_tool.is_none());
+        assert!(cleared_thr.active_turn_id.is_none());
+        assert!(cleared_thr.provider_backoff.is_none());
+
+        // 2. Re-arm a Waiting thread + Active local lease + Active work item, shut down, and cold-restart:
+        //    verify `proj_rx` is attached BEFORE startup takeover reconciliation so startup events persist!
+        let mut wi2 = rt1.registry().get_work_item(&pid, &wi.id).await.unwrap().unwrap();
+        wi2.status = anvil_projects::WorkItemStatus::Active;
+        rt1.registry().store().upsert_work_item(&wi2).await.unwrap();
+        let lease2 = StackLease::new(
+            "lease-c6-2",
+            pid.clone(),
+            "thr-c6-2",
+            WorkerId::new("node-c6-leader"),
+            HarnessKind::Claude,
+            2,
+            vec![wi.id.clone()],
+        );
+        rt1.registry().store().upsert_lease(&lease2).await.unwrap();
+        let mut thr2 = TrackedThread::new_managed(
+            "thr-c6-2",
+            pid.clone(),
+            WorkerId::new("node-c6-leader"),
+            HarnessKind::Claude,
+            "sess-c6-2",
+            "claude-sonnet",
+        );
+        thr2.status = ThreadStatus::Waiting;
+        thr2.active_tool = Some("grep".into());
+        thr2.active_turn_id = Some("turn-99".into());
+        rt1.registry().store().upsert_thread(&thr2).await.unwrap();
+        let seq_pre_restart = rt1.head_cursor().seq;
+        rt1.shutdown().await;
+
+        let rt2 = AnvilRuntime::start(AnvilRuntimeConfig {
+            data_dir: Some(dir.clone()),
+            node_id: Some("node-c6-leader".into()),
+            node_label: Some("c6-leader".into()),
+            enable_live_llm: false,
+            ..AnvilRuntimeConfig::default()
+        })
+        .await
+        .expect("restart rt2");
+
+        let boot_events = rt2.store().all_events_after(seq_pre_restart, 100).unwrap();
+        assert!(
+            boot_events
+                .iter()
+                .any(|e| matches!(e.event, DaemonEvent::LeaseChanged { ref lease_id, ref state, .. } if lease_id == "lease-c6-2" && state == "released")),
+            "C6: cold-startup takeover must persist LeaseChanged via live proj_rx; got {boot_events:?}"
+        );
+        assert!(
+            boot_events
+                .iter()
+                .any(|e| matches!(e.event, DaemonEvent::WorkItemChanged { ref status, .. } if status == "queued")),
+            "C6: cold-startup takeover must persist WorkItemChanged"
+        );
+        let thr2_after = rt2
+            .registry()
+            .list_threads(&pid)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|t| t.thread_id == "thr-c6-2")
+            .unwrap();
+        assert_eq!(thr2_after.status, ThreadStatus::Idle);
+        assert!(thr2_after.active_tool.is_none());
+        assert!(thr2_after.active_turn_id.is_none());
+
+        rt2.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn h5_rehydrates_surviving_builder_questions_expires_orphans_and_reaps_dead_non_active_leases() {
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-phase2-h5-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let rt = AnvilRuntime::start(AnvilRuntimeConfig {
+            data_dir: Some(dir.clone()),
+            node_id: Some("node-h5-leader".into()),
+            node_label: Some("h5-leader".into()),
+            enable_live_llm: false,
+            ..AnvilRuntimeConfig::default()
+        })
+        .await
+        .expect("start rt");
+
+        let pid = ProjectId::new("h5-proj");
+        rt.registry()
+            .register_project(Project::new(pid.clone(), "H5 Proj"))
+            .await
+            .unwrap();
+
+        let old_ts = Utc::now() - chrono::Duration::seconds(600);
+
+        // 1. Dead WaitingForUser lease (past grace, no live builder) + matching open BuilderHarness prompt.
+        let mut waiting_lease = StackLease::new(
+            "lease-h5-wait",
+            pid.clone(),
+            "thr-h5-wait",
+            WorkerId::new("node-h5-leader"),
+            HarnessKind::Codex,
+            1,
+            Vec::new(),
+        );
+        waiting_lease.state = LeaseState::WaitingForUser;
+        waiting_lease.created_at = old_ts;
+        waiting_lease.updated_at = old_ts;
+        rt.registry().store().upsert_lease(&waiting_lease).await.unwrap();
+
+        let mk_prompt = |id: &str, harness: &str| QuestionPromptDto {
+            prompt_id: id.to_string(),
+            source: QuestionPromptSource::BuilderHarness,
+            title: format!("Question {id}"),
+            summary: None,
+            project_id: Some(pid.to_string()),
+            harness: Some(harness.to_string()),
+            worker_id: Some("node-h5-leader".to_string()),
+            thread_id: Some("thr-h5-wait".to_string()),
+            destination: Some("local_chat".to_string()),
+            topic_key: None,
+            fingerprint: None,
+            superseded_by: None,
+            questions: Vec::new(),
+            status: QuestionPromptStatus::Pending,
+            answers: Vec::new(),
+            resolved_by: None,
+            created_at: old_ts,
+            resolved_at: None,
+        };
+        rt.store()
+            .upsert_question_prompt(&mk_prompt("qp-h5-live-lease", "codex"), None)
+            .unwrap();
+        // 2. Orphaned BuilderHarness prompt with NO matching lease -> must expire on rehydrate.
+        rt.store()
+            .upsert_question_prompt(&mk_prompt("qp-h5-orphan", "claude"), None)
+            .unwrap();
+
+        // 3. Dead Negotiating lease past grace -> must be reaped by limbo watchdog.
+        let mut neg_lease = StackLease::new(
+            "lease-h5-neg",
+            pid.clone(),
+            "thr-h5-neg",
+            WorkerId::new("node-h5-leader"),
+            HarnessKind::Pi,
+            1,
+            Vec::new(),
+        );
+        neg_lease.state = LeaseState::Negotiating;
+        neg_lease.created_at = old_ts;
+        neg_lease.updated_at = old_ts;
+        rt.registry().store().upsert_lease(&neg_lease).await.unwrap();
+
+        // Rehydrate: `qp-h5-live-lease` is loaded into memory; `qp-h5-orphan` is expired!
+        rt.rehydrate_pending_builder_questions().await;
+        assert!(
+            rt.pending_builder_questions
+                .lock()
+                .await
+                .contains_key("qp-h5-live-lease"),
+            "H5: open BuilderHarness prompt with open lease must be rehydrated into memory"
+        );
+        assert_eq!(
+            rt.store()
+                .get_question_prompt("qp-h5-orphan")
+                .unwrap()
+                .unwrap()
+                .status,
+            QuestionPromptStatus::Expired,
+            "H5: orphaned BuilderHarness prompt without lease must be expired"
+        );
+
+        // Limbo watchdog: neither WaitingForUser nor Negotiating has a live busy process -> BOTH reaped,
+        // and `qp-h5-live-lease` is expired when its dead WaitingForUser lease is released!
+        let report = crate::diagnostics::reconcile_limbo_projects_once(&rt, 60).await;
+        assert_eq!(
+            report.leases_released, 2,
+            "H5: limbo watchdog must reap dead WaitingForUser and dead Negotiating leases"
+        );
+        assert!(rt.registry().list_active_leases(&pid).await.unwrap().is_empty());
+        assert_eq!(
+            rt.store()
+                .get_question_prompt("qp-h5-live-lease")
+                .unwrap()
+                .unwrap()
+                .status,
+            QuestionPromptStatus::Expired,
+            "H5: releasing dead WaitingForUser lease must expire its BuilderHarness prompt"
+        );
+
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn h6_idempotency_coalesces_concurrent_requests_and_replicates_without_client_leak_and_m1_replicates_revocation() {
+        let dir_l = std::env::temp_dir().join(format!(
+            "anvil-phase2-h6-l-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let dir_f = std::env::temp_dir().join(format!(
+            "anvil-phase2-h6-f-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let leader = AnvilRuntime::start(AnvilRuntimeConfig {
+            data_dir: Some(dir_l.clone()),
+            node_id: Some("node-h6-leader".into()),
+            enable_live_llm: false,
+            ..AnvilRuntimeConfig::default()
+        })
+        .await
+        .expect("start leader");
+        let follower = AnvilRuntime::start(AnvilRuntimeConfig {
+            data_dir: Some(dir_f.clone()),
+            node_id: Some("node-h6-follower".into()),
+            static_peers: vec!["http://127.0.0.1:1".into()],
+            enable_live_llm: false,
+            ..AnvilRuntimeConfig::default()
+        })
+        .await
+        .expect("start follower");
+
+        let pid = ProjectId::new("idem-app");
+        leader
+            .registry()
+            .register_project(Project::new(pid.clone(), "Idem App"))
+            .await
+            .unwrap();
+        leader.flush_project_events().await;
+
+        let admin = AuthScope::full_admin();
+        let f1 = ClientRequestFrame {
+            request_id: "req-idem-1".into(),
+            idempotency_key: Some("idem-concurrent-key".into()),
+            request: ClientRequest::EnqueueWork {
+                project_id: pid.to_string(),
+                title: "Coalesced work".into(),
+                prompt: "Execute once".into(),
+                priority: 5,
+            },
+        };
+        let f2 = ClientRequestFrame {
+            request_id: "req-idem-2".into(),
+            ..f1.clone()
+        };
+
+        // Fire two concurrent requests with identical idempotency key!
+        let (r1, r2) = tokio::join!(
+            leader.execute_request_with_scopes(f1, &admin, None),
+            leader.execute_request_with_scopes(f2, &admin, None),
+        );
+        assert!(matches!(r1, DaemonWireFrame::Response { ok: true, ref request_id, .. } if request_id == "req-idem-1"));
+        assert!(matches!(r2, DaemonWireFrame::Response { ok: true, ref request_id, .. } if request_id == "req-idem-2"));
+        assert_eq!(
+            leader.registry().store().list_work_items(&pid).await.unwrap().len(),
+            1,
+            "H6: concurrent retries sharing idempotency key must enqueue strictly ONE work item"
+        );
+
+        // IdempotencyRecorded MUST be present in peer replication stream (`all_events_after`)
+        // and MUST NOT leak to client replay (`events_after_paginated`)!
+        let peer_events = leader.store().all_events_after(0, 100).unwrap();
+        let idem_events: Vec<_> = peer_events
+            .iter()
+            .filter(|e| matches!(e.event, DaemonEvent::IdempotencyRecorded { .. }))
+            .collect();
+        assert_eq!(
+            idem_events.len(),
+            1,
+            "H6: exactly one IdempotencyRecorded durable event must be appended"
+        );
+        let client_events = leader
+            .store()
+            .events_after_paginated(0, &anvil_protocol::SubscriptionTopic::all(), None, 100)
+            .unwrap()
+            .events;
+        assert!(
+            !client_events
+                .iter()
+                .any(|e| matches!(e.event, DaemonEvent::IdempotencyRecorded { .. })),
+            "H6: peer-internal IdempotencyRecorded must never leak to client event replay"
+        );
+
+        // M1: Pair a device on both stores, revoke on Leader, verify DeviceRevoked replicates!
+        let pair_l = leader
+            .store()
+            .create_pairing_code(
+                "phone".into(),
+                anvil_protocol::ClientSurface::Mobile,
+                300,
+                None,
+            )
+            .unwrap();
+        let claimed = leader
+            .store()
+            .claim_pairing_code(&pair_l.code, None, None)
+            .unwrap();
+        let snap = leader.export_snapshot().await.unwrap();
+        follower.apply_snapshot_with_options(snap, true).await.unwrap();
+        follower
+            .store()
+            .upsert_paired_device_for_replication(&claimed.device, &claimed.token)
+            .unwrap();
+        assert!(follower.store().verify_device_token(&claimed.token).unwrap().is_some());
+
+        let revoke_seq = leader.head_cursor().seq;
+        let rev_resp = leader
+            .execute_request_with_scopes(
+                ClientRequestFrame {
+                    request_id: "req-rev-1".into(),
+                    idempotency_key: None,
+                    request: ClientRequest::RevokeDevice {
+                        device_id: claimed.device.device_id.clone(),
+                    },
+                },
+                &admin,
+                None,
+            )
+            .await;
+        assert!(matches!(rev_resp, DaemonWireFrame::Response { ok: true, .. }));
+
+        // Replicate all events (including IdempotencyRecorded & DeviceRevoked) to follower.
+        for env in leader.store().all_events_after(0, 200).unwrap() {
+            let _ = follower.apply_replicated_event(env).await.unwrap();
+        }
+        assert!(
+            leader
+                .store()
+                .all_events_after(revoke_seq, 50)
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e.event, DaemonEvent::DeviceRevoked { ref device_id } if device_id == &claimed.device.device_id)),
+            "M1: RevokeDevice must emit durable DeviceRevoked event"
+        );
+        assert!(
+            follower
+                .store()
+                .verify_device_token(&claimed.token)
+                .unwrap()
+                .is_none(),
+            "M1: replicated DeviceRevoked must revoke bearer token on follower"
+        );
+        assert!(
+            follower
+                .store()
+                .list_all_idempotency_keys()
+                .unwrap()
+                .iter()
+                .any(|row| row.key.ends_with("|idem-concurrent-key")),
+            "H6: replicated IdempotencyRecorded must populate follower idempotency_keys"
+        );
+
+        leader.shutdown().await;
+        follower.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir_l);
+        let _ = std::fs::remove_dir_all(&dir_f);
+    }
+
+    #[tokio::test]
+    async fn m2_cold_restart_recovers_interrupted_one_shot_and_pre_boot_goal_dispatches() {
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-phase2-m2-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let rt1 = AnvilRuntime::start(AnvilRuntimeConfig {
+            data_dir: Some(dir.clone()),
+            node_id: Some("node-m2-leader".into()),
+            enable_live_llm: false,
+            ..AnvilRuntimeConfig::default()
+        })
+        .await
+        .expect("start rt1");
+
+        let pid = ProjectId::new("m2-proj");
+        rt1.registry()
+            .register_project(Project::new(pid.clone(), "M2 Proj"))
+            .await
+            .unwrap();
+
+        let past = Utc::now() - chrono::Duration::seconds(30);
+
+        // 1. Interrupted OneShot schedule: was disabled right before crash while still marked in-flight.
+        let mut interrupted_task = anvil_projects::ScheduledTask::new_one_shot(
+            pid.clone(),
+            "Interrupted OneShot",
+            "Check deployment",
+            1,
+            ScheduleTarget::PingProject,
+        );
+        interrupted_task.schedule = ScheduleKind::OneShot { run_at: past };
+        interrupted_task.enabled = false;
+        interrupted_task.fire_count = 1;
+        let saved_task = rt1
+            .registry()
+            .upsert_scheduled_task(interrupted_task)
+            .await
+            .unwrap();
+        record_in_flight_one_shot_marker(rt1.store(), &saved_task.id, past);
+
+        // 2. Global Goal + 3 pre-boot Dispatched GoalDispatches:
+        //    (a) DirectAgentPass with NO pending specialist handoff -> must immediately fail & release slot on boot.
+        //    (b) DirectAgentPass WITH pending specialist handoff -> must stay Dispatched for handoff replay.
+        //    (c) PmReviewBrief with NO persisted work item -> must immediately fail & release slot on boot (live_llm=false).
+        rt1.store()
+            .upsert_global_goal(GlobalGoalDto {
+                id: "goal-m2".into(),
+                title: "M2 Goal".into(),
+                description: "Recovery".into(),
+                kind: anvil_protocol::GlobalGoalKind::default(),
+                status: GlobalGoalStatus::Active,
+                priority: 5,
+                target_projects: vec![pid.to_string()],
+                excluded_projects: Vec::new(),
+                preferred_providers: Vec::new(),
+                preferred_harnesses: Vec::new(),
+                autonomy: anvil_protocol::GoalAutonomyMode::PreFlightVeto,
+                cooldown_secs: 1800,
+                progress_notes: Vec::new(),
+                dispatch_count: 3,
+                completed_count: 0,
+                vetoed_count: 0,
+                created_at: past,
+                updated_at: past,
+                last_dispatched_at: Some(past),
+            })
+            .unwrap();
+
+        let mk_disp = |id: &str, mode: QuotaDispatchMode| GoalDispatchDto {
+            id: id.into(),
+            goal_id: "goal-m2".into(),
+            project_id: pid.to_string(),
+            provider: "openai".into(),
+            required_harness: "codex".into(),
+            required_model: None,
+            title: format!("Dispatch {id}"),
+            prompt: "Run audit".into(),
+            rationale: "test".into(),
+            dispatch_mode: mode,
+            target_agent_profile_id: Some("code-auditor".into()),
+            goal_title: "M2 Goal".into(),
+            origin: None,
+            window_id: None,
+            signal_id: None,
+            remaining_percent_at_plan: None,
+            reset_after_secs_at_plan: None,
+            pacing_mode: None,
+            urgency_score: None,
+            entropy_posture: None,
+            status: GoalDispatchStatus::Dispatched,
+            execute_at: Some(past),
+            created_at: past,
+            dispatched_at: Some(past),
+            resolved_at: None,
+            work_item_id: None,
+            pm_outcome: None,
+            resolution_note: None,
+        };
+        rt1.store()
+            .upsert_goal_dispatch(&mk_disp("gd-m2-direct-dead", QuotaDispatchMode::SpecialistRun))
+            .unwrap();
+        rt1.store()
+            .upsert_goal_dispatch(&mk_disp("gd-m2-direct-handoff", QuotaDispatchMode::SpecialistRun))
+            .unwrap();
+        rt1.store()
+            .upsert_goal_dispatch(&mk_disp("gd-m2-pm-dead", QuotaDispatchMode::PmReviewBrief))
+            .unwrap();
+        rt1.persist_specialist_handoff(
+            &ProjectSignalPacket::new(
+                "handoff-m2-alive",
+                pid.clone(),
+                ProjectSignalSourceKind::Agent,
+                "code-auditor",
+                "Code Auditor",
+                "quota_specialist_run",
+                "Persisted report",
+            ),
+            Some("gd-m2-direct-handoff"),
+            false,
+            false,
+        )
+        .unwrap();
+
+        rt1.shutdown().await;
+
+        // Cold restart -> startup takeover reconciliation must recover the interrupted OneShot and pre-boot GoalDispatches!
+        let rt2 = AnvilRuntime::start(AnvilRuntimeConfig {
+            data_dir: Some(dir.clone()),
+            node_id: Some("node-m2-leader".into()),
+            enable_live_llm: false,
+            ..AnvilRuntimeConfig::default()
+        })
+        .await
+        .expect("restart rt2");
+
+        let recovered_task = rt2
+            .registry()
+            .get_scheduled_task(&saved_task.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            recovered_task.enabled,
+            "M2: interrupted OneShot task must be re-enabled on restart recovery"
+        );
+
+        let d_direct_dead = rt2
+            .store()
+            .get_goal_dispatch("gd-m2-direct-dead")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            d_direct_dead.status,
+            GoalDispatchStatus::Failed,
+            "M2: pre-boot DirectAgentPass without pending handoff must be released on restart"
+        );
+        let d_direct_handoff = rt2
+            .store()
+            .get_goal_dispatch("gd-m2-direct-handoff")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            d_direct_handoff.status,
+            GoalDispatchStatus::Dispatched,
+            "M2: pre-boot DirectAgentPass backed by pending handoff must stay Dispatched for replay"
+        );
+        let d_pm_dead = rt2
+            .store()
+            .get_goal_dispatch("gd-m2-pm-dead")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            d_pm_dead.status,
+            GoalDispatchStatus::Failed,
+            "M2: pre-boot PmReviewBrief without persisted work item must be released when live LLM disabled"
+        );
+
+        rt2.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn m3_replica_recovery_rejects_non_leader_and_missing_head_commit() {
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-phase2-m3-rep-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let empty_repo = dir.join("empty-replica");
+        std::fs::create_dir_all(&empty_repo).unwrap();
+        // Initialize an unborn git repo (HEAD has no commit -> head_commit is None).
+        let init_ok = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&empty_repo)
+            .status()
+            .expect("git init")
+            .success();
+        assert!(init_ok);
+
+        let rt = AnvilRuntime::start(AnvilRuntimeConfig {
+            data_dir: Some(dir.clone()),
+            node_id: Some("node-m3-leader".into()),
+            node_label: Some("m3-leader".into()),
+            enable_live_llm: false,
+            ..AnvilRuntimeConfig::default()
+        })
+        .await
+        .expect("start rt");
+
+        let pid = ProjectId::new("m3-rep-proj");
+        let mut proj = Project::new(pid.clone(), "M3 Replica Proj");
+        proj.properties.git_repo = anvil_projects::PropertyState::Acquired(WorkspaceBinding {
+            worker_id: WorkerId::new("node-offline-primary"),
+            path: "/offline/repo".into(),
+            verified_git: true,
+            default_branch: Some("main".into()),
+            git_remote: None,
+        });
+        proj.properties.workspace_replicas = vec![
+            anvil_projects::WorkspaceReplica {
+                worker_id: WorkerId::new("node-offline-primary"),
+                worker_label: "offline-primary".into(),
+                path: "/offline/repo".into(),
+                branch: Some("main".into()),
+                head_commit: Some("abcdef1234567890".into()),
+                sync_commit: None,
+                working_tree_oid: Some("1111222233334444".into()),
+                has_dirty_snapshot: false,
+                sync_generation: 3,
+                last_synced_at: Utc::now(),
+            },
+            anvil_projects::WorkspaceReplica {
+                worker_id: WorkerId::new("node-m3-leader"),
+                worker_label: "m3-leader".into(),
+                path: empty_repo.to_string_lossy().into_owned(),
+                branch: Some("main".into()),
+                head_commit: Some("abcdef1234567890".into()),
+                sync_commit: None,
+                working_tree_oid: Some("1111222233334444".into()),
+                has_dirty_snapshot: false,
+                sync_generation: 3,
+                last_synced_at: Utc::now(),
+            },
+        ];
+        rt.registry().register_project(proj).await.unwrap();
+
+        // 1. Missing live HEAD commit (unborn repo vs synced baseline HEAD) MUST block eligibility!
+        let assess = rt.assess_replica_recovery(&pid).await.unwrap();
+        assert!(!assess.recoverable);
+        assert!(
+            assess.candidates[0]
+                .blockers
+                .iter()
+                .any(|b| b.contains("diverged or missing local HEAD commit")),
+            "M3: missing live HEAD commit must fail closed; blockers={:?}",
+            assess.candidates[0].blockers
+        );
+
+        // 2. Non-writable leader (takeover barrier armed) MUST be rejected with NotLeader!
+        rt.leadership().set_takeover_reconciliation(true);
+        let err = rt
+            .promote_replica_for_recovery(&pid, Some("node-m3-leader"), true)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::NotLeader(_)),
+            "M3: promote_replica_for_recovery must require writable leadership; got {err:?}"
+        );
+        rt.leadership().set_takeover_reconciliation(false);
 
         rt.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);

@@ -174,10 +174,69 @@ impl PeerMeshManager {
             if matched {
                 self.remember_reachable_peer_addr(health.node.node_id.as_str(), &base)
                     .await;
+                self.runtime.leadership().bind_peer_addr_alias(
+                    &base,
+                    health.node.node_id.clone(),
+                    None,
+                );
                 return Some(base);
             }
         }
         None
+    }
+
+    /// Resolve any unmapped `--peer` endpoints via `/v1/health` so aliased peer URLs (where a
+    /// dialed `--peer` address differs from the peer's `advertise_addr`) are bound to their
+    /// canonical `NodeId` and deduplicated before `total_voting_nodes()` counts quorum (`H7`).
+    async fn resolve_unmapped_configured_peers(&self) {
+        let unmapped = self.runtime.leadership().unmapped_configured_peer_addrs();
+        if unmapped.is_empty() {
+            return;
+        }
+        let mut futs = Vec::with_capacity(unmapped.len());
+        for base in unmapped {
+            let http = self.http.clone();
+            futs.push(tokio::spawn(async move {
+                let url = format!("{}/v1/health", base.trim_end_matches('/'));
+                let resp = http
+                    .get(&url)
+                    .timeout(Duration::from_millis(1500))
+                    .send()
+                    .await
+                    .ok()?;
+                if !resp.status().is_success() {
+                    return None;
+                }
+                let health = resp.json::<DaemonHealthDto>().await.ok()?;
+                Some((base, health))
+            }));
+        }
+        for f in futs {
+            let Ok(Some((base, health))) = f.await else {
+                continue;
+            };
+            if health.service != "anvil-agentd" {
+                continue;
+            }
+            if health.node.node_id == self.runtime.identity().node_id {
+                self.runtime
+                    .leadership()
+                    .bind_peer_addr_alias(&base, health.node.node_id, None);
+                continue;
+            }
+            self.remember_reachable_peer_addr(health.node.node_id.as_str(), &base)
+                .await;
+            if health.platform.is_non_voting() {
+                self.runtime.leadership().mark_peer_non_voting(
+                    health.node.node_id.clone(),
+                    health.node.label.clone(),
+                    &base,
+                );
+            }
+            self.runtime
+                .leadership()
+                .bind_peer_addr_alias(&base, health.node.node_id, None);
+        }
     }
 
     /// Resolve a peer's effective reachable base URL (using cached working endpoints first,
@@ -223,6 +282,125 @@ impl PeerMeshManager {
 
     pub fn cluster_token(&self) -> Option<&str> {
         self.cluster_token.as_deref()
+    }
+
+    /// Seed `reachable_peer_addrs` from persisted `cluster_meta` peer endpoints (`C8`).
+    pub async fn seed_persisted_peer_endpoints(&self) {
+        let persisted = self.runtime.persisted_peer_endpoints();
+        for ep in persisted.values() {
+            self.remember_reachable_peer_addr(&ep.node_id, &ep.advertise_addr)
+                .await;
+        }
+    }
+
+    /// Spawn the bounded startup remote-owner lease reconciliation grace loop (`C8`).
+    ///
+    /// Runs ONLY when `AnvilRuntime::start_with_overrides` deferred one or more open remote-owner
+    /// leases (e.g. a live `--worker-only` peer like `archlinux` across Leader restart). Actively
+    /// probes any persisted peer endpoints for those owners and awaits incoming `/v1/peer/announce`
+    /// up to `grace`, then runs full `reconcile_workers_on_leadership_takeover()` so live remote
+    /// builders are adopted cleanly with zero release or double-dispatch while genuinely dead
+    /// remote peers are released once the grace window elapses.
+    pub fn spawn_startup_remote_lease_reconciliation(
+        &self,
+        grace: Duration,
+    ) -> Option<JoinHandle<()>> {
+        let mgr = self.clone();
+        Some(tokio::spawn(async move {
+            let deferred_owners = mgr.runtime.deferred_startup_remote_owners().await;
+            if deferred_owners.is_empty() {
+                return;
+            }
+            let persisted = mgr.runtime.persisted_peer_endpoints();
+            let deadline = std::time::Instant::now() + grace;
+            let mut last_probe = std::time::Instant::now()
+                .checked_sub(Duration::from_secs(10))
+                .unwrap_or_else(std::time::Instant::now);
+
+            loop {
+                // Check whether every deferred remote owner has come online (announced or probed).
+                let online_ids: std::collections::HashSet<String> = mgr
+                    .runtime
+                    .leadership()
+                    .peers_snapshot()
+                    .into_iter()
+                    .filter(|p| p.online)
+                    .map(|p| p.node_id.to_string())
+                    .collect();
+                let missing: Vec<&String> = deferred_owners
+                    .iter()
+                    .filter(|oid| !online_ids.contains(oid.as_str()))
+                    .collect();
+                if missing.is_empty() {
+                    break;
+                }
+
+                // Actively probe persisted endpoints for any still-missing deferred remote owners.
+                if last_probe.elapsed() >= Duration::from_millis(400) {
+                    last_probe = std::time::Instant::now();
+                    for oid in &missing {
+                        let Some(ep) = persisted.get(oid.as_str()) else {
+                            continue;
+                        };
+                        if mgr.runtime.leadership().is_leader()
+                            && let Ok(ack) = mgr.send_single_heartbeat(&ep.advertise_addr).await
+                        {
+                            let peer_id_str = ack.follower_id.to_string();
+                            mgr.remember_reachable_peer_addr(&peer_id_str, &ep.advertise_addr)
+                                .await;
+                            let peer_label = ack.follower_label.clone();
+                            let peer_harnesses = ack.follower_harnesses.clone();
+                            let peer_platform = ack.follower_platform.clone();
+                            let my_head_cursor = mgr.runtime.head_cursor();
+                            let (changed, stepped_down) = mgr
+                                .runtime
+                                .leadership()
+                                .record_peer_heartbeat_ack_with_cursor(
+                                    &ep.advertise_addr,
+                                    ack,
+                                    my_head_cursor,
+                                );
+                            mgr.ensure_remote_peer_workers_registered(
+                                &peer_id_str,
+                                &peer_label,
+                                &ep.advertise_addr,
+                                &peer_harnesses,
+                                Some(&peer_platform),
+                            )
+                            .await;
+                            if let Some(peer) = changed {
+                                let _ = mgr
+                                    .runtime
+                                    .emit_event(DaemonEvent::PeerStatusChanged { peer });
+                            }
+                            if stepped_down {
+                                mgr.runtime.suspend_conflicting_execution().await;
+                                mgr.runtime.notify_leadership_changed().await;
+                                mgr.runtime.clear_deferred_startup_remote_owners().await;
+                                return;
+                            }
+                        }
+                    }
+                }
+
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+
+            if mgr.runtime.leadership().is_leader_for_takeover_reconciliation() {
+                mgr.runtime.leadership().set_takeover_reconciliation(true);
+                mgr.runtime
+                    .reconcile_workers_on_leadership_takeover_with_options(false)
+                    .await;
+                mgr.runtime.leadership().set_takeover_reconciliation(false);
+                mgr.runtime.refresh_workspace_host_statuses().await;
+                let _ = mgr.runtime.resume_failover_requeued_projects().await;
+            } else {
+                mgr.runtime.clear_deferred_startup_remote_owners().await;
+            }
+        }))
     }
 
     /// Abort and clear all active remote peer worker WebSocket event relays on daemon shutdown.
@@ -612,9 +790,15 @@ impl PeerMeshManager {
             tasks.push(tokio::spawn(async move {
                 let tick = mgr.heartbeat_interval.min(Duration::from_millis(100));
                 let mut interval = tokio::time::interval(tick);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let mut last_hb_sent = std::time::Instant::now()
                     .checked_sub(mgr.heartbeat_interval * 2)
                     .unwrap_or_else(std::time::Instant::now);
+                let alias_probe_interval = mgr.election_timeout.max(Duration::from_secs(1));
+                let mut last_alias_probe = std::time::Instant::now()
+                    .checked_sub(alias_probe_interval)
+                    .unwrap_or_else(std::time::Instant::now);
+                let alias_probe_in_flight = Arc::new(AtomicBool::new(false));
                 let max_jitter_ms = (mgr.election_timeout.as_millis() as u64).max(100);
                 let mut current_jitter_ms = random_election_jitter_ms(max_jitter_ms);
 
@@ -623,6 +807,30 @@ impl PeerMeshManager {
                     let peers = mgr.runtime.leadership().configured_peer_addrs();
                     if peers.is_empty() {
                         continue;
+                    }
+                    if last_alias_probe.elapsed() >= alias_probe_interval
+                        && !mgr
+                            .runtime
+                            .leadership()
+                            .unmapped_configured_peer_addrs()
+                            .is_empty()
+                        && alias_probe_in_flight
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                    {
+                        last_alias_probe = std::time::Instant::now();
+                        let probe_mgr = mgr.clone();
+                        let probe_flag = Arc::clone(&alias_probe_in_flight);
+                        tokio::spawn(async move {
+                            struct ResetFlag(Arc<AtomicBool>);
+                            impl Drop for ResetFlag {
+                                fn drop(&mut self) {
+                                    self.0.store(false, Ordering::Release);
+                                }
+                            }
+                            let _guard = ResetFlag(probe_flag);
+                            probe_mgr.resolve_unmapped_configured_peers().await;
+                        });
                     }
 
                     if mgr.runtime.leadership().is_non_voting() {
@@ -776,11 +984,26 @@ impl PeerMeshManager {
             if let Ok(resp) = req.send().await
                 && resp.status().is_success()
                 && let Ok(parsed) = resp.json::<PeerAnnounceResponse>().await
-                && let Some(leader_addr) = parsed
-                    .leader_addr
-                    .filter(|s| !s.trim().is_empty())
             {
-                discovered_leaders.push(leader_addr);
+                self.remember_reachable_peer_addr(parsed.responder_id.as_str(), addr)
+                    .await;
+                leadership.bind_peer_addr_alias(addr, parsed.responder_id.clone(), None);
+                if let Some(ref lid) = parsed.leader_id
+                    && let Some(ref laddr) = parsed.leader_addr
+                    && !laddr.trim().is_empty()
+                {
+                    if lid == &parsed.responder_id {
+                        leadership.bind_peer_addr_alias(addr, lid.clone(), Some(laddr));
+                    }
+                    discovered_leaders.push(laddr.clone());
+                } else if let Some(ref laddr) = parsed.leader_addr
+                    && !laddr.trim().is_empty()
+                {
+                    discovered_leaders.push(laddr.clone());
+                }
+                if leadership.record_non_voting_leader_discovery(&parsed) {
+                    self.runtime.notify_leadership_changed().await;
+                }
             }
         }
         if !discovered_leaders.is_empty() {
@@ -807,6 +1030,8 @@ impl PeerMeshManager {
             .collect();
         hb_req.auto_update_enabled = Some(self.updater.policy().auto_update_enabled);
 
+        let hb_timeout = (self.heartbeat_interval * 2)
+            .clamp(Duration::from_millis(400), Duration::from_secs(2));
         let mut futs = Vec::with_capacity(peers.len());
         for addr in peers {
             let http = self.http.clone();
@@ -817,7 +1042,7 @@ impl PeerMeshManager {
                 let url = format!("{}/v1/peer/heartbeat", addr_owned.trim_end_matches('/'));
                 let mut req = http
                     .post(&url)
-                    .timeout(Duration::from_secs(2))
+                    .timeout(hb_timeout)
                     .json(&req_body);
                 if let Some(t) = tok {
                     req = req.header(CLUSTER_TOKEN_HEADER, t);
@@ -851,14 +1076,21 @@ impl PeerMeshManager {
                     }
                     let peer_id_str = ack.follower_id.to_string();
                     self.remember_reachable_peer_addr(&peer_id_str, &addr).await;
+                    self.runtime.record_persisted_peer_endpoint(
+                        &peer_id_str,
+                        &ack.follower_label,
+                        &addr,
+                        ack.follower_platform.is_worker_only(),
+                        ack.follower_platform.is_sandbox(),
+                    );
                     let peer_label = ack.follower_label.clone();
                     let peer_harnesses = ack.follower_harnesses.clone();
                     let peer_platform = ack.follower_platform.clone();
-                    let my_head_seq = self.runtime.head_cursor().seq;
+                    let my_head_cursor = self.runtime.head_cursor();
                     let (changed, stepped_down) = self
                         .runtime
                         .leadership()
-                        .record_peer_heartbeat_ack_with_head(&addr, ack, my_head_seq);
+                        .record_peer_heartbeat_ack_with_cursor(&addr, ack, my_head_cursor);
                     self.ensure_remote_peer_workers_registered(
                         &peer_id_str,
                         &peer_label,
@@ -915,7 +1147,9 @@ impl PeerMeshManager {
         }
 
         // ANV-07: Enforce continuing quorum lease authority based on heartbeat acks in current term.
-        let lease_duration = (self.heartbeat_interval * 3).max(Duration::from_millis(600));
+        let lease_duration = (self.heartbeat_interval * 4)
+            .max(self.election_timeout)
+            .max(Duration::from_millis(800));
         let (quorum_stepped_down, health_changed) = self
             .runtime
             .leadership()
@@ -1095,11 +1329,17 @@ impl PeerMeshManager {
         let mut votes_granted: usize = 1; // self vote
         let mut reachable_peers: usize = 0;
         let mut highest_seen_term = election_term;
+        let mut discovered_active_leader: Option<(String, PeerVoteResponse)> = None;
 
         for f in futs {
             if let Ok(Some((addr_used, vresp))) = f.await {
                 self.remember_reachable_peer_addr(vresp.voter_id.as_str(), &addr_used)
                     .await;
+                self.runtime.leadership().bind_peer_addr_alias(
+                    &addr_used,
+                    vresp.voter_id.clone(),
+                    None,
+                );
                 if vresp.voter_non_voting {
                     self.runtime.leadership().mark_peer_non_voting(
                         vresp.voter_id,
@@ -1114,11 +1354,21 @@ impl PeerMeshManager {
                 }
                 if vresp.vote_granted && vresp.term == election_term {
                     votes_granted += 1;
+                } else if !vresp.vote_granted
+                    && vresp.term >= election_term
+                    && vresp.current_leader_id.is_some()
+                    && discovered_active_leader
+                        .as_ref()
+                        .is_none_or(|(_, prev)| vresp.term >= prev.term)
+                {
+                    discovered_active_leader = Some((addr_used, vresp));
                 }
             }
         }
 
-        let lease_duration = (self.heartbeat_interval * 3).max(Duration::from_millis(600));
+        let lease_duration = (self.heartbeat_interval * 4)
+            .max(self.election_timeout)
+            .max(Duration::from_millis(800));
         // ANV-27: Arm takeover reconciliation barrier BEFORE flipping role to Leader so zero
         // autonomous dispatches or mutating client writes can slip in before lease ownership
         // is reconciled across surviving peers.
@@ -1143,8 +1393,17 @@ impl PeerMeshManager {
             self.runtime.emit_cluster_quorum_changed();
             self.broadcast_heartbeats(peers).await;
             let _ = self.runtime.resume_failover_requeued_projects().await;
+            let _ = self.runtime.replay_pending_specialist_handoffs().await;
         } else {
             self.runtime.leadership().set_takeover_reconciliation(false);
+            if let Some((addr_used, vresp)) = discovered_active_leader
+                && self
+                    .runtime
+                    .leadership()
+                    .adopt_discovered_leader_from_vote(&vresp, &addr_used)
+            {
+                self.runtime.notify_leadership_changed().await;
+            }
             self.runtime.emit_cluster_quorum_changed();
         }
     }
@@ -1245,6 +1504,8 @@ impl PeerMeshManager {
                 && resp.status().is_success()
                 && let Ok(batch) = resp.json::<PeerEventsResponse>().await
                 && batch.state_epoch == local_epoch
+                && batch.term >= self.runtime.leadership().current_term()
+                && batch.term >= head.term
                 && (batch.term_diverged || head.seq > batch.head_cursor.seq)
             {
                 let safe_ephemeral_only = self
@@ -1392,6 +1653,12 @@ impl PeerMeshManager {
             }
             let batch: PeerEventsResponse = resp.json().await.map_err(|e| e.to_string())?;
 
+            // M3: Ignore stale responses from an older-term leader instead of false-freezing!
+            let local_term = self.runtime.leadership().current_term();
+            if batch.term < local_term || batch.term < cur_head.term {
+                return Ok(total_applied);
+            }
+
             // ANV-07: Detect split-brain divergence (either same-epoch term mismatch at `head.seq`, OR
             // local log ahead of leader in same epoch) and surface explicit reconciliation instead of
             // silently discarding or corrupting local history!
@@ -1402,6 +1669,17 @@ impl PeerMeshManager {
                 if batch.leader_id == self.runtime.identity().node_id
                     || self.runtime.leadership().is_leader()
                 {
+                    return Ok(total_applied);
+                }
+                // M3: Before freezing a running follower in `Reconciling`, verify whether the
+                // diverged local tail contains strictly ephemeral non-mutating events from an
+                // older term — if proven safe, auto-adopt the new Leader's authoritative snapshot.
+                if self
+                    .can_safely_auto_adopt_ephemeral_tail(&base, cur_head, cur_epoch, &batch)
+                    .await
+                {
+                    self.force_full_snapshot_replace.store(true, Ordering::SeqCst);
+                    self.snapshot_synced.store(false, Ordering::SeqCst);
                     return Ok(total_applied);
                 }
                 let reason = if batch.term_diverged {
@@ -1814,16 +2092,24 @@ impl PeerOpsPort for PeerMeshManager {
                     let pid_str = ack.follower_id.to_string();
                     self.remember_reachable_peer_addr(&pid_str, &normalized)
                         .await;
+                    self.runtime.record_persisted_peer_endpoint(
+                        &pid_str,
+                        &ack.follower_label,
+                        &normalized,
+                        ack.follower_platform.is_worker_only(),
+                        ack.follower_platform.is_sandbox(),
+                    );
                     let plabel = ack.follower_label.clone();
                     let pharnesses = ack.follower_harnesses.clone();
                     let pplat = ack.follower_platform.clone();
                     peer_node_id = Some(pid_str.clone());
                     peer_label = Some(plabel.clone());
                     peer_platform = Some(pplat.clone());
+                    let my_head_cursor = self.runtime.head_cursor();
                     let (changed, stepped_down) = self
                         .runtime
                         .leadership()
-                        .record_peer_heartbeat_ack(&normalized, ack);
+                        .record_peer_heartbeat_ack_with_cursor(&normalized, ack, my_head_cursor);
                     self.ensure_remote_peer_workers_registered(
                         &pid_str,
                         &plabel,
@@ -1974,6 +2260,8 @@ impl PeerOpsPort for PeerMeshManager {
         stream_ops_code_over_peer_ws(
             &peer_base,
             self.cluster_token.as_deref(),
+            self.runtime.leadership().current_term(),
+            self.runtime.identity().node_id.as_str(),
             target_node_id,
             target_node_label,
             request,
@@ -2373,6 +2661,11 @@ impl PeerOpsPort for PeerMeshManager {
         };
         let resp = self
             .with_cluster_token(self.http.post(&url).json(&req_body))
+            .header(
+                LEADER_TERM_HEADER,
+                self.runtime.leadership().current_term().to_string(),
+            )
+            .header(LEADER_ID_HEADER, self.runtime.identity().node_id.as_str())
             .timeout(std::time::Duration::from_secs(15))
             .send()
             .await
@@ -2409,6 +2702,11 @@ impl PeerOpsPort for PeerMeshManager {
         };
         let resp = self
             .with_cluster_token(self.http.post(&url).json(&req_body))
+            .header(
+                LEADER_TERM_HEADER,
+                self.runtime.leadership().current_term().to_string(),
+            )
+            .header(LEADER_ID_HEADER, self.runtime.identity().node_id.as_str())
             .timeout(std::time::Duration::from_secs(15))
             .send()
             .await

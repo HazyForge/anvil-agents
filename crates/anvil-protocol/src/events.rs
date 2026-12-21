@@ -738,6 +738,16 @@ pub enum DaemonEvent {
     InboxStewardConfigUpdated {
         config: InboxStewardConfigDto,
     },
+    /// Durable idempotency cache record replicated from Leader to Followers (`H6`).
+    /// Peer-internal only — never broadcast or replayed to client subscribers.
+    IdempotencyRecorded {
+        key: String,
+        response_json: String,
+    },
+    /// Durable paired-device revocation replicated from Leader to Followers (`M1`).
+    DeviceRevoked {
+        device_id: String,
+    },
 }
 
 impl DaemonEvent {
@@ -807,7 +817,9 @@ impl DaemonEvent {
             | Self::OpsCodeChunk { .. }
             | Self::OpsCodeFinished { .. }
             | Self::BrowserHandoffUpdated { .. }
-            | Self::PlacementDecisionRecorded { .. } => SubscriptionTopic::Cluster,
+            | Self::PlacementDecisionRecorded { .. }
+            | Self::IdempotencyRecorded { .. }
+            | Self::DeviceRevoked { .. } => SubscriptionTopic::Cluster,
 
             Self::VizTelemetry { .. }
             | Self::ExecutionSpanRecorded { .. }
@@ -868,7 +880,9 @@ impl DaemonEvent {
             | Self::InboxStewardConfigUpdated { .. }
             | Self::ProfilesCatalogChanged
             | Self::BurstConfigUpdated { .. }
-            | Self::BuildingModelsUpdated { .. } => true,
+            | Self::BuildingModelsUpdated { .. }
+            | Self::IdempotencyRecorded { .. }
+            | Self::DeviceRevoked { .. } => true,
 
             Self::BurstFlushed { .. }
             | Self::ChatActivityChanged { .. }
@@ -898,6 +912,12 @@ impl DaemonEvent {
             | Self::VizTelemetry { .. }
             | Self::ExecutionSpanRecorded { .. } => false,
         }
+    }
+
+    /// True for internal cluster-replication events that MUST NEVER be broadcast or replayed to
+    /// client WS/UDS/HTTP event subscribers (replicated exclusively over authenticated `/v1/peer/*`).
+    pub fn is_peer_internal(&self) -> bool {
+        matches!(self, Self::IdempotencyRecorded { .. })
     }
 
     /// True if this event belongs in the Leader-assigned durable replicated log (vs. ephemeral or
