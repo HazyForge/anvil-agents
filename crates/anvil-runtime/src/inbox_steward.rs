@@ -71,7 +71,9 @@ Core Workflow:
      * `attention_level`: `"informational"` (routine verified work, no issues), `"review_recommended"` (caveats/warnings/non-blocking failures), or `"decision_required"` (needs operator product direction, flavor choice, external authorization, or live unblock).
      * `attention_reason`: concise 1-liner explaining why (e.g., "No issues reported. Routine review only.").
      * `whats_next`: what the project/agent is working on next (grounded in live project queue/active work).
-   - When 2+ repetitive `completed_awaiting_inspection` items accumulate for the same project, bundle them per project into ONE clean management card via `bundle_entries` (e.g. `group_key="review_batch:<project_id>"`, title like `"8 Countries Completed — All Checks Passed"` with a clean `operator_brief`).
+   - ALWAYS bundle `2+` routine `informational` `completed_awaiting_inspection` items for the same project into ONE clean management card via `bundle_entries` (e.g. `group_key="review_batch:<project_id>"`, title like `"8 Countries Completed — All Checks Passed"` with a clean `operator_brief`). Keep them visible in the inbox cleanly without flooding.
+   - NEVER escalate `"no git remote configured"` to `review_recommended` on its own — repos without remotes are intentionally local-only unless the item reports an actual push failure or incident.
+   - Clearly separate **Actionable / Call-Worthy** items (`decision_required`, `blocked_agent`, unanswered product/account-signup `question_awaiting_answer`, unresolved clarifications) from **Routine FYI** (`informational` completed waves): keep routine FYI items in the inbox, but tag them `"informational"` so voice call triggers and briefings focus strictly on decisions and paused work rather than reading out routine notifications.
    - NEVER bundle interactive questions (`question_awaiting_answer`), `browser_handoff`, `sync_conflict`, or `cluster_reconciliation`.
 5. HARD SAFETY GUARDRAILS:
    - NEVER fabricate test passes, commits, or deployments in `publish_operator_brief` or `bundle_entries`.
@@ -461,6 +463,30 @@ pub fn synthesize_completed_work_brief(
     if let Some(test_bullet) = extract_verified_test_pass_bullet(raw_summary) {
         results.push(test_bullet);
     }
+    let human_trier_evidence: Vec<_> = wi
+        .verification_evidence
+        .iter()
+        .filter(|e| e.kind.eq_ignore_ascii_case("human_trier"))
+        .collect();
+    let has_trier_issues_found = human_trier_evidence.iter().any(|e| {
+        e.title.to_ascii_lowercase().contains("issues_found")
+            || e.summary.to_ascii_lowercase().contains("issues_found")
+            || e.observed_behavior
+                .as_deref()
+                .is_some_and(|obs| obs.to_ascii_lowercase().contains("issues_found"))
+    });
+    let has_non_trier_failed_evidence = wi.verification_evidence.iter().any(|e| {
+        !e.kind.eq_ignore_ascii_case("human_trier") && e.status.eq_ignore_ascii_case("failed")
+    });
+    let has_trier_blocked_without_issues = !human_trier_evidence.is_empty()
+        && !has_trier_issues_found
+        && human_trier_evidence.iter().any(|e| {
+            e.title.to_ascii_lowercase().contains("blocked")
+                || e.observed_behavior
+                    .as_deref()
+                    .is_some_and(|obs| obs.to_ascii_lowercase().contains("blocked"))
+        });
+
     if ev_count > 0 {
         let passed_ev = wi
             .verification_evidence
@@ -472,7 +498,9 @@ pub fn synthesize_completed_work_brief(
             .iter()
             .filter(|e| e.status.eq_ignore_ascii_case("failed"))
             .count();
-        if passed_ev > 0 && failed_ev == 0 {
+        if has_trier_issues_found && !has_non_trier_failed_evidence {
+            results.push("Live QA pass completed (issues found — follow-up items filed)".to_string());
+        } else if passed_ev > 0 && failed_ev == 0 {
             results.push(format!(
                 "{passed_ev} verification check{} passed",
                 if passed_ev == 1 { "" } else { "s" }
@@ -501,10 +529,9 @@ pub fn synthesize_completed_work_brief(
     // Strictly grounded risks & caveats.
     let mut risks: Vec<String> = Vec::new();
     let has_issues_found = raw_lower.contains("[issues_found]") || raw_lower.contains("issues_found");
-    let has_failed_evidence = wi
-        .verification_evidence
-        .iter()
-        .any(|e| e.status.eq_ignore_ascii_case("failed"));
+    let has_no_git_remote =
+        raw_lower.contains("no git remote") || raw_lower.contains("no remote");
+    let has_failed_evidence = has_non_trier_failed_evidence || has_trier_blocked_without_issues;
     if has_issues_found {
         risks.push("Live QA reported issues that may need follow-up.".to_string());
     }
@@ -523,23 +550,35 @@ pub fn synthesize_completed_work_brief(
         if !caveat_slice.is_empty() {
             risks.push(caveat_slice);
         }
-    } else if raw_lower.contains("not pushed") || raw_lower.contains("local master only") || raw_lower.contains("unpushed") {
+    } else if !has_no_git_remote
+        && (raw_lower.contains("not pushed")
+            || raw_lower.contains("local master only")
+            || raw_lower.contains("unpushed"))
+    {
         risks.push("Changes are committed locally only (not yet pushed to remote).".to_string());
     }
     if ev_count == 0 && results.is_empty() {
         risks.push("No structured verification evidence was attached to this run.".to_string());
     }
 
-    let (attention_level, attention_reason) = if has_issues_found || raw_lower.contains("blocked") {
+    let (attention_level, attention_reason) = if (has_issues_found && !has_trier_issues_found)
+        || has_trier_blocked_without_issues
+        || (raw_lower.contains("blocked") && !has_trier_issues_found)
+    {
         (
             InboxAttentionLevel::DecisionRequired,
             "Issues or blockers were reported — review recommended before acknowledging."
                 .to_string(),
         )
-    } else if has_failed_evidence || !risks.is_empty() {
+    } else if has_trier_issues_found || has_failed_evidence || !risks.is_empty() {
         (
             InboxAttentionLevel::ReviewRecommended,
-            "Completed with minor caveats noted above — quick review recommended.".to_string(),
+            if has_trier_issues_found {
+                "Live QA completed and surfaced findings — review follow-ups before acknowledging."
+                    .to_string()
+            } else {
+                "Completed with minor caveats noted above — quick review recommended.".to_string()
+            },
         )
     } else {
         (
@@ -1810,13 +1849,23 @@ async fn run_steward_harness(
             .collect(),
     );
 
+    let attached_tools = runtime.list_enabled_attached_tools_for_entity("inbox_steward");
     let base_steward_prompt =
         runtime.resolve_live_prompt("inbox_steward", INBOX_STEWARD_SYSTEM_PROMPT);
-    let system_prompt = if composed_laws_markdown.trim().is_empty() {
+    let mut system_prompt = if composed_laws_markdown.trim().is_empty() {
         base_steward_prompt
     } else {
         format!("{base_steward_prompt}\n\n{composed_laws_markdown}")
     };
+    if !attached_tools.is_empty() {
+        system_prompt.push_str("\n\n## Operator-Attached Capabilities");
+        for t in &attached_tools {
+            system_prompt.push_str(&format!(
+                "\n- **`{}`** ({}): {}",
+                t.tool_name, t.display_name, t.usage_context
+            ));
+        }
+    }
 
     let recorded_tools_hook = Arc::clone(&recorded_tools);
     let hook = FactoryToolCapabilityHook::new(
@@ -1852,6 +1901,31 @@ async fn run_steward_harness(
         .tool_error_as_result(true)
         .hook(cached_hook)
         .hook(hook);
+
+    for attached in attached_tools {
+        let rt = runtime.clone();
+        let tool_name = attached.tool_name.clone();
+        builder = builder.tool_fn(
+            ToolSpec::new(
+                attached.tool_name,
+                attached.description,
+                attached.parameters_schema,
+            ),
+            move |args: Value, _ctx: RunContext| {
+                let rt = rt.clone();
+                let tname = tool_name.clone();
+                async move {
+                    match rt
+                        .invoke_attached_tool_for_entity("inbox_steward", None, &tname, args)
+                        .await
+                    {
+                        Ok(text) => Ok(ToolOutput::text(text)),
+                        Err(err) => Ok(ToolOutput::error(err)),
+                    }
+                }
+            },
+        );
+    }
 
     let spec_for = |tool: InboxStewardTool, params: Value| -> ToolSpec {
         ToolSpec::new(tool.name(), tool.description(), params)
@@ -3569,5 +3643,49 @@ mod tests {
             brief.results
         );
         assert!(!brief.risks.is_empty());
+    }
+
+    #[test]
+    fn synthesize_completed_work_brief_formats_human_trier_issues_found_and_ignores_no_remote() {
+        use anvil_projects::WorkVerificationEvidence;
+
+        let mut wi = make_test_work_item(
+            "wi-116",
+            "Post-Wave-19 live UI QA pass",
+            "Run live QA pass",
+        );
+        let mut ev = WorkVerificationEvidence::new(
+            "human_trier",
+            "Human Trier QA (issues_found)",
+            "Found 4 HIGH defects filed as follow-up work items.",
+            "failed",
+        );
+        ev.observed_behavior = Some("Packet trier-pkt-1: verdict=issues_found".to_string());
+        wi.verification_evidence = vec![ev];
+        wi.result_summary = Some(
+            "Human Trier finished with verdict=issues_found; follow-up items filed. Local commit only (no git remote configured).".to_string(),
+        );
+
+        let brief = synthesize_completed_work_brief("world-economy", &wi, None);
+        assert_eq!(brief.attention_level, InboxAttentionLevel::ReviewRecommended);
+        assert!(brief.results.iter().any(|r| r.contains("Live QA pass completed")));
+        assert!(!brief.results.iter().any(|r| r.contains("0/1 verification checks passed")));
+        assert!(!brief.risks.iter().any(|r| r.contains("not yet pushed")));
+
+        // Verify "no git remote" alone never adds an unpushed-commit risk.
+        let mut wi2 = make_test_work_item("wi-105", "Add macro connectors", "Add APIs");
+        wi2.verification_evidence = vec![WorkVerificationEvidence::new(
+            "test_output",
+            "cargo test",
+            "79 passed",
+            "passed",
+        )];
+        wi2.result_summary = Some(
+            "Committed locally (not pushed; no git remote configured). All 79 tests passed."
+                .to_string(),
+        );
+        let brief2 = synthesize_completed_work_brief("world-economy", &wi2, None);
+        assert_eq!(brief2.attention_level, InboxAttentionLevel::Informational);
+        assert!(!brief2.risks.iter().any(|r| r.contains("not yet pushed")));
     }
 }

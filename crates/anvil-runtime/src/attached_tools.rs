@@ -791,26 +791,14 @@ fn normalize_scopes(raw: Vec<String>, fallback: Vec<String>) -> Vec<String> {
     if out.is_empty() { fallback } else { out }
 }
 
-/// Runtime bridge implementing [`ProjectAttachedToolsPort`] for `HarnessProjectOrganizer`.
-pub struct RuntimeProjectAttachedToolsPort {
-    runtime: AnvilRuntime,
-}
-
-impl RuntimeProjectAttachedToolsPort {
-    pub fn new(runtime: AnvilRuntime) -> Self {
-        Self { runtime }
-    }
-}
-
-#[async_trait]
-impl ProjectAttachedToolsPort for RuntimeProjectAttachedToolsPort {
-    async fn list_attached_tools(
+impl AnvilRuntime {
+    /// Resolve all enabled operator-attached tools bound to ANY entity (`project_manager:*`
+    /// or control-plane entities like `inbox_steward`, `system_ops`, `goal_director`).
+    pub fn list_enabled_attached_tools_for_entity(
         &self,
         entity_id: &str,
-        _project_id: &ProjectId,
     ) -> Vec<ResolvedAttachedTool> {
-        self.runtime
-            .attached_tools()
+        self.attached_tools()
             .list_for_entity(entity_id)
             .into_iter()
             .filter(|t| t.enabled)
@@ -841,19 +829,16 @@ impl ProjectAttachedToolsPort for RuntimeProjectAttachedToolsPort {
             .collect()
     }
 
-    async fn invoke_attached_tool(
+    /// Invoke an enabled operator-attached tool bound to ANY entity (`project_manager:*` or
+    /// control-plane entities). Project-scoped built-ins require `project_id = Some(...)`.
+    pub async fn invoke_attached_tool_for_entity(
         &self,
         entity_id: &str,
-        project_id: &ProjectId,
+        project_id: Option<&ProjectId>,
         tool_name: &str,
         args: Value,
-        _events: &broadcast::Sender<CategorizerEvent>,
     ) -> Result<String, String> {
-        let Some(tool) = self
-            .runtime
-            .attached_tools()
-            .get_for_entity(entity_id, tool_name)
-        else {
+        let Some(tool) = self.attached_tools().get_for_entity(entity_id, tool_name) else {
             return Err(format!(
                 "attached tool `{tool_name}` is not bound to entity `{entity_id}`"
             ));
@@ -868,18 +853,20 @@ impl ProjectAttachedToolsPort for RuntimeProjectAttachedToolsPort {
             EntityAttachedToolKind::Builtin { handler_id, config } => {
                 match handler_id.trim().to_ascii_lowercase().as_str() {
                     HANDLER_SELF_UPDATE_FROM_SOURCE => {
-                        execute_self_update_from_source(
-                            &self.runtime,
-                            entity_id,
-                            project_id,
-                            config,
-                            args,
-                        )
-                        .await
+                        let pid = project_id.ok_or_else(|| {
+                            format!(
+                                "built-in tool `{HANDLER_SELF_UPDATE_FROM_SOURCE}` requires a project context"
+                            )
+                        })?;
+                        execute_self_update_from_source(self, entity_id, pid, config, args).await
                     }
                     HANDLER_MANAGE_PRODUCT_SPEC => {
-                        execute_manage_product_spec(&self.runtime, entity_id, project_id, args)
-                            .await
+                        let pid = project_id.ok_or_else(|| {
+                            format!(
+                                "built-in tool `{HANDLER_MANAGE_PRODUCT_SPEC}` requires a project context"
+                            )
+                        })?;
+                        execute_manage_product_spec(self, entity_id, pid, args).await
                     }
                     other => Err(format!(
                         "unsupported built-in attached tool handler `{other}`"
@@ -895,7 +882,7 @@ impl ProjectAttachedToolsPort for RuntimeProjectAttachedToolsPort {
                 ..
             } => {
                 execute_attached_command_tool(
-                    &self.runtime,
+                    self,
                     project_id,
                     &tool.tool_name,
                     command,
@@ -908,6 +895,42 @@ impl ProjectAttachedToolsPort for RuntimeProjectAttachedToolsPort {
                 .await
             }
         }
+    }
+}
+
+/// Runtime bridge implementing [`ProjectAttachedToolsPort`] for `HarnessProjectOrganizer`.
+pub struct RuntimeProjectAttachedToolsPort {
+    runtime: AnvilRuntime,
+}
+
+impl RuntimeProjectAttachedToolsPort {
+    pub fn new(runtime: AnvilRuntime) -> Self {
+        Self { runtime }
+    }
+}
+
+#[async_trait]
+impl ProjectAttachedToolsPort for RuntimeProjectAttachedToolsPort {
+    async fn list_attached_tools(
+        &self,
+        entity_id: &str,
+        _project_id: &ProjectId,
+    ) -> Vec<ResolvedAttachedTool> {
+        self.runtime
+            .list_enabled_attached_tools_for_entity(entity_id)
+    }
+
+    async fn invoke_attached_tool(
+        &self,
+        entity_id: &str,
+        project_id: &ProjectId,
+        tool_name: &str,
+        args: Value,
+        _events: &broadcast::Sender<CategorizerEvent>,
+    ) -> Result<String, String> {
+        self.runtime
+            .invoke_attached_tool_for_entity(entity_id, Some(project_id), tool_name, args)
+            .await
     }
 }
 
@@ -2150,7 +2173,7 @@ fn busy_builder_json(b: &BusyBuilderState) -> Value {
 #[allow(clippy::too_many_arguments)]
 async fn execute_attached_command_tool(
     runtime: &AnvilRuntime,
-    project_id: &ProjectId,
+    project_id: Option<&ProjectId>,
     tool_name: &str,
     command: &str,
     base_args: &[String],
@@ -2159,19 +2182,27 @@ async fn execute_attached_command_tool(
     detached: bool,
     args: Value,
 ) -> Result<String, String> {
-    let repo_root = resolve_local_project_repo(runtime, project_id).await?;
+    let repo_root = match project_id {
+        Some(pid) => resolve_local_project_repo(runtime, pid).await?,
+        None => runtime
+            .data_dir()
+            .cloned()
+            .unwrap_or_else(std::env::temp_dir),
+    };
     let work_dir = resolve_command_cwd(&repo_root, cwd_override)?;
 
     let mut cmd = Command::new(command);
     cmd.args(base_args)
         .current_dir(&work_dir)
         .stdin(std::process::Stdio::null())
-        .env("ANVIL_PROJECT_ID", project_id.as_str())
         .env("ANVIL_ATTACHED_TOOL_NAME", tool_name)
         .env(
             "ANVIL_TOOL_ARGS_JSON",
             serde_json::to_string(&args).unwrap_or_else(|_| "{}".to_string()),
         );
+    if let Some(pid) = project_id {
+        cmd.env("ANVIL_PROJECT_ID", pid.as_str());
+    }
 
     if let Some(obj) = args.as_object() {
         for (k, v) in obj {
@@ -2935,6 +2966,67 @@ mod tests {
         assert_eq!(settled_json["recorded"], Value::Bool(true));
         let final_body = std::fs::read_to_string(tmp.join("docs/PRODUCT_SPEC.md")).unwrap();
         assert!(final_body.contains("Initial Spec Approved"));
+
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn control_plane_attached_tool_is_scoped_strictly_to_bound_entity() {
+        let tmp = std::env::temp_dir().join(format!("anvil-cp-tool-{}", uuid::Uuid::new_v4()));
+        let runtime = AnvilRuntime::start(AnvilRuntimeConfig {
+            data_dir: Some(tmp.clone()),
+            enable_live_llm: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        runtime
+            .attached_tools()
+            .upsert_tool(
+                SettingActor::operator("operator", "test"),
+                UpsertEntityAttachedToolRequestDto {
+                    entity_id: "inbox_steward".into(),
+                    tool_name: "notify_operator_brief".into(),
+                    display_name: Some("Notify Brief".into()),
+                    description: Some("Emit brief".into()),
+                    usage_context: "Call only for real decisions or blocked work.".into(),
+                    backend: EntityAttachedToolKind::Command {
+                        command: "echo".into(),
+                        args: vec!["brief_sent".into()],
+                        cwd: None,
+                        timeout_secs: 15,
+                        detached: false,
+                        parameters_schema: None,
+                    },
+                    scopes: vec![],
+                    enabled: true,
+                },
+                Utc::now(),
+            )
+            .unwrap();
+
+        let steward_tools = runtime.list_enabled_attached_tools_for_entity("inbox_steward");
+        assert_eq!(steward_tools.len(), 1);
+        assert_eq!(steward_tools[0].tool_name, "notify_operator_brief");
+        assert!(
+            runtime
+                .list_enabled_attached_tools_for_entity("system_ops")
+                .is_empty()
+        );
+        assert!(
+            runtime
+                .list_enabled_attached_tools_for_entity("project_manager:other")
+                .iter()
+                .all(|t| t.tool_name != "notify_operator_brief")
+        );
+
+        let invoked = runtime
+            .invoke_attached_tool_for_entity("inbox_steward", None, "notify_operator_brief", json!({}))
+            .await
+            .unwrap();
+        assert!(invoked.contains("brief_sent"));
 
         runtime.shutdown().await;
         let _ = std::fs::remove_dir_all(&tmp);

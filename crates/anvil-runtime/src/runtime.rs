@@ -20629,6 +20629,11 @@ impl AnvilRuntime {
                                     // Skip fast-dispatch whenever the builder explicitly handed
                                     // off a PM-only action (e.g. `coordinate_worktrees` removal).
                                     let final_reply = last_assistant_text.as_deref().unwrap_or("");
+                                    let summary_for_fast: String = if !final_reply.trim().is_empty() {
+                                        final_reply.trim().chars().take(2400).collect()
+                                    } else {
+                                        delta_text.trim().chars().take(2400).collect()
+                                    };
                                     let needs_pm_action = settlement_requests_pm_action(settled_text_for_fast)
                                         || settlement_requests_pm_action(final_reply)
                                         || anvil_project_manager::has_settlement_failure_or_question_signal(final_reply)
@@ -20643,7 +20648,7 @@ impl AnvilRuntime {
                                                 &project_id,
                                                 harness,
                                                 &thread_id,
-                                                settled_text_for_fast,
+                                                &summary_for_fast,
                                                 settled_started_at,
                                                 has_pending_questions,
                                                 has_sync_conflicts,

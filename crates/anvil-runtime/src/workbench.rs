@@ -8694,11 +8694,106 @@ fn rewind_snapshot_materialized_state(
     snap.pending_replies.retain(|pr| pr.seq <= cutoff_seq);
 }
 
+fn parse_shell_exit_code(is_error: bool, output: &str) -> i32 {
+    let lower = output.to_ascii_lowercase();
+    for marker in ["command exited with code ", "exited with code "] {
+        if let Some(idx) = lower.rfind(marker) {
+            let tail = output[idx + marker.len()..].trim_start();
+            let digits: String = tail
+                .chars()
+                .enumerate()
+                .take_while(|(i, c)| c.is_ascii_digit() || (*i == 0 && *c == '-'))
+                .map(|(_, c)| c)
+                .collect();
+            if let Ok(code) = digits.parse::<i32>() {
+                return code;
+            }
+        }
+    }
+    if is_error { 1 } else { 0 }
+}
+
+fn resolve_truncated_tool_output(output: &str) -> String {
+    let lower = output.to_ascii_lowercase();
+    if !lower.contains("output was truncated due to being too long") {
+        return output.to_string();
+    }
+    let path_str = output
+        .split_whitespace()
+        .find_map(|tok| {
+            let cleaned = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '.' | ',' | ')' | ';'));
+            if let Some(rest) = cleaned.strip_prefix("file://") {
+                rest.starts_with('/').then_some(rest)
+            } else if cleaned.starts_with("/home/") || cleaned.starts_with("/tmp/") {
+                Some(cleaned)
+            } else {
+                None
+            }
+        });
+    let Some(path_str) = path_str else {
+        return output.to_string();
+    };
+    let path = std::path::Path::new(path_str);
+    if !path.is_file() {
+        return output.to_string();
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return output.to_string();
+    };
+    if bytes.is_empty() {
+        return output.to_string();
+    }
+    if bytes.len() <= 460 {
+        return String::from_utf8_lossy(&bytes).into_owned();
+    }
+    let full = String::from_utf8_lossy(&bytes);
+    let exit_line = ["command exited with code ", "exited with code "]
+        .iter()
+        .find_map(|marker| {
+            let low = full.to_ascii_lowercase();
+            let idx = low.rfind(marker)?;
+            let slice = &full[idx..];
+            let end = slice.find('\n').unwrap_or(slice.len().min(64));
+            Some(slice[..end].trim().to_string())
+        });
+    let tail_start = bytes.len().saturating_sub(360);
+    let tail = String::from_utf8_lossy(&bytes[tail_start..]).trim().to_string();
+    if let Some(exit) = exit_line {
+        if tail.to_ascii_lowercase().contains(&exit.to_ascii_lowercase()) {
+            tail
+        } else {
+            format!("{exit}\n...\n{tail}")
+        }
+    } else {
+        tail
+    }
+}
+
+fn is_local_service_curl(cmd_lower: &str) -> bool {
+    if !cmd_lower.contains("curl ") {
+        return false;
+    }
+    [
+        "127.0.0.1",
+        "localhost",
+        "[::1]",
+        "0.0.0.0",
+        "/api/health",
+        "/v1/health",
+        "/health",
+        "/api/state",
+    ]
+    .iter()
+    .any(|needle| cmd_lower.contains(needle))
+}
+
 fn extract_command_verification_evidence(
     tool_calls: &[ExecutionToolCallDto],
     harness: &str,
 ) -> Vec<WorkVerificationEvidence> {
     let mut out = Vec::new();
+    let mut passed_kinds: std::collections::HashSet<&'static str> =
+        std::collections::HashSet::new();
     for tc in tool_calls.iter().rev() {
         if out.len() >= 3 {
             break;
@@ -8722,24 +8817,32 @@ fn extract_command_verification_evidence(
             || cmd_lower.contains("vitest")
             || cmd_lower.contains("jest")
             || cmd_lower.contains("playwright");
+        let is_local_deploy_probe = is_local_service_curl(&cmd_lower) || cmd_lower.contains("systemctl ");
         let is_build_or_check = cmd_lower.contains("cargo check")
             || cmd_lower.contains("cargo build")
             || cmd_lower.contains("npm run build")
             || cmd_lower.contains("pnpm build")
             || cmd_lower.contains("tsc --noemit")
-            || cmd_lower.contains("curl ")
-            || cmd_lower.contains("systemctl ");
+            || is_local_deploy_probe;
         if !is_test && !is_build_or_check {
             continue;
         }
-        let kind = if is_test {
+        let kind: &'static str = if is_test {
             "test_output"
-        } else if cmd_lower.contains("curl ") || cmd_lower.contains("systemctl ") {
+        } else if is_local_deploy_probe {
             "deployment_check"
         } else {
             "command_check"
         };
-        let status = if tc.is_error { "failed" } else { "passed" };
+        let resolved_output = resolve_truncated_tool_output(&tc.output_summary);
+        let exit_code = parse_shell_exit_code(tc.is_error, &resolved_output);
+        if exit_code == 0 {
+            passed_kinds.insert(kind);
+        } else if passed_kinds.contains(kind) {
+            // Supersede earlier failed retries when a later run of the same check kind passed.
+            continue;
+        }
+        let status = if exit_code == 0 { "passed" } else { "failed" };
         let title = if is_test {
             format!("Automated Test Run ({harness})")
         } else if kind == "deployment_check" {
@@ -8747,16 +8850,16 @@ fn extract_command_verification_evidence(
         } else {
             format!("Build / Verification Check ({harness})")
         };
-        let summary = if tc.output_summary.trim().is_empty() {
+        let summary = if resolved_output.trim().is_empty() {
             format!("Executed `{}` ({status})", truncate_preview(cmd, 120))
         } else {
-            truncate_preview(&tc.output_summary, 240)
+            truncate_preview(&resolved_output, 240)
         };
         let mut ev = WorkVerificationEvidence::new(kind, title, summary, status);
         ev.command = Some(truncate_preview(cmd, 240));
-        ev.exit_code = Some(if tc.is_error { 1 } else { 0 });
-        if !tc.output_summary.trim().is_empty() {
-            ev.observed_behavior = Some(truncate_preview(&tc.output_summary, 500));
+        ev.exit_code = Some(exit_code);
+        if !resolved_output.trim().is_empty() {
+            ev.observed_behavior = Some(truncate_preview(&resolved_output, 500));
         }
         ev.recorded_by = Some(format!("builder:{harness}"));
         out.push(ev);
@@ -9813,4 +9916,106 @@ async fn agent_hall_debug_keeps_external_model_on_running_and_failed_spans() {
     }
     rt.shutdown().await;
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(test)]
+mod phase1_evidence_tests {
+    use super::*;
+
+    fn mk_call(id: &str, cmd: &str, output: &str, is_error: bool) -> ExecutionToolCallDto {
+        ExecutionToolCallDto {
+            tool_call_id: id.to_string(),
+            tool_name: "bash".to_string(),
+            input_summary: cmd.to_string(),
+            output_summary: output.to_string(),
+            is_error,
+            duration_ms: 100,
+            started_at: Utc::now(),
+            finished_at: Some(Utc::now()),
+        }
+    }
+
+    #[test]
+    fn parses_real_exit_code_even_when_tool_is_error_is_false() {
+        let calls = vec![mk_call(
+            "t1",
+            "cargo test --workspace",
+            "Command exited with code 101.\nCommand output: test foo ... FAILED",
+            false,
+        )];
+        let ev = extract_command_verification_evidence(&calls, "agy");
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].kind, "test_output");
+        assert_eq!(ev[0].status, "failed");
+        assert_eq!(ev[0].exit_code, Some(101));
+    }
+
+    #[test]
+    fn later_passing_check_supersedes_earlier_failed_attempt_of_same_kind() {
+        let calls = vec![
+            mk_call(
+                "t1",
+                "cargo test --workspace",
+                "Command exited with code 101.\nFAILED",
+                false,
+            ),
+            mk_call(
+                "t2",
+                "cargo test --workspace",
+                "Command exited with code 0.\ntest result: ok. 85 passed",
+                false,
+            ),
+        ];
+        let ev = extract_command_verification_evidence(&calls, "agy");
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].status, "passed");
+        assert_eq!(ev[0].exit_code, Some(0));
+    }
+
+    #[test]
+    fn ignores_external_curl_probes_and_keeps_local_health_check() {
+        let calls = vec![
+            mk_call(
+                "t1",
+                "curl -sS https://data.humdata.org/api/3/action/package_show",
+                "Command exited with code 0.\n{\"success\":true}",
+                false,
+            ),
+            mk_call(
+                "t2",
+                "curl -sf http://127.0.0.1:8091/api/health",
+                "Command exited with code 0.\n{\"ok\":true}",
+                false,
+            ),
+        ];
+        let ev = extract_command_verification_evidence(&calls, "agy");
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].kind, "deployment_check");
+        assert!(ev[0].command.as_deref().unwrap_or("").contains("127.0.0.1:8091"));
+    }
+
+    #[test]
+    fn resolves_truncated_agy_output_stub_from_readable_file() {
+        let tmp = std::env::temp_dir().join(format!("anvil-trunc-test-{}.txt", uuid::Uuid::new_v4()));
+        let content = format!(
+            "Command exited with code 0.\n{}\ntest result: ok. 42 passed; 0 failed",
+            "x".repeat(2000)
+        );
+        std::fs::write(&tmp, &content).unwrap();
+        let stub = format!(
+            "The tool's output was truncated due to being too long. You can find the full output in a file at file://{}",
+            tmp.display()
+        );
+        let calls = vec![mk_call("t1", "cargo test -p sample", &stub, false)];
+        let ev = extract_command_verification_evidence(&calls, "agy");
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].status, "passed");
+        assert_eq!(ev[0].exit_code, Some(0));
+        assert!(ev[0]
+            .observed_behavior
+            .as_deref()
+            .unwrap_or("")
+            .contains("42 passed"));
+    }
 }
