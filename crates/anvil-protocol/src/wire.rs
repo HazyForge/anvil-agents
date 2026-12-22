@@ -42,6 +42,10 @@ use crate::update::{
     ClusterUpdateRollbackResponse, ClusterUpdateRolloutRequest, ClusterUpdateRolloutResponse,
     ClusterUpdateStatusDto, NodeBuildInfo,
 };
+use crate::voice::{
+    VoiceBriefingAgendaDto, VoiceCallChannel, VoiceCallRecordDto, VoiceConfigDto,
+    VoiceConfigUpdateDto, VoiceProviderKind, VoiceSessionBootstrapDto, VoiceToolExecResponseDto,
+};
 use crate::workbench::{
     BuildingDebugSnapshotDto, CheckpointRecoveryAssessmentDto, CheckpointResumeResultDto,
     ClusterCapacityReportDto, ContextCompositionReportDto, ExecutionCheckpointDto,
@@ -1294,6 +1298,54 @@ pub enum ClientRequest {
     ClearChatAside {
         thread_id: String,
     },
+    /// Fetch redacted conversational voice provider configuration & secret availability flags.
+    GetVoiceConfig,
+    /// Update voice provider configuration and optional provider/webhook secrets (operator-only).
+    UpdateVoiceConfig {
+        update: VoiceConfigUpdateDto,
+    },
+    /// Compile the live voice briefing agenda (Decisions vs. Suppressed Routine FYI).
+    GetVoiceAgenda,
+    /// Start an in-app conversational voice briefing session (`voice_call`).
+    StartVoiceSession {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        entity_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<VoiceProviderKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel: Option<VoiceCallChannel>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trigger_reason: Option<String>,
+    },
+    /// Execute a live tool call issued during an active conversational voice session.
+    ExecuteVoiceTool {
+        call_id: String,
+        tool_name: String,
+        #[serde(default)]
+        arguments: Value,
+    },
+    /// End an active voice session and queue any unresolved clarifications back into the inbox.
+    EndVoiceSession {
+        call_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+    },
+    /// Place an outbound PSTN call via the configured voice provider (ElevenLabs+Twilio / SIP).
+    PlaceOutboundVoiceCall {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        entity_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<VoiceProviderKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        phone_number: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trigger_reason: Option<String>,
+    },
+    /// List recent dedicated voice call transcripts and routed action receipts.
+    ListVoiceCalls {
+        #[serde(default = "default_chat_list_limit")]
+        limit: usize,
+    },
 }
 
 fn default_timeline_limit() -> usize {
@@ -1474,6 +1526,14 @@ pub enum ClientResponsePayload {
     },
     SkillContent(SkillContentDto),
     RuntimePolicies(RuntimePoliciesDto),
+    VoiceConfig(VoiceConfigDto),
+    VoiceAgenda(VoiceBriefingAgendaDto),
+    VoiceSession(VoiceSessionBootstrapDto),
+    VoiceToolResult(VoiceToolExecResponseDto),
+    VoiceCall(VoiceCallRecordDto),
+    VoiceCalls {
+        calls: Vec<VoiceCallRecordDto>,
+    },
 }
 
 /// Server-to-client wire frame streamed over UDS (JSONL) and WebSocket.

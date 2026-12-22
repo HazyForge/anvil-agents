@@ -499,6 +499,16 @@ pub fn build_router_with_static_dir(bridge: LiveBridge, static_dir: Option<PathB
             get(get_inbox_steward_config_api).post(update_inbox_steward_config_api),
         )
         .route(
+            "/api/voice/config",
+            get(get_voice_config_api).post(update_voice_config_api),
+        )
+        .route("/api/voice/agenda", get(get_voice_agenda_api))
+        .route("/api/voice/session", post(start_voice_session_api))
+        .route("/api/voice/tool", post(execute_voice_tool_api))
+        .route("/api/voice/session/{call_id}/end", post(end_voice_session_api))
+        .route("/api/voice/call", post(place_outbound_voice_call_api))
+        .route("/api/voice/calls", get(list_voice_calls_api))
+        .route(
             "/api/pending-replies/{message_id}/resolve",
             post(resolve_pending_reply_api),
         )
@@ -3689,6 +3699,171 @@ async fn update_inbox_steward_config_api(
     };
     match cli.update_inbox_steward_config(config).await {
         Ok(saved) => (StatusCode::OK, Json(json!({ "ok": true, "config": saved }))),
+        Err(err) => daemon_err_resp(err),
+    }
+}
+
+async fn get_voice_config_api(State(bridge): State<LiveBridge>) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli.get_voice_config().await {
+        Ok(config) => (StatusCode::OK, Json(json!({ "ok": true, "config": config }))),
+        Err(err) => daemon_err_resp(err),
+    }
+}
+
+async fn update_voice_config_api(
+    State(bridge): State<LiveBridge>,
+    Json(update): Json<anvil_protocol::VoiceConfigUpdateDto>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli.update_voice_config(update).await {
+        Ok(config) => (StatusCode::OK, Json(json!({ "ok": true, "config": config }))),
+        Err(err) => daemon_err_resp(err),
+    }
+}
+
+async fn get_voice_agenda_api(State(bridge): State<LiveBridge>) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli.get_voice_agenda().await {
+        Ok(agenda) => (StatusCode::OK, Json(json!({ "ok": true, "agenda": agenda }))),
+        Err(err) => daemon_err_resp(err),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct StartVoiceSessionApiBody {
+    #[serde(default)]
+    entity_id: Option<String>,
+    #[serde(default)]
+    provider: Option<anvil_protocol::VoiceProviderKind>,
+    #[serde(default)]
+    channel: Option<anvil_protocol::VoiceCallChannel>,
+    #[serde(default)]
+    trigger_reason: Option<String>,
+}
+
+async fn start_voice_session_api(
+    State(bridge): State<LiveBridge>,
+    body: Option<Json<StartVoiceSessionApiBody>>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let b = body.map(|j| j.0).unwrap_or_default();
+    match cli
+        .start_voice_session(b.entity_id, b.provider, b.channel, b.trigger_reason)
+        .await
+    {
+        Ok(session) => (StatusCode::OK, Json(json!({ "ok": true, "session": session }))),
+        Err(err) => daemon_err_resp(err),
+    }
+}
+
+#[derive(Deserialize)]
+struct ExecuteVoiceToolApiBody {
+    call_id: String,
+    tool_name: String,
+    #[serde(default)]
+    arguments: Value,
+}
+
+async fn execute_voice_tool_api(
+    State(bridge): State<LiveBridge>,
+    Json(body): Json<ExecuteVoiceToolApiBody>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli
+        .execute_voice_tool(&body.call_id, &body.tool_name, body.arguments)
+        .await
+    {
+        Ok(result) => (StatusCode::OK, Json(json!({ "ok": result.ok, "result": result }))),
+        Err(err) => daemon_err_resp(err),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct EndVoiceSessionApiBody {
+    #[serde(default)]
+    summary: Option<String>,
+}
+
+async fn end_voice_session_api(
+    State(bridge): State<LiveBridge>,
+    Path(call_id): Path<String>,
+    body: Option<Json<EndVoiceSessionApiBody>>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli
+        .end_voice_session(&call_id, body.and_then(|j| j.0.summary))
+        .await
+    {
+        Ok(call) => (StatusCode::OK, Json(json!({ "ok": true, "call": call }))),
+        Err(err) => daemon_err_resp(err),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct PlaceOutboundVoiceCallApiBody {
+    #[serde(default)]
+    entity_id: Option<String>,
+    #[serde(default)]
+    provider: Option<anvil_protocol::VoiceProviderKind>,
+    #[serde(default)]
+    phone_number: Option<String>,
+    #[serde(default)]
+    trigger_reason: Option<String>,
+}
+
+async fn place_outbound_voice_call_api(
+    State(bridge): State<LiveBridge>,
+    body: Option<Json<PlaceOutboundVoiceCallApiBody>>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let b = body.map(|j| j.0).unwrap_or_default();
+    match cli
+        .place_outbound_voice_call(b.entity_id, b.provider, b.phone_number, b.trigger_reason)
+        .await
+    {
+        Ok(call) => (StatusCode::OK, Json(json!({ "ok": true, "call": call }))),
+        Err(err) => daemon_err_resp(err),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct ListVoiceCallsApiQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn list_voice_calls_api(
+    State(bridge): State<LiveBridge>,
+    Query(q): Query<ListVoiceCallsApiQuery>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli.list_voice_calls(q.limit.unwrap_or(20).clamp(1, 50)).await {
+        Ok(calls) => (StatusCode::OK, Json(json!({ "ok": true, "calls": calls }))),
         Err(err) => daemon_err_resp(err),
     }
 }

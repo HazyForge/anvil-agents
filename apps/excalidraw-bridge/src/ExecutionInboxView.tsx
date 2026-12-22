@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { normalizeQuestionMultiSelect } from "@anvil/ui";
 import { bridgeApi } from "./client";
+import { VoiceCallModal } from "./VoiceCallModal";
 import {
   collectReviewableTargets,
   computeInboxCategoryCounts,
@@ -114,6 +115,7 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
   const [restoringId, setRestoringId] = useState<string | null>(null);
   const [expandedBundles, setExpandedBundles] = useState<Record<string, boolean>>({});
   const [expandedTechDetails, setExpandedTechDetails] = useState<Record<string, boolean>>({});
+  const [voiceModalOpen, setVoiceModalOpen] = useState(false);
 
   const runStewardCuration = async () => {
     if (curating) return;
@@ -1201,6 +1203,14 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
           )}
           <button
             type="button"
+            className="btn-primary-sm"
+            onClick={() => setVoiceModalOpen(true)}
+            title="Start a conversational voice briefing with Inbox Steward (decisions, blockers, and clarifications — routine FYI suppressed)"
+          >
+            🎙 Talk Through Inbox
+          </button>
+          <button
+            type="button"
             className="btn-secondary-sm"
             onClick={() => void runStewardCuration()}
             disabled={curating || Boolean(inbox?.steward_status?.running)}
@@ -1420,6 +1430,15 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
           </section>
         )}
       </div>
+      <VoiceCallModal
+        open={voiceModalOpen}
+        onClose={() => setVoiceModalOpen(false)}
+        onInboxChanged={() => {
+          setOptimisticallyResolvedIds({});
+          onRefresh();
+        }}
+        onNotify={onNotify}
+      />
     </div>
   );
 };

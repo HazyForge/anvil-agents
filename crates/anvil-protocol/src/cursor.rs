@@ -102,6 +102,7 @@ pub enum ClientSurface {
     Mobile,
     Desktop,
     Studio,
+    Voice,
     Bridge(String),
 }
 
@@ -113,6 +114,7 @@ impl ClientSurface {
             "mobile" | "ios" | "android" => Self::Mobile,
             "desktop" => Self::Desktop,
             "studio" | "viz" => Self::Studio,
+            "voice" | "call" | "phone" => Self::Voice,
             other if !other.is_empty() => Self::Bridge(other.to_string()),
             _ => Self::Cli,
         }
@@ -125,6 +127,7 @@ impl ClientSurface {
             Self::Mobile => "mobile",
             Self::Desktop => "desktop",
             Self::Studio => "studio",
+            Self::Voice => "voice",
             Self::Bridge(name) => name.as_str(),
         }
     }

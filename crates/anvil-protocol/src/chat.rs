@@ -209,6 +209,12 @@ pub struct QuestionPromptDto {
     pub created_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_at: Option<DateTime<Utc>>,
+    /// Voice call ID that originally produced this clarification question (closed clarification loop).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_voice_call_id: Option<String>,
+    /// Exact spoken excerpt from the originating voice call that required clarification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_voice_excerpt: Option<String>,
 }
 
 /// One media/file item rendered inside an interactive [`ArtifactGalleryDto`] in Chat.

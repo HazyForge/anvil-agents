@@ -16,7 +16,8 @@ use anvil_protocol::{
     PeerRepoBundleApplyRequest, PeerRepoBundleApplyResponse, PeerRepoBundleExportRequest,
     PeerRepoBundleExportResponse, PeerRepoStateRequest, PeerRepoStateResponse,
     PeerTelemetryRequest, PeerUpdateApplyRequest, PeerUpdateRollbackRequest, PeerVoteRequest,
-    QuestionAnswerDto, SubscriptionTopic, WireError, WireErrorCode, constant_time_eq_str,
+    QuestionAnswerDto, SubscriptionTopic, VoiceCallChannel, VoiceConfigUpdateDto,
+    VoiceProviderKind, WireError, WireErrorCode, constant_time_eq_str,
     is_allowed_origin, is_loopback_ip,
 };
 use axum::body::Body;
@@ -169,6 +170,17 @@ pub fn build_http_router(state: HttpState) -> Router {
         .route("/v1/inbox/curate", post(curate_execution_inbox_http))
         .route("/v1/inbox/dismiss", post(dismiss_inbox_entry_http))
         .route("/v1/inbox/restore", post(restore_inbox_curation_http))
+        .route(
+            "/v1/voice/config",
+            get(get_voice_config_http).post(update_voice_config_http),
+        )
+        .route("/v1/voice/agenda", get(get_voice_agenda_http))
+        .route("/v1/voice/session", post(start_voice_session_http))
+        .route("/v1/voice/tool", post(execute_voice_tool_http))
+        .route("/v1/voice/session/{call_id}/end", post(end_voice_session_http))
+        .route("/v1/voice/call", post(place_outbound_voice_call_http))
+        .route("/v1/voice/calls", get(list_voice_calls_http))
+        .route("/v1/voice/webhook/{call_id}", post(voice_webhook_http))
         .route("/v1/push/status", get(get_push_status_http))
         .route("/v1/push/test", post(send_test_push_http))
         .route("/v1/devices/push-token", post(register_push_token_http))
@@ -960,6 +972,298 @@ async fn restore_inbox_curation_http(
         },
     )
     .await
+}
+
+async fn get_voice_config_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        "http-get-voice-config",
+        ClientRequest::GetVoiceConfig,
+        |p| match p {
+            ClientResponsePayload::VoiceConfig(config) => Some(json!({ "ok": true, "config": config })),
+            _ => None,
+        },
+    )
+    .await
+}
+
+async fn update_voice_config_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(update): Json<VoiceConfigUpdateDto>,
+) -> impl IntoResponse {
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        "http-update-voice-config",
+        ClientRequest::UpdateVoiceConfig { update },
+        |p| match p {
+            ClientResponsePayload::VoiceConfig(config) => Some(json!({ "ok": true, "config": config })),
+            _ => None,
+        },
+    )
+    .await
+}
+
+async fn get_voice_agenda_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        "http-get-voice-agenda",
+        ClientRequest::GetVoiceAgenda,
+        |p| match p {
+            ClientResponsePayload::VoiceAgenda(agenda) => Some(json!({ "ok": true, "agenda": agenda })),
+            _ => None,
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize, Default)]
+struct StartVoiceSessionBody {
+    #[serde(default)]
+    entity_id: Option<String>,
+    #[serde(default)]
+    provider: Option<VoiceProviderKind>,
+    #[serde(default)]
+    channel: Option<VoiceCallChannel>,
+    #[serde(default)]
+    trigger_reason: Option<String>,
+}
+
+async fn start_voice_session_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Option<Json<StartVoiceSessionBody>>,
+) -> impl IntoResponse {
+    let b = body.map(|j| j.0).unwrap_or_default();
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        "http-start-voice-session",
+        ClientRequest::StartVoiceSession {
+            entity_id: b.entity_id,
+            provider: b.provider,
+            channel: b.channel,
+            trigger_reason: b.trigger_reason,
+        },
+        |p| match p {
+            ClientResponsePayload::VoiceSession(session) => {
+                Some(json!({ "ok": true, "session": session }))
+            }
+            _ => None,
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct ExecuteVoiceToolBody {
+    call_id: String,
+    tool_name: String,
+    #[serde(default)]
+    arguments: Value,
+}
+
+async fn execute_voice_tool_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<ExecuteVoiceToolBody>,
+) -> impl IntoResponse {
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        "http-exec-voice-tool",
+        ClientRequest::ExecuteVoiceTool {
+            call_id: body.call_id,
+            tool_name: body.tool_name,
+            arguments: body.arguments,
+        },
+        |p| match p {
+            ClientResponsePayload::VoiceToolResult(res) => {
+                Some(json!({ "ok": res.ok, "result": res }))
+            }
+            _ => None,
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize, Default)]
+struct EndVoiceSessionBody {
+    #[serde(default)]
+    summary: Option<String>,
+}
+
+async fn end_voice_session_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(call_id): Path<String>,
+    body: Option<Json<EndVoiceSessionBody>>,
+) -> impl IntoResponse {
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        "http-end-voice-session",
+        ClientRequest::EndVoiceSession {
+            call_id,
+            summary: body.and_then(|j| j.0.summary),
+        },
+        |p| match p {
+            ClientResponsePayload::VoiceCall(call) => Some(json!({ "ok": true, "call": call })),
+            _ => None,
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize, Default)]
+struct PlaceOutboundVoiceCallBody {
+    #[serde(default)]
+    entity_id: Option<String>,
+    #[serde(default)]
+    provider: Option<VoiceProviderKind>,
+    #[serde(default)]
+    phone_number: Option<String>,
+    #[serde(default)]
+    trigger_reason: Option<String>,
+}
+
+async fn place_outbound_voice_call_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Option<Json<PlaceOutboundVoiceCallBody>>,
+) -> impl IntoResponse {
+    let b = body.map(|j| j.0).unwrap_or_default();
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        "http-place-voice-call",
+        ClientRequest::PlaceOutboundVoiceCall {
+            entity_id: b.entity_id,
+            provider: b.provider,
+            phone_number: b.phone_number,
+            trigger_reason: b.trigger_reason,
+        },
+        |p| match p {
+            ClientResponsePayload::VoiceCall(call) => Some(json!({ "ok": true, "call": call })),
+            _ => None,
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize, Default)]
+struct ListVoiceCallsQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn list_voice_calls_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<ListVoiceCallsQuery>,
+) -> impl IntoResponse {
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        "http-list-voice-calls",
+        ClientRequest::ListVoiceCalls {
+            limit: q.limit.unwrap_or(20).clamp(1, 50),
+        },
+        |p| match p {
+            ClientResponsePayload::VoiceCalls { calls } => {
+                Some(json!({ "ok": true, "calls": calls }))
+            }
+            _ => None,
+        },
+    )
+    .await
+}
+
+/// HMAC-verified webhook entrypoint for ElevenLabs Conversational AI server-side tool calls.
+async fn voice_webhook_http(
+    State(state): State<Arc<HttpState>>,
+    Path(call_id): Path<String>,
+    headers: HeaderMap,
+    raw_body: axum::body::Bytes,
+) -> impl IntoResponse {
+    let sig_header = headers
+        .get("elevenlabs-signature")
+        .or_else(|| headers.get("x-anvil-voice-signature"))
+        .and_then(|v| v.to_str().ok());
+    if !state
+        .mesh
+        .runtime()
+        .verify_voice_webhook_signature(sig_header, &raw_body)
+    {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "invalid or missing voice webhook signature" })),
+        );
+    }
+    let payload: Value = match serde_json::from_slice(&raw_body) {
+        Ok(v) => v,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": format!("invalid webhook JSON: {err}") })),
+            );
+        }
+    };
+    let tool_name = payload
+        .get("tool_name")
+        .or_else(|| payload.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if tool_name.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "missing tool_name in webhook payload" })),
+        );
+    }
+    let arguments = payload
+        .get("arguments")
+        .or_else(|| payload.get("parameters"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    match state
+        .mesh
+        .runtime()
+        .execute_voice_tool(&call_id, &tool_name, arguments)
+        .await
+    {
+        Ok(res) => (StatusCode::OK, Json(json!({ "ok": res.ok, "result": res }))),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        ),
+    }
 }
 
 async fn get_push_status_http(

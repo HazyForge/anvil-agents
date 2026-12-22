@@ -366,6 +366,8 @@ async fn worker_only_node_attaches_non_voting_runs_all_ops_forwards_reads_and_re
         resolved_by: None,
         created_at: now,
         resolved_at: None,
+        origin_voice_call_id: None,
+        origin_voice_excerpt: None,
     };
     leader
         .runtime

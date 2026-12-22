@@ -20,6 +20,7 @@ pub mod peer;
 pub mod profiles;
 pub mod security;
 pub mod update;
+pub mod voice;
 pub mod wire;
 pub mod workbench;
 
@@ -128,6 +129,13 @@ pub use update::{
     ClusterUpdateRolloutResponse, ClusterUpdateStatusDto, NodeBuildInfo, PeerUpdateApplyRequest,
     PeerUpdateApplyResponse, PeerUpdateNodeStatus, PeerUpdateRollbackRequest,
     PeerUpdateRollbackResponse, PeerUpdateStateKind, PeerUpdateSummaryDto, StagedReleaseDescriptor,
+};
+pub use voice::{
+    VoiceAgendaItemDto, VoiceAutoCallPolicyDto, VoiceBriefingAgendaDto, VoiceCallChannel,
+    VoiceCallRecordDto, VoiceCallStatus, VoiceConfigDto, VoiceConfigUpdateDto, VoiceProviderKind,
+    VoiceRoutedActionDto, VoiceSessionBootstrapDto, VoiceSuppressedFyiGroupDto,
+    VoiceToolExecResponseDto, VoiceTranscriptTurnDto, default_gemini_live_model,
+    default_gemini_voice, default_openai_realtime_model, default_openai_voice,
 };
 pub use wire::{
     ClientRequest, ClientRequestFrame, ClientResponsePayload, DaemonHealthDto, DaemonWireFrame,

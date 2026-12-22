@@ -88,6 +88,14 @@ import type {
   SimulationStatus,
   StudioRuntimeModeDto,
   SubscriptionQuotasSnapshot,
+  VoiceBriefingAgendaDto,
+  VoiceCallChannel,
+  VoiceCallRecordDto,
+  VoiceConfigDto,
+  VoiceConfigUpdateDto,
+  VoiceProviderKind,
+  VoiceSessionBootstrapDto,
+  VoiceToolExecResponseDto,
   AgentProfileSnapshot,
   StackLeaseSnapshot,
   TrackedThreadSnapshot,
@@ -904,6 +912,39 @@ export const bridgeApi = {
     postJson<{ ok: boolean; inbox: ExecutionInboxDto }>("/api/inbox/curate", { force }),
   restoreInboxCuration: (entry_id: string) =>
     postJson<{ ok: boolean; inbox: ExecutionInboxDto }>("/api/inbox/restore", { entry_id }),
+  getVoiceConfig: () =>
+    getJson<{ ok: boolean; config: VoiceConfigDto }>("/api/voice/config"),
+  updateVoiceConfig: (update: VoiceConfigUpdateDto) =>
+    postJson<{ ok: boolean; config: VoiceConfigDto }>("/api/voice/config", update),
+  getVoiceAgenda: () =>
+    getJson<{ ok: boolean; agenda: VoiceBriefingAgendaDto }>("/api/voice/agenda"),
+  startVoiceSession: (body?: {
+    entity_id?: string;
+    provider?: VoiceProviderKind;
+    channel?: VoiceCallChannel;
+    trigger_reason?: string;
+  }) =>
+    postJson<{ ok: boolean; session: VoiceSessionBootstrapDto }>("/api/voice/session", body ?? {}),
+  executeVoiceTool: (call_id: string, tool_name: string, arguments_obj: Record<string, unknown> = {}) =>
+    postJson<{ ok: boolean; result: VoiceToolExecResponseDto }>("/api/voice/tool", {
+      call_id,
+      tool_name,
+      arguments: arguments_obj,
+    }),
+  endVoiceSession: (call_id: string, summary?: string) =>
+    postJson<{ ok: boolean; call: VoiceCallRecordDto }>(
+      `/api/voice/session/${encodeURIComponent(call_id)}/end`,
+      summary ? { summary } : {}
+    ),
+  placeOutboundVoiceCall: (body?: {
+    entity_id?: string;
+    provider?: VoiceProviderKind;
+    phone_number?: string;
+    trigger_reason?: string;
+  }) =>
+    postJson<{ ok: boolean; call: VoiceCallRecordDto }>("/api/voice/call", body ?? {}),
+  listVoiceCalls: (limit = 20) =>
+    getJson<{ ok: boolean; calls: VoiceCallRecordDto[] }>(`/api/voice/calls?limit=${limit}`),
   resolvePendingReply: (messageId: string) =>
     postJson<{ ok: boolean; message_id: string }>(
       `/api/pending-replies/${encodeURIComponent(messageId)}/resolve`,

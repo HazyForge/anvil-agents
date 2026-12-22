@@ -3491,3 +3491,154 @@ export interface EfficiencyArchitectResultDto {
   cached_input_tokens: number;
   tool_calls_executed: number;
 }
+
+export type VoiceProviderKind = "eleven_labs" | "openai_realtime" | "gemini_live";
+export type VoiceCallChannel = "web" | "ios_voip" | "pstn";
+export type VoiceCallStatus =
+  | "pending"
+  | "ringing"
+  | "active"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export interface VoiceAutoCallPolicyDto {
+  enabled: boolean;
+  call_on_blocked_work: boolean;
+  call_on_decision_backlog: number;
+  call_on_voice_clarification: boolean;
+  suppress_routine_fyi: boolean;
+  quiet_hours_start_utc?: number | null;
+  quiet_hours_end_utc?: number | null;
+  min_call_cooldown_mins: number;
+  channel_preference: string;
+}
+
+export interface VoiceConfigDto {
+  enabled: boolean;
+  provider: VoiceProviderKind;
+  elevenlabs_agent_id?: string | null;
+  elevenlabs_voice_id?: string | null;
+  elevenlabs_phone_number_id?: string | null;
+  openai_realtime_model: string;
+  openai_voice: string;
+  gemini_live_model: string;
+  gemini_voice: string;
+  operator_phone_number?: string | null;
+  webhook_public_base_url?: string | null;
+  auto_call_policy: VoiceAutoCallPolicyDto;
+  elevenlabs_api_key_configured: boolean;
+  openai_api_key_configured: boolean;
+  gemini_api_key_configured: boolean;
+  twilio_configured: boolean;
+  webhook_secret_configured: boolean;
+}
+
+export interface VoiceConfigUpdateDto {
+  enabled?: boolean;
+  provider?: VoiceProviderKind;
+  elevenlabs_agent_id?: string;
+  elevenlabs_voice_id?: string;
+  elevenlabs_phone_number_id?: string;
+  elevenlabs_api_key?: string;
+  openai_realtime_model?: string;
+  openai_voice?: string;
+  openai_api_key?: string;
+  gemini_live_model?: string;
+  gemini_voice?: string;
+  gemini_api_key?: string;
+  operator_phone_number?: string;
+  webhook_public_base_url?: string;
+  webhook_secret?: string;
+  auto_call_policy?: VoiceAutoCallPolicyDto;
+}
+
+export interface VoiceAgendaItemDto {
+  agenda_num: number;
+  entry_id: string;
+  project_id?: string | null;
+  work_item_id?: string | null;
+  prompt_id?: string | null;
+  category: InboxCategory;
+  severity: string;
+  attention_level: InboxAttentionLevel;
+  is_voice_clarification: boolean;
+  title: string;
+  question_summary: string;
+  options?: string[];
+  origin_voice_excerpt?: string | null;
+}
+
+export interface VoiceSuppressedFyiGroupDto {
+  project_id: string;
+  count: number;
+  entry_ids: string[];
+  summary: string;
+}
+
+export interface VoiceBriefingAgendaDto {
+  generated_at: string;
+  spoken_items: VoiceAgendaItemDto[];
+  suppressed_fyi_groups: VoiceSuppressedFyiGroupDto[];
+  suppressed_fyi_total: number;
+  should_auto_call: boolean;
+  auto_call_reason?: string | null;
+  system_instructions: string;
+}
+
+export interface VoiceTranscriptTurnDto {
+  role: string;
+  text: string;
+  timestamp: string;
+  routed_summary?: string | null;
+}
+
+export interface VoiceRoutedActionDto {
+  kind: string;
+  target: string;
+  summary: string;
+  timestamp: string;
+}
+
+export interface VoiceCallRecordDto {
+  call_id: string;
+  entity_id: string;
+  provider: VoiceProviderKind;
+  channel: VoiceCallChannel;
+  status: VoiceCallStatus;
+  trigger_reason: string;
+  chat_destination: string;
+  started_at: string;
+  ended_at?: string | null;
+  agenda_item_count: number;
+  suppressed_fyi_count: number;
+  transcript: VoiceTranscriptTurnDto[];
+  actions: VoiceRoutedActionDto[];
+  pending_clarifications: string[];
+  summary?: string | null;
+  error?: string | null;
+}
+
+export interface VoiceSessionBootstrapDto {
+  call_id: string;
+  provider: VoiceProviderKind;
+  channel: VoiceCallChannel;
+  transport: "webrtc" | "websocket" | "simulator" | string;
+  session_url?: string | null;
+  ephemeral_token?: string | null;
+  model?: string | null;
+  agent_id?: string | null;
+  agenda: VoiceBriefingAgendaDto;
+  tool_schemas: Array<Record<string, unknown>>;
+  provider_warning?: string | null;
+}
+
+export interface VoiceToolExecResponseDto {
+  ok: boolean;
+  call_id: string;
+  tool_name: string;
+  result: unknown;
+  spoken_hint?: string | null;
+  actions_recorded: VoiceRoutedActionDto[];
+  needs_clarification: Array<Record<string, unknown>>;
+}

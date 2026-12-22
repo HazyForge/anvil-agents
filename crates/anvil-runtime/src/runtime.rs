@@ -576,6 +576,8 @@ pub struct AnvilRuntime {
     /// Remote worker `NodeId`s whose open leases are preserved across startup until PeerMesh + HTTP bind
     /// and the bounded announce/probe grace window complete (`C8`).
     deferred_startup_remote_owners: Arc<Mutex<HashSet<String>>>,
+    /// Shared `BurstPipeline` handle exposed to internal routers such as `voice_call`.
+    burst_pipeline: Arc<std::sync::RwLock<Option<BurstPipeline>>>,
 }
 
 impl AnvilRuntime {
@@ -979,6 +981,7 @@ impl AnvilRuntime {
             proj_flush_tx: Arc::new(std::sync::RwLock::new(None)),
             in_flight_idempotency: Arc::new(std::sync::Mutex::new(HashMap::new())),
             deferred_startup_remote_owners: Arc::new(Mutex::new(HashSet::new())),
+            burst_pipeline: Arc::new(std::sync::RwLock::new(None)),
         };
 
         let (pipeline, final_organizer) = build_pipeline_on_existing_bus(
@@ -991,6 +994,12 @@ impl AnvilRuntime {
             workers,
             outbound_bus,
         );
+        if let Some(ref pipe) = pipeline {
+            *runtime
+                .burst_pipeline
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = Some(pipe.clone());
+        }
 
         // Idempotently seed built-in Shared Agent Hall profiles (`human-trier`, `videographer`)
         // BEFORE background event forwarders start so fresh daemons keep a clean 0-event log while
@@ -1120,6 +1129,13 @@ impl AnvilRuntime {
 
     pub fn inbox_steward(&self) -> &crate::inbox_steward::InboxStewardCoordinator {
         &self.inbox_steward
+    }
+
+    pub(crate) fn burst_pipeline(&self) -> Option<BurstPipeline> {
+        self.burst_pipeline
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn inbox_push(&self) -> &crate::push::InboxPushCoordinator {
@@ -1889,6 +1905,8 @@ impl AnvilRuntime {
             resolved_by: None,
             created_at: now,
             resolved_at: None,
+            origin_voice_call_id: None,
+            origin_voice_excerpt: None,
         };
         let msg_id = format!("qs-ask-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
         let _ = self.emit_event(DaemonEvent::QuestionPromptUpdated {
@@ -5446,6 +5464,8 @@ impl AnvilRuntime {
             resolved_by: None,
             created_at: now,
             resolved_at: None,
+            origin_voice_call_id: None,
+            origin_voice_excerpt: None,
         };
         let cooldown_h = self.inbox_steward.config().topic_reask_cooldown_hours;
         match crate::inbox_ingress::admit_question_prompt(
@@ -12424,7 +12444,15 @@ impl AnvilRuntime {
             | ClientRequest::UpdateProjectProductSpec { .. }
             | ClientRequest::SendChatAside { .. }
             | ClientRequest::ListChatAsides { .. }
-            | ClientRequest::ClearChatAside { .. }) => {
+            | ClientRequest::ClearChatAside { .. }
+            | ClientRequest::GetVoiceConfig
+            | ClientRequest::UpdateVoiceConfig { .. }
+            | ClientRequest::GetVoiceAgenda
+            | ClientRequest::StartVoiceSession { .. }
+            | ClientRequest::ExecuteVoiceTool { .. }
+            | ClientRequest::EndVoiceSession { .. }
+            | ClientRequest::PlaceOutboundVoiceCall { .. }
+            | ClientRequest::ListVoiceCalls { .. }) => {
                 Box::pin(self.dispatch_agents_contexts_admin_request(
                     req_id,
                     req,
@@ -16878,6 +16906,88 @@ impl AnvilRuntime {
                     })),
                 )
             }
+            ClientRequest::GetVoiceConfig => DaemonWireFrame::ok(
+                req_id,
+                ClientResponsePayload::VoiceConfig(self.get_voice_config()),
+            ),
+            ClientRequest::UpdateVoiceConfig { update } => match self.update_voice_config(update) {
+                Ok(cfg) => DaemonWireFrame::ok(req_id, ClientResponsePayload::VoiceConfig(cfg)),
+                Err(err) => DaemonWireFrame::err(
+                    req_id,
+                    WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
+                ),
+            },
+            ClientRequest::GetVoiceAgenda => match self.compile_voice_briefing_agenda().await {
+                Ok(agenda) => {
+                    DaemonWireFrame::ok(req_id, ClientResponsePayload::VoiceAgenda(agenda))
+                }
+                Err(err) => DaemonWireFrame::err(
+                    req_id,
+                    WireError::new(WireErrorCode::Internal, err.to_string()),
+                ),
+            },
+            ClientRequest::StartVoiceSession {
+                entity_id,
+                provider,
+                channel,
+                trigger_reason,
+            } => match self
+                .start_voice_session(entity_id, provider, channel, trigger_reason)
+                .await
+            {
+                Ok(session) => {
+                    DaemonWireFrame::ok(req_id, ClientResponsePayload::VoiceSession(session))
+                }
+                Err(err) => DaemonWireFrame::err(
+                    req_id,
+                    WireError::new(WireErrorCode::Internal, err.to_string()),
+                ),
+            },
+            ClientRequest::ExecuteVoiceTool {
+                call_id,
+                tool_name,
+                arguments,
+            } => match self.execute_voice_tool(&call_id, &tool_name, arguments).await {
+                Ok(res) => {
+                    DaemonWireFrame::ok(req_id, ClientResponsePayload::VoiceToolResult(res))
+                }
+                Err(err) => DaemonWireFrame::err(
+                    req_id,
+                    WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
+                ),
+            },
+            ClientRequest::EndVoiceSession { call_id, summary } => {
+                match self.end_voice_session(&call_id, summary).await {
+                    Ok(call) => {
+                        DaemonWireFrame::ok(req_id, ClientResponsePayload::VoiceCall(call))
+                    }
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::PlaceOutboundVoiceCall {
+                entity_id,
+                provider,
+                phone_number,
+                trigger_reason,
+            } => match self
+                .place_outbound_voice_call(entity_id, provider, phone_number, trigger_reason)
+                .await
+            {
+                Ok(call) => DaemonWireFrame::ok(req_id, ClientResponsePayload::VoiceCall(call)),
+                Err(err) => DaemonWireFrame::err(
+                    req_id,
+                    WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
+                ),
+            },
+            ClientRequest::ListVoiceCalls { limit } => DaemonWireFrame::ok(
+                req_id,
+                ClientResponsePayload::VoiceCalls {
+                    calls: self.list_voice_calls(limit),
+                },
+            ),
             _ => unreachable!("non-agent/context/admin request routed elsewhere"),
         }
     }
@@ -23706,6 +23816,8 @@ impl AnvilRuntime {
                         resolved_by: None,
                         created_at: Utc::now(),
                         resolved_at: None,
+                        origin_voice_call_id: None,
+                        origin_voice_excerpt: None,
                     };
                     let cooldown_h = self.inbox_steward.config().topic_reask_cooldown_hours;
                     match crate::inbox_ingress::admit_question_prompt(
@@ -24785,6 +24897,9 @@ pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
         | ClientRequest::GetPromptHistory { .. }
         | ClientRequest::ListInterAgentMessages { .. }
         | ClientRequest::ListChatAsides { .. }
+        | ClientRequest::GetVoiceConfig
+        | ClientRequest::GetVoiceAgenda
+        | ClientRequest::ListVoiceCalls { .. }
         | ClientRequest::GetPushStatus => AuthScope::View,
 
         // Interactive execution operations
@@ -24843,6 +24958,10 @@ pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
         | ClientRequest::RouteInterAgentMessage { .. }
         | ClientRequest::SendChatAside { .. }
         | ClientRequest::ClearChatAside { .. }
+        | ClientRequest::StartVoiceSession { .. }
+        | ClientRequest::ExecuteVoiceTool { .. }
+        | ClientRequest::EndVoiceSession { .. }
+        | ClientRequest::PlaceOutboundVoiceCall { .. }
         | ClientRequest::RegisterPushToken { .. }
         | ClientRequest::UpdatePushPreferences { .. }
         | ClientRequest::UnregisterPushToken { .. }
@@ -24905,7 +25024,8 @@ pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
         | ClientRequest::UpdateEntityPrivileges { .. }
         | ClientRequest::UpsertEntityAttachedTool { .. }
         | ClientRequest::DeleteEntityAttachedTool { .. }
-        | ClientRequest::UpdateProjectProductSpec { .. } => AuthScope::Admin,
+        | ClientRequest::UpdateProjectProductSpec { .. }
+        | ClientRequest::UpdateVoiceConfig { .. } => AuthScope::Admin,
     }
 }
 
@@ -25052,6 +25172,14 @@ pub fn request_requires_leader(req: &ClientRequest) -> bool {
             | ClientRequest::SendChatAside { .. }
             | ClientRequest::ListChatAsides { .. }
             | ClientRequest::ClearChatAside { .. }
+            | ClientRequest::GetVoiceConfig
+            | ClientRequest::UpdateVoiceConfig { .. }
+            | ClientRequest::GetVoiceAgenda
+            | ClientRequest::StartVoiceSession { .. }
+            | ClientRequest::ExecuteVoiceTool { .. }
+            | ClientRequest::EndVoiceSession { .. }
+            | ClientRequest::PlaceOutboundVoiceCall { .. }
+            | ClientRequest::ListVoiceCalls { .. }
     )
 }
 
@@ -25899,6 +26027,8 @@ impl AnvilRuntime {
                     resolved_by: Some("project_manager".to_string()),
                     created_at: pending.created_at,
                     resolved_at: Some(Utc::now()),
+                    origin_voice_call_id: None,
+                    origin_voice_excerpt: None,
                 };
                 let _ = self
                     .daemon_store
@@ -25966,6 +26096,8 @@ impl AnvilRuntime {
                     resolved_by: Some("project_manager".to_string()),
                     created_at: pending.created_at,
                     resolved_at: Some(Utc::now()),
+                    origin_voice_call_id: None,
+                    origin_voice_excerpt: None,
                 };
                 let _ = self.daemon_store.upsert_question_prompt(&dismissed, None);
                 let _ = self.emit_event(DaemonEvent::QuestionPromptUpdated {
@@ -26055,6 +26187,8 @@ impl AnvilRuntime {
             resolved_by: None,
             created_at: pending.created_at,
             resolved_at: None,
+            origin_voice_call_id: None,
+            origin_voice_excerpt: None,
         };
         let _ = self.daemon_store.upsert_question_prompt(&dto, None);
         let _ = self.emit_event(DaemonEvent::QuestionPromptUpdated {
@@ -27083,6 +27217,8 @@ fn question_prompt_widget_to_dto(w: QuestionPromptWidget) -> QuestionPromptDto {
         resolved_by: w.resolved_by,
         created_at: w.created_at,
         resolved_at: w.resolved_at,
+        origin_voice_call_id: None,
+        origin_voice_excerpt: None,
     }
 }
 
@@ -28473,6 +28609,8 @@ mod builder_error_tests {
             resolved_by: Some("inbox_steward".into()),
             created_at: Utc::now(),
             resolved_at: Some(Utc::now()),
+            origin_voice_call_id: None,
+            origin_voice_excerpt: None,
         };
         rt.daemon_store
             .upsert_question_prompt(&closed_prompt, Some("msg-stale-pr-1"))
@@ -29153,6 +29291,8 @@ mod builder_error_tests {
             superseded_by: None,
             created_at: Utc::now(),
             resolved_at: None,
+            origin_voice_call_id: None,
+            origin_voice_excerpt: None,
         };
         rt.daemon_store
             .upsert_question_prompt(&stale_qp, None)
@@ -29359,6 +29499,8 @@ mod builder_error_tests {
             superseded_by: None,
             created_at: Utc::now(),
             resolved_at: None,
+            origin_voice_call_id: None,
+            origin_voice_excerpt: None,
         };
         rt.daemon_store.upsert_question_prompt(&qp, None).unwrap();
         rt.pending_builder_questions.lock().await.insert(
@@ -30383,6 +30525,8 @@ mod builder_error_tests {
             resolved_by: None,
             created_at: now,
             resolved_at: None,
+            origin_voice_call_id: None,
+            origin_voice_excerpt: None,
         };
         assert_eq!(
             resolve_control_plane_question_target(&qs_prompt),
@@ -30970,6 +31114,8 @@ mod builder_error_tests {
             resolved_by: None,
             created_at: old_ts,
             resolved_at: None,
+            origin_voice_call_id: None,
+            origin_voice_excerpt: None,
         };
         rt.store()
             .upsert_question_prompt(&mk_prompt("qp-h5-live-lease", "codex"), None)

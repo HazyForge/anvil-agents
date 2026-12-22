@@ -153,6 +153,8 @@ fn make_prompt(
         resolved_by: None,
         created_at: Utc::now(),
         resolved_at: None,
+        origin_voice_call_id: None,
+        origin_voice_excerpt: None,
     }
 }
 

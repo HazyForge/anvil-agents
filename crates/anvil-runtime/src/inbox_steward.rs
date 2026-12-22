@@ -3528,6 +3528,8 @@ mod tests {
             resolved_by: Some("user".to_string()),
             created_at: Utc::now() - ChronoDuration::hours(2),
             resolved_at,
+            origin_voice_call_id: None,
+            origin_voice_excerpt: None,
         }
     }
 

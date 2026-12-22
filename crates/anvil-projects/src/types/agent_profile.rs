@@ -1404,6 +1404,14 @@ mod tests {
             normalize_claude_model_and_effort("claude:opus:xhigh"),
             ("claude-opus-5-5".to_string(), Some("xhigh".to_string()))
         );
+        assert_eq!(
+            normalize_claude_model_and_effort("claude opus 5.6:high"),
+            ("claude-opus-5-6".to_string(), Some("high".to_string()))
+        );
+        assert_eq!(
+            normalize_claude_model_and_effort("opus-5-6"),
+            ("claude-opus-5-6".to_string(), None)
+        );
 
         let slash_pair =
             MasterHarnessSpec::parse("agy/gemini-4-neon:xhigh -> codex/gpt-6.3-astra:xhigh")

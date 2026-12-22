@@ -552,6 +552,9 @@ pub fn normalize_claude_model_and_effort(raw: &str) -> (String, Option<String>) 
         "opus" | "claude-opus" | "opus-5-5" | "opus 5.5" | "claude opus 5.5" | "claude-opus-5.5" => {
             DEFAULT_CLAUDE_MODEL.to_string()
         }
+        "opus-5-6" | "opus 5.6" | "claude opus 5.6" | "claude-opus-5.6" | "claude-opus-5-6" => {
+            "claude-opus-5-6".to_string()
+        }
         "sonnet"
         | "claude-sonnet"
         | "sonnet-5-5"

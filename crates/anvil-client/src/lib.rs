@@ -16,6 +16,8 @@ use anvil_protocol::{
     PeerFsDiffResponse, PeerFsTreeResponse, PendingReplyItem, ProfileCatalogDto, ProfileSeedMode,
     ProjectOverviewDto, QuestionAnswerDto, QuestionPromptDto, ReconciliationStrategy,
     RuntimeProfileDto, RuntimeSnapshotDto, SubscriptionQuotasSnapshot, SubscriptionTopic,
+    VoiceBriefingAgendaDto, VoiceCallChannel, VoiceCallRecordDto, VoiceConfigDto,
+    VoiceConfigUpdateDto, VoiceProviderKind, VoiceSessionBootstrapDto, VoiceToolExecResponseDto,
     WireError, WireErrorCode, WorkspaceSyncConflictDto, WorkspaceSyncResolution,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -2828,6 +2830,159 @@ impl DaemonClient {
             )
             .await?;
         Ok(val.get("removed").and_then(|v| v.as_bool()).unwrap_or(false))
+    }
+
+    pub async fn get_voice_config(&self) -> Result<VoiceConfigDto, String> {
+        self.call_expect(
+            ClientRequest::GetVoiceConfig,
+            None,
+            "get_voice_config",
+            false,
+            |p| match p {
+                ClientResponsePayload::VoiceConfig(cfg) => Ok(cfg),
+                other => Err(other),
+            },
+        )
+        .await
+    }
+
+    pub async fn update_voice_config(
+        &self,
+        update: VoiceConfigUpdateDto,
+    ) -> Result<VoiceConfigDto, String> {
+        self.call_expect(
+            ClientRequest::UpdateVoiceConfig { update },
+            None,
+            "update_voice_config",
+            false,
+            |p| match p {
+                ClientResponsePayload::VoiceConfig(cfg) => Ok(cfg),
+                other => Err(other),
+            },
+        )
+        .await
+    }
+
+    pub async fn get_voice_agenda(&self) -> Result<VoiceBriefingAgendaDto, String> {
+        self.call_expect(
+            ClientRequest::GetVoiceAgenda,
+            None,
+            "get_voice_agenda",
+            false,
+            |p| match p {
+                ClientResponsePayload::VoiceAgenda(agenda) => Ok(agenda),
+                other => Err(other),
+            },
+        )
+        .await
+    }
+
+    pub async fn start_voice_session(
+        &self,
+        entity_id: Option<String>,
+        provider: Option<VoiceProviderKind>,
+        channel: Option<VoiceCallChannel>,
+        trigger_reason: Option<String>,
+    ) -> Result<VoiceSessionBootstrapDto, String> {
+        self.call_expect(
+            ClientRequest::StartVoiceSession {
+                entity_id,
+                provider,
+                channel,
+                trigger_reason,
+            },
+            None,
+            "start_voice_session",
+            false,
+            |p| match p {
+                ClientResponsePayload::VoiceSession(session) => Ok(session),
+                other => Err(other),
+            },
+        )
+        .await
+    }
+
+    pub async fn execute_voice_tool(
+        &self,
+        call_id: &str,
+        tool_name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<VoiceToolExecResponseDto, String> {
+        self.call_expect(
+            ClientRequest::ExecuteVoiceTool {
+                call_id: call_id.to_string(),
+                tool_name: tool_name.to_string(),
+                arguments,
+            },
+            None,
+            "execute_voice_tool",
+            false,
+            |p| match p {
+                ClientResponsePayload::VoiceToolResult(res) => Ok(res),
+                other => Err(other),
+            },
+        )
+        .await
+    }
+
+    pub async fn end_voice_session(
+        &self,
+        call_id: &str,
+        summary: Option<String>,
+    ) -> Result<VoiceCallRecordDto, String> {
+        self.call_expect(
+            ClientRequest::EndVoiceSession {
+                call_id: call_id.to_string(),
+                summary,
+            },
+            None,
+            "end_voice_session",
+            false,
+            |p| match p {
+                ClientResponsePayload::VoiceCall(call) => Ok(call),
+                other => Err(other),
+            },
+        )
+        .await
+    }
+
+    pub async fn place_outbound_voice_call(
+        &self,
+        entity_id: Option<String>,
+        provider: Option<VoiceProviderKind>,
+        phone_number: Option<String>,
+        trigger_reason: Option<String>,
+    ) -> Result<VoiceCallRecordDto, String> {
+        self.call_expect(
+            ClientRequest::PlaceOutboundVoiceCall {
+                entity_id,
+                provider,
+                phone_number,
+                trigger_reason,
+            },
+            None,
+            "place_outbound_voice_call",
+            false,
+            |p| match p {
+                ClientResponsePayload::VoiceCall(call) => Ok(call),
+                other => Err(other),
+            },
+        )
+        .await
+    }
+
+    pub async fn list_voice_calls(&self, limit: usize) -> Result<Vec<VoiceCallRecordDto>, String> {
+        self.call_expect(
+            ClientRequest::ListVoiceCalls { limit },
+            None,
+            "list_voice_calls",
+            false,
+            |p| match p {
+                ClientResponsePayload::VoiceCalls { calls } => Ok(calls),
+                other => Err(other),
+            },
+        )
+        .await
     }
 
     pub async fn get_push_status(

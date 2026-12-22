@@ -905,6 +905,8 @@ async fn mobile_core_inbox_reels_push_registration_and_actions_via_follower() {
         topic_key: None,
         fingerprint: Some("fp-reels-q1".to_string()),
         superseded_by: None,
+        origin_voice_call_id: None,
+        origin_voice_excerpt: None,
     };
     daemon_wsl
         .runtime

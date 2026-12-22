@@ -35,6 +35,7 @@ pub mod runtime;
 pub(crate) mod sql_backend;
 pub mod system_ops;
 pub mod telemetry;
+pub mod voice;
 pub mod worktree_hygiene;
 
 pub use agent_router::{
@@ -51,13 +52,14 @@ pub use artifacts::{
 };
 pub use attached_tools::{
     DEFAULT_MANAGE_PRODUCT_SPEC_USAGE_CONTEXT, DEFAULT_SELF_UPDATE_USAGE_CONTEXT,
-    EntityAttachedToolManager, HANDLER_MANAGE_PRODUCT_SPEC, HANDLER_SELF_UPDATE_FROM_SOURCE,
-    PendingProductSpecAmendment, PendingSelfUpdateReceipt, RuntimeProjectAttachedToolsPort,
-    SelfUpdateInterruptedCheckpoint, SelfUpdateOutcomeRecord, builtin_attachable_tools_catalog,
-    default_attached_tools_for_entity, extract_do_not_interrupt_reason,
-    find_builtin_attachable_tool, git_sha_matches, manage_product_spec_parameters_schema,
-    maybe_apply_approved_spec_amendment, self_update_parameters_schema,
-    validate_attached_tool_name, verify_pending_self_update_on_boot,
+    DEFAULT_VOICE_CALL_USAGE_CONTEXT, EntityAttachedToolManager, HANDLER_MANAGE_PRODUCT_SPEC,
+    HANDLER_SELF_UPDATE_FROM_SOURCE, HANDLER_VOICE_CALL, PendingProductSpecAmendment,
+    PendingSelfUpdateReceipt, RuntimeProjectAttachedToolsPort, SelfUpdateInterruptedCheckpoint,
+    SelfUpdateOutcomeRecord, builtin_attachable_tools_catalog, default_attached_tools_for_entity,
+    extract_do_not_interrupt_reason, find_builtin_attachable_tool, git_sha_matches,
+    manage_product_spec_parameters_schema, maybe_apply_approved_spec_amendment,
+    self_update_parameters_schema, validate_attached_tool_name, verify_pending_self_update_on_boot,
+    voice_call_parameters_schema,
 };
 pub use autonomy::{AutonomyEngine, SlidingWindowBudget};
 pub use browser::{
@@ -136,6 +138,10 @@ pub use runtime::{
 pub use system_ops::{
     HarnessSystemOpsAgent, MeshDiscoveryProbe, PeerConnectResult, PeerOpsPort, PeerProbeReport,
     RuntimeClusterContextProvider,
+};
+pub use voice::{
+    execute_attached_voice_call_tool, verify_elevenlabs_webhook_signature,
+    voice_session_tool_schemas,
 };
 pub use worktree_hygiene::{
     DEFAULT_WORKTREE_HYGIENE_COOLDOWN_SECS, DEFAULT_WORKTREE_HYGIENE_INTERVAL_SECS,

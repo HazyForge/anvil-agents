@@ -63,6 +63,7 @@ use crate::runtime::AnvilRuntime;
 
 pub const HANDLER_SELF_UPDATE_FROM_SOURCE: &str = "self_update_from_source";
 pub const HANDLER_MANAGE_PRODUCT_SPEC: &str = "manage_product_spec";
+pub const HANDLER_VOICE_CALL: &str = "voice_call";
 
 const META_ENTITY_ATTACHED_TOOLS_JSON: &str = "entities:attached_tools_json";
 const META_ENTITY_ATTACHED_TOOL_TOMBSTONES_JSON: &str = "entities:attached_tool_tombstones_json";
@@ -203,6 +204,44 @@ pub fn manage_product_spec_parameters_schema() -> Value {
     })
 }
 
+/// Default operator-editable usage context for `voice_call`, pre-attached to `inbox_steward`.
+pub const DEFAULT_VOICE_CALL_USAGE_CONTEXT: &str = "\
+Use `voice_call` to converse with the operator over a live adapter-backed voice session (ElevenLabs Conversational AI, OpenAI Realtime, or Gemini Live) or place an outbound PSTN call when work is blocked, decisions pile up, or a prior voice utterance needs clarification.\n\
+\n\
+**Strict call etiquette:**\n\
+- **Never call for routine FYI completions:** Keep `informational` completed waves quietly in the Execution Inbox.\n\
+- **Check `action=\"status\"` first:** Confirm `should_auto_call == true` (respects quiet hours, cooldowns, blocked-work/backlog thresholds, and pending clarifications) before invoking `action=\"place_call\"`.\n\
+- **Closed loop:** All spoken replies route through `anvil-categorizer` to the owning Project Managers; anything unclear is queued back into the inbox with `origin_voice_call_id` so the next briefing opens by clarifying it.";
+
+/// JSON Schema for the built-in `voice_call` capability.
+pub fn voice_call_parameters_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": ["status", "get_agenda", "start_session", "place_call"],
+                "description": "'status' checks provider readiness & auto-call gate; 'get_agenda' compiles Decisions vs Suppressed Routine FYI; 'start_session' starts an in-app voice session; 'place_call' dials out over PSTN."
+            },
+            "provider": {
+                "type": ["string", "null"],
+                "enum": ["eleven_labs", "openai_realtime", "gemini_live", null],
+                "description": "Optional voice provider override."
+            },
+            "reason": {
+                "type": ["string", "null"],
+                "description": "Short reason why this call is being triggered (e.g. 'blocked_work', 'voice_clarification')."
+            },
+            "phone_number": {
+                "type": ["string", "null"],
+                "description": "Optional destination E.164 phone number override for action='place_call'."
+            }
+        },
+        "required": ["action"],
+        "additionalProperties": false
+    })
+}
+
 /// Canonical catalog of all built-in attachable runtime tools.
 pub fn builtin_attachable_tools_catalog() -> Vec<BuiltinAttachedToolCatalogEntryDto> {
     vec![
@@ -222,6 +261,15 @@ pub fn builtin_attachable_tools_catalog() -> Vec<BuiltinAttachedToolCatalogEntry
             description: "Read the project's operator-owned docs/PRODUCT_SPEC.md, append verified answered Question Card decisions to Settled Product Decisions, or propose core spec amendments for 1-click Inbox approval.".to_string(),
             default_usage_context: DEFAULT_MANAGE_PRODUCT_SPEC_USAGE_CONTEXT.to_string(),
             parameters_schema: manage_product_spec_parameters_schema(),
+            default_scopes: vec!["full".to_string(), "checkpoint".to_string()],
+        },
+        BuiltinAttachedToolCatalogEntryDto {
+            handler_id: HANDLER_VOICE_CALL.to_string(),
+            default_tool_name: HANDLER_VOICE_CALL.to_string(),
+            display_name: "Conversational Voice Call".to_string(),
+            description: "Adapter-based live voice briefing & calling tool (ElevenLabs, OpenAI Realtime, Gemini Live) with routine-FYI suppression, multi-subject Categorizer routing, and a closed inbox clarification loop.".to_string(),
+            default_usage_context: DEFAULT_VOICE_CALL_USAGE_CONTEXT.to_string(),
+            parameters_schema: voice_call_parameters_schema(),
             default_scopes: vec!["full".to_string(), "checkpoint".to_string()],
         },
     ]
@@ -269,6 +317,27 @@ pub fn default_attached_tools_for_entity(entity_id: &str) -> Vec<EntityAttachedT
 
     if norm == "project_manager:anvil-agents"
         && let Some(cat) = find_builtin_attachable_tool(HANDLER_SELF_UPDATE_FROM_SOURCE)
+    {
+        out.push(EntityAttachedToolDto {
+            tool_name: cat.default_tool_name,
+            entity_id: norm.clone(),
+            display_name: cat.display_name,
+            description: cat.description,
+            usage_context: cat.default_usage_context,
+            backend: EntityAttachedToolKind::Builtin {
+                handler_id: cat.handler_id,
+                config: json!({}),
+            },
+            scopes: cat.default_scopes,
+            enabled: true,
+            builtin_default: true,
+            updated_by: SettingActor::watcher("builtin_default"),
+            updated_at: epoch,
+        });
+    }
+
+    if norm == "inbox_steward"
+        && let Some(cat) = find_builtin_attachable_tool(HANDLER_VOICE_CALL)
     {
         out.push(EntityAttachedToolDto {
             tool_name: cat.default_tool_name,
@@ -923,6 +992,12 @@ impl AnvilRuntime {
                             )
                         })?;
                         execute_manage_product_spec(self, entity_id, pid, args).await
+                    }
+                    HANDLER_VOICE_CALL => {
+                        crate::voice::execute_attached_voice_call_tool(
+                            self, entity_id, config, args,
+                        )
+                        .await
                     }
                     other => Err(format!(
                         "unsupported built-in attached tool handler `{other}`"
@@ -3276,8 +3351,9 @@ mod tests {
             .unwrap();
 
         let steward_tools = runtime.list_enabled_attached_tools_for_entity("inbox_steward");
-        assert_eq!(steward_tools.len(), 1);
-        assert_eq!(steward_tools[0].tool_name, "notify_operator_brief");
+        let steward_names: Vec<&str> = steward_tools.iter().map(|t| t.tool_name.as_str()).collect();
+        assert!(steward_names.contains(&HANDLER_VOICE_CALL));
+        assert!(steward_names.contains(&"notify_operator_brief"));
         assert!(
             runtime
                 .list_enabled_attached_tools_for_entity("system_ops")
@@ -3287,7 +3363,7 @@ mod tests {
             runtime
                 .list_enabled_attached_tools_for_entity("project_manager:other")
                 .iter()
-                .all(|t| t.tool_name != "notify_operator_brief")
+                .all(|t| t.tool_name != "notify_operator_brief" && t.tool_name != HANDLER_VOICE_CALL)
         );
 
         let invoked = runtime
