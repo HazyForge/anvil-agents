@@ -1687,3 +1687,202 @@ async fn http_set_builder_harness_unified_clear_optional_harness_and_validation(
     daemon.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn wi50_viz_server_h8_h10_m12_l5_boundaries_and_status_mapping() {
+    use std::net::SocketAddr;
+
+    // 1. Standalone viz-server checks: H10 standalone workspace_path jail, H10 Origin/Sec-Fetch-Site
+    //    enforcement on GET /api/* and /ws, and M12 require_daemon -> 503 Service Unavailable.
+    let dir = std::env::temp_dir().join(format!(
+        "anvil-viz-wi50-{}",
+        Uuid::new_v4().simple()
+    ));
+    let ws = dir.join("proj-ws");
+    let outside = dir.join("outside");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(ws.join("ok.txt"), "inside\n").unwrap();
+    std::fs::write(outside.join("secret.txt"), "TOP_SECRET\n").unwrap();
+
+    let standalone_bridge = LiveBridge::start(None, BurstConfigDto::default())
+        .await
+        .expect("start standalone bridge");
+    standalone_bridge
+        .register_project(
+            "standalone-demo".into(),
+            "Standalone Demo".into(),
+            "Standalone H10 test".into(),
+            None,
+        )
+        .await
+        .unwrap();
+    standalone_bridge
+        .bind_workspace("standalone-demo".into(), None, ws.display().to_string())
+        .await
+        .unwrap();
+
+    let standalone_router = anvil_viz_server::routes::build_router(standalone_bridge);
+    let standalone_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let standalone_addr = standalone_listener.local_addr().unwrap();
+    let standalone_task = tokio::spawn(async move {
+        let _ = axum::serve(
+            standalone_listener,
+            standalone_router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    let s_base = format!("http://{standalone_addr}");
+    let http = reqwest::Client::new();
+
+    // H10: Standalone `/api/projects/fs-tree` & `/api/projects/file-diff` reject unregistered `workspace_path`!
+    let fs_tree_res = http
+        .get(format!("{s_base}/api/projects/fs-tree"))
+        .query(&[
+            ("project_id", "standalone-demo"),
+            ("workspace_path", outside.to_str().unwrap()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        fs_tree_res.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "H10: standalone fs-tree must reject arbitrary workspace_path"
+    );
+
+    let file_diff_res = http
+        .get(format!("{s_base}/api/projects/file-diff"))
+        .query(&[
+            ("project_id", "standalone-demo"),
+            ("workspace_path", outside.to_str().unwrap()),
+            ("path", "secret.txt"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        file_diff_res.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "H10: standalone file-diff must reject arbitrary workspace_path"
+    );
+
+    // H10: Forbidden Origin rejected on GET `/api/*` as well as mutating routes.
+    let bad_origin_get = http
+        .get(format!("{s_base}/api/state"))
+        .header("origin", "https://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_origin_get.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // M12: Standalone `require_daemon` endpoints return 503 Service Unavailable (not 400).
+    let no_daemon_res = http
+        .get(format!("{s_base}/api/projects/standalone-demo/product-spec"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        no_daemon_res.status(),
+        reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        "M12: require_daemon must return 503"
+    );
+
+    // L5: Loopback `/api/health` includes full diagnostics (`runtime_mode`, `daemon_attached`).
+    let loopback_health: serde_json::Value = http
+        .get(format!("{s_base}/api/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(loopback_health["ok"], true);
+    assert!(loopback_health.get("runtime_mode").is_some());
+
+    standalone_task.abort();
+
+    // 2. Attached viz-server checks: H8 entity_id mismatch -> 400, M12 WireErrorCode preservation -> 404.
+    let daemon_dir = dir.join("daemon");
+    std::fs::create_dir_all(&daemon_dir).unwrap();
+    let sock = daemon_dir.join("daemon.sock");
+    let daemon = DaemonServer::start(DaemonConfig {
+        data_dir: Some(daemon_dir),
+        socket_path: Some(sock.clone()),
+        http_bind: None,
+        advertise_addr: None,
+        node_id: Some("viz-wi50-node".into()),
+        node_label: Some("viz-wi50".into()),
+        mesh_provider: MeshProviderKind::Static,
+        failover_policy: FailoverPolicy::Auto,
+        checkpoint_interval_secs: 0,
+        enable_live_llm: false,
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap();
+    let client = DaemonClient::unix(&sock);
+    let attached_bridge = LiveBridge::start_attached(client, BurstConfigDto::default())
+        .await
+        .unwrap();
+    let attached_router = anvil_viz_server::routes::build_router(attached_bridge);
+    let attached_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let attached_addr = attached_listener.local_addr().unwrap();
+    let attached_task = tokio::spawn(async move {
+        let _ = axum::serve(
+            attached_listener,
+            attached_router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    let a_base = format!("http://{attached_addr}");
+
+    // H8: Mismatched URL `{id}` vs JSON `req.entity_id` returns 400 BAD_REQUEST.
+    let mismatch_res = http
+        .post(format!("{a_base}/api/agents/entities/project_manager:demo/tools"))
+        .json(&serde_json::json!({
+            "entity_id": "system_ops",
+            "tool_name": "spoof_tool",
+            "usage_context": "test",
+            "backend": {
+                "kind": "command",
+                "command": "echo",
+                "args": ["hi"]
+            },
+            "enabled": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        mismatch_res.status(),
+        reqwest::StatusCode::BAD_REQUEST,
+        "H8: entity_id path/body mismatch must return 400"
+    );
+
+    // M12: Product Spec / Work Item / Trace NotFound propagates as 404 (not 400).
+    let missing_spec = http
+        .get(format!("{a_base}/api/projects/does-not-exist-wi50/product-spec"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_spec.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let missing_wi = http
+        .get(format!("{a_base}/api/work-items/does-not-exist-wi50/wi-999"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_wi.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let missing_trace = http
+        .get(format!("{a_base}/api/traces/messages/missing-msg-wi50"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_trace.status(), reqwest::StatusCode::NOT_FOUND);
+
+    attached_task.abort();
+    daemon.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -17,7 +17,7 @@ use std::time::UNIX_EPOCH;
 
 use anvil_projects::{DEFAULT_BUILDER_MODEL, HarnessKind, Project};
 use anvil_protocol::{
-    BurstConfigSnapshot, DEFAULT_PROFILE_ID, DEFAULT_PROFILE_NAME, DaemonEvent,
+    AuthScope, BurstConfigSnapshot, DEFAULT_PROFILE_ID, DEFAULT_PROFILE_NAME, DaemonEvent,
     DaemonEventEnvelope, EventCursor, GoalDirectorConfigDto, ModelExpertiseKbDto, NodeId,
     PeerRuntimeSnapshot, PendingReplyItem, ProfileCatalogDto, ProfileStateSummary, ReplicatedKbDoc,
     RuntimeProfileDto, RuntimeSnapshotDto, SubscriptionTopic, WorkspaceHostStatus,
@@ -138,6 +138,8 @@ pub struct IncrementalSnapshotDelta {
     pub completion_notifications_json: Vec<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub revoked_device_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub device_scopes: BTreeMap<String, Vec<AuthScope>>,
 }
 
 /// On-disk record for an immutable snapshot (full or incremental delta, backward-compatible with legacy full files).
@@ -1223,6 +1225,7 @@ pub fn build_empty_snapshot(
         placement_decisions_json: Vec::new(),
         completion_notifications_json: Vec::new(),
         revoked_device_ids: Vec::new(),
+        device_scopes: BTreeMap::new(),
     }
 }
 
@@ -1334,6 +1337,7 @@ fn build_incremental_delta(
         placement_decisions_json: next.placement_decisions_json.clone(),
         completion_notifications_json: next.completion_notifications_json.clone(),
         revoked_device_ids: next.revoked_device_ids.clone(),
+        device_scopes: next.device_scopes.clone(),
     })
 }
 
@@ -1394,6 +1398,7 @@ fn apply_incremental_delta(
         placement_decisions_json: delta.placement_decisions_json,
         completion_notifications_json: delta.completion_notifications_json,
         revoked_device_ids: delta.revoked_device_ids,
+        device_scopes: delta.device_scopes,
     })
 }
 

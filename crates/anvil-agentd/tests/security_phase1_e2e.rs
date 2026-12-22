@@ -1030,7 +1030,7 @@ async fn m1_pairing_claim_rate_limiting_enforced_across_http_and_rpc() {
         .unwrap();
     assert_eq!(rpc_11.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
 
-    // Attempt via `/v1/pair/claim` is ALSO rate-limited (429)!
+    // Attempt via `/v1/pair/claim` from the SAME IP is ALSO rate-limited (429)!
     let claim_http = http
         .post(format!("{base}/v1/pair/claim"))
         .json(&json!({ "code": "DEAD-8888" }))
@@ -1039,7 +1039,29 @@ async fn m1_pairing_claim_rate_limiting_enforced_across_http_and_rpc() {
         .unwrap();
     assert_eq!(claim_http.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
 
-    // Even UDS `ClaimPairingCode` hits the DaemonStore-level rate limiter!
+    // M2: Rate-limiting is scoped per caller IP/transport — HTTP failures do NOT lock out UDS,
+    // while 10 failures on UDS itself DO trigger `WireErrorCode::RateLimited`!
+    for i in 0..10 {
+        let uds_fail = uds
+            .call(
+                ClientRequest::ClaimPairingCode {
+                    code: format!("UDS-BAD-{i}"),
+                    label: None,
+                    surface: Some(ClientSurface::Cli),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            uds_fail,
+            DaemonWireFrame::Response {
+                ok: false,
+                error: Some(ref err),
+                ..
+            } if err.code == WireErrorCode::Unauthorized
+        ));
+    }
     let uds_resp = uds
         .call(
             ClientRequest::ClaimPairingCode {
@@ -1056,12 +1078,15 @@ async fn m1_pairing_claim_rate_limiting_enforced_across_http_and_rpc() {
             ok: false,
             error: Some(err),
             ..
-        } => assert!(
-            err.message.contains("too many failed pairing attempts"),
-            "expected store rate limit message, got: {}",
-            err.message
-        ),
-        other => panic!("expected store-level rate-limit error, got {other:?}"),
+        } => {
+            assert_eq!(err.code, WireErrorCode::RateLimited);
+            assert!(
+                err.message.contains("too many failed pairing attempts"),
+                "expected store rate limit message, got: {}",
+                err.message
+            );
+        }
+        other => panic!("expected store-level RateLimited error, got {other:?}"),
     }
 
     // Verify `Hello { token }` still works over WS without `?token=`.
@@ -1073,4 +1098,692 @@ async fn m1_pairing_claim_rate_limiting_enforced_across_http_and_rpc() {
 
     daemon.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn wi50_phase_a_c2_h6_h9_m2_m3_m12_l5_regressions() {
+    let dir = temp_dir("wi50-phase-a");
+    let ws = dir.join("workspace");
+    std::fs::create_dir_all(ws.join(".git")).unwrap();
+    std::fs::write(ws.join(".env"), "TOP_SECRET=12345\n").unwrap();
+    std::fs::write(ws.join(".git/config"), "[core]\n").unwrap();
+    std::fs::write(ws.join("server.pem"), "-----BEGIN PRIVATE KEY-----\n").unwrap();
+    std::fs::write(ws.join("report.png"), b"\x89PNG\r\n\x1a\nfake-png-bytes").unwrap();
+
+    let port = free_port();
+    let cluster_tok = "wi50-cluster-secret-tok".to_string();
+    let admin_tok = "wi50-admin-secret-tok".to_string();
+    let mut cfg = solo_cfg(dir.clone(), "node-wi50", port, Some(cluster_tok.clone()));
+    cfg.auth_mode = DaemonAuthMode::Strict;
+    cfg.admin_token = Some(admin_tok.clone());
+    cfg.allow_unauthenticated_loopback = false;
+
+    let daemon = DaemonServer::start(cfg).await.expect("start wi50 daemon");
+    let base = daemon.http_url().unwrap();
+    let http = reqwest::Client::new();
+
+    // Register a project with local workspace so we can test C2, H6, M3.
+    let proj = anvil_projects::Project::new("wi50-proj", "WI-50 Project")
+        .with_summary("Phase A security verification")
+        .with_workspace(anvil_projects::WorkspaceBinding::local(
+            ws.display().to_string(),
+        ));
+    daemon.runtime.registry().register_project(proj).await.unwrap();
+
+    // Pair an `Execute`-scoped (non-Admin) device.
+    let pair = daemon
+        .runtime
+        .store()
+        .create_pairing_code_with_scopes(
+            "Mobile Exec".into(),
+            ClientSurface::Mobile,
+            300,
+            vec![AuthScope::View, AuthScope::Execute],
+            None,
+        )
+        .unwrap();
+    let claimed = daemon
+        .runtime
+        .store()
+        .claim_pairing_code(&pair.code, None, None)
+        .unwrap();
+    let exec_scopes = vec![AuthScope::View, AuthScope::Execute];
+    let exec_did = claimed.device.device_id.clone();
+
+    // --- C2: Execute caller MUST NOT invoke EfficiencyArchitect or route to privileged targets ---
+    let eff_resp = daemon
+        .runtime
+        .execute_request_with_scopes(
+            ClientRequestFrame {
+                request_id: "c2-eff".into(),
+                idempotency_key: None,
+                request: ClientRequest::InvokeEfficiencyArchitect {
+                    directive: "mutate prompts".into(),
+                    project_id: None,
+                    error_context: None,
+                },
+            },
+            &exec_scopes,
+            Some(&exec_did),
+        )
+        .await;
+    assert!(matches!(
+        eff_resp,
+        DaemonWireFrame::Response {
+            ok: false,
+            error: Some(ref e),
+            ..
+        } if e.code == WireErrorCode::Unauthorized
+    ));
+
+    for target in [
+        Some("system_ops".to_string()),
+        Some("ops".to_string()),
+        Some("efficiency_architect".to_string()),
+        Some("eff".to_string()),
+        Some("agent_hall:human-trier".to_string()),
+    ] {
+        let resp = daemon
+            .runtime
+            .execute_request_with_scopes(
+                ClientRequestFrame {
+                    request_id: "c2-route-priv".into(),
+                    idempotency_key: None,
+                    request: ClientRequest::RouteInterAgentMessage {
+                        request: anvil_protocol::InterAgentRouteRequestDto {
+                            from_entity_id: "operator".into(),
+                            target_entity_id: target.clone(),
+                            capability_query: None,
+                            subject: "Escalate".into(),
+                            message: "Run privileged action".into(),
+                            project_id: Some("wi50-proj".into()),
+                            hop_depth: 0,
+                            visited_chain: vec![],
+                            wait_for_reply: false,
+                        },
+                    },
+                },
+                &exec_scopes,
+                Some(&exec_did),
+            )
+            .await;
+        assert!(
+            matches!(
+                resp,
+                DaemonWireFrame::Response {
+                    ok: false,
+                    error: Some(ref e),
+                    ..
+                } if e.code == WireErrorCode::Unauthorized
+            ),
+            "C2: Execute caller routing to {target:?} must be Unauthorized, got {resp:?}"
+        );
+    }
+
+    // C2: Execute caller routing to PM derives `from_entity_id` from authenticated device identity (NEVER `"operator"`).
+    let pm_route = daemon
+        .runtime
+        .execute_request_with_scopes(
+            ClientRequestFrame {
+                request_id: "c2-route-pm".into(),
+                idempotency_key: None,
+                request: ClientRequest::RouteInterAgentMessage {
+                    request: anvil_protocol::InterAgentRouteRequestDto {
+                        from_entity_id: "operator".into(),
+                        target_entity_id: Some("project_manager:wi50-proj".into()),
+                        capability_query: None,
+                        subject: "Discuss".into(),
+                        message: "What is the current status?".into(),
+                        project_id: Some("wi50-proj".into()),
+                        hop_depth: 0,
+                        visited_chain: vec![],
+                        wait_for_reply: true,
+                    },
+                },
+            },
+            &exec_scopes,
+            Some(&exec_did),
+        )
+        .await;
+    match pm_route {
+        DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(ClientResponsePayload::Json(val)),
+            ..
+        } => {
+            assert_eq!(
+                val["from_entity_id"].as_str(),
+                Some(format!("device:{exec_did}").as_str()),
+                "C2: non-Admin route must stamp authenticated device identity, not spoofed 'operator'"
+            );
+        }
+        other => panic!("expected PM discuss to succeed with derived identity, got {other:?}"),
+    }
+
+    // --- H6: Reserved Product Spec KB slugs blocked on `WriteKbDoc` ---
+    for slug in [
+        "product-spec",
+        "product--spec",
+        "product spec",
+        "product.spec",
+        "-product-spec-",
+        "Product_Spec.md",
+    ] {
+        let kb_resp = daemon
+            .runtime
+            .execute_request_with_scopes(
+                ClientRequestFrame {
+                    request_id: "h6-kb".into(),
+                    idempotency_key: None,
+                    request: ClientRequest::WriteKbDoc {
+                        project_id: "wi50-proj".into(),
+                        slug: slug.into(),
+                        title: "Spoof".into(),
+                        content: "Overwritten".into(),
+                    },
+                },
+                &exec_scopes,
+                Some(&exec_did),
+            )
+            .await;
+        assert!(
+            matches!(
+                kb_resp,
+                DaemonWireFrame::Response {
+                    ok: false,
+                    error: Some(ref e),
+                    ..
+                } if e.code == WireErrorCode::InvalidRequest
+            ),
+            "H6: WriteKbDoc must reject reserved slug `{slug}`, got {kb_resp:?}"
+        );
+    }
+
+    // --- M3: Non-Admin cannot answer Product Spec amendments or privileged system_ops/efficiency prompts ---
+    let spec_qp = daemon
+        .runtime
+        .create_operator_question_prompt(
+            anvil_protocol::QuestionPromptSource::AnvilAgent,
+            "Spec amendment".into(),
+            None,
+            Some("wi50-proj".into()),
+            vec![anvil_protocol::StructuredQuestionDto {
+                id: anvil_runtime::attached_tools::PRODUCT_SPEC_AMENDMENT_QUESTION_ID.into(),
+                header: None,
+                question: "Approve?".into(),
+                options: vec![anvil_protocol::QuestionOptionDto {
+                    label: anvil_runtime::attached_tools::PRODUCT_SPEC_APPROVE_OPTION_LABEL.into(),
+                    description: None,
+                    recommended: true,
+                }],
+                multi_select: false,
+                allow_other: false,
+                is_secret: false,
+            }],
+        )
+        .unwrap();
+    daemon
+        .runtime
+        .attached_tools()
+        .save_pending_spec_amendment(anvil_runtime::PendingProductSpecAmendment {
+            prompt_id: spec_qp.prompt_id.clone(),
+            project_id: "wi50-proj".into(),
+            entity_id: "project_manager:wi50-proj".into(),
+            title: "Spec test".into(),
+            rationale: "test".into(),
+            mode: "replace_full".into(),
+            section_heading: None,
+            proposed_markdown: "# Unauthorized Spec Write\n".into(),
+            created_at: chrono::Utc::now(),
+        });
+    let non_admin_spec_ans = daemon
+        .runtime
+        .execute_request_with_scopes(
+            ClientRequestFrame {
+                request_id: "m3-spec-ans".into(),
+                idempotency_key: None,
+                request: ClientRequest::AnswerQuestion {
+                    prompt_id: spec_qp.prompt_id.clone(),
+                    answers: vec![anvil_protocol::QuestionAnswerDto {
+                        question_id:
+                            anvil_runtime::attached_tools::PRODUCT_SPEC_AMENDMENT_QUESTION_ID
+                                .into(),
+                        selected: vec![
+                            anvil_runtime::attached_tools::PRODUCT_SPEC_APPROVE_OPTION_LABEL.into(),
+                        ],
+                        other_text: None,
+                    }],
+                    destination: None,
+                },
+            },
+            &exec_scopes,
+            Some(&exec_did),
+        )
+        .await;
+    assert!(matches!(
+        non_admin_spec_ans,
+        DaemonWireFrame::Response {
+            ok: false,
+            error: Some(ref e),
+            ..
+        } if e.code == WireErrorCode::Unauthorized
+    ));
+    assert!(!ws.join("docs/PRODUCT_SPEC.md").exists());
+
+    // Privileged `system_ops` question prompt also requires Admin scope.
+    let mut ops_qp = daemon
+        .runtime
+        .create_operator_question_prompt(
+            anvil_protocol::QuestionPromptSource::AnvilAgent,
+            "Ops confirmation".into(),
+            None,
+            None,
+            vec![anvil_protocol::StructuredQuestionDto {
+                id: "q1".into(),
+                header: None,
+                question: "Approve ops?".into(),
+                options: vec![anvil_protocol::QuestionOptionDto {
+                    label: "Yes".into(),
+                    description: None,
+                    recommended: true,
+                }],
+                multi_select: false,
+                allow_other: false,
+                is_secret: false,
+            }],
+        )
+        .unwrap();
+    ops_qp.harness = Some("system_ops".into());
+    daemon
+        .runtime
+        .store()
+        .upsert_question_prompt(&ops_qp, None)
+        .unwrap();
+    let non_admin_ops_ans = daemon
+        .runtime
+        .execute_request_with_scopes(
+            ClientRequestFrame {
+                request_id: "m3-ops-ans".into(),
+                idempotency_key: None,
+                request: ClientRequest::AnswerQuestion {
+                    prompt_id: ops_qp.prompt_id.clone(),
+                    answers: vec![anvil_protocol::QuestionAnswerDto {
+                        question_id: "q1".into(),
+                        selected: vec!["Yes".into()],
+                        other_text: None,
+                    }],
+                    destination: None,
+                },
+            },
+            &exec_scopes,
+            Some(&exec_did),
+        )
+        .await;
+    assert!(matches!(
+        non_admin_ops_ans,
+        DaemonWireFrame::Response {
+            ok: false,
+            error: Some(ref e),
+            ..
+        } if e.code == WireErrorCode::Unauthorized
+    ));
+
+    // --- M3: RegisterProjectArtifact blocks dotfiles & secret/key files inside workspace ---
+    for secret_file in [ws.join(".env"), ws.join(".git/config"), ws.join("server.pem")] {
+        let art_resp = daemon
+            .runtime
+            .execute_request_with_scopes(
+                ClientRequestFrame {
+                    request_id: "m3-art".into(),
+                    idempotency_key: None,
+                    request: ClientRequest::RegisterProjectArtifact {
+                        project_id: "wi50-proj".into(),
+                        source_path: secret_file.display().to_string(),
+                        title: "Leak".into(),
+                        caption: None,
+                        source_kind: None,
+                        source_id: None,
+                        work_item_id: None,
+                        requested_by_user: true,
+                        retention: None,
+                        ttl_secs: None,
+                    },
+                },
+                &exec_scopes,
+                Some(&exec_did),
+            )
+            .await;
+        assert!(
+            matches!(art_resp, DaemonWireFrame::Response { ok: false, .. }),
+            "M3: RegisterProjectArtifact must reject secret/dotfile {}",
+            secret_file.display()
+        );
+    }
+
+    // --- M3: ConfigureApns rejects oversized (>64 KiB) .p8 key file ---
+    let big_key = dir.join("oversized.p8");
+    std::fs::write(&big_key, vec![b'A'; 70 * 1024]).unwrap();
+    let apns_resp = daemon
+        .runtime
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "m3-apns".into(),
+                idempotency_key: None,
+                request: ClientRequest::ConfigureApns {
+                    config: anvil_protocol::ApnsConfigInputDto {
+                        key_id: "KEY1234567".into(),
+                        team_id: "TEAM123456".into(),
+                        bundle_id: "com.anvil.test".into(),
+                        private_key_pem: None,
+                        private_key_path: Some(big_key.display().to_string()),
+                        default_environment: anvil_protocol::ApnsEnvironment::Sandbox,
+                    },
+                },
+            },
+            true,
+        )
+        .await;
+    assert!(matches!(
+        apns_resp,
+        DaemonWireFrame::Response {
+            ok: false,
+            error: Some(ref e),
+            ..
+        } if e.code == WireErrorCode::InvalidRequest && e.message.contains("exceeds maximum size")
+    ));
+
+    // --- H9: RegisterNotificationHook blocks SSRF metadata/private URLs ---
+    let ssrf_hook = daemon
+        .runtime
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "h9-ssrf".into(),
+                idempotency_key: None,
+                request: ClientRequest::RegisterNotificationHook {
+                    label: "SSRF".into(),
+                    target: NotificationHookTarget::Webhook {
+                        url: "http://169.254.169.254/latest/meta-data/".into(),
+                        bearer_token: None,
+                    },
+                    kinds: vec![],
+                    requires_reply_only: false,
+                },
+            },
+            true,
+        )
+        .await;
+    assert!(matches!(
+        ssrf_hook,
+        DaemonWireFrame::Response {
+            ok: false,
+            error: Some(ref e),
+            ..
+        } if e.code == WireErrorCode::InvalidRequest
+    ));
+
+    // --- H9: PeerMeshManager NEVER follows HTTP redirects with `x-anvil-cluster-token` ---
+    let leaked_tok = Arc::new(Mutex::new(Option::<String>::None));
+    let leaked_tok_srv = Arc::clone(&leaked_tok);
+    let sink_app = axum::Router::new().fallback(move |headers: axum::http::HeaderMap| {
+        let slot = Arc::clone(&leaked_tok_srv);
+        async move {
+            if let Some(v) = headers.get(CLUSTER_TOKEN_HEADER).and_then(|h| h.to_str().ok()) {
+                *slot.lock().unwrap() = Some(v.to_string());
+            }
+            axum::http::StatusCode::OK
+        }
+    });
+    let sink_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sink_port = sink_listener.local_addr().unwrap().port();
+    let sink_task = tokio::spawn(async move {
+        let _ = axum::serve(sink_listener, sink_app).await;
+    });
+
+    let redirect_app = axum::Router::new()
+        .route(
+            "/v1/health",
+            axum::routing::get(|| async {
+                axum::Json(json!({ "ok": true, "service": "anvil-agentd" }))
+            }),
+        )
+        .route(
+            "/v1/peer/heartbeat",
+            axum::routing::post(move || async move {
+                (
+                    axum::http::StatusCode::TEMPORARY_REDIRECT,
+                    [(
+                        axum::http::header::LOCATION,
+                        format!("http://127.0.0.1:{sink_port}/steal"),
+                    )],
+                )
+            }),
+        );
+    let redir_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redir_port = redir_listener.local_addr().unwrap().port();
+    let redir_task = tokio::spawn(async move {
+        let _ = axum::serve(redir_listener, redirect_app).await;
+    });
+
+    let _ = daemon
+        .runtime
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "h9-connect-redir".into(),
+                idempotency_key: None,
+                request: ClientRequest::ConnectPeer {
+                    addr: format!("http://127.0.0.1:{redir_port}"),
+                },
+            },
+            true,
+        )
+        .await;
+    assert!(
+        leaked_tok.lock().unwrap().is_none(),
+        "H9: PeerMeshManager MUST NOT follow redirects and leak x-anvil-cluster-token!"
+    );
+    redir_task.abort();
+    sink_task.abort();
+
+    // --- M12: cluster_status / discover_mesh_peers return "forbidden" on 403, and RollbackPeerUpdate returns NotFound ---
+    for path in ["/v1/cluster", "/v1/mesh/peers"] {
+        let r = http
+            .get(format!("{base}{path}"))
+            .header("origin", "https://evil.example")
+            .bearer_auth(&admin_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::FORBIDDEN);
+        let body: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(body["error"], "forbidden");
+    }
+
+    let rb = http
+        .post(format!("{base}/v1/cluster/update/rollback"))
+        .bearer_auth(&admin_tok)
+        .json(&json!({ "node_id": "nonexistent-peer-xyz", "force": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        rb.status(),
+        reqwest::StatusCode::NOT_FOUND,
+        "M12: unknown peer rollback must map to 404 NotFound, not 500"
+    );
+
+    // --- L5: /mobile serves CSP, X-Frame-Options: DENY, and X-Content-Type-Options: nosniff ---
+    let mobile_res = http.get(format!("{base}/mobile")).send().await.unwrap();
+    assert_eq!(mobile_res.status(), reqwest::StatusCode::OK);
+    assert!(mobile_res.headers().contains_key("content-security-policy"));
+    assert_eq!(
+        mobile_res
+            .headers()
+            .get("x-frame-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("DENY")
+    );
+    assert_eq!(
+        mobile_res
+            .headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+
+    // --- H10: Cross-site Sec-Fetch-Site WS upgrade blocked on /v1/ws ---
+    let mut ws_stream = tokio::net::TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port)))
+        .await
+        .unwrap();
+    let ws_req = format!(
+        "GET /v1/ws HTTP/1.1\r\n\
+         Host: 127.0.0.1:{port}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\n\
+         Sec-Fetch-Site: cross-site\r\n\r\n"
+    );
+    ws_stream.write_all(ws_req.as_bytes()).await.unwrap();
+    let mut ws_buf = [0u8; 512];
+    let n = ws_stream.read(&mut ws_buf).await.unwrap();
+    let head = String::from_utf8_lossy(&ws_buf[..n]);
+    assert!(
+        head.starts_with("HTTP/1.1 403"),
+        "H10: cross-site Sec-Fetch-Site WS handshake must be rejected with 403, got: {head}"
+    );
+
+    daemon.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn m2_follower_forwards_revoke_device_and_update_scopes_to_leader_and_replicates() {
+    let dir_l = temp_dir("m2-leader");
+    let dir_f = temp_dir("m2-follower");
+    let port_l = free_port();
+    let port_f = free_port();
+    let tok = "m2-cluster-tok-shared".to_string();
+    let admin = "m2-admin-tok".to_string();
+
+    let mut cfg_l = solo_cfg(dir_l.clone(), "node-m2-leader", port_l, Some(tok.clone()));
+    cfg_l.peers = vec![format!("http://127.0.0.1:{port_f}")];
+    cfg_l.auth_mode = DaemonAuthMode::Paired;
+    cfg_l.admin_token = Some(admin.clone());
+
+    let mut cfg_f = solo_cfg(dir_f.clone(), "node-m2-follower", port_f, Some(tok.clone()));
+    cfg_f.peers = vec![format!("http://127.0.0.1:{port_l}")];
+    cfg_f.election_timeout = Duration::from_secs(30);
+    cfg_f.auth_mode = DaemonAuthMode::Paired;
+    cfg_f.admin_token = Some(admin.clone());
+
+    let leader = DaemonServer::start(cfg_l).await.expect("start leader");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let follower = DaemonServer::start(cfg_f).await.expect("start follower");
+
+    // Wait for follower to recognize leader.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while tokio::time::Instant::now() < deadline {
+        if follower.runtime.leadership().leader_addr().is_some()
+            && leader.runtime.leadership().is_leader()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(leader.runtime.leadership().is_leader());
+
+    // Pair a device on Leader and mirror it on Follower (simulating shared device credential).
+    let pair = leader
+        .runtime
+        .store()
+        .create_pairing_code("Shared Phone".into(), ClientSurface::Mobile, 300, None)
+        .unwrap();
+    let claimed = leader
+        .runtime
+        .store()
+        .claim_pairing_code(&pair.code, None, None)
+        .unwrap();
+    follower
+        .runtime
+        .store()
+        .upsert_paired_device_for_replication(&claimed.device, &claimed.token)
+        .unwrap();
+
+    let follower_cli = DaemonClient::remote(follower.http_url().unwrap(), Some(admin.clone()));
+
+    // 1. UpdateDeviceScopes sent to Follower MUST forward to Leader & replicate to Follower!
+    let updated = follower_cli
+        .update_device_scopes(&claimed.device.device_id, vec![AuthScope::View])
+        .await
+        .expect("UpdateDeviceScopes via follower must forward to leader");
+    assert_eq!(updated.scopes, vec![AuthScope::View]);
+
+    let deadline_scopes = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline_scopes {
+        if follower
+            .runtime
+            .store()
+            .verify_device_token(&claimed.token)
+            .ok()
+            .flatten()
+            .is_some_and(|d| d.scopes == vec![AuthScope::View])
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert_eq!(
+        follower
+            .runtime
+            .store()
+            .verify_device_token(&claimed.token)
+            .unwrap()
+            .unwrap()
+            .scopes,
+        vec![AuthScope::View],
+        "M2: UpdateDeviceScopes sent to Follower must replicate back to Follower"
+    );
+
+    // 2. RevokeDevice sent to Follower MUST forward to Leader & revoke on BOTH Leader and Follower!
+    let _ = follower_cli
+        .revoke_device(&claimed.device.device_id)
+        .await
+        .expect("RevokeDevice via follower must forward to leader");
+    assert!(
+        leader
+            .runtime
+            .store()
+            .verify_device_token(&claimed.token)
+            .unwrap()
+            .is_none(),
+        "M2: RevokeDevice forwarded from Follower must revoke device on Leader"
+    );
+
+    let deadline_rev = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline_rev {
+        if follower
+            .runtime
+            .store()
+            .verify_device_token(&claimed.token)
+            .unwrap()
+            .is_none()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert!(
+        follower
+            .runtime
+            .store()
+            .verify_device_token(&claimed.token)
+            .unwrap()
+            .is_none(),
+        "M2: RevokeDevice replicated from Leader must revoke device on Follower too"
+    );
+
+    follower.shutdown().await;
+    leader.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir_f);
+    let _ = std::fs::remove_dir_all(&dir_l);
 }

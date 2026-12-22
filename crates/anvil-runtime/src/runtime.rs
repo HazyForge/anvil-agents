@@ -2312,6 +2312,8 @@ impl AnvilRuntime {
         verify_snapshot_completeness(&snapshot)?;
         let expected_msgs = snapshot.messages_json.len();
         let expected_events = snapshot.events.len();
+        let snapshot_revoked_device_ids = snapshot.revoked_device_ids;
+        let snapshot_device_scopes = snapshot.device_scopes;
 
         let mut parsed_msgs = Vec::with_capacity(expected_msgs);
         for (idx, v) in snapshot.messages_json.into_iter().enumerate() {
@@ -3158,6 +3160,17 @@ impl AnvilRuntime {
         self.pending_builder_questions.lock().await.clear();
         self.set_state_epoch(target_epoch);
         self.leadership.clear_pending_reconciliation();
+
+        for (device_id, scopes) in snapshot_device_scopes {
+            let _ = self
+                .daemon_store
+                .update_device_scopes(&device_id, scopes.clone());
+            self.update_active_session_scopes(&device_id, &scopes);
+        }
+        for device_id in snapshot_revoked_device_ids {
+            let _ = self.daemon_store.revoke_device(&device_id);
+            let _ = self.disconnect_device_sessions(&device_id);
+        }
 
         self.spawn_background_loops(
             burst_rx,
@@ -12045,6 +12058,24 @@ impl AnvilRuntime {
         caller_scopes: &[AuthScope],
         caller_device_id: Option<&str>,
     ) -> DaemonWireFrame {
+        Box::pin(self.execute_request_with_scopes_and_caller(
+            frame,
+            caller_scopes,
+            caller_device_id,
+            None,
+        ))
+        .await
+    }
+
+    /// Execute a client RPC enforcing [`AuthScope`] permissions, quorum authority, and
+    /// per-caller rate-limit scoping (`M2`, e.g. `"ip:<addr>"` or `"uds"`).
+    pub async fn execute_request_with_scopes_and_caller(
+        &self,
+        frame: ClientRequestFrame,
+        caller_scopes: &[AuthScope],
+        caller_device_id: Option<&str>,
+        caller_rate_limit_key: Option<&str>,
+    ) -> DaemonWireFrame {
         let req_id = frame.request_id.clone();
 
         // ANV-04: Enforce fine-grained View / Execute / Admin permission separation.
@@ -12189,6 +12220,7 @@ impl AnvilRuntime {
                 frame.request,
                 is_admin,
                 caller_device_id,
+                caller_rate_limit_key,
             )
             .await;
 
@@ -12223,6 +12255,7 @@ impl AnvilRuntime {
         request: ClientRequest,
         trusted_local: bool,
         caller_device_id: Option<&str>,
+        caller_rate_limit_key: Option<&str>,
     ) -> DaemonWireFrame {
         match request {
             req @ (ClientRequest::Hello { .. }
@@ -12397,6 +12430,7 @@ impl AnvilRuntime {
                     req,
                     trusted_local,
                     caller_device_id,
+                    caller_rate_limit_key,
                 ))
                 .await
             }
@@ -13158,7 +13192,12 @@ impl AnvilRuntime {
                 answers,
                 destination,
             } => match self
-                .answer_question_prompt(&prompt_id, answers, destination.as_deref())
+                .answer_question_prompt_with_auth(
+                    &prompt_id,
+                    answers,
+                    destination.as_deref(),
+                    trusted_local,
+                )
                 .await
             {
                 Ok(prompt) => {
@@ -14340,6 +14379,18 @@ impl AnvilRuntime {
                 title,
                 content,
             } => {
+                // H6: Enforce reserved Product Spec KB slug guard on `WriteKbDoc` so non-Admin
+                // callers cannot overwrite `product-spec` (or separator variants like
+                // `product--spec`, `product spec`, `product.spec`, `-product-spec-`).
+                if anvil_projects::is_reserved_product_spec_kb_slug(&slug) {
+                    return DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(
+                            WireErrorCode::InvalidRequest,
+                            "KB slug 'product-spec' is reserved for the operator-owned Product Spec; use UpdateProjectProductSpec (Admin) or manage_product_spec instead",
+                        ),
+                    );
+                }
                 let pid = ProjectId::new(project_id);
                 match self.registry().write_kb(&pid, &slug, &title, &content).await {
                     Ok(doc) => {
@@ -14699,6 +14750,7 @@ impl AnvilRuntime {
         request: ClientRequest,
         trusted_local: bool,
         caller_device_id: Option<&str>,
+        caller_rate_limit_key: Option<&str>,
     ) -> DaemonWireFrame {
         match request {
             ClientRequest::ListAgentProfiles { project_id } => {
@@ -16005,15 +16057,18 @@ impl AnvilRuntime {
                 code,
                 label,
                 surface,
-            } => match self.daemon_store.claim_pairing_code(&code, label, surface) {
-                Ok(claimed) => {
-                    DaemonWireFrame::ok(req_id, ClientResponsePayload::ClaimedDevice(claimed))
+            } => {
+                let bucket = caller_rate_limit_key.unwrap_or("default");
+                match self
+                    .daemon_store
+                    .claim_pairing_code_for_caller(&code, label, surface, bucket)
+                {
+                    Ok(claimed) => {
+                        DaemonWireFrame::ok(req_id, ClientResponsePayload::ClaimedDevice(claimed))
+                    }
+                    Err(err) => DaemonWireFrame::err(req_id, runtime_err_to_wire(err)),
                 }
-                Err(err) => DaemonWireFrame::err(
-                    req_id,
-                    WireError::new(WireErrorCode::Unauthorized, err.to_string()),
-                ),
-            },
+            }
             ClientRequest::ListDevices => match self.daemon_store.list_devices() {
                 Ok(devices) => {
                     DaemonWireFrame::ok(req_id, ClientResponsePayload::Devices { devices })
@@ -16027,6 +16082,10 @@ impl AnvilRuntime {
                 match self.daemon_store.update_device_scopes(&device_id, scopes) {
                     Ok(Some(updated)) => {
                         self.update_active_session_scopes(&device_id, &updated.scopes);
+                        let _ = self.emit_event(DaemonEvent::DeviceScopesUpdated {
+                            device_id: device_id.clone(),
+                            scopes: updated.scopes.clone(),
+                        });
                         DaemonWireFrame::ok(req_id, ClientResponsePayload::Device(updated))
                     }
                     Ok(None) => DaemonWireFrame::err(
@@ -16109,21 +16168,35 @@ impl AnvilRuntime {
                 target,
                 kinds,
                 requires_reply_only,
-            } => match self.daemon_store.register_notification_hook(
-                label,
-                target,
-                kinds,
-                requires_reply_only,
-            ) {
-                Ok(hook) => DaemonWireFrame::ok(
-                    req_id,
-                    ClientResponsePayload::NotificationHook(hook.redacted()),
-                ),
-                Err(err) => DaemonWireFrame::err(
-                    req_id,
-                    WireError::new(WireErrorCode::Internal, err.to_string()),
-                ),
-            },
+            } => {
+                // H9: Validate webhook URLs against SSRF / bad scheme policy at registration time.
+                if let anvil_protocol::NotificationHookTarget::Webhook { ref url, .. } = target
+                    && let Err(err) = crate::notifications::validate_notification_webhook_url(
+                        url,
+                        crate::notifications::allow_private_webhooks_from_env(),
+                    )
+                {
+                    return DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::InvalidRequest, err),
+                    );
+                }
+                match self.daemon_store.register_notification_hook(
+                    label,
+                    target,
+                    kinds,
+                    requires_reply_only,
+                ) {
+                    Ok(hook) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::NotificationHook(hook.redacted()),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::Internal, err.to_string()),
+                    ),
+                }
+            }
             ClientRequest::ListNotificationHooks => {
                 match self.daemon_store.list_notification_hooks() {
                     Ok(hooks) => DaemonWireFrame::ok(
@@ -16349,7 +16422,24 @@ impl AnvilRuntime {
                     WireError::new(WireErrorCode::Internal, err.to_string()),
                 ),
             },
-            ClientRequest::ConfigureApns { config } => {
+            ClientRequest::ConfigureApns { mut config } => {
+                // M3: Enforce sandbox boundary on APNs `.p8` key file paths when enabled.
+                if let Some(raw_path) = config
+                    .private_key_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    match self.enforce_sandbox_path_if_enabled(raw_path) {
+                        Ok(checked) => config.private_key_path = Some(checked),
+                        Err(msg) => {
+                            return DaemonWireFrame::err(
+                                req_id,
+                                WireError::new(WireErrorCode::Unauthorized, msg),
+                            );
+                        }
+                    }
+                }
                 match self.inbox_push.configure_apns(config) {
                     Ok(mut apns) => {
                         apns.registered_device_count = self
@@ -16468,13 +16558,22 @@ impl AnvilRuntime {
                 )
             }
             ClientRequest::RouteInterAgentMessage { request } => {
-                let msg = crate::agent_router::route_inter_agent_message(self, request).await;
-                DaemonWireFrame::ok(
-                    req_id,
-                    ClientResponsePayload::Json(
-                        serde_json::to_value(msg).unwrap_or_else(|_| json!({})),
-                    ),
+                match crate::agent_router::route_inter_agent_message_for_client(
+                    self,
+                    request,
+                    trusted_local,
+                    caller_device_id,
                 )
+                .await
+                {
+                    Ok(msg) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::Json(
+                            serde_json::to_value(msg).unwrap_or_else(|_| json!({})),
+                        ),
+                    ),
+                    Err(err) => DaemonWireFrame::err(req_id, err),
+                }
             }
             ClientRequest::ListInterAgentMessages { entity_id, limit } => {
                 let lim = limit.clamp(1, 200);
@@ -16630,6 +16729,15 @@ impl AnvilRuntime {
                 let pid = ProjectId::new(&project_id);
                 match self.registry().get_project(&pid).await {
                     Ok(Some(project)) => {
+                        if let Some(root) = project.local_repo_path()
+                            && let Err(msg) =
+                                self.enforce_sandbox_path_if_enabled(&root.to_string_lossy())
+                        {
+                            return DaemonWireFrame::err(
+                                req_id,
+                                WireError::new(WireErrorCode::Unauthorized, msg),
+                            );
+                        }
                         let spec = anvil_projects::resolve_project_product_spec(
                             &project,
                             self.registry().kb().as_ref(),
@@ -16669,6 +16777,15 @@ impl AnvilRuntime {
                 let pid = ProjectId::new(&project_id);
                 match self.registry().get_project(&pid).await {
                     Ok(Some(project)) => {
+                        if let Some(root) = project.local_repo_path()
+                            && let Err(msg) =
+                                self.enforce_sandbox_path_if_enabled(&root.to_string_lossy())
+                        {
+                            return DaemonWireFrame::err(
+                                req_id,
+                                WireError::new(WireErrorCode::Unauthorized, msg),
+                            );
+                        }
                         match anvil_projects::write_project_product_spec(
                             &project,
                             self.registry().kb().as_ref(),
@@ -17645,14 +17762,16 @@ impl AnvilRuntime {
                 "delivered_at": ts.to_rfc3339(),
             }));
         }
-        let revoked_device_ids: Vec<String> = self
-            .daemon_store
-            .list_devices()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|d| d.revoked_at.is_some())
-            .map(|d| d.device_id)
-            .collect();
+        let listed_devices = self.daemon_store.list_devices().unwrap_or_default();
+        let mut revoked_device_ids = Vec::new();
+        let mut device_scopes = BTreeMap::new();
+        for d in listed_devices {
+            if d.revoked_at.is_some() {
+                revoked_device_ids.push(d.device_id);
+            } else {
+                device_scopes.insert(d.device_id, d.scopes);
+            }
+        }
         let workspace_sync_conflicts = self.list_workspace_sync_conflicts(None);
 
         let mut messages_json = Vec::with_capacity(messages.len());
@@ -17703,6 +17822,7 @@ impl AnvilRuntime {
             placement_decisions_json,
             completion_notifications_json,
             revoked_device_ids,
+            device_scopes,
         })
     }
 
@@ -17933,6 +18053,12 @@ impl AnvilRuntime {
             let _ = self.emit_event(DaemonEvent::BuildingModelsUpdated { models: restored });
         }
 
+        for (device_id, scopes) in snapshot.device_scopes {
+            let _ = self
+                .daemon_store
+                .update_device_scopes(&device_id, scopes.clone());
+            self.update_active_session_scopes(&device_id, &scopes);
+        }
         for device_id in snapshot.revoked_device_ids {
             let _ = self.daemon_store.revoke_device(&device_id);
             let _ = self.disconnect_device_sessions(&device_id);
@@ -18886,6 +19012,12 @@ impl AnvilRuntime {
             DaemonEvent::DeviceRevoked { device_id } => {
                 let _ = self.daemon_store.revoke_device(device_id);
                 let _ = self.disconnect_device_sessions(device_id);
+            }
+            DaemonEvent::DeviceScopesUpdated { device_id, scopes } => {
+                let _ = self
+                    .daemon_store
+                    .update_device_scopes(device_id, scopes.clone());
+                self.update_active_session_scopes(device_id, scopes);
             }
             _ => {}
         }
@@ -24573,8 +24705,10 @@ fn runtime_err_to_wire(err: RuntimeError) -> WireError {
     match err {
         RuntimeError::InvalidArgument(msg) => WireError::new(WireErrorCode::InvalidRequest, msg),
         RuntimeError::Unauthorized(msg) => WireError::new(WireErrorCode::Unauthorized, msg),
+        RuntimeError::RateLimited(msg) => WireError::new(WireErrorCode::RateLimited, msg),
         RuntimeError::NotFound(msg) => WireError::new(WireErrorCode::NotFound, msg),
         RuntimeError::NotLeader(msg) => WireError::new(WireErrorCode::NotLeader, msg),
+        RuntimeError::Conflict(msg) => WireError::new(WireErrorCode::Conflict, msg),
         other => WireError::new(WireErrorCode::Internal, other.to_string()),
     }
 }
@@ -24707,7 +24841,6 @@ pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
         | ClientRequest::PurgeExpiredArtifacts { .. }
         | ClientRequest::SubmitArtifactFeedback { .. }
         | ClientRequest::RouteInterAgentMessage { .. }
-        | ClientRequest::InvokeEfficiencyArchitect { .. }
         | ClientRequest::SendChatAside { .. }
         | ClientRequest::ClearChatAside { .. }
         | ClientRequest::RegisterPushToken { .. }
@@ -24765,6 +24898,7 @@ pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
         | ClientRequest::UpdateClusterUpdatePolicy { .. }
         | ClientRequest::TriggerClusterUpdateRollout { .. }
         | ClientRequest::RollbackPeerUpdate { .. }
+        | ClientRequest::InvokeEfficiencyArchitect { .. }
         | ClientRequest::UpsertPromptOverride { .. }
         | ClientRequest::RevertPromptOverride { .. }
         | ClientRequest::CreateCustomEntity { .. }
@@ -24881,6 +25015,8 @@ pub fn request_requires_leader(req: &ClientRequest) -> bool {
             | ClientRequest::TriggerGoalDirectorSweep { .. }
             | ClientRequest::VetoGoalDispatch { .. }
             | ClientRequest::ExecuteGoalDispatchNow { .. }
+            | ClientRequest::UpdateDeviceScopes { .. }
+            | ClientRequest::RevokeDevice { .. }
             | ClientRequest::RegisterNotificationHook { .. }
             | ClientRequest::RemoveNotificationHook { .. }
             | ClientRequest::RegisterPushToken { .. }
@@ -26036,6 +26172,17 @@ impl AnvilRuntime {
         answers: Vec<QuestionAnswerDto>,
         destination_override: Option<&str>,
     ) -> Result<QuestionPromptDto> {
+        self.answer_question_prompt_with_auth(prompt_id, answers, destination_override, true)
+            .await
+    }
+
+    pub async fn answer_question_prompt_with_auth(
+        &self,
+        prompt_id: &str,
+        answers: Vec<QuestionAnswerDto>,
+        destination_override: Option<&str>,
+        caller_is_admin: bool,
+    ) -> Result<QuestionPromptDto> {
         let mut prompt = self
             .daemon_store
             .get_question_prompt(prompt_id)?
@@ -26047,6 +26194,25 @@ impl AnvilRuntime {
                 "question prompt '{prompt_id}' is already {}",
                 prompt.status.as_str()
             )));
+        }
+
+        // M3: Require `AuthScope::Admin` before answering Question Cards that write Product Spec
+        // amendments or trigger `operator_approved=true` privileged control-plane routing
+        // (`system_ops` / `efficiency_architect`).
+        if !caller_is_admin {
+            if self.attached_tools.has_pending_spec_amendment(prompt_id) {
+                return Err(RuntimeError::Unauthorized(
+                    "answering a Product Spec amendment proposal requires 'admin' scope"
+                        .to_string(),
+                ));
+            }
+            if let Some(cp_target) = resolve_control_plane_question_target(&prompt)
+                && matches!(cp_target, "system_ops" | "efficiency_architect")
+            {
+                return Err(RuntimeError::Unauthorized(format!(
+                    "answering a privileged '{cp_target}' control-plane question requires 'admin' scope"
+                )));
+            }
         }
 
         let dest = destination_override
@@ -26210,6 +26376,9 @@ impl AnvilRuntime {
                     sib.resolved_by = Some("inbox_ingress_dedup".to_string());
                     sib.resolved_at = Some(now_clean);
                     let _ = self.daemon_store.upsert_question_prompt(&sib, None);
+                    let _ = self
+                        .attached_tools
+                        .remove_pending_spec_amendment(&sib.prompt_id);
                     if let Ok(Some(sib_mid)) =
                         self.daemon_store.find_message_id_for_prompt(&sib.prompt_id)
                         && let Ok(Some(sib_dest)) =
@@ -26610,6 +26779,7 @@ impl AnvilRuntime {
         prompt.resolved_by = Some("user".to_string());
         prompt.resolved_at = Some(Utc::now());
         self.daemon_store.upsert_question_prompt(&prompt, None)?;
+        let _ = self.attached_tools.remove_pending_spec_amendment(prompt_id);
 
         if let Ok(Some(msg_id)) = self.daemon_store.find_message_id_for_prompt(prompt_id)
             && let Ok(Some(pending_dest)) = self.daemon_store.resolve_pending_reply(&msg_id)
@@ -26660,6 +26830,9 @@ impl AnvilRuntime {
                     sib.resolved_by = Some("inbox_ingress_dedup".to_string());
                     sib.resolved_at = Some(now_clean);
                     let _ = self.daemon_store.upsert_question_prompt(&sib, None);
+                    let _ = self
+                        .attached_tools
+                        .remove_pending_spec_amendment(&sib.prompt_id);
                     if let Ok(Some(sib_mid)) =
                         self.daemon_store.find_message_id_for_prompt(&sib.prompt_id)
                         && let Ok(Some(sib_dest)) =

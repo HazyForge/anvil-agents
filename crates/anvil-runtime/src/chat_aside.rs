@@ -255,18 +255,40 @@ async fn resolve_workspace_root(runtime: &AnvilRuntime, project_id: Option<&str>
 
 /// Strictly jail a relative file path inside `root` and refuse sensitive secret/key files.
 fn resolve_jailed_file(root: &Path, rel_path: &str) -> std::result::Result<PathBuf, String> {
+    resolve_jailed_entry(root, rel_path, false)
+}
+
+/// Strictly jail a relative path (file or directory) inside `root` and refuse dotfiles/secrets (`H7`).
+fn resolve_jailed_entry(
+    root: &Path,
+    rel_path: &str,
+    allow_dir: bool,
+) -> std::result::Result<PathBuf, String> {
     let trimmed = rel_path.trim().trim_start_matches("./");
     if trimmed.is_empty() {
         return Err("path must not be empty".to_string());
     }
+    if trimmed.contains('\0') || trimmed.chars().any(|c| c.is_control()) {
+        return Err("ACCESS DENIED: path contains control characters".to_string());
+    }
+    if trimmed.starts_with('-') {
+        return Err("ACCESS DENIED: path must not start with '-'".to_string());
+    }
+    let raw_p = Path::new(trimmed);
+    if raw_p.is_absolute() || trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return Err(format!("ACCESS DENIED: `{trimmed}` must be a workspace-relative path"));
+    }
+    for comp in raw_p.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err(format!(
+                "ACCESS DENIED: `{trimmed}` must not contain `..` traversal segments"
+            ));
+        }
+    }
     let root_canon = root
         .canonicalize()
         .map_err(|e| format!("workspace root inaccessible: {e}"))?;
-    let candidate = if Path::new(trimmed).is_absolute() {
-        PathBuf::from(trimmed)
-    } else {
-        root_canon.join(trimmed)
-    };
+    let candidate = root_canon.join(raw_p);
     let file_canon = candidate
         .canonicalize()
         .map_err(|e| format!("cannot open `{trimmed}`: {e}"))?;
@@ -276,22 +298,121 @@ fn resolve_jailed_file(root: &Path, rel_path: &str) -> std::result::Result<PathB
             root_canon.display()
         ));
     }
-    let file_name_lower = file_canon
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if file_name_lower == ".env"
-        || file_name_lower.starts_with(".env.")
-        || file_name_lower.contains("secret")
-        || file_name_lower.ends_with(".pem")
-        || file_name_lower.ends_with(".key")
-    {
-        return Err(format!(
-            "ACCESS DENIED: refusing to read potentially sensitive file `{trimmed}`"
-        ));
+    if !allow_dir && !file_canon.is_file() {
+        return Err(format!("ACCESS DENIED: `{trimmed}` is not a regular file"));
+    }
+    if let Ok(rel_canon) = file_canon.strip_prefix(&root_canon) {
+        for comp in rel_canon.components() {
+            if let std::path::Component::Normal(seg) = comp {
+                let s = seg.to_string_lossy().to_ascii_lowercase();
+                if is_sensitive_path_segment(&s) {
+                    return Err(format!(
+                        "ACCESS DENIED: refusing to access potentially sensitive path `{trimmed}`"
+                    ));
+                }
+            }
+        }
     }
     Ok(file_canon)
+}
+
+fn is_sensitive_path_segment(seg_lower: &str) -> bool {
+    seg_lower == ".env"
+        || seg_lower.starts_with(".env.")
+        || seg_lower == ".git"
+        || seg_lower == ".ssh"
+        || seg_lower == ".aws"
+        || seg_lower.starts_with('.')
+        || seg_lower.contains("secret")
+        || seg_lower.ends_with(".pem")
+        || seg_lower.ends_with(".key")
+        || seg_lower.ends_with(".p8")
+        || seg_lower.ends_with(".p12")
+        || seg_lower.ends_with(".pfx")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ValidatedSearchScope {
+    None,
+    Glob(String),
+    RelativePath(PathBuf),
+}
+
+/// Validate and jail `search_codebase` (`t_search`) `path_glob` inputs (`H7`):
+/// - Rejects absolute paths, `..`, leading `-`, leading `!`, control characters, and secret/dotfile globs.
+/// - Resolves non-glob paths through canonical workspace containment (`resolve_jailed_entry`) and
+///   optional sandbox verification (`enforce_sandbox_path_if_enabled`).
+pub(crate) fn validate_search_path_glob(
+    rt: &AnvilRuntime,
+    root: &Path,
+    raw_glob: Option<&str>,
+) -> std::result::Result<(PathBuf, ValidatedSearchScope), String> {
+    let root_canon = root
+        .canonicalize()
+        .map_err(|e| format!("workspace root inaccessible: {e}"))?;
+    rt.enforce_sandbox_path_if_enabled(&root_canon.to_string_lossy())?;
+
+    let Some(raw) = raw_glob.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok((root_canon, ValidatedSearchScope::None));
+    };
+    if raw.contains('\0') || raw.chars().any(|c| c.is_control()) {
+        return Err("ACCESS DENIED: path_glob contains control characters".to_string());
+    }
+    if raw.starts_with('-') || raw.starts_with('!') {
+        return Err(format!(
+            "ACCESS DENIED: path_glob `{raw}` must not begin with `-` or `!`"
+        ));
+    }
+    let normalized = raw.replace('\\', "/");
+    let stripped = normalized.trim_start_matches("./");
+    if stripped.is_empty()
+        || Path::new(stripped).is_absolute()
+        || stripped.starts_with('/')
+        || (stripped.len() >= 2 && stripped.as_bytes()[1] == b':')
+    {
+        return Err(format!(
+            "ACCESS DENIED: path_glob `{raw}` must be a workspace-relative path or glob"
+        ));
+    }
+    for seg in stripped.split('/') {
+        if seg == ".." {
+            return Err(format!(
+                "ACCESS DENIED: path_glob `{raw}` must not traverse outside workspace via `..`"
+            ));
+        }
+        let seg_lower = seg.to_ascii_lowercase();
+        if seg_lower.starts_with('.')
+            || seg_lower.contains(".env")
+            || seg_lower.contains("secret")
+            || seg_lower.contains(".git")
+            || seg_lower.contains(".ssh")
+            || seg_lower.ends_with(".pem")
+            || seg_lower.ends_with(".key")
+            || seg_lower.ends_with(".p8")
+        {
+            return Err(format!(
+                "ACCESS DENIED: refusing dotfile or secret path_glob `{raw}`"
+            ));
+        }
+    }
+
+    let is_glob = stripped.contains('*')
+        || stripped.contains('?')
+        || stripped.contains('[')
+        || stripped.contains(']')
+        || stripped.contains('{')
+        || stripped.contains('}');
+    if is_glob {
+        return Ok((root_canon, ValidatedSearchScope::Glob(stripped.to_string())));
+    }
+
+    let jailed = resolve_jailed_entry(&root_canon, stripped, true)?;
+    rt.enforce_sandbox_path_if_enabled(&jailed.to_string_lossy())?;
+    let rel = jailed
+        .strip_prefix(&root_canon)
+        .map(Path::to_path_buf)
+        .map_err(|_| "ACCESS DENIED: search path escapes workspace root".to_string())?;
+    Ok((root_canon, ValidatedSearchScope::RelativePath(rel)))
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -690,46 +811,81 @@ impl<M: Model + Clone + 'static> HarnessChatAsideAgent<M> {
                             .and_then(Value::as_u64)
                             .unwrap_or(30)
                             .clamp(1, 60) as usize;
-                        let glob = args
+                        let raw_glob = args
                             .get("path_glob")
                             .and_then(Value::as_str)
                             .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string);
+                            .filter(|s| !s.is_empty());
+                        let (canon_root, scope) = match validate_search_path_glob(&rt, &root, raw_glob) {
+                            Ok(v) => v,
+                            Err(err) => return Ok(ToolOutput::error(err)),
+                        };
                         push_inspected_source(&sources, format!("{resolved_pid}:rg({query})"));
 
                         let mut cmd = tokio::process::Command::new("rg");
-                        cmd.current_dir(&root)
+                        crate::ops_code::apply_scrubbed_process_env(&mut cmd);
+                        anvil_cli_runtime::configure_process_group(&mut cmd);
+                        cmd.current_dir(&canon_root)
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::piped())
+                            .stderr(std::process::Stdio::piped())
+                            .kill_on_drop(true)
                             .arg("--line-number")
                             .arg("--no-heading")
                             .arg("--color=never")
                             .arg("--max-count")
                             .arg("6")
                             .arg("--max-columns")
-                            .arg("220")
-                            .arg("--glob")
+                            .arg("220");
+                        // H7: Apply any user `--glob` BEFORE negative secret/dotfile `--glob`
+                        // filters so ripgrep's last-match-wins precedence can NEVER re-include
+                        // `.env*`, secrets, keys, or `.git/**`.
+                        if let ValidatedSearchScope::Glob(ref g) = scope {
+                            cmd.arg("--glob").arg(g);
+                        }
+                        cmd.arg("--glob")
                             .arg("!**/.env*")
                             .arg("--glob")
                             .arg("!**/*secret*")
                             .arg("--glob")
+                            .arg("!**/*.pem")
+                            .arg("--glob")
+                            .arg("!**/*.key")
+                            .arg("--glob")
+                            .arg("!**/*.p8")
+                            .arg("--glob")
+                            .arg("!**/.git/**")
+                            .arg("--glob")
                             .arg("!target/**")
                             .arg("--glob")
                             .arg("!node_modules/**");
-                        if let Some(ref g) = glob {
-                            if g.contains('*') {
-                                cmd.arg("--glob").arg(g);
-                            }
-                        }
                         cmd.arg("--").arg(query);
-                        if let Some(ref g) = glob
-                            && !g.contains('*')
+                        if let ValidatedSearchScope::RelativePath(ref rel) = scope
+                            && !rel.as_os_str().is_empty()
                         {
-                            cmd.arg(g);
+                            cmd.arg(rel);
                         }
 
-                        match tokio::time::timeout(Duration::from_secs(10), cmd.output()).await {
-                            Ok(Ok(out)) => {
-                                let stdout = String::from_utf8_lossy(&out.stdout);
+                        let mut child = match cmd.spawn() {
+                            Ok(c) => c,
+                            Err(e) => return Ok(ToolOutput::error(format!("rg execution failed: {e}"))),
+                        };
+                        let child_pid = child.id();
+                        let mut pg_guard = anvil_cli_runtime::ProcessGroupKillGuard::new(child_pid);
+                        let out_res = tokio::time::timeout(Duration::from_secs(10), async {
+                            use tokio::io::AsyncReadExt;
+                            let mut stdout_buf = Vec::new();
+                            if let Some(out) = child.stdout.take() {
+                                let _ = out.take(256 * 1024).read_to_end(&mut stdout_buf).await;
+                            }
+                            let _ = child.wait().await;
+                            stdout_buf
+                        })
+                        .await;
+                        match out_res {
+                            Ok(stdout_bytes) => {
+                                pg_guard.disarm();
+                                let stdout = String::from_utf8_lossy(&stdout_bytes);
                                 let lines: Vec<&str> = stdout.lines().take(max_matches).collect();
                                 if lines.is_empty() {
                                     Ok(ToolOutput::text(format!(
@@ -739,8 +895,13 @@ impl<M: Model + Clone + 'static> HarnessChatAsideAgent<M> {
                                     Ok(ToolOutput::text(truncate_chars(&lines.join("\n"), 8000)))
                                 }
                             }
-                            Ok(Err(e)) => Ok(ToolOutput::error(format!("rg execution failed: {e}"))),
-                            Err(_) => Ok(ToolOutput::error("rg search timed out after 10s")),
+                            Err(_) => {
+                                if let Some(pid) = child_pid {
+                                    anvil_cli_runtime::kill_process_group(pid);
+                                }
+                                pg_guard.disarm();
+                                Ok(ToolOutput::error("rg search timed out after 10s"))
+                            }
                         }
                     }
                 },
@@ -790,6 +951,9 @@ impl<M: Model + Clone + 'static> HarnessChatAsideAgent<M> {
                             Ok(p) => p,
                             Err(err) => return Ok(ToolOutput::error(err)),
                         };
+                        if let Err(err) = rt.enforce_sandbox_path_if_enabled(&file_path.to_string_lossy()) {
+                            return Ok(ToolOutput::error(err));
+                        }
                         let meta = match std::fs::metadata(&file_path) {
                             Ok(m) => m,
                             Err(e) => return Ok(ToolOutput::error(format!("stat failed: {e}"))),
@@ -1586,5 +1750,69 @@ mod tests {
 
         assert!(clear_chat_aside_thread(&rt, &first.thread_id));
         assert!(list_chat_aside_threads(&rt, Some("local_chat"), 20).is_empty());
+    }
+
+    #[tokio::test]
+    async fn h7_validate_search_path_glob_blocks_escapes_flags_and_secret_globs() {
+        let tmp = std::env::temp_dir().join(format!(
+            "anvil-aside-h7-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let ws = tmp.join("repo");
+        let outside = tmp.join("outside.txt");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        std::fs::write(ws.join(".env"), "API_KEY=secret\n").unwrap();
+        std::fs::write(&outside, "OUTSIDE_SECRET\n").unwrap();
+
+        let rt = AnvilRuntime::start(crate::AnvilRuntimeConfig {
+            sandbox_root: Some(ws.clone()),
+            enable_live_llm: false,
+            ..Default::default()
+        })
+        .await
+        .expect("runtime");
+
+        // Safe relative path and safe glob succeed.
+        assert!(matches!(
+            validate_search_path_glob(&rt, &ws, Some("src/lib.rs")),
+            Ok((_, ValidatedSearchScope::RelativePath(_)))
+        ));
+        assert!(matches!(
+            validate_search_path_glob(&rt, &ws, Some("src/**/*.rs")),
+            Ok((_, ValidatedSearchScope::Glob(_)))
+        ));
+
+        // Absolute paths, `..`, leading `-` / `!`, dotfiles, and secret globs MUST be rejected.
+        for bad in [
+            "/etc/passwd",
+            "../outside.txt",
+            "-g*.env",
+            "!**/.env*",
+            "**/.env*",
+            ".env",
+            ".env.local",
+            "**/*secret*",
+            ".git/config",
+            "*.pem",
+            "*.key",
+        ] {
+            assert!(
+                validate_search_path_glob(&rt, &ws, Some(bad)).is_err(),
+                "H7: must reject dangerous path_glob `{bad}`"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, ws.join("src/link.rs")).unwrap();
+            assert!(
+                validate_search_path_glob(&rt, &ws, Some("src/link.rs")).is_err(),
+                "H7: must reject symlink escaping workspace root"
+            );
+        }
+
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

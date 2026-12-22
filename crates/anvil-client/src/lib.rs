@@ -16,7 +16,7 @@ use anvil_protocol::{
     PeerFsDiffResponse, PeerFsTreeResponse, PendingReplyItem, ProfileCatalogDto, ProfileSeedMode,
     ProjectOverviewDto, QuestionAnswerDto, QuestionPromptDto, ReconciliationStrategy,
     RuntimeProfileDto, RuntimeSnapshotDto, SubscriptionQuotasSnapshot, SubscriptionTopic,
-    WorkspaceSyncConflictDto, WorkspaceSyncResolution,
+    WireError, WireErrorCode, WorkspaceSyncConflictDto, WorkspaceSyncResolution,
 };
 use futures_util::{SinkExt, StreamExt};
 #[cfg(all(unix, feature = "uds"))]
@@ -123,6 +123,33 @@ pub fn request_http_timeout(req: &ClientRequest) -> Option<Duration> {
         | ClientRequest::SendChatAside { .. } => Some(Duration::from_secs(180)),
         _ => None,
     }
+}
+
+/// Format a [`WireError`] preserving its structured [`WireErrorCode`] prefix so downstream
+/// bridges (e.g. `anvil-viz-server`) can map exact HTTP status codes (`M12`).
+pub fn format_wire_error(err: &WireError) -> String {
+    format!("{:?}: {}", err.code, err.message)
+}
+
+/// Extract a leading [`WireErrorCode`] encoded by [`format_wire_error`] alongside the clean
+/// human-readable message.
+pub fn parse_wire_error(raw: &str) -> (Option<WireErrorCode>, &str) {
+    let trimmed = raw.trim();
+    for (prefix, code) in [
+        ("Unauthorized: ", WireErrorCode::Unauthorized),
+        ("InvalidRequest: ", WireErrorCode::InvalidRequest),
+        ("NotFound: ", WireErrorCode::NotFound),
+        ("NotLeader: ", WireErrorCode::NotLeader),
+        ("HostOffline: ", WireErrorCode::HostOffline),
+        ("Conflict: ", WireErrorCode::Conflict),
+        ("RateLimited: ", WireErrorCode::RateLimited),
+        ("Internal: ", WireErrorCode::Internal),
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return (Some(code), rest);
+        }
+    }
+    (None, trimmed)
 }
 
 /// Format a `reqwest::Error` with explicit timeout and root-cause details so operators never
@@ -333,11 +360,8 @@ impl DaemonClient {
             DaemonWireFrame::Response {
                 error: Some(err), ..
             } => {
-                if include_err_code {
-                    Err(format!("{:?}: {}", err.code, err.message))
-                } else {
-                    Err(err.message)
-                }
+                let _ = include_err_code;
+                Err(format_wire_error(&err))
             }
             other => Err(format!("unexpected {label} response: {other:?}")),
         }

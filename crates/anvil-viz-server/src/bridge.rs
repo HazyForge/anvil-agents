@@ -8987,7 +8987,9 @@ impl LiveBridge {
             .as_acquired()
             .ok_or_else(|| format!("project '{project_id}' has no bound workspace"))?;
         let resolved_wid = req_wid.unwrap_or_else(|| binding.worker_id.to_string());
-        let active_ws = req_ws.unwrap_or_else(|| binding.path.clone());
+        // H10: Strictly restrict standalone `workspace_path` to paths registered on this project
+        // (`git_repo` or `workspace_replicas`); NEVER allow arbitrary caller-supplied paths.
+        let active_ws = resolve_registered_project_workspace_path(&proj, req_ws.as_deref())?;
         let active_ws_bg = PathBuf::from(&active_ws);
         let req_wt = worktree_path.map(str::to_string);
         let active_ws_str_bg = active_ws.clone();
@@ -9514,12 +9516,9 @@ impl LiveBridge {
             .get_project_live(&pid)
             .await?
             .ok_or_else(|| format!("project '{project_id}' not found"))?;
-        let binding = proj
-            .properties
-            .git_repo
-            .as_acquired()
-            .ok_or_else(|| format!("project '{project_id}' has no bound workspace"))?;
-        let ws_root = PathBuf::from(req_ws.as_deref().unwrap_or(&binding.path));
+        // H10: Strictly restrict standalone `workspace_path` to registered project workspace paths.
+        let registered_ws = resolve_registered_project_workspace_path(&proj, req_ws.as_deref())?;
+        let ws_root = PathBuf::from(registered_ws);
         let req_wt = worktree_path.map(str::to_string);
         let pid_str = project_id.to_string();
         let rel = rel_path.to_string();
@@ -9585,6 +9584,55 @@ impl LiveBridge {
         .await
         .map_err(|e| format!("open-in-editor task failed: {e}"))?
     }
+}
+
+/// Validate that an optional caller-supplied `workspace_path` in standalone `anvil-viz-server`
+/// mode strictly matches one of the project's registered workspace paths (`git_repo` or
+/// `workspace_replicas`), preventing arbitrary host filesystem inspection (`H10`).
+fn resolve_registered_project_workspace_path(
+    proj: &Project,
+    requested_workspace_path: Option<&str>,
+) -> Result<String, String> {
+    let binding = proj
+        .properties
+        .git_repo
+        .as_acquired()
+        .ok_or_else(|| format!("NotFound: project '{}' has no bound workspace", proj.id))?;
+    let mut registered: Vec<String> = Vec::new();
+    if !binding.path.trim().is_empty() {
+        registered.push(binding.path.clone());
+    }
+    for rep in &proj.properties.workspace_replicas {
+        if !rep.path.trim().is_empty() && !registered.contains(&rep.path) {
+            registered.push(rep.path.clone());
+        }
+    }
+    let Some(explicit) = requested_workspace_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(binding.path.clone());
+    };
+    let explicit_expanded = crate::fs_tree::expand_tilde(explicit);
+    let explicit_canon = std::fs::canonicalize(&explicit_expanded).ok();
+    for reg in &registered {
+        if reg == explicit {
+            return Ok(reg.clone());
+        }
+        let reg_expanded = crate::fs_tree::expand_tilde(reg);
+        if reg_expanded == explicit_expanded {
+            return Ok(reg.clone());
+        }
+        if let (Some(ec), Ok(rc)) = (&explicit_canon, std::fs::canonicalize(&reg_expanded))
+            && ec == &rc
+        {
+            return Ok(reg.clone());
+        }
+    }
+    Err(format!(
+        "Unauthorized: workspace_path '{explicit}' is not a registered workspace for project '{}'",
+        proj.id
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]

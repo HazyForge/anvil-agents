@@ -5,7 +5,7 @@
 //! - Device pairing codes, SHA-256 bearer token auth & revocation
 //! - Notification hook registry & persisted election `(term, voted_for)` metadata
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -588,7 +588,7 @@ impl OperationalPruneSummary {
 #[derive(Clone)]
 pub struct DaemonStore {
     backend: DbBackend,
-    pair_claim_failures: Arc<Mutex<VecDeque<Instant>>>,
+    pair_claim_failures: Arc<Mutex<HashMap<String, VecDeque<Instant>>>>,
 }
 
 impl DaemonStore {
@@ -611,7 +611,7 @@ impl DaemonStore {
         let pool = PgSyncPool::connect(database_url, 16).map_err(sqlite_err)?;
         let store = Self {
             backend: DbBackend::Postgres(Arc::new(pool)),
-            pair_claim_failures: Arc::new(Mutex::new(VecDeque::new())),
+            pair_claim_failures: Arc::new(Mutex::new(HashMap::new())),
         };
         store.with_conn(|conn| {
             conn.execute_batch(POSTGRES_SCHEMA_SQL).map_err(sqlite_err)?;
@@ -1011,7 +1011,7 @@ impl DaemonStore {
 
         Ok(Self {
             backend: DbBackend::Sqlite(Arc::new(Mutex::new(conn))),
-            pair_claim_failures: Arc::new(Mutex::new(VecDeque::new())),
+            pair_claim_failures: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -3053,28 +3053,66 @@ impl DaemonStore {
         label_override: Option<String>,
         surface_override: Option<ClientSurface>,
     ) -> Result<ClaimedDeviceTokenDto> {
+        self.claim_pairing_code_for_caller(code, label_override, surface_override, "default")
+    }
+
+    /// Claim a one-time pairing code with per-caller rate limiting (`M2`) scoped by caller IP or
+    /// transport bucket (e.g. `"ip:192.168.1.50"`, `"uds"`, `"default"`) so brute-force attempts
+    /// from one client never lock out legitimate callers on other IPs/transports.
+    pub fn claim_pairing_code_for_caller(
+        &self,
+        code: &str,
+        label_override: Option<String>,
+        surface_override: Option<ClientSurface>,
+        caller_bucket: &str,
+    ) -> Result<ClaimedDeviceTokenDto> {
         const MAX_PAIR_FAILURES: usize = 10;
         const PAIR_WINDOW: std::time::Duration = std::time::Duration::from_secs(300);
+        const MAX_TRACKED_BUCKETS: usize = 512;
 
-        // M1: Enforce consistent pairing-claim rate limiting inside the store itself so
-        // `/v1/pair/claim`, `/v1/rpc`, `/v1/ws`, and UDS cannot bypass brute-force protection.
+        let bucket_key = {
+            let trimmed = caller_bucket.trim();
+            if trimmed.is_empty() {
+                "default".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+
+        // M1 / M2: Enforce consistent per-caller pairing-claim rate limiting inside the store so
+        // `/v1/pair/claim`, `/v1/rpc`, `/v1/ws`, and UDS cannot bypass brute-force protection
+        // while keeping each caller IP/transport isolated from global lockouts.
         {
-            let mut guard = self
+            let mut map = self
                 .pair_claim_failures
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
-            while let Some(&front) = guard.front() {
-                if now.saturating_duration_since(front) >= PAIR_WINDOW {
-                    guard.pop_front();
-                } else {
-                    break;
-                }
+            if map.len() > MAX_TRACKED_BUCKETS {
+                map.retain(|_, q| {
+                    while let Some(&front) = q.front() {
+                        if now.saturating_duration_since(front) >= PAIR_WINDOW {
+                            q.pop_front();
+                        } else {
+                            break;
+                        }
+                    }
+                    !q.is_empty()
+                });
             }
-            if guard.len() >= MAX_PAIR_FAILURES {
-                return Err(RuntimeError::RateLimited(
-                    "too many failed pairing attempts; try again later".to_string(),
-                ));
+            if let Some(queue) = map.get_mut(&bucket_key) {
+                while let Some(&front) = queue.front() {
+                    if now.saturating_duration_since(front) >= PAIR_WINDOW {
+                        queue.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                if queue.len() >= MAX_PAIR_FAILURES {
+                    return Err(RuntimeError::RateLimited(
+                        "too many failed pairing attempts; try again later".to_string(),
+                    ));
+                }
             }
         }
 
@@ -3176,10 +3214,19 @@ impl DaemonStore {
             })
         });
 
-        if res.is_err()
-            && let Ok(mut guard) = self.pair_claim_failures.lock()
-        {
-            guard.push_back(Instant::now());
+        if let Ok(mut map) = self.pair_claim_failures.lock() {
+            if res.is_ok() {
+                map.remove(&bucket_key);
+            } else {
+                let now = Instant::now();
+                if map.len() >= MAX_TRACKED_BUCKETS && !map.contains_key(&bucket_key) {
+                    map.retain(|_, q| {
+                        q.back()
+                            .is_some_and(|t| now.saturating_duration_since(*t) < PAIR_WINDOW)
+                    });
+                }
+                map.entry(bucket_key).or_default().push_back(now);
+            }
         }
         res
     }
@@ -6630,6 +6677,7 @@ fn event_kind_name(event: &DaemonEvent) -> &'static str {
         DaemonEvent::InboxStewardConfigUpdated { .. } => "inbox_steward_config_updated",
         DaemonEvent::IdempotencyRecorded { .. } => "idempotency_recorded",
         DaemonEvent::DeviceRevoked { .. } => "device_revoked",
+        DaemonEvent::DeviceScopesUpdated { .. } => "device_scopes_updated",
     }
 }
 
@@ -7967,5 +8015,41 @@ mod quota_burn_tests {
         // Second pass must be a no-op (active/recent rows preserved!).
         let second = store.prune_operational_tables(now).unwrap();
         assert_eq!(second.total(), 0);
+    }
+
+    #[test]
+    fn m2_claim_pairing_code_rate_limit_is_isolated_per_caller_bucket() {
+        let store = super::DaemonStore::open_in_memory().expect("in-memory store");
+        let code = store
+            .create_pairing_code("Legit Phone".into(), super::ClientSurface::Mobile, 300, None)
+            .expect("create pairing code");
+
+        // Attacker exhausts 10 failed attempts from one IP bucket.
+        for i in 0..10 {
+            let err = store
+                .claim_pairing_code_for_caller(
+                    &format!("BAD-{i:04}"),
+                    None,
+                    None,
+                    "ip:203.0.113.55",
+                )
+                .expect_err("bogus code must fail");
+            assert!(matches!(err, crate::error::RuntimeError::Unauthorized(_)));
+        }
+
+        // 11th attempt from attacker IP is rate-limited with `RateLimited`.
+        let limited = store
+            .claim_pairing_code_for_caller(&code.code, None, None, "ip:203.0.113.55")
+            .expect_err("attacker IP must be rate-limited");
+        assert!(matches!(
+            limited,
+            crate::error::RuntimeError::RateLimited(_)
+        ));
+
+        // Legitimate caller on another IP/transport is NOT locked out and claims successfully.
+        let claimed = store
+            .claim_pairing_code_for_caller(&code.code, None, None, "ip:127.0.0.1")
+            .expect("unrelated caller bucket must not be blocked by attacker IP");
+        assert_eq!(claimed.device.label, "Legit Phone");
     }
 }

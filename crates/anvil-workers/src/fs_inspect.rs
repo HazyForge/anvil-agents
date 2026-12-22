@@ -92,6 +92,27 @@ pub fn resolve_jailed_path_or_root(
         }
     }
     let joined = root_canon.join(rel);
+    // H10: Walk every path component checking `symlink_metadata` so dangling symlinks and
+    // intermediate symlink escapes are rejected even when `joined.exists()` is false.
+    let mut cur = root_canon.clone();
+    for comp in rel.components() {
+        if let Component::Normal(seg) = comp {
+            cur.push(seg);
+            match std::fs::symlink_metadata(&cur) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    let target_canon = std::fs::canonicalize(&cur).map_err(|_| {
+                        format!("refusing dangling or unreadable symlink in '{rel_path}'")
+                    })?;
+                    if !target_canon.starts_with(&root_canon) {
+                        return Err("path escapes workspace root via symlink".to_string());
+                    }
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                Err(err) => return Err(format!("cannot inspect path component: {err}")),
+            }
+        }
+    }
     if joined.exists() {
         let canon = joined
             .canonicalize()
@@ -778,11 +799,10 @@ fn read_git_status_map_with_timeout(
         return map;
     };
     for line in out.lines() {
-        if line.len() < 4 {
+        let (Some(xy), Some(raw_tail)) = (line.get(..2), line.get(3..)) else {
             continue;
-        }
-        let xy = &line[0..2];
-        let raw_path = line[3..].trim();
+        };
+        let raw_path = raw_tail.trim();
         let path_part = raw_path
             .rsplit_once(" -> ")
             .map(|(_, dst)| dst)
@@ -1032,6 +1052,26 @@ mod tests {
             .expect("oversized file should return truncated diff cleanly");
         assert!(huge_diff.truncated);
         assert!(huge_diff.new_content.len() <= MAX_FULL_DIFF_BYTES + 64);
+
+        // H10: Dangling symlink and escaping symlink MUST be rejected by resolve_jailed_path.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/nonexistent/outside/target", dir.join("src/dangling")).unwrap();
+            assert!(
+                resolve_jailed_path(&dir, "src/dangling").is_err(),
+                "dangling symlink must be rejected"
+            );
+            std::os::unix::fs::symlink("/etc/hosts", dir.join("src/escape")).unwrap();
+            assert!(
+                resolve_jailed_path(&dir, "src/escape").is_err(),
+                "symlink escaping workspace must be rejected"
+            );
+        }
+
+        // L6: UTF-8 filename in git status must never panic during porcelain parsing.
+        std::fs::write(dir.join("src/café-日本語.txt"), "hello utf8\n").unwrap();
+        let status_map = read_git_status_map(&dir);
+        assert!(!status_map.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

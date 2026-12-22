@@ -946,16 +946,163 @@ async fn try_decisions_agent_pick(
     }
 }
 
+/// Returns `true` if routing an inter-agent message to `target` requires `AuthScope::Admin` (`C2`).
+///
+/// Forbids non-Admin (`AuthScope::Execute`) callers from escalating into `system_ops`,
+/// `efficiency_architect`, any `agent_hall:*` / custom Agent Hall entity (`InvokeAgentProfile` is
+/// Admin-gated), or any entity holding high-trust privileges.
+pub(crate) fn is_privileged_inter_agent_target(target: &AgentEntityDescriptorDto) -> bool {
+    let tid = target.entity_id.trim().to_ascii_lowercase();
+    if matches!(tid.as_str(), "system_ops" | "efficiency_architect")
+        || tid.starts_with("agent_hall:")
+        || target.custom_profile_id.is_some()
+    {
+        return true;
+    }
+    target.privileges.iter().any(|p| {
+        matches!(
+            p,
+            AgentPrivilege::MutateAgentPrompts
+                | AgentPrivilege::DispatchSelfImprovement
+                | AgentPrivilege::ForgeCustomEntities
+        )
+    })
+}
+
+fn is_privileged_explicit_target_name(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "system_ops"
+            | "system-ops"
+            | "ops"
+            | "efficiency_architect"
+            | "efficiency-architect"
+            | "efficiency"
+            | "eff"
+    ) || lower.starts_with("agent_hall:")
+}
+
+/// Route an inter-agent message requested via an external client RPC (`ClientRequest::RouteInterAgentMessage`),
+/// enforcing strict non-Admin isolation (`C2`):
+/// - Admin callers retain full switchboard access (normalizing empty `from_entity_id` to `"operator"`).
+/// - Non-Admin (`AuthScope::Execute`) callers NEVER control `from_entity_id` (derived strictly from
+///   authenticated caller identity, never `"operator"` or empty string) and are strictly forbidden
+///   from routing—explicitly or via `"auto"` capability resolution—to `system_ops`,
+///   `efficiency_architect`, `agent_hall:*`, or any Admin-privileged entity.
+pub async fn route_inter_agent_message_for_client(
+    runtime: &AnvilRuntime,
+    mut req: InterAgentRouteRequestDto,
+    caller_is_admin: bool,
+    caller_device_id: Option<&str>,
+) -> std::result::Result<InterAgentMessageDto, anvil_protocol::WireError> {
+    if caller_is_admin {
+        if req.from_entity_id.trim().is_empty() {
+            req.from_entity_id = "operator".to_string();
+        }
+        return Ok(route_inter_agent_message_inner(runtime, req, true, true).await);
+    }
+
+    // C2: Derive sender identity strictly from authenticated caller — never trust caller-supplied
+    // `"operator"`, empty string, or spoofed privileged agent IDs.
+    let derived_from = caller_device_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|did| format!("device:{did}"))
+        .unwrap_or_else(|| "client:execute".to_string());
+    req.from_entity_id = derived_from;
+
+    let directory = build_agent_directory(runtime).await;
+    if let Some(ref explicit) = req.target_entity_id
+        && !explicit.trim().is_empty()
+        && !explicit.trim().eq_ignore_ascii_case("auto")
+    {
+        if is_privileged_explicit_target_name(explicit) {
+            return Err(anvil_protocol::WireError::new(
+                anvil_protocol::WireErrorCode::Unauthorized,
+                format!(
+                    "routing inter-agent messages to privileged target `{}` requires 'admin' scope",
+                    explicit.trim()
+                ),
+            ));
+        }
+        if let Some(resolved) = resolve_entity_alias(explicit, &directory)
+            && is_privileged_inter_agent_target(resolved)
+        {
+            return Err(anvil_protocol::WireError::new(
+                anvil_protocol::WireErrorCode::Unauthorized,
+                format!(
+                    "routing inter-agent messages to privileged target `{}` requires 'admin' scope",
+                    resolved.entity_id
+                ),
+            ));
+        }
+    }
+
+    route_inter_agent_message_checked(runtime, req, true, false).await
+}
+
 /// Route an inter-agent message through the central Switchboard, enforcing loop/hop-depth
 /// protection, privilege verification, and live target execution.
 pub async fn route_inter_agent_message(
     runtime: &AnvilRuntime,
     req: InterAgentRouteRequestDto,
 ) -> InterAgentMessageDto {
+    route_inter_agent_message_inner(runtime, req, false, true).await
+}
+
+async fn route_inter_agent_message_inner(
+    runtime: &AnvilRuntime,
+    req: InterAgentRouteRequestDto,
+    caller_is_authenticated_human: bool,
+    allow_privileged_targets: bool,
+) -> InterAgentMessageDto {
+    match route_inter_agent_message_checked(
+        runtime,
+        req.clone(),
+        caller_is_authenticated_human,
+        allow_privileged_targets,
+    )
+    .await
+    {
+        Ok(entry) => entry,
+        Err(err) => {
+            let now = Utc::now();
+            let entry = InterAgentMessageDto {
+                msg_id: format!("iam-{}", &Uuid::new_v4().simple().to_string()[..12]),
+                from_entity_id: req.from_entity_id.trim().to_string(),
+                to_entity_id: req
+                    .target_entity_id
+                    .unwrap_or_else(|| "auto".to_string()),
+                routing_mode: "blocked".to_string(),
+                routing_reason: err.message.clone(),
+                subject: req.subject,
+                payload: req.message,
+                project_id: req.project_id,
+                response_summary: Some(err.message),
+                hop_depth: req.hop_depth,
+                status: "blocked_privilege".to_string(),
+                metadata: None,
+                created_at: now,
+                completed_at: Some(Utc::now()),
+            };
+            record_inter_agent_message(runtime, &entry);
+            entry
+        }
+    }
+}
+
+async fn route_inter_agent_message_checked(
+    runtime: &AnvilRuntime,
+    req: InterAgentRouteRequestDto,
+    caller_is_authenticated_human: bool,
+    allow_privileged_targets: bool,
+) -> std::result::Result<InterAgentMessageDto, anvil_protocol::WireError> {
     let now = Utc::now();
     let msg_id = format!("iam-{}", &Uuid::new_v4().simple().to_string()[..12]);
     let from_id = req.from_entity_id.trim().to_string();
-    let from_is_operator = from_id.eq_ignore_ascii_case("operator") || from_id.is_empty();
+    let from_is_operator =
+        allow_privileged_targets && (from_id.eq_ignore_ascii_case("operator") || from_id.is_empty());
 
     let directory = build_agent_directory(runtime).await;
 
@@ -984,11 +1131,12 @@ pub async fn route_inter_agent_message(
             completed_at: Some(Utc::now()),
         };
         record_inter_agent_message(runtime, &entry);
-        return entry;
+        return Ok(entry);
     }
 
-    // 2. Privilege check for non-operator senders.
-    if !from_is_operator {
+    // 2. Privilege check for non-operator senders (authenticated human Execute clients are
+    //    authorized for non-privileged targets only and checked explicitly below).
+    if !from_is_operator && !caller_is_authenticated_human {
         let sender_has_priv = directory
             .entities
             .iter()
@@ -1018,7 +1166,7 @@ pub async fn route_inter_agent_message(
                 completed_at: Some(Utc::now()),
             };
             record_inter_agent_message(runtime, &entry);
-            return entry;
+            return Ok(entry);
         }
     }
 
@@ -1031,6 +1179,25 @@ pub async fn route_inter_agent_message(
         visited.insert(from_id.to_ascii_lowercase());
     }
 
+    // For non-Admin callers, restrict directory visibility strictly to non-privileged entities so
+    // `"auto"` capability routing can NEVER resolve to `system_ops`, `efficiency_architect`, or
+    // `agent_hall:*`.
+    let filtered_directory = if allow_privileged_targets {
+        None
+    } else {
+        Some(AgentDirectoryDto {
+            entities: directory
+                .entities
+                .iter()
+                .filter(|e| !is_privileged_inter_agent_target(e))
+                .cloned()
+                .collect(),
+            builtin_attachable_tools: directory.builtin_attachable_tools.clone(),
+            generated_at: directory.generated_at,
+        })
+    };
+    let effective_dir = filtered_directory.as_ref().unwrap_or(&directory);
+
     // 3. Resolve target (direct 0-LLM OR hybrid capability router).
     let (target_entity, routing_mode, routing_reason) =
         if let Some(ref explicit) = req.target_entity_id
@@ -1038,11 +1205,22 @@ pub async fn route_inter_agent_message(
             && !explicit.trim().eq_ignore_ascii_case("auto")
         {
             match resolve_entity_alias(explicit, &directory) {
-                Some(ent) => (
-                    ent,
-                    "direct",
-                    format!("Direct 0-LLM directory route to `{}`", ent.entity_id),
-                ),
+                Some(ent) => {
+                    if !allow_privileged_targets && is_privileged_inter_agent_target(ent) {
+                        return Err(anvil_protocol::WireError::new(
+                            anvil_protocol::WireErrorCode::Unauthorized,
+                            format!(
+                                "routing inter-agent messages to privileged target `{}` requires 'admin' scope",
+                                ent.entity_id
+                            ),
+                        ));
+                    }
+                    (
+                        ent,
+                        "direct",
+                        format!("Direct 0-LLM directory route to `{}`", ent.entity_id),
+                    )
+                }
                 None => {
                     let entry = InterAgentMessageDto {
                         msg_id,
@@ -1065,7 +1243,7 @@ pub async fn route_inter_agent_message(
                         completed_at: Some(Utc::now()),
                     };
                     record_inter_agent_message(runtime, &entry);
-                    return entry;
+                    return Ok(entry);
                 }
             }
         } else {
@@ -1075,9 +1253,32 @@ pub async fn route_inter_agent_message(
                 req.subject
             );
             let full_query = format!("{query_text} {}", req.message);
+            // If a non-Admin `"auto"` query specifically targets a privileged entity in the full
+            // directory (e.g. "efficiency architect" or "system ops"), reject with Unauthorized
+            // instead of silently misrouting or escalating.
+            if !allow_privileged_targets
+                && let Some((unfiltered_pick, _, _)) = select_target_by_capability(
+                    runtime,
+                    &directory,
+                    &from_id,
+                    &visited,
+                    &full_query,
+                    req.project_id.as_deref(),
+                )
+                .await
+                && is_privileged_inter_agent_target(unfiltered_pick)
+            {
+                return Err(anvil_protocol::WireError::new(
+                    anvil_protocol::WireErrorCode::Unauthorized,
+                    format!(
+                        "auto-routing to privileged target `{}` requires 'admin' scope",
+                        unfiltered_pick.entity_id
+                    ),
+                ));
+            }
             match select_target_by_capability(
                 runtime,
-                &directory,
+                effective_dir,
                 &from_id,
                 &visited,
                 &full_query,
@@ -1104,10 +1305,21 @@ pub async fn route_inter_agent_message(
                         completed_at: Some(Utc::now()),
                     };
                     record_inter_agent_message(runtime, &entry);
-                    return entry;
+                    return Ok(entry);
                 }
             }
         };
+
+    // Defense-in-depth C2 boundary check before delivery.
+    if !allow_privileged_targets && is_privileged_inter_agent_target(target_entity) {
+        return Err(anvil_protocol::WireError::new(
+            anvil_protocol::WireErrorCode::Unauthorized,
+            format!(
+                "routing inter-agent messages to privileged target `{}` requires 'admin' scope",
+                target_entity.entity_id
+            ),
+        ));
+    }
 
     // 4. Deterministic cycle prevention (`A -> B -> A`).
     if visited.contains(&target_entity.entity_id.to_ascii_lowercase()) {
@@ -1131,7 +1343,7 @@ pub async fn route_inter_agent_message(
             completed_at: Some(Utc::now()),
         };
         record_inter_agent_message(runtime, &entry);
-        return entry;
+        return Ok(entry);
     }
 
     let mut next_chain = req.visited_chain.clone();
@@ -1152,6 +1364,7 @@ pub async fn route_inter_agent_message(
         req.hop_depth.saturating_add(1),
         next_chain,
         req.wait_for_reply,
+        caller_is_authenticated_human,
     )
     .await;
 
@@ -1172,7 +1385,7 @@ pub async fn route_inter_agent_message(
         completed_at: Some(Utc::now()),
     };
     record_inter_agent_message(runtime, &entry);
-    entry
+    Ok(entry)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1186,6 +1399,7 @@ async fn dispatch_to_target_entity(
     next_hop: u8,
     visited_chain: Vec<String>,
     wait_for_reply: bool,
+    caller_is_authenticated_human: bool,
 ) -> (String, String) {
     let tid = target.entity_id.as_str();
     let directive = format!(
@@ -1322,10 +1536,12 @@ async fn dispatch_to_target_entity(
 
     if let Some(pid_str) = tid.strip_prefix("project_manager:") {
         let pid = ProjectId::new(pid_str);
-        // When the operator opens an interactive `Discuss` turn against a Project Manager question
-        // card (`wait_for_reply=true`), answer conversationally from live project state without
-        // mutating the stack or closing the question card!
-        if wait_for_reply && from_id.eq_ignore_ascii_case("operator") {
+        // When the operator or an authenticated paired device opens an interactive `Discuss` turn
+        // against a Project Manager question card (`wait_for_reply=true`), answer conversationally
+        // from live project state without mutating the stack or closing the question card!
+        if wait_for_reply
+            && (from_id.eq_ignore_ascii_case("operator") || caller_is_authenticated_human)
+        {
             let mut ctx = String::new();
             if let Ok(Some(proj)) = runtime.registry().get_project(&pid).await {
                 let props = &proj.properties;

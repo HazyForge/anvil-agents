@@ -793,6 +793,7 @@ impl RemotePeerWorkerAdapter {
         local_node_id: Option<String>,
     ) -> Self {
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(75))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());

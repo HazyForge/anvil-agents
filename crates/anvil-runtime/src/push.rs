@@ -207,14 +207,63 @@ impl InboxPushCoordinator {
             input.bundle_id.trim().to_string()
         };
 
+        /// Maximum allowed byte size for an APNs `.p8` private key file or inline PEM (64 KiB, `M3`).
+        const MAX_APNS_P8_KEY_BYTES: u64 = 64 * 1024;
+
         let pem = match (
             input.private_key_pem.as_deref().map(str::trim).filter(|s| !s.is_empty()),
             input.private_key_path.as_deref().map(str::trim).filter(|s| !s.is_empty()),
         ) {
-            (Some(pem), _) => pem.to_string(),
-            (None, Some(path)) => std::fs::read_to_string(path).map_err(|e| {
-                RuntimeError::InvalidArgument(format!("failed reading APNs .p8 key '{path}': {e}"))
-            })?,
+            (Some(pem), _) => {
+                if (pem.len() as u64) > MAX_APNS_P8_KEY_BYTES {
+                    return Err(RuntimeError::InvalidArgument(format!(
+                        "APNs private_key_pem exceeds maximum size of {MAX_APNS_P8_KEY_BYTES} bytes"
+                    )));
+                }
+                pem.to_string()
+            }
+            (None, Some(path)) => {
+                use std::io::Read;
+                let meta = std::fs::metadata(path).map_err(|e| {
+                    RuntimeError::InvalidArgument(format!(
+                        "failed inspecting APNs .p8 key '{path}': {e}"
+                    ))
+                })?;
+                if !meta.is_file() {
+                    return Err(RuntimeError::InvalidArgument(format!(
+                        "APNs .p8 key '{path}' must be a regular file"
+                    )));
+                }
+                if meta.len() > MAX_APNS_P8_KEY_BYTES {
+                    return Err(RuntimeError::InvalidArgument(format!(
+                        "APNs .p8 key '{path}' ({} bytes) exceeds maximum size of {MAX_APNS_P8_KEY_BYTES} bytes",
+                        meta.len()
+                    )));
+                }
+                let file = std::fs::File::open(path).map_err(|e| {
+                    RuntimeError::InvalidArgument(format!(
+                        "failed opening APNs .p8 key '{path}': {e}"
+                    ))
+                })?;
+                let mut raw = Vec::with_capacity((meta.len() as usize).min(4096));
+                file.take(MAX_APNS_P8_KEY_BYTES.saturating_add(1))
+                    .read_to_end(&mut raw)
+                    .map_err(|e| {
+                        RuntimeError::InvalidArgument(format!(
+                            "failed reading APNs .p8 key '{path}': {e}"
+                        ))
+                    })?;
+                if (raw.len() as u64) > MAX_APNS_P8_KEY_BYTES {
+                    return Err(RuntimeError::InvalidArgument(format!(
+                        "APNs .p8 key '{path}' exceeds maximum size of {MAX_APNS_P8_KEY_BYTES} bytes"
+                    )));
+                }
+                String::from_utf8(raw).map_err(|e| {
+                    RuntimeError::InvalidArgument(format!(
+                        "APNs .p8 key '{path}' is not valid UTF-8: {e}"
+                    ))
+                })?
+            }
             (None, None) => {
                 return Err(RuntimeError::InvalidArgument(
                     "either private_key_pem or private_key_path is required".to_string(),

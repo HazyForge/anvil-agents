@@ -300,7 +300,65 @@ fn extract_skill_description(raw: &str) -> String {
     String::new()
 }
 
-fn try_load_skill_at(candidate: &Path, fallback_name: &str) -> Option<ResolvedSkill> {
+fn is_markdown_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+}
+
+/// Validate a skill file target against symlink escapes and non-regular / non-markdown targets (`H11`).
+///
+/// - When `strict_root_containment` is `true` (all project/workspace skill roots and explicit paths),
+///   the canonical resolved file MUST reside strictly inside `canon_root`.
+/// - When `strict_root_containment` is `false` (user-global catalog roots such as `~/.agents/skills`,
+///   where package managers commonly symlink a skill directory), a symlinked skill directory is
+///   permitted ONLY if its `SKILL.md` resolves strictly inside that directory itself (never escaping
+///   via a symlinked `SKILL.md -> /etc/passwd`), while flat `.md` files must resolve strictly inside
+///   `canon_root`.
+fn validate_skill_file_target(
+    entry_path: &Path,
+    file_path: &Path,
+    root_dir: &Path,
+    strict_root_containment: bool,
+) -> Option<PathBuf> {
+    let canon_root = std::fs::canonicalize(root_dir).ok()?;
+    let canon_file = std::fs::canonicalize(file_path).ok()?;
+    let meta = std::fs::metadata(&canon_file).ok()?;
+    if !meta.is_file() || !is_markdown_extension(&canon_file) {
+        return None;
+    }
+    if strict_root_containment {
+        if !canon_file.starts_with(&canon_root) {
+            return None;
+        }
+        return Some(canon_file);
+    }
+    if entry_path.is_dir() {
+        // Directory skill: allow symlinked skill package dir in global root, but require
+        // `SKILL.md` to remain strictly inside that canonical skill package dir.
+        let canon_entry_dir = std::fs::canonicalize(entry_path).ok()?;
+        if !canon_file.starts_with(&canon_entry_dir) {
+            return None;
+        }
+        if canon_file.file_name().and_then(|n| n.to_str()) != Some("SKILL.md") {
+            return None;
+        }
+        Some(canon_file)
+    } else {
+        // Flat `<slug>.md` file: must stay strictly inside the canonical skill root.
+        if !canon_file.starts_with(&canon_root) {
+            return None;
+        }
+        Some(canon_file)
+    }
+}
+
+fn try_load_skill_at_in_root(
+    candidate: &Path,
+    root_dir: &Path,
+    strict_root_containment: bool,
+    fallback_name: &str,
+) -> Option<ResolvedSkill> {
     let file_path = if candidate.is_dir() {
         let skill_md = candidate.join("SKILL.md");
         if skill_md.is_file() {
@@ -308,17 +366,27 @@ fn try_load_skill_at(candidate: &Path, fallback_name: &str) -> Option<ResolvedSk
         } else {
             return None;
         }
-    } else if candidate.is_file() {
+    } else if is_markdown_file(candidate) {
         candidate.to_path_buf()
     } else {
         return None;
     };
 
-    let raw = std::fs::read_to_string(&file_path).ok()?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
+    let canon_file = validate_skill_file_target(
+        candidate,
+        &file_path,
+        root_dir,
+        strict_root_containment,
+    )?;
+
+    let (body, _, truncated) = read_skill_file_bounded(&canon_file, MAX_SKILL_CHARS)
+        .ok()
+        .flatten()?;
+    let content_md = if truncated {
+        format!("{body}\n... (truncated to {MAX_SKILL_CHARS} chars)")
+    } else {
+        body
+    };
     let name = if candidate.is_dir() {
         candidate
             .file_name()
@@ -338,8 +406,8 @@ fn try_load_skill_at(candidate: &Path, fallback_name: &str) -> Option<ResolvedSk
 
     Some(ResolvedSkill {
         name,
-        path: file_path,
-        content_md: truncate_chars(trimmed, MAX_SKILL_CHARS),
+        path: canon_file,
+        content_md,
     })
 }
 
@@ -352,57 +420,69 @@ fn try_load_skill_at(candidate: &Path, fallback_name: &str) -> Option<ResolvedSk
 /// 4. `~/.agents/skills/<slug>/SKILL.md`
 /// 5. `~/.claude/skills/<slug>/SKILL.md`
 ///
-/// Never scans or auto-loads unrequested skills from global directories.
+/// Security (`H11`): Explicit paths are strictly jailed to canonical workspace / allowlisted skill
+/// roots (rejecting `..`, arbitrary host paths, non-markdown files, and symlink escapes) and read
+/// through bounded file readers. Never scans or auto-loads unrequested skills from global dirs.
 pub fn resolve_skill_sources(
     workspace_root: Option<&Path>,
     requested: &[String],
 ) -> Vec<ResolvedSkill> {
     let mut resolved = Vec::new();
     let mut seen_names = std::collections::HashSet::new();
+    let catalog_roots = skill_roots(workspace_root);
 
     for raw in requested {
         let entry = raw.trim();
-        if entry.is_empty() {
+        if entry.is_empty() || entry.contains('\0') {
             continue;
         }
 
         let mut found: Option<ResolvedSkill> = None;
 
-        // 1. Explicit path (absolute or relative to workspace_root)
+        // 1. Explicit path (strictly contained inside workspace_root or an allowlisted skill root)
         if entry.contains('/') || entry.contains('\\') || entry.ends_with(".md") {
             let direct = PathBuf::from(entry);
-            if direct.is_absolute() {
-                found = try_load_skill_at(&direct, entry);
-            } else if let Some(ws) = workspace_root {
-                found = try_load_skill_at(&ws.join(&direct), entry);
+            let has_parent_dir = direct
+                .components()
+                .any(|c| matches!(c, Component::ParentDir));
+            if !has_parent_dir {
+                if direct.is_absolute() {
+                    if let Some(ws) = workspace_root
+                        && let Some(skill) = try_load_skill_at_in_root(&direct, ws, true, entry)
+                    {
+                        found = Some(skill);
+                    }
+                    if found.is_none() {
+                        for (source, root_dir) in &catalog_roots {
+                            let strict = source.starts_with("project:");
+                            if let Some(skill) =
+                                try_load_skill_at_in_root(&direct, root_dir, strict, entry)
+                            {
+                                found = Some(skill);
+                                break;
+                            }
+                        }
+                    }
+                } else if let Some(ws) = workspace_root {
+                    let candidate = ws.join(&direct);
+                    found = try_load_skill_at_in_root(&candidate, ws, true, entry);
+                }
             }
         }
 
-        // 2. Named skill lookup (strictly allowlisted by exact slug, rejecting traversal)
+        // 2. Named skill lookup (strictly allowlisted by exact validated slug)
         if found.is_none()
-            && !entry.contains("..")
-            && !entry.contains('/')
-            && !entry.contains('\\')
+            && let Ok(slug) = validate_skill_name(entry)
         {
-            let mut candidates: Vec<PathBuf> = Vec::new();
-            if let Some(ws) = workspace_root {
-                candidates.push(ws.join(".anvil/skills").join(entry));
-                candidates.push(ws.join(".anvil/skills").join(format!("{entry}.md")));
-                candidates.push(ws.join("skills").join(entry));
-                candidates.push(ws.join("skills").join(format!("{entry}.md")));
-            }
-            if let Some(home) = home_dir() {
-                candidates.push(home.join(".local/share/anvil-agentd/skills").join(entry));
-                candidates.push(
-                    home.join(".local/share/anvil-agentd/skills")
-                        .join(format!("{entry}.md")),
-                );
-                candidates.push(home.join(".agents/skills").join(entry));
-                candidates.push(home.join(".claude/skills").join(entry));
-            }
-            for c in candidates {
-                if let Some(skill) = try_load_skill_at(&c, entry) {
-                    found = Some(skill);
+            for (source, root_dir) in &catalog_roots {
+                let strict = source.starts_with("project:");
+                for c in [root_dir.join(slug), root_dir.join(format!("{slug}.md"))] {
+                    if let Some(skill) = try_load_skill_at_in_root(&c, root_dir, strict, slug) {
+                        found = Some(skill);
+                        break;
+                    }
+                }
+                if found.is_some() {
                     break;
                 }
             }
@@ -428,6 +508,7 @@ pub fn discover_available_skills(workspace_root: Option<&Path>) -> Vec<Available
     let mut seen = std::collections::HashSet::new();
 
     for (source, dir) in roots {
+        let strict = source.starts_with("project:");
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -442,7 +523,7 @@ pub fn discover_available_skills(workspace_root: Option<&Path>) -> Vec<Available
                 .and_then(|s| s.to_str())
                 .unwrap_or("skill")
                 .to_string();
-            let Some(resolved) = try_load_skill_at(&path, &fallback) else {
+            let Some(resolved) = try_load_skill_at_in_root(&path, &dir, strict, &fallback) else {
                 continue;
             };
             let key = resolved.name.to_ascii_lowercase();
@@ -493,6 +574,7 @@ fn read_available_skill_content_in_roots(
         {
             continue;
         }
+        let strict = source.starts_with("project:");
         let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
         };
@@ -512,7 +594,7 @@ fn read_available_skill_content_in_roots(
                 let Some(name) = entry_path.file_stem().and_then(|s| s.to_str()) else {
                     continue;
                 };
-                (name.to_string(), entry_path)
+                (name.to_string(), entry_path.clone())
             } else {
                 continue;
             };
@@ -521,8 +603,14 @@ fn read_available_skill_content_in_roots(
                 continue;
             }
 
+            let Some(canon_file) =
+                validate_skill_file_target(&entry_path, &file_path, dir, strict)
+            else {
+                continue;
+            };
+
             let Some((content_md, chars, truncated)) =
-                read_skill_file_bounded(&file_path, max_chars)?
+                read_skill_file_bounded(&canon_file, max_chars)?
             else {
                 continue;
             };
@@ -531,7 +619,7 @@ fn read_available_skill_content_in_roots(
                 name: candidate_name,
                 description,
                 source: source.clone(),
-                path: file_path.to_string_lossy().into_owned(),
+                path: canon_file.to_string_lossy().into_owned(),
                 content_md,
                 chars,
                 truncated,
@@ -546,41 +634,49 @@ fn read_available_skill_content_in_roots(
 }
 
 /// Deterministically read ONLY the bound workspace root's `AGENTS.md` / `CLAUDE.md` files
-/// (never walking ancestor directories!) for `ContextPolicy::ProjectOnly`.
+/// (never walking ancestor directories, never following symlinks outside `workspace_root`, and
+/// strictly size-bounded, `H11`) for `ContextPolicy::ProjectOnly`.
 ///
 /// Because every builder CLI starts clean without ambient file discovery, Anvil uses this helper
 /// to inject the repo root instructions inside `stack-contract.md` at controlled precedence.
 pub fn read_project_root_instructions(workspace_root: &Path) -> Option<String> {
+    let canon_ws = std::fs::canonicalize(workspace_root).ok()?;
     let mut sections: Vec<String> = Vec::new();
     let mut seen_canonical: Vec<PathBuf> = Vec::new();
     let mut seen_bodies: Vec<String> = Vec::new();
 
     for fname in ["AGENTS.md", "CLAUDE.md"] {
         let candidate = workspace_root.join(fname);
-        if !candidate.is_file() {
-            continue;
-        }
-        let canon = std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
-        if seen_canonical.contains(&canon) {
-            continue;
-        }
-        let Ok(raw) = std::fs::read_to_string(&candidate) else {
+        let Ok(canon) = std::fs::canonicalize(&candidate) else {
             continue;
         };
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
+        if !canon.starts_with(&canon_ws) {
             continue;
         }
-        if seen_bodies.iter().any(|b| b == trimmed) {
+        let Ok(meta) = std::fs::metadata(&canon) else {
+            continue;
+        };
+        if !meta.is_file() || seen_canonical.contains(&canon) {
+            continue;
+        }
+        let Some((body, _, truncated)) = read_skill_file_bounded(&canon, MAX_REPO_DOC_CHARS)
+            .ok()
+            .flatten()
+        else {
+            continue;
+        };
+        if seen_bodies.iter().any(|b| b == &body) {
             seen_canonical.push(canon);
             continue;
         }
         seen_canonical.push(canon);
-        seen_bodies.push(trimmed.to_string());
-        sections.push(format!(
-            "### Repo Root `{fname}`\n{}",
-            truncate_chars(trimmed, MAX_REPO_DOC_CHARS)
-        ));
+        let rendered = if truncated {
+            format!("{body}\n... (truncated to {MAX_REPO_DOC_CHARS} chars)")
+        } else {
+            body.clone()
+        };
+        seen_bodies.push(body);
+        sections.push(format!("### Repo Root `{fname}`\n{rendered}"));
     }
 
     if sections.is_empty() {
@@ -808,7 +904,10 @@ fn stage_codex_isolated_home_at(
     std::fs::create_dir_all(&skills_dir)?;
     let resolved = resolve_skill_sources(workspace_root, &scope.skills);
     for skill in &resolved {
-        let target_dir = skills_dir.join(&skill.name);
+        let Ok(clean_name) = validate_skill_name(&skill.name) else {
+            continue;
+        };
+        let target_dir = skills_dir.join(clean_name);
         std::fs::create_dir_all(&target_dir)?;
         std::fs::write(target_dir.join("SKILL.md"), &skill.content_md)?;
     }
@@ -1119,6 +1218,121 @@ mod tests {
             read_available_skill_content_in_roots(&roots, "long-guide", None, 128).unwrap();
         assert!(capped.truncated);
         assert_eq!(capped.chars, 128);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn h11_skills_blocks_host_paths_traversal_project_symlinks_and_root_instruction_escapes() {
+        let tmp = std::env::temp_dir().join(format!(
+            "anvil-skills-h11-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let ws = tmp.join("repo");
+        let outside_dir = tmp.join("outside");
+        let agents_dir = tmp.join("agents");
+        std::fs::create_dir_all(ws.join(".anvil/skills/ok-skill")).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::create_dir_all(agents_dir.join("sneaky-pkg")).unwrap();
+
+        let outside_secret = outside_dir.join("secret.md");
+        std::fs::write(&outside_secret, "# Host Secret\nDO_NOT_LEAK_H11").unwrap();
+        let outside_non_md = outside_dir.join("passwd");
+        std::fs::write(&outside_non_md, "root:x:0:0").unwrap();
+        std::fs::write(
+            ws.join(".anvil/skills/ok-skill/SKILL.md"),
+            "# Safe Skill\nLegitimate instructions.",
+        )
+        .unwrap();
+
+        // 1. Explicit arbitrary absolute host paths & `..` traversals MUST NOT be loaded.
+        let escaped = resolve_skill_sources(
+            Some(&ws),
+            &[
+                outside_secret.to_string_lossy().into_owned(),
+                outside_non_md.to_string_lossy().into_owned(),
+                "../outside/secret.md".to_string(),
+                "ok-skill".to_string(),
+            ],
+        );
+        assert_eq!(escaped.len(), 1);
+        assert_eq!(escaped[0].name, "ok-skill");
+
+        #[cfg(unix)]
+        {
+            // 2. Project skill root symlink escaping workspace MUST be blocked on discover, read, and resolve.
+            std::os::unix::fs::symlink(
+                &outside_secret,
+                ws.join(".anvil/skills/escaped-flat.md"),
+            )
+            .unwrap();
+            std::fs::create_dir_all(ws.join(".anvil/skills/escaped-dir")).unwrap();
+            std::os::unix::fs::symlink(
+                &outside_secret,
+                ws.join(".anvil/skills/escaped-dir/SKILL.md"),
+            )
+            .unwrap();
+
+            let proj_roots = vec![
+                ("project:.anvil/skills".to_string(), ws.join(".anvil/skills")),
+                ("agents".to_string(), agents_dir.clone()),
+            ];
+            assert!(matches!(
+                read_available_skill_content_in_roots(
+                    &proj_roots,
+                    "escaped-flat",
+                    Some("project:.anvil/skills"),
+                    MAX_SKILL_VIEW_CHARS
+                ),
+                Err(SkillLookupError::NotFound(_))
+            ));
+            assert!(matches!(
+                read_available_skill_content_in_roots(
+                    &proj_roots,
+                    "escaped-dir",
+                    Some("project:.anvil/skills"),
+                    MAX_SKILL_VIEW_CHARS
+                ),
+                Err(SkillLookupError::NotFound(_))
+            ));
+            assert!(
+                resolve_skill_sources(
+                    Some(&ws),
+                    &["escaped-flat".into(), "escaped-dir".into()]
+                )
+                .is_empty()
+            );
+
+            // 3. Global root symlinked SKILL.md escaping its skill dir or flat symlink to non-md MUST be blocked.
+            std::os::unix::fs::symlink(&outside_non_md, agents_dir.join("sneaky-pkg/SKILL.md"))
+                .unwrap();
+            std::os::unix::fs::symlink(&outside_non_md, agents_dir.join("leak.md")).unwrap();
+            assert!(matches!(
+                read_available_skill_content_in_roots(
+                    &proj_roots,
+                    "sneaky-pkg",
+                    Some("agents"),
+                    MAX_SKILL_VIEW_CHARS
+                ),
+                Err(SkillLookupError::NotFound(_))
+            ));
+            assert!(matches!(
+                read_available_skill_content_in_roots(
+                    &proj_roots,
+                    "leak",
+                    Some("agents"),
+                    MAX_SKILL_VIEW_CHARS
+                ),
+                Err(SkillLookupError::NotFound(_))
+            ));
+
+            // 4. Symlinked AGENTS.md / CLAUDE.md pointing outside workspace_root MUST be rejected.
+            std::os::unix::fs::symlink(&outside_secret, ws.join("AGENTS.md")).unwrap();
+            assert!(
+                read_project_root_instructions(&ws).is_none(),
+                "symlinked AGENTS.md escaping workspace must not be read"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

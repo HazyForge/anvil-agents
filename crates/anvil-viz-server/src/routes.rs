@@ -2,9 +2,9 @@ use std::net::SocketAddr;
 use std::path::{Component, Path as FsPath, PathBuf};
 
 use anvil_categorizer::{OutboundDestination, OutboundFacts, OutboundItem, OutboundKind};
-use anvil_protocol::{constant_time_eq, is_allowed_origin, is_loopback_ip};
+use anvil_protocol::{WireErrorCode, constant_time_eq, is_allowed_origin, is_loopback_ip};
 use axum::body::Body;
-use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::extract::{ConnectInfo, Extension, Path, Query, State};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -118,11 +118,72 @@ fn extract_studio_request_token(
 /// - Enforce strict `Origin` allowlist on `/ws` (CSWSH) and mutating `/api/*` routes, plus
 ///   `Sec-Fetch-Site` check on unauthenticated loopback mutating routes so cross-site browser pages
 ///   cannot invoke local admin routes like `POST /api/ops/run`.
+/// Per-request authorization marker set by `studio_remote_auth_guard` so `/api/health` can return
+/// minimal liveness JSON to unauthenticated non-loopback callers while preserving full diagnostics
+/// for loopback and authenticated callers (`L5`).
+#[derive(Debug, Clone, Copy)]
+struct StudioCallerAuthorized(bool);
+
+/// Map a [`DaemonClient`] / `LiveBridge` error string (preserving [`WireErrorCode`] prefixes from
+/// `anvil_client::format_wire_error`) into an accurate HTTP status code and clean error message (`M12`).
+pub(crate) fn daemon_error_to_http_status(err: &str) -> (StatusCode, String) {
+    let (code, clean) = anvil_agentd::client::parse_wire_error(err);
+    if let Some(wire_code) = code {
+        let status = match wire_code {
+            WireErrorCode::Unauthorized => StatusCode::FORBIDDEN,
+            WireErrorCode::InvalidRequest => StatusCode::BAD_REQUEST,
+            WireErrorCode::NotFound => StatusCode::NOT_FOUND,
+            WireErrorCode::Conflict => StatusCode::CONFLICT,
+            WireErrorCode::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+            WireErrorCode::NotLeader | WireErrorCode::HostOffline => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+            WireErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        return (status, clean.to_string());
+    }
+
+    let lower = clean.to_ascii_lowercase();
+    let status = if lower.contains("requires an attached")
+        || lower.contains("connect uds")
+        || lower.contains("timed out")
+        || lower.contains("closed uds connection")
+        || lower.contains("returned http 503")
+    {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else if lower.contains("returned http 502") || lower.contains("returned http 504") {
+        StatusCode::BAD_GATEWAY
+    } else if lower.contains("returned http 500") {
+        StatusCode::INTERNAL_SERVER_ERROR
+    } else if lower.contains("returned http 429") || lower.contains("too many") {
+        StatusCode::TOO_MANY_REQUESTS
+    } else if lower.contains("returned http 409") || lower.contains("conflict") {
+        StatusCode::CONFLICT
+    } else if lower.contains("returned http 404") || lower.contains("not found") {
+        StatusCode::NOT_FOUND
+    } else if lower.contains("returned http 403")
+        || lower.contains("forbidden")
+        || lower.contains("unauthorized")
+    {
+        StatusCode::FORBIDDEN
+    } else if lower.contains("returned http 401") {
+        StatusCode::UNAUTHORIZED
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    (status, clean.to_string())
+}
+
+fn daemon_err_resp(err: String) -> (StatusCode, Json<Value>) {
+    let (status, msg) = daemon_error_to_http_status(&err);
+    (status, Json(json!({ "ok": false, "error": msg })))
+}
+
 async fn studio_remote_auth_guard(
-    req: axum::extract::Request,
+    mut req: axum::extract::Request,
     next: Next,
 ) -> axum::response::Response {
-    let path = req.uri().path();
+    let path = req.uri().path().to_string();
     let method = req.method().clone();
     let is_protected = path.starts_with("/api/") || path == "/ws";
 
@@ -131,7 +192,7 @@ async fn studio_remote_auth_guard(
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ci| ci.0.ip());
 
-    let provided_token = extract_studio_request_token(path, req.headers(), req.uri().query());
+    let provided_token = extract_studio_request_token(&path, req.headers(), req.uri().query());
 
     let valid_tokens: Vec<String> = [
         "ANVIL_ADMIN_TOKEN",
@@ -145,37 +206,42 @@ async fn studio_remote_auth_guard(
     .filter(|v| !v.is_empty())
     .collect();
 
+    let caller_is_authorized = remote_ip.is_some_and(is_loopback_ip)
+        || token_matches_any(provided_token.as_deref(), &valid_tokens);
+    req.extensions_mut()
+        .insert(StudioCallerAuthorized(caller_is_authorized));
+
     if is_protected && path != "/api/health" && method != Method::OPTIONS {
-        let needs_origin_guard = path == "/ws" || is_mutating_method(&method);
-        if needs_origin_guard {
-            if let Some(origin) = req.headers().get(header::ORIGIN) {
-                if !is_allowed_studio_origin(origin) {
-                    return (
-                        StatusCode::FORBIDDEN,
-                        Json(json!({
-                            "ok": false,
-                            "error": "Forbidden Origin header for Studio API / WebSocket."
-                        })),
-                    )
-                        .into_response();
-                }
-            } else if !token_matches_any(provided_token.as_deref(), &valid_tokens)
-                && is_cross_site_fetch_metadata(req.headers())
-            {
+        // C2 / H10: Always validate Origin header whenever present on any protected `/api/*` or
+        // `/ws` route, and enforce Sec-Fetch-Site on unauthenticated `/ws` and mutating routes.
+        if let Some(origin) = req.headers().get(header::ORIGIN) {
+            if !is_allowed_studio_origin(origin) {
                 return (
                     StatusCode::FORBIDDEN,
                     Json(json!({
                         "ok": false,
-                        "error": "Cross-site browser request blocked by Sec-Fetch-Site policy."
+                        "error": "Forbidden Origin header for Studio API / WebSocket."
                     })),
                 )
                     .into_response();
             }
+        } else if (path == "/ws" || is_mutating_method(&method))
+            && !token_matches_any(provided_token.as_deref(), &valid_tokens)
+            && is_cross_site_fetch_metadata(req.headers())
+        {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "ok": false,
+                    "error": "Cross-site browser request blocked by Sec-Fetch-Site policy."
+                })),
+            )
+                .into_response();
         }
     }
 
     if studio_request_authorized(
-        path,
+        &path,
         &method,
         remote_ip,
         provided_token.as_deref(),
@@ -508,7 +574,19 @@ async fn no_cache_html_shell(
     resp
 }
 
-async fn health(State(bridge): State<LiveBridge>) -> Json<Value> {
+async fn health(
+    State(bridge): State<LiveBridge>,
+    caller_auth: Option<Extension<StudioCallerAuthorized>>,
+) -> Json<Value> {
+    // L5: Return minimal liveness payload to unauthenticated non-loopback callers so daemon node
+    // identity, LLM provider/model, and runtime mode are never exposed to external scanners.
+    let is_authorized_or_loopback = caller_auth.is_some_and(|Extension(a)| a.0);
+    if !is_authorized_or_loopback {
+        return Json(json!({
+            "ok": true,
+            "service": "anvil-viz-server",
+        }));
+    }
     let daemon_health = bridge.daemon_health().await;
     let runtime_mode = bridge.runtime_mode().await;
     Json(json!({
@@ -610,7 +688,7 @@ async fn run_ops_code(
     };
     match bridge.run_ops_code(exec_req).await {
         Ok(batch) => (StatusCode::OK, Json(json!({ "ok": true, "result": batch }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -699,7 +777,10 @@ fn ok_field_resp<T: serde::Serialize>(
 ) -> axum::response::Response {
     match res {
         Ok(val) => (StatusCode::OK, Json(json!({ "ok": true, key: val }))).into_response(),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+        Err(err) => {
+            let (status, msg) = daemon_error_to_http_status(&err);
+            (status, Json(json!({ "ok": false, "error": msg }))).into_response()
+        }
     }
 }
 
@@ -2458,7 +2539,7 @@ async fn project_fs_tree(
                 "worktrees": worktrees,
             })),
         ),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -2489,7 +2570,7 @@ async fn project_file_diff(
         .await
     {
         Ok(diff) => (StatusCode::OK, Json(json!({ "ok": true, "diff": diff }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -2922,13 +3003,21 @@ async fn ws_upgrade(
     State(bridge): State<LiveBridge>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    // C2: Defense-in-depth CSWSH check on WebSocket upgrade handler itself.
-    if let Some(origin) = headers.get(header::ORIGIN)
-        && !is_allowed_studio_origin(origin)
+    // C2 / H10: Defense-in-depth CSWSH check on WebSocket upgrade handler itself.
+    if let Some(origin) = headers.get(header::ORIGIN) {
+        if !is_allowed_studio_origin(origin) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": "forbidden WebSocket origin" })),
+            )
+                .into_response();
+        }
+    } else if is_cross_site_fetch_metadata(&headers)
+        && headers.get(header::AUTHORIZATION).is_none()
     {
         return (
             StatusCode::FORBIDDEN,
-            Json(json!({ "ok": false, "error": "forbidden WebSocket origin" })),
+            Json(json!({ "ok": false, "error": "forbidden cross-site WebSocket handshake" })),
         )
             .into_response();
     }
@@ -3421,7 +3510,7 @@ struct BranchFromHistoryBody {
 fn require_daemon(bridge: &LiveBridge) -> Result<&anvil_agentd::DaemonClient, (StatusCode, Json<Value>)> {
     bridge.daemon_client().ok_or_else(|| {
         (
-            StatusCode::BAD_REQUEST,
+            StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({ "ok": false, "error": "This workbench endpoint requires an attached anvil-agentd daemon" })),
         )
     })
@@ -3438,7 +3527,7 @@ async fn inspect_building_execution_api(
     };
     match cli.inspect_building_execution(&building_id, q.limit).await {
         Ok(snap) => (StatusCode::OK, Json(json!({ "ok": true, "snapshot": snap }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -3455,7 +3544,7 @@ async fn inspect_context_composition_api(
         .await
     {
         Ok(report) => (StatusCode::OK, Json(json!({ "ok": true, "report": report }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -3466,7 +3555,7 @@ async fn list_system_prompts_api(State(bridge): State<LiveBridge>) -> impl IntoR
     };
     match cli.list_system_prompts().await {
         Ok(catalog) => (StatusCode::OK, Json(json!({ "ok": true, "catalog": catalog }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -3480,7 +3569,7 @@ async fn list_message_traces_api(
     };
     match cli.list_recent_message_traces(q.limit).await {
         Ok(traces) => (StatusCode::OK, Json(json!({ "ok": true, "traces": traces }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -3494,7 +3583,7 @@ async fn get_message_trace_api(
     };
     match cli.get_message_trace(&message_id).await {
         Ok(trace) => (StatusCode::OK, Json(json!({ "ok": true, "trace": trace }))),
-        Err(err) => (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -3505,7 +3594,7 @@ async fn get_execution_inbox_api(State(bridge): State<LiveBridge>) -> impl IntoR
     };
     match cli.get_execution_inbox().await {
         Ok(inbox) => (StatusCode::OK, Json(json!({ "ok": true, "inbox": inbox }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -3531,7 +3620,7 @@ async fn dismiss_inbox_entry_api(
         .await
     {
         Ok(message) => (StatusCode::OK, Json(json!({ "ok": true, "message": message }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -3556,7 +3645,7 @@ async fn trigger_inbox_curation_api(
     let force = body.map(|b| b.0.force).unwrap_or(true);
     match cli.trigger_inbox_curation(force).await {
         Ok(inbox) => (StatusCode::OK, Json(json!({ "ok": true, "inbox": inbox }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -3575,7 +3664,7 @@ async fn restore_inbox_curation_api(
     };
     match cli.restore_inbox_curation(&body.entry_id).await {
         Ok(inbox) => (StatusCode::OK, Json(json!({ "ok": true, "inbox": inbox }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -3586,7 +3675,7 @@ async fn get_inbox_steward_config_api(State(bridge): State<LiveBridge>) -> impl 
     };
     match cli.get_inbox_steward_config().await {
         Ok(config) => (StatusCode::OK, Json(json!({ "ok": true, "config": config }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -3600,7 +3689,7 @@ async fn update_inbox_steward_config_api(
     };
     match cli.update_inbox_steward_config(config).await {
         Ok(saved) => (StatusCode::OK, Json(json!({ "ok": true, "config": saved }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -3614,7 +3703,7 @@ async fn resolve_pending_reply_api(
     };
     match cli.resolve_pending_reply(&message_id).await {
         Ok(message) => (StatusCode::OK, Json(json!({ "ok": true, "message": message }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -3628,7 +3717,7 @@ async fn list_all_work_items_api(
     };
     match cli.list_all_work_items(q.project_id).await {
         Ok(val) => (StatusCode::OK, Json(json!({ "ok": true, "items": val["items"] }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -3642,7 +3731,7 @@ async fn get_work_item_detail_api(
     };
     match cli.get_work_item_detail(&project_id, &work_item_id).await {
         Ok(detail) => (StatusCode::OK, Json(json!({ "ok": true, "detail": detail }))),
-        Err(err) => (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -4315,7 +4404,7 @@ async fn record_work_evidence_api(
     };
     match cli.record_work_evidence(&project_id, &work_item_id, evidence).await {
         Ok(detail) => (StatusCode::OK, Json(json!({ "ok": true, "detail": detail }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -4330,7 +4419,7 @@ async fn reopen_work_api(
     };
     match cli.reopen_work(&project_id, &work_item_id, body.reason).await {
         Ok(detail) => (StatusCode::OK, Json(json!({ "ok": true, "detail": detail }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -4348,7 +4437,7 @@ async fn acknowledge_work_review_api(
         .await
     {
         Ok(detail) => (StatusCode::OK, Json(json!({ "ok": true, "detail": detail }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -4373,7 +4462,7 @@ async fn update_work_scope_api(
         .await
     {
         Ok(detail) => (StatusCode::OK, Json(json!({ "ok": true, "detail": detail }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -4390,7 +4479,7 @@ async fn list_execution_checkpoints_api(
             StatusCode::OK,
             Json(json!({ "ok": true, "checkpoints": checkpoints })),
         ),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -4410,7 +4499,7 @@ async fn capture_execution_checkpoint_api(
             StatusCode::OK,
             Json(json!({ "ok": true, "checkpoint": checkpoint })),
         ),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -4427,7 +4516,7 @@ async fn assess_checkpoint_recovery_api(
             StatusCode::OK,
             Json(json!({ "ok": true, "assessment": assessment })),
         ),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -4451,7 +4540,7 @@ async fn resume_from_checkpoint_api(
         .await
     {
         Ok(result) => (StatusCode::OK, Json(json!({ "ok": true, "result": result }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -4468,7 +4557,7 @@ async fn list_interventions_api(
             StatusCode::OK,
             Json(json!({ "ok": true, "interventions": interventions })),
         ),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -4485,7 +4574,7 @@ async fn execute_intervention_api(
             StatusCode::OK,
             Json(json!({ "ok": true, "intervention": intervention })),
         ),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -4499,7 +4588,7 @@ async fn get_cluster_capacity_api(
     };
     match cli.get_cluster_capacity_report(q.refresh).await {
         Ok(report) => (StatusCode::OK, Json(json!({ "ok": true, "report": report }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -4522,7 +4611,7 @@ async fn branch_from_history_api(
         .await
     {
         Ok(branch) => (StatusCode::OK, Json(json!({ "ok": true, "branch": branch }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -4533,7 +4622,7 @@ async fn get_cluster_update_status_api(State(bridge): State<LiveBridge>) -> impl
     };
     match cli.cluster_update_status().await {
         Ok(status) => (StatusCode::OK, Json(json!({ "ok": true, "status": status }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -4547,7 +4636,7 @@ async fn update_cluster_update_policy_api(
     };
     match cli.update_cluster_update_policy(patch).await {
         Ok(policy) => (StatusCode::OK, Json(json!({ "ok": true, "policy": policy }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -4561,7 +4650,7 @@ async fn trigger_cluster_update_rollout_api(
     };
     match cli.trigger_cluster_update_rollout(req).await {
         Ok(result) => (StatusCode::OK, Json(json!({ "ok": true, "result": result }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -4575,7 +4664,7 @@ async fn rollback_peer_update_api(
     };
     match cli.rollback_peer_update(req).await {
         Ok(result) => (StatusCode::OK, Json(json!({ "ok": true, "result": result }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -4627,7 +4716,7 @@ async fn list_agent_directory_api(State(bridge): State<LiveBridge>) -> impl Into
     };
     match cli.list_agent_directory().await {
         Ok(directory) => (StatusCode::OK, Json(json!({ "ok": true, "directory": directory }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -4638,7 +4727,7 @@ async fn list_prompt_overrides_api(State(bridge): State<LiveBridge>) -> impl Int
     };
     match cli.list_prompt_overrides().await {
         Ok(overrides) => (StatusCode::OK, Json(json!({ "ok": true, "overrides": overrides }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -4652,7 +4741,7 @@ async fn get_prompt_history_api(
     };
     match cli.get_prompt_history(&prompt_id).await {
         Ok(history) => (StatusCode::OK, Json(json!({ "ok": true, "history": history }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -4676,7 +4765,7 @@ async fn upsert_prompt_override_api(
         .await
     {
         Ok(outcome) => (StatusCode::OK, Json(json!({ "ok": true, "outcome": outcome }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -4694,7 +4783,7 @@ async fn revert_prompt_override_api(
         .await
     {
         Ok(outcome) => (StatusCode::OK, Json(json!({ "ok": true, "outcome": outcome }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -4708,7 +4797,7 @@ async fn list_inter_agent_messages_api(
     };
     match cli.list_inter_agent_messages(q.entity_id, q.limit).await {
         Ok(messages) => (StatusCode::OK, Json(json!({ "ok": true, "messages": messages }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -4722,7 +4811,7 @@ async fn route_inter_agent_message_api(
     };
     match cli.route_inter_agent_message(req).await {
         Ok(message) => (StatusCode::OK, Json(json!({ "ok": true, "message": message }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -4739,7 +4828,7 @@ async fn invoke_efficiency_architect_api(
         .await
     {
         Ok(result) => (StatusCode::OK, Json(json!({ "ok": true, "result": result }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -4753,7 +4842,7 @@ async fn create_custom_entity_api(
     };
     match cli.create_custom_entity(req).await {
         Ok(result) => (StatusCode::OK, Json(result)),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -4771,7 +4860,7 @@ async fn update_entity_privileges_api(
         .await
     {
         Ok(result) => (StatusCode::OK, Json(result)),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -4790,7 +4879,7 @@ async fn list_entity_attached_tools_api(
     };
     match cli.list_entity_attached_tools(Some(entity_id)).await {
         Ok(result) => (StatusCode::OK, Json(result)),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -4803,12 +4892,25 @@ async fn upsert_entity_attached_tool_api(
         Ok(c) => c,
         Err(resp) => return resp,
     };
-    if req.entity_id.trim().is_empty() {
-        req.entity_id = entity_id;
+    // H8: Reject mismatches between URL path `{id}` and JSON `req.entity_id` with 400.
+    let path_id = entity_id.trim();
+    let body_id = req.entity_id.trim();
+    if body_id.is_empty() {
+        req.entity_id = path_id.to_string();
+    } else if !body_id.eq_ignore_ascii_case(path_id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": format!(
+                    "entity_id mismatch: path specifies '{path_id}' but body specifies '{body_id}'"
+                )
+            })),
+        );
     }
     match cli.upsert_entity_attached_tool(req).await {
         Ok(result) => (StatusCode::OK, Json(result)),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -4826,7 +4928,7 @@ async fn delete_entity_attached_tool_api(
         .await
     {
         Ok(result) => (StatusCode::OK, Json(result)),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -4845,7 +4947,7 @@ async fn get_project_product_spec_api(
     };
     match cli.get_project_product_spec(&project_id).await {
         Ok(result) => (StatusCode::OK, Json(result)),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -4863,7 +4965,7 @@ async fn update_project_product_spec_api(
         .await
     {
         Ok(result) => (StatusCode::OK, Json(result)),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -4975,5 +5077,78 @@ mod anv04_studio_auth_tests {
             extract_studio_request_token("/api/state", &with_bearer, None),
             Some("header-secret".to_string())
         );
+    }
+
+    #[test]
+    fn m12_daemon_error_to_http_status_maps_all_wire_error_codes_accurately() {
+        assert_eq!(
+            daemon_error_to_http_status("NotFound: project 'x' not found"),
+            (StatusCode::NOT_FOUND, "project 'x' not found".to_string())
+        );
+        assert_eq!(
+            daemon_error_to_http_status("Conflict: work item already claimed"),
+            (StatusCode::CONFLICT, "work item already claimed".to_string())
+        );
+        assert_eq!(
+            daemon_error_to_http_status("RateLimited: too many failed pairing attempts"),
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many failed pairing attempts".to_string()
+            )
+        );
+        assert_eq!(
+            daemon_error_to_http_status("Unauthorized: requires admin scope"),
+            (StatusCode::FORBIDDEN, "requires admin scope".to_string())
+        );
+        assert_eq!(
+            daemon_error_to_http_status("NotLeader: follower cannot write"),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "follower cannot write".to_string()
+            )
+        );
+        assert_eq!(
+            daemon_error_to_http_status("HostOffline: peer is offline"),
+            (StatusCode::SERVICE_UNAVAILABLE, "peer is offline".to_string())
+        );
+        assert_eq!(
+            daemon_error_to_http_status("Internal: database I/O error"),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "database I/O error".to_string()
+            )
+        );
+        assert_eq!(
+            daemon_error_to_http_status("InvalidRequest: missing field"),
+            (StatusCode::BAD_REQUEST, "missing field".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn l5_api_health_returns_minimal_payload_for_unauth_non_loopback_and_full_for_authorized() {
+        let bridge = LiveBridge::start(None, BurstConfigDto::default())
+            .await
+            .expect("start standalone bridge");
+
+        let Json(minimal) = health(
+            State(bridge.clone()),
+            Some(Extension(StudioCallerAuthorized(false))),
+        )
+        .await;
+        assert_eq!(minimal["ok"], true);
+        assert_eq!(minimal["service"], "anvil-viz-server");
+        assert!(minimal.get("daemon").is_none());
+        assert!(minimal.get("llm_status").is_none());
+        assert!(minimal.get("runtime_mode").is_none());
+
+        let Json(full) = health(
+            State(bridge),
+            Some(Extension(StudioCallerAuthorized(true))),
+        )
+        .await;
+        assert_eq!(full["ok"], true);
+        assert!(full.get("daemon_attached").is_some());
+        assert!(full.get("llm_status").is_some());
+        assert!(full.get("runtime_mode").is_some());
     }
 }

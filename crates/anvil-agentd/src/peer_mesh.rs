@@ -78,10 +78,12 @@ impl PeerMeshManager {
         mesh_discovery_interval: Duration,
     ) -> Self {
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(5))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         let long_http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(90))
             .connect_timeout(Duration::from_secs(5))
             .build()
@@ -152,13 +154,11 @@ impl PeerMeshManager {
                 continue;
             }
             let url = format!("{base}/v1/health");
-            let Ok(resp) = self
-                .http
-                .get(&url)
-                .timeout(Duration::from_secs(2))
-                .send()
-                .await
-            else {
+            let mut req = self.http.get(&url).timeout(Duration::from_secs(2));
+            if let Some(ref tok) = self.cluster_token {
+                req = req.header(CLUSTER_TOKEN_HEADER, tok);
+            }
+            let Ok(resp) = req.send().await else {
                 continue;
             };
             if !resp.status().is_success() {
@@ -196,14 +196,14 @@ impl PeerMeshManager {
         let mut futs = Vec::with_capacity(unmapped.len());
         for base in unmapped {
             let http = self.http.clone();
+            let cluster_token = self.cluster_token.clone();
             futs.push(tokio::spawn(async move {
                 let url = format!("{}/v1/health", base.trim_end_matches('/'));
-                let resp = http
-                    .get(&url)
-                    .timeout(Duration::from_millis(1500))
-                    .send()
-                    .await
-                    .ok()?;
+                let mut req = http.get(&url).timeout(Duration::from_millis(1500));
+                if let Some(ref tok) = cluster_token {
+                    req = req.header(CLUSTER_TOKEN_HEADER, tok);
+                }
+                let resp = req.send().await.ok()?;
                 if !resp.status().is_success() {
                     return None;
                 }
@@ -440,6 +440,19 @@ impl PeerMeshManager {
         caller_scopes: &[anvil_protocol::AuthScope],
         caller_device_id: Option<&str>,
     ) -> DaemonWireFrame {
+        self.execute_or_forward_with_scopes_and_caller(frame, caller_scopes, caller_device_id, None)
+            .await
+    }
+
+    /// Execute or forward a [`ClientRequestFrame`] with fine-grained scopes and per-caller
+    /// rate-limit bucketing (`M2`, e.g. `"ip:<addr>"` or `"uds"`).
+    pub async fn execute_or_forward_with_scopes_and_caller(
+        &self,
+        frame: ClientRequestFrame,
+        caller_scopes: &[anvil_protocol::AuthScope],
+        caller_device_id: Option<&str>,
+        caller_rate_limit_key: Option<&str>,
+    ) -> DaemonWireFrame {
         if let Some(handled) = self
             .try_handle_cluster_update_frame(&frame, caller_scopes, caller_device_id, true)
             .await
@@ -489,7 +502,12 @@ impl PeerMeshManager {
 
         let mut resp = self
             .runtime
-            .execute_request_with_scopes(frame.clone(), caller_scopes, caller_device_id)
+            .execute_request_with_scopes_and_caller(
+                frame.clone(),
+                caller_scopes,
+                caller_device_id,
+                caller_rate_limit_key,
+            )
             .await;
         self.enrich_leader_response(&mut resp);
 
@@ -657,7 +675,7 @@ impl PeerMeshManager {
                     ),
                     Err(err) => DaemonWireFrame::err(
                         frame.request_id.clone(),
-                        WireError::new(WireErrorCode::Internal, err),
+                        classify_cluster_update_error(err),
                     ),
                 }
             }
@@ -669,7 +687,7 @@ impl PeerMeshManager {
                     ),
                     Err(err) => DaemonWireFrame::err(
                         frame.request_id.clone(),
-                        WireError::new(WireErrorCode::Internal, err),
+                        classify_cluster_update_error(err),
                     ),
                 }
             }
@@ -681,7 +699,7 @@ impl PeerMeshManager {
                     ),
                     Err(err) => DaemonWireFrame::err(
                         frame.request_id.clone(),
-                        WireError::new(WireErrorCode::Internal, err),
+                        classify_cluster_update_error(err),
                     ),
                 }
             }
@@ -1883,22 +1901,46 @@ impl PeerOpsPort for PeerMeshManager {
 
         let start = std::time::Instant::now();
         let health_url = format!("{}/v1/health", url.trim_end_matches('/'));
-        let health_res = probe_http
+        let mut health_req = probe_http
             .get(&health_url)
-            .timeout(Duration::from_secs(3))
-            .send()
-            .await;
+            .timeout(Duration::from_secs(3));
+        // C3: Attach cluster token ONLY for already-registered cluster peers.
+        if is_registered_peer
+            && let Some(ref tok) = self.cluster_token
+        {
+            health_req = health_req.header(CLUSTER_TOKEN_HEADER, tok);
+        }
+        let health_res = health_req.send().await;
 
-        let (reachable, latency_ms, health_dto, health_err) = match health_res {
+        let (reachable, latency_ms, health_dto, is_minimal_anvil, health_err) = match health_res {
             Ok(resp) if resp.status().is_success() => {
                 let lat = start.elapsed().as_millis() as u64;
-                match resp.json::<DaemonHealthDto>().await {
-                    Ok(dto) => (true, Some(lat), Some(dto), None),
+                match resp.json::<serde_json::Value>().await {
+                    Ok(val) => {
+                        let service_matches =
+                            val.get("service").and_then(|s| s.as_str()) == Some("anvil-agentd");
+                        match serde_json::from_value::<DaemonHealthDto>(val) {
+                            Ok(dto) => (true, Some(lat), Some(dto), service_matches, None),
+                            Err(_) if service_matches => (true, Some(lat), None, true, None),
+                            Err(e) => (
+                                true,
+                                Some(lat),
+                                None,
+                                false,
+                                Some(format!(
+                                    "responded HTTP 200 but not valid anvil-agentd health JSON: {e}"
+                                )),
+                            ),
+                        }
+                    }
                     Err(e) => (
                         true,
                         Some(lat),
                         None,
-                        Some(format!("responded HTTP 200 but not valid anvil-agentd health JSON: {e}")),
+                        false,
+                        Some(format!(
+                            "responded HTTP 200 but not valid anvil-agentd health JSON: {e}"
+                        )),
                     ),
                 }
             }
@@ -1906,14 +1948,16 @@ impl PeerOpsPort for PeerMeshManager {
                 true,
                 Some(start.elapsed().as_millis() as u64),
                 None,
+                false,
                 Some(format!("HTTP {} from {health_url}", resp.status())),
             ),
-            Err(err) => (false, None, None, Some(err.to_string())),
+            Err(err) => (false, None, None, false, Some(err.to_string())),
         };
 
-        let is_anvil = health_dto
-            .as_ref()
-            .is_some_and(|h| h.service == "anvil-agentd");
+        let is_anvil = is_minimal_anvil
+            || health_dto
+                .as_ref()
+                .is_some_and(|h| h.service == "anvil-agentd");
 
         // C3: NEVER send `x-anvil-cluster-token` to unregistered/untrusted endpoints!
         // Only probe authenticated peer RPC on already-registered cluster peers (with redirects disabled).
@@ -2008,6 +2052,11 @@ impl PeerOpsPort for PeerMeshManager {
                 cp.advertise_addr.trim_end_matches('/')
                     == peer.endpoint_url.trim_end_matches('/')
             });
+            let cluster_token = if already_connected {
+                self.cluster_token.clone()
+            } else {
+                None
+            };
             futs.push(tokio::spawn(async move {
                 let mut anvil_reachable = false;
                 let mut remote_node_id = None;
@@ -2016,19 +2065,21 @@ impl PeerOpsPort for PeerMeshManager {
                 if peer.online {
                     let health_url =
                         format!("{}/v1/health", peer.endpoint_url.trim_end_matches('/'));
-                    if let Ok(resp) = http
-                        .get(&health_url)
-                        .timeout(Duration::from_secs(2))
-                        .send()
-                        .await
+                    let mut req = http.get(&health_url).timeout(Duration::from_secs(2));
+                    if let Some(ref tok) = cluster_token {
+                        req = req.header(CLUSTER_TOKEN_HEADER, tok);
+                    }
+                    if let Ok(resp) = req.send().await
                         && resp.status().is_success()
-                        && let Ok(dto) = resp.json::<DaemonHealthDto>().await
-                        && dto.service == "anvil-agentd"
+                        && let Ok(val) = resp.json::<serde_json::Value>().await
+                        && val.get("service").and_then(|s| s.as_str()) == Some("anvil-agentd")
                     {
                         anvil_reachable = true;
-                        remote_node_id = Some(dto.node.node_id.to_string());
-                        remote_label = Some(dto.node.label);
-                        remote_platform = Some(dto.platform);
+                        if let Ok(dto) = serde_json::from_value::<DaemonHealthDto>(val) {
+                            remote_node_id = Some(dto.node.node_id.to_string());
+                            remote_label = Some(dto.node.label);
+                            remote_platform = Some(dto.platform);
+                        }
                     }
                 }
                 MeshDiscoveryProbe {
@@ -3392,6 +3443,30 @@ fn normalize_peer_endpoint(raw: &str, default_port: u16) -> Option<String> {
     }
 }
 
+fn classify_cluster_update_error(err: String) -> WireError {
+    let lower = err.to_ascii_lowercase();
+    let code = if lower.contains("not found") {
+        WireErrorCode::NotFound
+    } else if lower.contains("currently offline")
+        || lower.contains("unreachable")
+        || lower.contains("connection refused")
+    {
+        WireErrorCode::HostOffline
+    } else if lower.contains("only the elected leader") || lower.contains("not leader") {
+        WireErrorCode::NotLeader
+    } else if lower.contains("conflict") || lower.contains("already in progress") {
+        WireErrorCode::Conflict
+    } else if lower.contains("invalid")
+        || lower.contains("must not be empty")
+        || lower.contains("no advertise_addr")
+    {
+        WireErrorCode::InvalidRequest
+    } else {
+        WireErrorCode::Internal
+    };
+    WireError::new(code, err)
+}
+
 fn is_node_local_request(req: &ClientRequest) -> bool {
     matches!(
         req,
@@ -3410,8 +3485,6 @@ fn is_node_local_request(req: &ClientRequest) -> bool {
             | ClientRequest::ClaimPairingCode { .. }
             | ClientRequest::CreatePairingCode { .. }
             | ClientRequest::ListDevices
-            | ClientRequest::UpdateDeviceScopes { .. }
-            | ClientRequest::RevokeDevice { .. }
             | ClientRequest::ListActiveSessions
             | ClientRequest::DisconnectSession { .. }
     )

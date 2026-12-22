@@ -13,10 +13,37 @@ pub mod service_worker;
 use std::sync::OnceLock;
 
 use axum::Router;
-use axum::http::header;
+use axum::http::{HeaderName, HeaderValue, header};
+use axum::middleware::{self, Next};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use sha2::{Digest, Sha256};
+
+const HEADER_CSP: HeaderName = HeaderName::from_static("content-security-policy");
+const HEADER_X_FRAME_OPTIONS: HeaderName = HeaderName::from_static("x-frame-options");
+const HEADER_X_CONTENT_TYPE_OPTIONS: HeaderName = HeaderName::from_static("x-content-type-options");
+const HEADER_REFERRER_POLICY: HeaderName = HeaderName::from_static("referrer-policy");
+
+const MOBILE_WEB_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' http: https: ws: wss:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'";
+
+async fn mobile_security_headers(
+    req: axum::extract::Request,
+    next: Next,
+) -> axum::response::Response {
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.insert(HEADER_CSP, HeaderValue::from_static(MOBILE_WEB_CSP));
+    headers.insert(HEADER_X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        HEADER_X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        HEADER_REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    resp
+}
 
 pub use icons::{mobile_favicon_png, mobile_icon_192_png};
 pub use manifest::mobile_manifest_json;
@@ -145,6 +172,7 @@ pub fn mobile_web_routes<S: Clone + Send + Sync + 'static>() -> Router<S> {
         .route("/mobile/favicon.png", get(mobile_favicon_png))
         .route("/mobile/icon-192.png", get(mobile_icon_192_png))
         .route("/favicon.png", get(mobile_favicon_png))
+        .layer(middleware::from_fn(mobile_security_headers))
 }
 
 #[cfg(test)]

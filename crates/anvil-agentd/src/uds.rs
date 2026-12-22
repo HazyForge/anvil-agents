@@ -380,7 +380,14 @@ async fn process_uds_raw_line(
             .await
         }
         _ => {
-            let resp = mesh.execute_or_forward(frame, true).await;
+            let resp = mesh
+                .execute_or_forward_with_scopes_and_caller(
+                    frame,
+                    &anvil_protocol::AuthScope::full_admin(),
+                    None,
+                    Some("uds"),
+                )
+                .await;
             send_bounded_wire(out_tx, resp).await
         }
     }

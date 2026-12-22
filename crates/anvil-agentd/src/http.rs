@@ -371,8 +371,25 @@ async fn health(
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Json<Value> {
+    let caller_auth = authorize_client(&state, remote, &headers);
+    let peer_auth = authorize_peer(&state, &headers).is_ok();
+    let is_loopback = is_loopback_ip(remote.ip());
+
+    // L5: Return minimal liveness payload to unauthenticated non-loopback callers so host/node
+    // identity, active profile, LLM model, mesh IP, and build SHA are never leaked to LAN/public
+    // scanners. Loopback callers, authenticated clients, and authenticated cluster peers retain
+    // full diagnostics.
+    if !is_loopback && caller_auth.is_err() && !peer_auth {
+        return Json(json!({
+            "ok": true,
+            "service": "anvil-agentd",
+            "protocol_version": anvil_protocol::PROTOCOL_VERSION,
+            "auth_mode": state.auth_mode.as_str(),
+        }));
+    }
+
     let mut h = state.mesh.runtime().health().await;
-    if let Ok(caller) = authorize_client(&state, remote, &headers) {
+    if let Ok(caller) = caller_auth {
         h.auth_scopes = caller.scopes;
     }
     let mut val = serde_json::to_value(h).unwrap_or_else(|_| json!({"ok": true}));
@@ -442,11 +459,12 @@ async fn claim_pairing_code(
         );
     }
 
+    let caller_bucket = format!("ip:{}", remote.ip());
     match state
         .mesh
         .runtime()
         .store()
-        .claim_pairing_code(&body.code, body.label, body.surface)
+        .claim_pairing_code_for_caller(&body.code, body.label, body.surface, &caller_bucket)
     {
         Ok(claimed) => {
             record_pair_ip_outcome(&state, remote.ip(), true);
@@ -495,6 +513,7 @@ fn wire_error_to_http_status(code: &WireErrorCode) -> StatusCode {
         WireErrorCode::InvalidRequest => StatusCode::BAD_REQUEST,
         WireErrorCode::NotFound => StatusCode::NOT_FOUND,
         WireErrorCode::Conflict => StatusCode::CONFLICT,
+        WireErrorCode::RateLimited => StatusCode::TOO_MANY_REQUESTS,
         WireErrorCode::NotLeader | WireErrorCode::HostOffline => StatusCode::SERVICE_UNAVAILABLE,
         WireErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
     }
@@ -690,7 +709,12 @@ async fn cluster_status(
     headers: HeaderMap,
 ) -> impl IntoResponse {
     if let Err(code) = authorize_client(&state, remote, &headers) {
-        return (code, Json(json!({ "error": "unauthorized" })));
+        let msg = if code == StatusCode::FORBIDDEN {
+            "forbidden"
+        } else {
+            "unauthorized"
+        };
+        return (code, Json(json!({ "error": msg })));
     }
     let st = state.mesh.runtime().cluster_status().await;
     (
@@ -705,7 +729,12 @@ async fn discover_mesh_peers(
     headers: HeaderMap,
 ) -> impl IntoResponse {
     if let Err(code) = authorize_client(&state, remote, &headers) {
-        return (code, Json(json!({ "error": "unauthorized" })));
+        let msg = if code == StatusCode::FORBIDDEN {
+            "forbidden"
+        } else {
+            "unauthorized"
+        };
+        return (code, Json(json!({ "error": msg })));
     }
     let peers = state.mesh.runtime().discover_mesh_peers().await;
     (StatusCode::OK, Json(json!({ "peers": peers })))
@@ -735,9 +764,15 @@ async fn rpc_handler(
             Json(json!({ "error": "too many failed pairing attempts; try again later" })),
         );
     }
+    let caller_bucket = format!("ip:{}", remote.ip());
     let resp = state
         .mesh
-        .execute_or_forward_with_scopes(frame, &auth.scopes, auth.device_id.as_deref())
+        .execute_or_forward_with_scopes_and_caller(
+            frame,
+            &auth.scopes,
+            auth.device_id.as_deref(),
+            Some(caller_bucket.as_str()),
+        )
         .await;
     if is_claim {
         let ok = matches!(&resp, DaemonWireFrame::Response { ok: true, .. });
@@ -1326,8 +1361,9 @@ async fn ws_upgrade(
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    // C2: Reject cross-site WebSocket handshakes (CSWSH) when an Origin header is present and
-    // fails the strict allowlist; absent Origin remains allowed for native CLI/iOS/desktop clients.
+    // C2 / H10: Reject cross-site WebSocket handshakes (CSWSH) when an Origin header fails the
+    // strict allowlist, OR when Sec-Fetch-Site indicates a cross-site browser handshake without
+    // a valid Bearer token (preventing loopback `Hello` from bypassing Sec-Fetch-Site).
     if let Err(code) = validate_browser_origin_header(&state, &headers) {
         return (
             code,
@@ -1335,7 +1371,28 @@ async fn ws_upgrade(
         )
             .into_response();
     }
-    let initial_auth = authorize_client(&state, remote, &headers).ok();
+    let initial_auth = match authorize_client(&state, remote, &headers) {
+        Ok(c) => Some(c),
+        Err(StatusCode::FORBIDDEN) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "forbidden cross-site WebSocket handshake" })),
+            )
+                .into_response();
+        }
+        Err(_) => {
+            if headers.get(axum::http::header::ORIGIN).is_none()
+                && is_cross_site_fetch_metadata(&headers)
+            {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "error": "forbidden cross-site WebSocket handshake" })),
+                )
+                    .into_response();
+            }
+            None
+        }
+    };
     // Allow upgrade even if token will be presented in the first `Hello` frame,
     // or enforce immediately when no loopback/header auth is present on non-Hello frames.
     ws.max_message_size(WS_MAX_MESSAGE_BYTES)
@@ -1699,7 +1756,7 @@ async fn handle_ws(
                                         DaemonWireFrame::err(
                                             frame.request_id,
                                             WireError::new(
-                                                WireErrorCode::Unauthorized,
+                                                WireErrorCode::RateLimited,
                                                 "too many failed pairing attempts; try again later",
                                             ),
                                         ),
@@ -1722,12 +1779,14 @@ async fn handle_ws(
                                 } else {
                                     c.scopes.clone()
                                 };
+                                let caller_bucket = format!("ip:{}", remote.ip());
                                 let resp = state
                                     .mesh
-                                    .execute_or_forward_with_scopes(
+                                    .execute_or_forward_with_scopes_and_caller(
                                         frame,
                                         &live_scopes,
                                         c.device_id.as_deref(),
+                                        Some(caller_bucket.as_str()),
                                     )
                                     .await;
                                 if is_claim {
@@ -2962,22 +3021,27 @@ async fn peer_fs_tree(
             }
         }
     }
-    let body = match tokio::task::spawn_blocking(move || anvil_workers::inspect_local_fs_tree(&req)).await {
-        Ok(resp) => resp,
-        Err(err) => PeerFsTreeResponse {
-            ok: false,
-            resolved_path: String::new(),
-            active_workspace_path: String::new(),
-            entries: Vec::new(),
-            worktrees: Vec::new(),
-            fingerprint: std::collections::BTreeMap::new(),
-            error: Some(format!("fs tree inspection panicked: {err}")),
-        },
-    };
-    (
-        StatusCode::OK,
-        Json(serde_json::to_value(body).unwrap_or_else(|_| json!({}))),
-    )
+    match tokio::task::spawn_blocking(move || anvil_workers::inspect_local_fs_tree(&req)).await {
+        Ok(resp) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(resp).unwrap_or_else(|_| json!({}))),
+        ),
+        Err(err) => {
+            let body = PeerFsTreeResponse {
+                ok: false,
+                resolved_path: String::new(),
+                active_workspace_path: String::new(),
+                entries: Vec::new(),
+                worktrees: Vec::new(),
+                fingerprint: std::collections::BTreeMap::new(),
+                error: Some(format!("fs tree inspection panicked: {err}")),
+            };
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::to_value(body).unwrap_or_else(|_| json!({}))),
+            )
+        }
+    }
 }
 
 async fn peer_fs_diff(
@@ -3012,18 +3076,23 @@ async fn peer_fs_diff(
             }
         }
     }
-    let body = match tokio::task::spawn_blocking(move || anvil_workers::inspect_local_fs_diff(&req)).await {
-        Ok(resp) => resp,
-        Err(err) => PeerFsDiffResponse {
-            ok: false,
-            diff: None,
-            error: Some(format!("fs diff inspection panicked: {err}")),
-        },
-    };
-    (
-        StatusCode::OK,
-        Json(serde_json::to_value(body).unwrap_or_else(|_| json!({}))),
-    )
+    match tokio::task::spawn_blocking(move || anvil_workers::inspect_local_fs_diff(&req)).await {
+        Ok(resp) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(resp).unwrap_or_else(|_| json!({}))),
+        ),
+        Err(err) => {
+            let body = PeerFsDiffResponse {
+                ok: false,
+                diff: None,
+                error: Some(format!("fs diff inspection panicked: {err}")),
+            };
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::to_value(body).unwrap_or_else(|_| json!({}))),
+            )
+        }
+    }
 }
 
 async fn get_cluster_doctor(
@@ -3587,5 +3656,81 @@ mod tests {
         assert!(!ok("http://localhost:"));
         assert!(!ok("http://localhost:99999"));
         assert!(!ok("https://evil.example"));
+    }
+
+    #[tokio::test]
+    async fn l5_health_returns_minimal_payload_to_unauth_non_loopback_and_full_to_loopback_or_auth() {
+        let rt = anvil_runtime::AnvilRuntime::start(anvil_runtime::AnvilRuntimeConfig {
+            enable_live_llm: false,
+            ..Default::default()
+        })
+        .await
+        .expect("runtime");
+        let updater = crate::peer_update::PeerUpdateManager::new(
+            rt.clone(),
+            Some("cluster-tok".into()),
+            None,
+            None,
+            true,
+        );
+        let mesh = PeerMeshManager::new(
+            rt.clone(),
+            updater,
+            Some("cluster-tok".into()),
+            Duration::from_secs(1),
+            Duration::from_secs(5),
+            Duration::from_secs(1),
+            Duration::from_secs(60),
+        );
+        let state = Arc::new(HttpState {
+            mesh,
+            admin_token: Some("admin-tok".into()),
+            auth_mode: DaemonAuthMode::Paired,
+            allow_unauthenticated_loopback: true,
+            pair_failures: Arc::new(Mutex::new(HashMap::new())),
+        });
+
+        let remote_lan = SocketAddr::from(([192, 168, 1, 99], 54321));
+        let remote_loopback = SocketAddr::from(([127, 0, 0, 1], 54321));
+
+        // 1. Unauthenticated non-loopback caller gets minimal liveness JSON only.
+        let Json(minimal) = health(
+            State(Arc::clone(&state)),
+            ConnectInfo(remote_lan),
+            HeaderMap::new(),
+        )
+        .await;
+        assert_eq!(minimal["ok"], true);
+        assert_eq!(minimal["service"], "anvil-agentd");
+        assert!(minimal.get("node").is_none());
+        assert!(minimal.get("llm_model").is_none());
+        assert!(minimal.get("mesh_ip").is_none());
+
+        // 2. Authenticated non-loopback caller gets full diagnostics.
+        let mut auth_headers = HeaderMap::new();
+        auth_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer admin-tok"),
+        );
+        let Json(authed) = health(
+            State(Arc::clone(&state)),
+            ConnectInfo(remote_lan),
+            auth_headers,
+        )
+        .await;
+        assert!(authed.get("node").is_some());
+        assert!(authed.get("llm_model").is_some());
+
+        // 3. Loopback caller gets full diagnostics.
+        let Json(local) = health(
+            State(Arc::clone(&state)),
+            ConnectInfo(remote_loopback),
+            HeaderMap::new(),
+        )
+        .await;
+        assert!(local.get("node").is_some());
+        assert!(local.get("llm_model").is_some());
+
+        rt.shutdown().await;
     }
 }

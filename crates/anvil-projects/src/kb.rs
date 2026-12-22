@@ -362,7 +362,7 @@ fn is_reserved_kb_id(raw: &str) -> bool {
         || trimmed.contains('\0')
 }
 
-fn sanitize_slug(raw: &str) -> Result<String> {
+pub fn sanitize_slug(raw: &str) -> Result<String> {
     let stripped = raw.trim().trim_end_matches(".md").trim();
     if is_reserved_kb_id(stripped) {
         return Err(ProjectError::InvalidInput(format!(

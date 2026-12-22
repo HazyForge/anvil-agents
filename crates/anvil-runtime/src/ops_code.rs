@@ -1032,15 +1032,21 @@ fn find_in_path(binary: &str) -> Option<String> {
     None
 }
 
-/// Strip sensitive daemon/auth/provider credentials from the child process environment while
-/// preserving normal host tooling variables (`PATH`, `HOME`, `XDG_RUNTIME_DIR`, etc.).
-fn apply_scrubbed_env(cmd: &mut Command, node_id: &NodeId, node_label: &str, exec_id: &str) {
+/// Strip sensitive daemon/auth/database/provider credentials from a child process environment
+/// while preserving normal host tooling variables (`PATH`, `HOME`, `XDG_RUNTIME_DIR`, etc.).
+pub(crate) fn apply_scrubbed_process_env(cmd: &mut Command) {
     cmd.env_clear();
     for (k, v) in std::env::vars() {
         if !is_sensitive_env_key(&k) {
             cmd.env(k, v);
         }
     }
+}
+
+/// Strip sensitive daemon/auth/provider credentials from the child process environment while
+/// preserving normal host tooling variables (`PATH`, `HOME`, `XDG_RUNTIME_DIR`, etc.).
+fn apply_scrubbed_env(cmd: &mut Command, node_id: &NodeId, node_label: &str, exec_id: &str) {
+    apply_scrubbed_process_env(cmd);
     cmd.env("PYTHONUNBUFFERED", "1");
     cmd.env("ANVIL_OPS_NODE_ID", node_id.as_str());
     cmd.env("ANVIL_OPS_NODE_LABEL", node_label);
@@ -1055,6 +1061,10 @@ pub fn is_sensitive_env_key(key: &str) -> bool {
             | "ANVIL_ADMIN_TOKEN"
             | "ANVIL_AGENTD_TOKEN"
             | "ANVIL_DAEMON_TOKEN"
+            | "ANVIL_VIZ_TOKEN"
+            | "ANVIL_API_TOKEN"
+            | "ANVIL_DATABASE_URL"
+            | "DATABASE_URL"
             | "OPENAI_API_KEY"
             | "ANTHROPIC_API_KEY"
             | "GEMINI_API_KEY"
@@ -1079,6 +1089,9 @@ pub fn is_sensitive_env_key(key: &str) -> bool {
         "_SECRET_KEY",
         "_API_KEY",
         "_PRIVATE_KEY",
+        "_AUTH_TOKEN",
+        "_BEARER_TOKEN",
+        "_API_TOKEN",
         "_ACCESS_TOKEN",
         "_REFRESH_TOKEN",
         "_PASSWORD",

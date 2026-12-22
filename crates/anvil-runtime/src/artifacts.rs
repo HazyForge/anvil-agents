@@ -177,8 +177,52 @@ impl ProjectArtifactStore {
         }
     }
 
+    /// True if `rel` (relative to a project workspace or staging root) traverses a dotfile/dotdir
+    /// (`.env*`, `.git/config`, `.ssh/*`, etc.) or points at a secret/private-key file (`M3`).
+    fn is_blocked_secret_source_path(rel: &Path) -> bool {
+        for comp in rel.components() {
+            if let Component::Normal(seg) = comp {
+                let lower = seg.to_string_lossy().to_ascii_lowercase();
+                if lower.starts_with('.') {
+                    return true;
+                }
+            }
+        }
+        let fname = rel
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if fname.is_empty() {
+            return true;
+        }
+        fname == ".env"
+            || fname.starts_with(".env.")
+            || fname.ends_with(".pem")
+            || fname.ends_with(".key")
+            || fname.ends_with(".p8")
+            || fname.ends_with(".p12")
+            || fname.ends_with(".pfx")
+            || fname.ends_with(".jks")
+            || fname.ends_with(".keystore")
+            || fname.ends_with(".kdbx")
+            || matches!(
+                fname.as_str(),
+                "id_rsa"
+                    | "id_ed25519"
+                    | "id_ecdsa"
+                    | "id_dsa"
+                    | "credentials"
+                    | "credentials.json"
+                    | "master.key"
+                    | "shadow"
+            )
+            || fname.contains("private_key")
+            || fname.contains("private-key")
+    }
+
     /// Validate that `source_path` resolves to a canonical regular file strictly inside at least
-    /// one canonical directory in `allowed_roots` (`C4`).
+    /// one canonical directory in `allowed_roots` (`C4`) and is not a dotfile or secret/key file (`M3`).
     pub fn validate_source_path_in_roots(
         source_path: &Path,
         allowed_roots: &[PathBuf],
@@ -201,14 +245,19 @@ impl ProjectArtifactStore {
                 source_path.display()
             ));
         }
-        let allowed = allowed_roots.iter().any(|root| {
-            std::fs::canonicalize(root)
-                .map(|cr| canon_source.starts_with(&cr))
-                .unwrap_or(false)
+        let matched_rel = allowed_roots.iter().find_map(|root| {
+            let cr = std::fs::canonicalize(root).ok()?;
+            canon_source.strip_prefix(&cr).ok().map(Path::to_path_buf)
         });
-        if !allowed {
+        let Some(rel) = matched_rel else {
             return Err(format!(
                 "artifact source path '{}' is outside the project's bound workspace and staging roots",
+                source_path.display()
+            ));
+        };
+        if Self::is_blocked_secret_source_path(&rel) {
+            return Err(format!(
+                "artifact source path '{}' blocked by dotfile/secret filter",
                 source_path.display()
             ));
         }

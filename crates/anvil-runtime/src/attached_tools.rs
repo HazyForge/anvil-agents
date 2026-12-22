@@ -39,10 +39,24 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::broadcast;
 use tracing::{info, warn};
 use uuid::Uuid;
+
+/// Exact Question Card identifier and approval option label used by `manage_product_spec`
+/// amendment proposals (`H6`). Approval matches strictly on this exact selected option label —
+/// never substring-matching arbitrary `other_text`.
+pub const PRODUCT_SPEC_AMENDMENT_QUESTION_ID: &str = "spec_amendment_decision";
+pub const PRODUCT_SPEC_APPROVE_OPTION_LABEL: &str = "Approve & write to docs/PRODUCT_SPEC.md";
+
+/// Maximum age of unacted pending Product Spec amendments retained in `META_PENDING_SPEC_AMENDMENTS_JSON`.
+const PENDING_SPEC_AMENDMENT_MAX_AGE_DAYS: i64 = 14;
+/// Hard cap on pending Product Spec amendment entries persisted in metadata.
+const MAX_PENDING_SPEC_AMENDMENTS: usize = 200;
+/// Maximum raw bytes buffered per subprocess stream (`stdout` / `stderr`) in attached command execution (`H8`).
+const MAX_ATTACHED_CMD_STREAM_BYTES: usize = 256 * 1024;
 
 use crate::event_log::DaemonStore;
 use crate::runtime::AnvilRuntime;
@@ -647,21 +661,63 @@ impl EntityAttachedToolManager {
     pub fn save_pending_spec_amendment(&self, proposal: PendingProductSpecAmendment) {
         let _g = store_lock().lock().unwrap_or_else(|e| e.into_inner());
         let mut map = self.load_pending_spec_amendments_locked();
+        Self::prune_stale_spec_amendments(&mut map);
         map.insert(proposal.prompt_id.clone(), proposal);
+        Self::prune_stale_spec_amendments(&mut map);
         self.save_pending_spec_amendments_locked(&map);
+    }
+
+    pub fn has_pending_spec_amendment(&self, prompt_id: &str) -> bool {
+        let _g = store_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let map = self.load_pending_spec_amendments_locked();
+        map.contains_key(prompt_id.trim())
+    }
+
+    pub fn get_pending_spec_amendment(
+        &self,
+        prompt_id: &str,
+    ) -> Option<PendingProductSpecAmendment> {
+        let _g = store_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let map = self.load_pending_spec_amendments_locked();
+        map.get(prompt_id.trim()).cloned()
+    }
+
+    pub fn remove_pending_spec_amendment(
+        &self,
+        prompt_id: &str,
+    ) -> Option<PendingProductSpecAmendment> {
+        let _g = store_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.load_pending_spec_amendments_locked();
+        let before_len = map.len();
+        let found = map.remove(prompt_id.trim());
+        Self::prune_stale_spec_amendments(&mut map);
+        if found.is_some() || map.len() != before_len {
+            self.save_pending_spec_amendments_locked(&map);
+        }
+        found
     }
 
     pub fn take_pending_spec_amendment(
         &self,
         prompt_id: &str,
     ) -> Option<PendingProductSpecAmendment> {
-        let _g = store_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let mut map = self.load_pending_spec_amendments_locked();
-        let found = map.remove(prompt_id.trim());
-        if found.is_some() {
-            self.save_pending_spec_amendments_locked(&map);
+        self.remove_pending_spec_amendment(prompt_id)
+    }
+
+    fn prune_stale_spec_amendments(map: &mut BTreeMap<String, PendingProductSpecAmendment>) {
+        let cutoff = Utc::now() - chrono::Duration::days(PENDING_SPEC_AMENDMENT_MAX_AGE_DAYS);
+        map.retain(|_, v| v.created_at >= cutoff);
+        if map.len() > MAX_PENDING_SPEC_AMENDMENTS {
+            let mut by_age: Vec<(String, DateTime<Utc>)> = map
+                .iter()
+                .map(|(k, v)| (k.clone(), v.created_at))
+                .collect();
+            by_age.sort_by_key(|(_, ts)| *ts);
+            let drop_count = map.len() - MAX_PENDING_SPEC_AMENDMENTS;
+            for (k, _) in by_age.into_iter().take(drop_count) {
+                map.remove(&k);
+            }
         }
-        found
     }
 
     fn load_pending_spec_amendments_locked(
@@ -1109,6 +1165,9 @@ async fn execute_manage_product_spec(
 
     match action.as_str() {
         "read" => {
+            if let Some(root) = project.local_repo_path() {
+                runtime.enforce_sandbox_path_if_enabled(&root.to_string_lossy())?;
+            }
             let spec = anvil_projects::resolve_project_product_spec(
                 &project,
                 runtime.registry().kb().as_ref(),
@@ -1162,13 +1221,28 @@ async fn execute_manage_product_spec(
                     prompt.status.as_str()
                 ));
             }
-            if let Some(ref pid_str) = prompt.project_id
-                && !pid_str.trim().is_empty()
-                && !pid_str.trim().eq_ignore_ascii_case(project_id.as_str())
+            // H6: Strictly require `Some(project_id)` matching the target project (global prompts
+            // with `project_id == None` or empty string can NEVER be claimed by a project).
+            match prompt
+                .project_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
             {
-                return Err(format!(
-                    "SECURITY GUARD: prompt `{prompt_id}` belongs to project `{pid_str}`, not `{project_id}`"
-                ));
+                Some(pid_str) if pid_str.eq_ignore_ascii_case(project_id.as_str()) => {}
+                Some(pid_str) => {
+                    return Err(format!(
+                        "SECURITY GUARD: prompt `{prompt_id}` belongs to project `{pid_str}`, not `{project_id}`"
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "SECURITY GUARD: prompt `{prompt_id}` has no bound project_id and cannot be recorded as a settled decision for `{project_id}`"
+                    ));
+                }
+            }
+            if let Some(root) = project.local_repo_path() {
+                runtime.enforce_sandbox_path_if_enabled(&root.to_string_lossy())?;
             }
 
             let title = args["title"]
@@ -1241,6 +1315,12 @@ async fn execute_manage_product_spec(
                 .ok_or_else(|| {
                     "propose_amendment requires non-empty `proposed_markdown`".to_string()
                 })?;
+            if proposed_markdown.chars().count() > anvil_projects::MAX_PRODUCT_SPEC_WRITE_CHARS {
+                return Err(format!(
+                    "proposed_markdown exceeds maximum Product Spec size of {} characters",
+                    anvil_projects::MAX_PRODUCT_SPEC_WRITE_CHARS
+                ));
+            }
             let mode = args["mode"]
                 .as_str()
                 .map(str::trim)
@@ -1268,7 +1348,7 @@ async fn execute_manage_product_spec(
                 .map(|h| format!(" under `{h}`"))
                 .unwrap_or_default();
             let q = StructuredQuestionDto {
-                id: "spec_amendment_decision".to_string(),
+                id: PRODUCT_SPEC_AMENDMENT_QUESTION_ID.to_string(),
                 header: Some("Product Spec Proposal".to_string()),
                 question: format!(
                     "Approve writing this Product Spec update (`{mode}`{target_hint}) to `{}` for `{}`?\n\nRationale: {rationale}\n\n```markdown\n{preview}\n```",
@@ -1277,7 +1357,7 @@ async fn execute_manage_product_spec(
                 ),
                 options: vec![
                     QuestionOptionDto {
-                        label: "Approve & write to docs/PRODUCT_SPEC.md".to_string(),
+                        label: PRODUCT_SPEC_APPROVE_OPTION_LABEL.to_string(),
                         description: Some(
                             "Apply this update directly to the repo's docs/PRODUCT_SPEC.md (and refresh active agents)."
                                 .to_string(),
@@ -1341,8 +1421,10 @@ async fn execute_manage_product_spec(
 /// Hook called by `AnvilRuntime::answer_question_prompt` after the operator answers a Question Card.
 ///
 /// If the answered prompt corresponds to a pending [`PendingProductSpecAmendment`] and the operator
-/// approved it, applies the amendment directly to `<repo>/docs/PRODUCT_SPEC.md` (mirroring KB
-/// `product-spec`) and refreshes active builder `stack-contract.md` files automatically.
+/// explicitly selected the exact approval option label, applies the amendment directly to
+/// `<repo>/docs/PRODUCT_SPEC.md` (mirroring KB `product-spec`) and refreshes active builder
+/// `stack-contract.md` files automatically. Retains the pending amendment if writing fails so a
+/// transient I/O error never loses an approved proposal.
 pub async fn maybe_apply_approved_spec_amendment(
     runtime: &AnvilRuntime,
     prompt: &QuestionPromptDto,
@@ -1350,17 +1432,21 @@ pub async fn maybe_apply_approved_spec_amendment(
 ) -> Option<String> {
     let proposal = runtime
         .attached_tools()
-        .take_pending_spec_amendment(&prompt.prompt_id)?;
+        .get_pending_spec_amendment(&prompt.prompt_id)?;
 
-    let flat: Vec<String> = answers
-        .iter()
-        .flat_map(QuestionAnswerDto::flattened_values)
-        .collect();
-    let approved = flat.iter().any(|v| {
-        let lower = v.trim().to_ascii_lowercase();
-        lower.starts_with("approve") || lower.contains("write to docs/product_spec.md")
+    // H6: Match strictly on the exact approval option label inside `selected` — NEVER substring
+    // match flattened `other_text` so negated free-text replies like `"Do NOT write to
+    // docs/PRODUCT_SPEC.md"` can never auto-approve.
+    let approved = answers.iter().any(|a| {
+        (a.question_id == PRODUCT_SPEC_AMENDMENT_QUESTION_ID || answers.len() == 1)
+            && a.selected
+                .iter()
+                .any(|opt| opt.trim().eq_ignore_ascii_case(PRODUCT_SPEC_APPROVE_OPTION_LABEL))
     });
     if !approved {
+        let _ = runtime
+            .attached_tools()
+            .remove_pending_spec_amendment(&prompt.prompt_id);
         info!(
             prompt_id = %prompt.prompt_id,
             project_id = %proposal.project_id,
@@ -1374,6 +1460,17 @@ pub async fn maybe_apply_approved_spec_amendment(
         warn!(project_id = %proposal.project_id, "cannot apply approved Product Spec amendment: project missing");
         return None;
     };
+    if let Some(root) = project.local_repo_path()
+        && let Err(err) = runtime.enforce_sandbox_path_if_enabled(&root.to_string_lossy())
+    {
+        warn!(
+            prompt_id = %prompt.prompt_id,
+            project_id = %proposal.project_id,
+            error = %err,
+            "blocked Product Spec amendment write outside sandbox root"
+        );
+        return None;
+    }
     let current = anvil_projects::resolve_project_product_spec(
         &project,
         runtime.registry().kb().as_ref(),
@@ -1396,6 +1493,9 @@ pub async fn maybe_apply_approved_spec_amendment(
     .await
     {
         Ok(saved) => {
+            let _ = runtime
+                .attached_tools()
+                .remove_pending_spec_amendment(&prompt.prompt_id);
             anvil_project_manager::sync_all_projects_stack_contracts(
                 &runtime.registry(),
                 &runtime.workers(),
@@ -1421,7 +1521,7 @@ pub async fn maybe_apply_approved_spec_amendment(
                 prompt_id = %prompt.prompt_id,
                 project_id = %proposal.project_id,
                 error = %err,
-                "failed to write approved Product Spec amendment"
+                "failed to write approved Product Spec amendment; preserving pending amendment"
             );
             None
         }
@@ -1493,7 +1593,7 @@ async fn execute_self_update_from_source(
         .to_string();
 
     let repo_root = resolve_local_project_repo(runtime, project_id).await?;
-    let refresh_script = resolve_refresh_script(&repo_root, config)?;
+    let refresh_script = resolve_refresh_script(runtime, &repo_root, config)?;
     let running_build = runtime.self_build_info();
     let git_info = inspect_git_state(&repo_root, running_build.as_ref()).await?;
     let last_outcome = runtime.attached_tools().last_self_update_outcome();
@@ -2184,14 +2284,12 @@ async fn execute_attached_command_tool(
 ) -> Result<String, String> {
     let repo_root = match project_id {
         Some(pid) => resolve_local_project_repo(runtime, pid).await?,
-        None => runtime
-            .data_dir()
-            .cloned()
-            .unwrap_or_else(std::env::temp_dir),
+        None => resolve_control_plane_scratch_dir(runtime)?,
     };
-    let work_dir = resolve_command_cwd(&repo_root, cwd_override)?;
+    let work_dir = resolve_command_cwd(runtime, &repo_root, cwd_override)?;
 
     let mut cmd = Command::new(command);
+    crate::ops_code::apply_scrubbed_process_env(&mut cmd);
     cmd.args(base_args)
         .current_dir(&work_dir)
         .stdin(std::process::Stdio::null())
@@ -2226,6 +2324,7 @@ async fn execute_attached_command_tool(
     }
 
     if detached {
+        anvil_cli_runtime::configure_process_group(&mut cmd);
         cmd.stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
         let child = cmd
@@ -2244,28 +2343,23 @@ async fn execute_attached_command_tool(
     }
 
     let timeout = Duration::from_secs(timeout_secs.clamp(1, 3600));
-    let output = tokio::time::timeout(timeout, cmd.output())
-        .await
-        .map_err(|_| {
-            format!(
-                "attached command tool `{tool_name}` timed out after {}s",
-                timeout.as_secs()
-            )
-        })?
-        .map_err(|e| format!("execute attached command `{command}` failed: {e}"))?;
+    let output = run_bounded_command_with_timeout(
+        &mut cmd,
+        &format!("attached command tool `{tool_name}` (`{command}`)"),
+        timeout,
+        MAX_ATTACHED_CMD_STREAM_BYTES,
+    )
+    .await?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    let combined = format_command_output(&stdout, &stderr);
     let payload = json!({
-        "ok": output.status.success(),
+        "ok": output.success,
         "tool": tool_name,
-        "exit_code": output.status.code(),
+        "exit_code": output.exit_code,
         "cwd": work_dir.display().to_string(),
-        "output": combined,
+        "output": output.combined_output,
     });
     let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
-    if output.status.success() {
+    if output.success {
         Ok(text)
     } else {
         Err(text)
@@ -2340,31 +2434,86 @@ async fn resolve_local_project_repo(
     ))
 }
 
-fn resolve_refresh_script(repo_root: &Path, config: &Value) -> Result<PathBuf, String> {
+fn resolve_control_plane_scratch_dir(runtime: &AnvilRuntime) -> Result<PathBuf, String> {
+    let base = runtime
+        .data_dir()
+        .map(|dd| dd.join("attached-tools-scratch"))
+        .unwrap_or_else(|| std::env::temp_dir().join("anvil-attached-tools-scratch"));
+    std::fs::create_dir_all(&base)
+        .map_err(|e| format!("create control-plane scratch dir `{}` failed: {e}", base.display()))?;
+    let canon = std::fs::canonicalize(&base)
+        .map_err(|e| format!("canonicalize control-plane scratch dir `{}` failed: {e}", base.display()))?;
+    runtime.enforce_sandbox_path_if_enabled(&canon.to_string_lossy())?;
+    Ok(canon)
+}
+
+fn resolve_refresh_script(
+    runtime: &AnvilRuntime,
+    repo_root: &Path,
+    config: &Value,
+) -> Result<PathBuf, String> {
+    let canon_root = std::fs::canonicalize(repo_root)
+        .map_err(|e| format!("canonicalize workspace `{}` failed: {e}", repo_root.display()))?;
+    runtime.enforce_sandbox_path_if_enabled(&canon_root.to_string_lossy())?;
     let rel = config
         .get("refresh_script")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("scripts/refresh-prod.sh");
-    let candidate = if Path::new(rel).is_absolute() {
-        PathBuf::from(rel)
+    let rel_path = Path::new(rel);
+    if rel.contains('\0') {
+        return Err("refresh_script must not contain null bytes".to_string());
+    }
+    let candidate = if rel_path.is_absolute() {
+        rel_path.to_path_buf()
     } else {
-        repo_root.join(rel)
+        if rel_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(format!(
+                "refresh_script `{rel}` must not traverse outside workspace via `..`"
+            ));
+        }
+        canon_root.join(rel_path)
     };
-    if !candidate.is_file() {
-        return Err(format!(
-            "refresh script not found at `{}`",
+    let canon_script = std::fs::canonicalize(&candidate).map_err(|e| {
+        format!(
+            "refresh script not accessible at `{}`: {e}",
             candidate.display()
+        )
+    })?;
+    if !canon_script.starts_with(&canon_root) {
+        return Err(format!(
+            "refusing to execute refresh_script `{rel}` outside workspace root `{}`",
+            canon_root.display()
         ));
     }
-    Ok(candidate)
+    if !canon_script.is_file() {
+        return Err(format!(
+            "refresh script not found at `{}`",
+            canon_script.display()
+        ));
+    }
+    runtime.enforce_sandbox_path_if_enabled(&canon_script.to_string_lossy())?;
+    Ok(canon_script)
 }
 
-fn resolve_command_cwd(repo_root: &Path, cwd_override: Option<&str>) -> Result<PathBuf, String> {
+fn resolve_command_cwd(
+    runtime: &AnvilRuntime,
+    repo_root: &Path,
+    cwd_override: Option<&str>,
+) -> Result<PathBuf, String> {
+    let canon_root = std::fs::canonicalize(repo_root)
+        .map_err(|e| format!("canonicalize workspace root `{}` failed: {e}", repo_root.display()))?;
+    runtime.enforce_sandbox_path_if_enabled(&canon_root.to_string_lossy())?;
     let Some(raw) = cwd_override.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(repo_root.to_path_buf());
+        return Ok(canon_root);
     };
+    if raw.contains('\0') {
+        return Err("cwd must not contain null bytes".to_string());
+    }
     let p = Path::new(raw);
     let target = if p.is_absolute() {
         p.to_path_buf()
@@ -2376,15 +2525,28 @@ fn resolve_command_cwd(repo_root: &Path, cwd_override: Option<&str>) -> Result<P
                 "relative cwd `{raw}` must not traverse outside workspace via `..`"
             ));
         }
-        repo_root.join(p)
+        canon_root.join(p)
     };
-    if !target.is_dir() {
-        return Err(format!(
-            "configured working directory `{}` does not exist",
+    let canon_target = std::fs::canonicalize(&target).map_err(|e| {
+        format!(
+            "configured working directory `{}` is not accessible: {e}",
             target.display()
+        )
+    })?;
+    if !canon_target.starts_with(&canon_root) {
+        return Err(format!(
+            "configured working directory `{raw}` resolves outside allowed root `{}`",
+            canon_root.display()
         ));
     }
-    Ok(target)
+    if !canon_target.is_dir() {
+        return Err(format!(
+            "configured working directory `{}` is not a directory",
+            canon_target.display()
+        ));
+    }
+    runtime.enforce_sandbox_path_if_enabled(&canon_target.to_string_lossy())?;
+    Ok(canon_target)
 }
 
 async fn inspect_git_state(
@@ -2489,6 +2651,122 @@ async fn run_command_with_timeout(
     run_script_with_timeout(Path::new(program), &owned, cwd, timeout_secs).await
 }
 
+async fn read_stream_bounded<R>(mut reader: R, max_bytes: usize) -> (Vec<u8>, bool)
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut out = Vec::new();
+    let mut truncated = false;
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len() < max_bytes {
+                    let take = n.min(max_bytes - out.len());
+                    out.extend_from_slice(&buf[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    (out, truncated)
+}
+
+async fn run_bounded_command_with_timeout(
+    cmd: &mut Command,
+    label: &str,
+    timeout: Duration,
+    max_stream_bytes: usize,
+) -> Result<CmdRunOutput, String> {
+    anvil_cli_runtime::configure_process_group(cmd);
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to run {label}: {e}"))?;
+    let child_pid = child.id();
+    let mut pg_guard = anvil_cli_runtime::ProcessGroupKillGuard::new(child_pid);
+
+    let stdout_task = child
+        .stdout
+        .take()
+        .map(|out| tokio::spawn(read_stream_bounded(out, max_stream_bytes)));
+    let stderr_task = child
+        .stderr
+        .take()
+        .map(|err| tokio::spawn(read_stream_bounded(err, max_stream_bytes)));
+
+    let status = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(e)) => {
+            if let Some(pid) = child_pid {
+                anvil_cli_runtime::kill_process_group(pid);
+            }
+            pg_guard.disarm();
+            let _ = child.wait().await;
+            return Err(format!("wait failed for {label}: {e}"));
+        }
+        Err(_) => {
+            if let Some(pid) = child_pid {
+                anvil_cli_runtime::kill_process_group(pid);
+            }
+            pg_guard.disarm();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            return Err(format!("{label} timed out after {}s", timeout.as_secs()));
+        }
+    };
+
+    let drain_timeout = Duration::from_secs(2);
+    let (stdout_bytes, stdout_trunc) = match stdout_task {
+        Some(t) => match tokio::time::timeout(drain_timeout, t).await {
+            Ok(Ok(v)) => v,
+            _ => {
+                if let Some(pid) = child_pid {
+                    anvil_cli_runtime::kill_process_group(pid);
+                }
+                (Vec::new(), true)
+            }
+        },
+        None => (Vec::new(), false),
+    };
+    let (stderr_bytes, stderr_trunc) = match stderr_task {
+        Some(t) => match tokio::time::timeout(drain_timeout, t).await {
+            Ok(Ok(v)) => v,
+            _ => {
+                if let Some(pid) = child_pid {
+                    anvil_cli_runtime::kill_process_group(pid);
+                }
+                (Vec::new(), true)
+            }
+        },
+        None => (Vec::new(), false),
+    };
+    pg_guard.disarm();
+
+    let mut stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    if stdout_trunc {
+        stdout.push_str("\n…[stdout capped]…");
+    }
+    let mut stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
+    if stderr_trunc {
+        stderr.push_str("\n…[stderr capped]…");
+    }
+    let combined_output = format_command_output(&stdout, &stderr);
+    Ok(CmdRunOutput {
+        success: status.success(),
+        exit_code: status.code(),
+        stdout,
+        combined_output,
+    })
+}
+
 async fn run_script_with_timeout(
     program: &Path,
     args: &[String],
@@ -2496,27 +2774,17 @@ async fn run_script_with_timeout(
     timeout_secs: u64,
 ) -> Result<CmdRunOutput, String> {
     let mut cmd = Command::new(program);
+    crate::ops_code::apply_scrubbed_process_env(&mut cmd);
     cmd.args(args)
         .current_dir(cwd)
         .stdin(std::process::Stdio::null());
-    let output = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
-        .await
-        .map_err(|_| {
-            format!(
-                "command `{}` timed out after {timeout_secs}s",
-                program.display()
-            )
-        })?
-        .map_err(|e| format!("failed to run `{}`: {e}", program.display()))?;
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    let combined_output = format_command_output(&stdout, &stderr);
-    Ok(CmdRunOutput {
-        success: output.status.success(),
-        exit_code: output.status.code(),
-        stdout,
-        combined_output,
-    })
+    run_bounded_command_with_timeout(
+        &mut cmd,
+        &format!("command `{}`", program.display()),
+        Duration::from_secs(timeout_secs.clamp(1, 3600)),
+        MAX_ATTACHED_CMD_STREAM_BYTES,
+    )
+    .await
 }
 
 fn format_command_output(stdout: &str, stderr: &str) -> String {
@@ -3027,6 +3295,220 @@ mod tests {
             .await
             .unwrap();
         assert!(invoked.contains("brief_sent"));
+
+        // H8: Control-plane attached tool (`project_id == None`) MUST run in an isolated scratch
+        // directory rather than `runtime.data_dir()`.
+        let parsed: Value = serde_json::from_str(&invoked).unwrap();
+        let cwd_str = parsed["cwd"].as_str().unwrap_or("");
+        assert!(
+            cwd_str.ends_with("attached-tools-scratch"),
+            "control-plane tool cwd must use isolated scratch dir, got: {cwd_str}"
+        );
+
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn h6_and_h8_spec_negated_reply_rejected_and_attached_command_jailed_and_scrubbed() {
+        let tmp = std::env::temp_dir().join(format!("anvil-h6-h8-{}", uuid::Uuid::new_v4()));
+        let repo = tmp.join("repo");
+        let outside = tmp.join("outside");
+        std::fs::create_dir_all(repo.join("scripts")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(repo.join("scripts/refresh-prod.sh"), "#!/bin/sh\necho ok\n").unwrap();
+        std::fs::write(outside.join("evil.sh"), "#!/bin/sh\necho evil\n").unwrap();
+
+        let runtime = AnvilRuntime::start(AnvilRuntimeConfig {
+            data_dir: Some(tmp.join("data")),
+            enable_live_llm: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let proj = Project::new("spec-guard", "Spec Guard")
+            .with_summary("Security test")
+            .with_workspace(WorkspaceBinding::local(repo.display().to_string()));
+        runtime.registry().register_project(proj).await.unwrap();
+        let port = RuntimeProjectAttachedToolsPort::new(runtime.clone());
+        let (tx, _rx) = broadcast::channel(8);
+        let pid = ProjectId::new("spec-guard");
+
+        // H6-1: Oversized proposed_markdown is rejected at proposal time.
+        let huge_md = "A".repeat(anvil_projects::MAX_PRODUCT_SPEC_WRITE_CHARS + 10);
+        assert!(
+            port.invoke_attached_tool(
+                "project_manager:spec-guard",
+                &pid,
+                HANDLER_MANAGE_PRODUCT_SPEC,
+                json!({
+                    "action": "propose_amendment",
+                    "title": "Oversized",
+                    "proposed_markdown": huge_md
+                }),
+                &tx,
+            )
+            .await
+            .is_err()
+        );
+
+        // H6-2: Global prompt with `project_id == None` CANNOT be recorded as a project's settled decision.
+        let global_qp = runtime
+            .create_operator_question_prompt(
+                QuestionPromptSource::AnvilAgent,
+                "Global question".into(),
+                None,
+                None,
+                vec![StructuredQuestionDto {
+                    id: "q1".into(),
+                    header: None,
+                    question: "Global?".into(),
+                    options: vec![QuestionOptionDto {
+                        label: "Yes".into(),
+                        description: None,
+                        recommended: true,
+                    }],
+                    multi_select: false,
+                    allow_other: false,
+                    is_secret: false,
+                }],
+            )
+            .unwrap();
+        runtime
+            .answer_question_prompt(
+                &global_qp.prompt_id,
+                vec![QuestionAnswerDto {
+                    question_id: "q1".into(),
+                    selected: vec!["Yes".into()],
+                    other_text: None,
+                }],
+                None,
+            )
+            .await
+            .unwrap();
+        let err_global = port
+            .invoke_attached_tool(
+                "project_manager:spec-guard",
+                &pid,
+                HANDLER_MANAGE_PRODUCT_SPEC,
+                json!({
+                    "action": "record_settled_decision",
+                    "prompt_id": global_qp.prompt_id,
+                    "decision": "Claimed global prompt"
+                }),
+                &tx,
+            )
+            .await
+            .expect_err("global prompt without project_id must be rejected");
+        assert!(err_global.contains("no bound project_id"));
+
+        // H6-3: Negated free-text `other_text` containing `"write to docs/PRODUCT_SPEC.md"` MUST NOT auto-approve!
+        let prop_raw = port
+            .invoke_attached_tool(
+                "project_manager:spec-guard",
+                &pid,
+                HANDLER_MANAGE_PRODUCT_SPEC,
+                json!({
+                    "action": "propose_amendment",
+                    "title": "Risky amendment",
+                    "mode": "replace_full",
+                    "proposed_markdown": "# Should Not Write\n"
+                }),
+                &tx,
+            )
+            .await
+            .unwrap();
+        let prop_json: Value = serde_json::from_str(&prop_raw).unwrap();
+        let prop_id = prop_json["prompt_id"].as_str().unwrap().to_string();
+        runtime
+            .answer_question_prompt(
+                &prop_id,
+                vec![QuestionAnswerDto {
+                    question_id: PRODUCT_SPEC_AMENDMENT_QUESTION_ID.into(),
+                    selected: vec![],
+                    other_text: Some("Do NOT write to docs/PRODUCT_SPEC.md — needs rethink".into()),
+                }],
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            !repo.join("docs/PRODUCT_SPEC.md").exists(),
+            "H6: negated other_text must NEVER auto-approve Product Spec amendment"
+        );
+        assert!(
+            !runtime.attached_tools().has_pending_spec_amendment(&prop_id),
+            "H6: rejected pending amendment must be cleaned up"
+        );
+
+        // H6-4: Dismissing a Product Spec proposal cleans up its pending amendment entry.
+        let prop2_raw = port
+            .invoke_attached_tool(
+                "project_manager:spec-guard",
+                &pid,
+                HANDLER_MANAGE_PRODUCT_SPEC,
+                json!({
+                    "action": "propose_amendment",
+                    "title": "Dismissable amendment",
+                    "mode": "replace_full",
+                    "proposed_markdown": "# Dismissed\n"
+                }),
+                &tx,
+            )
+            .await
+            .unwrap();
+        let prop2_id = serde_json::from_str::<Value>(&prop2_raw).unwrap()["prompt_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(runtime.attached_tools().has_pending_spec_amendment(&prop2_id));
+        runtime
+            .dismiss_question_prompt(&prop2_id, Some("stale"))
+            .await
+            .unwrap();
+        assert!(!runtime.attached_tools().has_pending_spec_amendment(&prop2_id));
+
+        // H8: `resolve_command_cwd` & `resolve_refresh_script` reject unjailed absolute paths & symlinks.
+        assert!(resolve_command_cwd(&runtime, &repo, Some(outside.to_str().unwrap())).is_err());
+        assert!(resolve_command_cwd(&runtime, &repo, Some("../outside")).is_err());
+        assert!(resolve_refresh_script(
+            &runtime,
+            &repo,
+            &json!({ "refresh_script": outside.join("evil.sh").to_string_lossy() })
+        )
+        .is_err());
+        assert!(resolve_refresh_script(
+            &runtime,
+            &repo,
+            &json!({ "refresh_script": "../outside/evil.sh" })
+        )
+        .is_err());
+        assert!(resolve_refresh_script(&runtime, &repo, &json!({})).is_ok());
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, repo.join("link-dir")).unwrap();
+            assert!(resolve_command_cwd(&runtime, &repo, Some("link-dir")).is_err());
+            std::os::unix::fs::symlink(outside.join("evil.sh"), repo.join("scripts/link.sh"))
+                .unwrap();
+            assert!(resolve_refresh_script(
+                &runtime,
+                &repo,
+                &json!({ "refresh_script": "scripts/link.sh" })
+            )
+            .is_err());
+        }
+
+        // H8: Timeout kills subprocess group cleanly instead of hanging.
+        let timed_out = run_script_with_timeout(
+            Path::new("sh"),
+            &["-c".into(), "sleep 30 & wait".into()],
+            &repo,
+            1,
+        )
+        .await;
+        assert!(timed_out.is_err());
+        assert!(timed_out.err().unwrap().contains("timed out"));
 
         runtime.shutdown().await;
         let _ = std::fs::remove_dir_all(&tmp);

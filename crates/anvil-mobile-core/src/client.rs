@@ -2409,6 +2409,7 @@ fn wire_error_to_mobile(err: anvil_protocol::WireError) -> MobileClientError {
         }
         anvil_protocol::WireErrorCode::NotFound
         | anvil_protocol::WireErrorCode::Conflict
+        | anvil_protocol::WireErrorCode::RateLimited
         | anvil_protocol::WireErrorCode::Internal => {
             MobileClientError::Protocol { message: err.message }
         }

@@ -131,7 +131,34 @@ impl WorkspaceAdopter for LocalWorkspaceAdopter {
     }
 }
 
+fn configured_sandbox_root() -> Option<PathBuf> {
+    std::env::var("ANVIL_SANDBOX_ROOT")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
+fn enforce_viz_sandbox_if_configured(canon_path: &Path) -> Result<(), String> {
+    let Some(root) = configured_sandbox_root() else {
+        return Ok(());
+    };
+    let canon_root = std::fs::canonicalize(&root)
+        .map_err(|e| format!("sandbox root unavailable ({}): {e}", root.display()))?;
+    if !canon_path.starts_with(&canon_root) {
+        return Err(format!(
+            "path '{}' is outside configured ANVIL_SANDBOX_ROOT '{}'",
+            canon_path.display(),
+            canon_root.display()
+        ));
+    }
+    Ok(())
+}
+
 pub fn inspect_and_adopt_local_repo(raw_path: &str) -> Result<AdoptedRepoReport, String> {
+    if raw_path.contains('\0') {
+        return Err("path must not contain null bytes".to_string());
+    }
     let expanded = expand_tilde(raw_path);
     if !expanded.exists() {
         return Err(format!("directory does not exist: {}", expanded.display()));
@@ -142,6 +169,7 @@ pub fn inspect_and_adopt_local_repo(raw_path: &str) -> Result<AdoptedRepoReport,
     let canon = expanded
         .canonicalize()
         .map_err(|e| format!("failed to canonicalize path: {e}"))?;
+    enforce_viz_sandbox_if_configured(&canon)?;
     let canon_str = canon.to_string_lossy().to_string();
 
     let verified_git = is_git_work_tree(&canon);
@@ -184,10 +212,21 @@ pub fn inspect_and_adopt_local_repo(raw_path: &str) -> Result<AdoptedRepoReport,
 }
 
 pub fn browse_local_directories(requested: Option<&str>) -> Result<LocalDirBrowseDto, String> {
+    if requested.is_some_and(|p| p.contains('\0')) {
+        return Err("path must not contain null bytes".to_string());
+    }
+    let sandbox_canon = configured_sandbox_root()
+        .map(|r| {
+            std::fs::canonicalize(&r)
+                .map_err(|e| format!("sandbox root unavailable ({}): {e}", r.display()))
+        })
+        .transpose()?;
     let dir = match requested.map(str::trim).filter(|s| !s.is_empty()) {
         Some(p) => expand_tilde(p),
         None => {
-            if let Ok(home) = std::env::var("HOME") {
+            if let Some(ref sb) = sandbox_canon {
+                sb.clone()
+            } else if let Ok(home) = std::env::var("HOME") {
                 let coding = PathBuf::from(&home).join("CodingFiles");
                 if coding.is_dir() {
                     coding
@@ -205,8 +244,18 @@ pub fn browse_local_directories(requested: Option<&str>) -> Result<LocalDirBrows
     let canon = dir
         .canonicalize()
         .map_err(|e| format!("cannot read directory: {e}"))?;
+    if let Some(ref sb) = sandbox_canon
+        && !canon.starts_with(sb)
+    {
+        return Err(format!(
+            "directory '{}' is outside configured ANVIL_SANDBOX_ROOT '{}'",
+            canon.display(),
+            sb.display()
+        ));
+    }
     let parent_path = canon
         .parent()
+        .filter(|p| sandbox_canon.as_ref().is_none_or(|sb| p.starts_with(sb)))
         .map(|p| p.to_string_lossy().to_string());
     let current_is_git_repo = is_git_work_tree(&canon);
     let current_branch = if current_is_git_repo {
@@ -294,14 +343,39 @@ fn detect_stack_hint(dir: &Path) -> Option<String> {
 }
 
 fn read_readme_first_line(dir: &Path) -> Option<String> {
+    use std::io::Read;
+    const MAX_README_PREVIEW_BYTES: u64 = 16 * 1024;
+    let canon_dir = std::fs::canonicalize(dir).ok()?;
     for candidate in ["README.md", "readme.md", "README.txt"] {
         let p = dir.join(candidate);
-        if let Ok(content) = std::fs::read_to_string(&p) {
-            for line in content.lines().take(24) {
-                let t = line.trim().trim_start_matches('#').trim();
-                if t.len() >= 12 && !t.starts_with("![") && !t.starts_with("[![") {
-                    return Some(truncate_utf8(t, 120));
-                }
+        let Ok(link_meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+            continue;
+        }
+        let Ok(canon_file) = std::fs::canonicalize(&p) else {
+            continue;
+        };
+        if !canon_file.starts_with(&canon_dir) {
+            continue;
+        }
+        let Ok(file) = std::fs::File::open(&canon_file) else {
+            continue;
+        };
+        let mut buf = Vec::new();
+        if file
+            .take(MAX_README_PREVIEW_BYTES)
+            .read_to_end(&mut buf)
+            .is_err()
+        {
+            continue;
+        }
+        let content = String::from_utf8_lossy(&buf);
+        for line in content.lines().take(24) {
+            let t = line.trim().trim_start_matches('#').trim();
+            if t.len() >= 12 && !t.starts_with("![") && !t.starts_with("[![") {
+                return Some(truncate_utf8(t, 120));
             }
         }
     }

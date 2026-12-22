@@ -60,6 +60,7 @@ pub enum WireErrorCode {
     NotLeader,
     HostOffline,
     Conflict,
+    RateLimited,
     Internal,
 }
 

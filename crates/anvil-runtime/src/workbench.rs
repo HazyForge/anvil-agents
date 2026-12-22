@@ -6578,8 +6578,8 @@ impl AnvilRuntime {
                     already_succeeded.push(format!(
                         "HEAD advanced on `{}` since checkpoint: {} -> {}",
                         cp.worker_id,
-                        &old_head[..old_head.len().min(8)],
-                        &cur_head[..cur_head.len().min(8)]
+                        old_head.chars().take(8).collect::<String>(),
+                        cur_head.chars().take(8).collect::<String>()
                     ));
                 }
             }

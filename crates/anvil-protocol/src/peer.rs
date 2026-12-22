@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::auth::AuthScope;
 use crate::chat::{ChatActivityState, PendingReplyItem};
 use crate::cursor::EventCursor;
 use crate::events::DaemonEventEnvelope;
@@ -264,6 +265,9 @@ pub struct PeerRuntimeSnapshot {
     /// Revoked paired device IDs replicated across snapshot catch-up (`M1` — contains IDs only, never bearer tokens).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub revoked_device_ids: Vec<String>,
+    /// Active paired device scope assignments replicated across snapshot catch-up (`M2` — contains device IDs & scopes only, never bearer tokens).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub device_scopes: BTreeMap<String, Vec<AuthScope>>,
 }
 
 /// Request sent to `POST /v1/peer/repo/state` to inspect a peer's local git state and

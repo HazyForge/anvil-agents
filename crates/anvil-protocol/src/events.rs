@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::auth::AuthScope;
 use crate::browser::BrowserHandoffSessionDto;
 use crate::chat::{
     ChatActivityState, ChatDeliveryItemDto, ChatProcessingStage, ChatWidgetDto, QuestionPromptDto,
@@ -748,6 +749,11 @@ pub enum DaemonEvent {
     DeviceRevoked {
         device_id: String,
     },
+    /// Durable paired-device scope update replicated from Leader to Followers (`M2`).
+    DeviceScopesUpdated {
+        device_id: String,
+        scopes: Vec<AuthScope>,
+    },
 }
 
 impl DaemonEvent {
@@ -819,7 +825,8 @@ impl DaemonEvent {
             | Self::BrowserHandoffUpdated { .. }
             | Self::PlacementDecisionRecorded { .. }
             | Self::IdempotencyRecorded { .. }
-            | Self::DeviceRevoked { .. } => SubscriptionTopic::Cluster,
+            | Self::DeviceRevoked { .. }
+            | Self::DeviceScopesUpdated { .. } => SubscriptionTopic::Cluster,
 
             Self::VizTelemetry { .. }
             | Self::ExecutionSpanRecorded { .. }
@@ -882,7 +889,8 @@ impl DaemonEvent {
             | Self::BurstConfigUpdated { .. }
             | Self::BuildingModelsUpdated { .. }
             | Self::IdempotencyRecorded { .. }
-            | Self::DeviceRevoked { .. } => true,
+            | Self::DeviceRevoked { .. }
+            | Self::DeviceScopesUpdated { .. } => true,
 
             Self::BurstFlushed { .. }
             | Self::ChatActivityChanged { .. }

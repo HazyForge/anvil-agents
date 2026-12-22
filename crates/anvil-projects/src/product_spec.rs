@@ -11,7 +11,10 @@
 //!   Question Card answers can be appended cleanly under `## 6. Settled Product Decisions` with
 //!   `prompt_id` provenance without mutating any other section.
 
+use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -33,6 +36,22 @@ pub const MAX_PRODUCT_SPEC_INJECT_CHARS: usize = 12_000;
 
 /// Maximum allowed size of a Product Spec written through Anvil APIs (256 KiB).
 pub const MAX_PRODUCT_SPEC_WRITE_CHARS: usize = 256_000;
+
+/// Maximum on-disk byte size read from a local repository's Product Spec file (1 MiB).
+pub const MAX_PRODUCT_SPEC_READ_BYTES: u64 = 1024 * 1024;
+
+fn spec_project_lock(project_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: OnceLock<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+        OnceLock::new();
+    let map = LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let key = project_id.trim().to_ascii_lowercase();
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        guard
+            .entry(key)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+    )
+}
 
 /// Where a resolved Product Spec was loaded from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,12 +95,30 @@ pub struct ResolvedProductSpec {
 }
 
 /// True if `slug` refers to the reserved operator-owned `product-spec` KB document.
+///
+/// Shares [`crate::kb::sanitize_slug`] normalization so separator/punctuation variants such as
+/// `"product--spec"`, `"product spec"`, `"product.spec"`, `"-product-spec-"`, `"Product_Spec.md"`,
+/// and `"PRODUCTSPEC"` can never bypass the guard.
 pub fn is_reserved_product_spec_kb_slug(slug: &str) -> bool {
-    let norm = slug
-        .trim()
-        .trim_end_matches(".md")
-        .to_ascii_lowercase()
-        .replace('_', "-");
+    if let Ok(sanitized) = crate::kb::sanitize_slug(slug)
+        && (sanitized == PRODUCT_SPEC_KB_SLUG || sanitized == "productspec")
+    {
+        return true;
+    }
+    let stripped = slug.trim().trim_end_matches(".md").trim();
+    let mut collapsed = String::with_capacity(stripped.len());
+    let mut prev_dash = false;
+    for ch in stripped.chars() {
+        let c = ch.to_ascii_lowercase();
+        if c.is_ascii_alphanumeric() {
+            collapsed.push(c);
+            prev_dash = false;
+        } else if !prev_dash {
+            collapsed.push('-');
+            prev_dash = true;
+        }
+    }
+    let norm = collapsed.trim_matches('-');
     norm == PRODUCT_SPEC_KB_SLUG || norm == "productspec"
 }
 
@@ -125,15 +162,24 @@ pub fn starter_product_spec_template(project_name: &str, project_summary: &str) 
 }
 
 /// Read the Product Spec directly from a local repository root (`docs/PRODUCT_SPEC.md` first,
-/// then `PRODUCT_SPEC.md`), enforcing strict canonical-path containment inside `workspace_root`.
+/// then `PRODUCT_SPEC.md`), enforcing strict canonical-path containment inside `workspace_root`,
+/// regular-file checks, and a bounded pre-read byte cap (`MAX_PRODUCT_SPEC_READ_BYTES`).
 pub fn read_repo_product_spec(
     workspace_root: &Path,
 ) -> Option<(String, PathBuf, String, Option<DateTime<Utc>>)> {
     let canon_root = std::fs::canonicalize(workspace_root).ok()?;
     for rel in PRODUCT_SPEC_SEARCH_REL_PATHS {
         let candidate = workspace_root.join(rel);
-        if !candidate.is_file() {
+        let Ok(link_meta) = std::fs::symlink_metadata(&candidate) else {
             continue;
+        };
+        if link_meta.file_type().is_symlink() {
+            let Ok(canon_file) = std::fs::canonicalize(&candidate) else {
+                continue;
+            };
+            if !canon_file.starts_with(&canon_root) {
+                continue;
+            }
         }
         let Ok(canon_file) = std::fs::canonicalize(&candidate) else {
             continue;
@@ -141,16 +187,33 @@ pub fn read_repo_product_spec(
         if !canon_file.starts_with(&canon_root) {
             continue;
         }
-        let Ok(raw) = std::fs::read_to_string(&canon_file) else {
+        let Ok(meta) = std::fs::metadata(&canon_file) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX_PRODUCT_SPEC_READ_BYTES {
+            continue;
+        }
+        let Ok(file) = std::fs::File::open(&canon_file) else {
+            continue;
+        };
+        let mut buf = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+        if file
+            .take(MAX_PRODUCT_SPEC_READ_BYTES.saturating_add(1))
+            .read_to_end(&mut buf)
+            .is_err()
+        {
+            continue;
+        }
+        if (buf.len() as u64) > MAX_PRODUCT_SPEC_READ_BYTES {
+            continue;
+        }
+        let Ok(raw) = String::from_utf8(buf) else {
             continue;
         };
         if raw.trim().is_empty() {
             continue;
         }
-        let modified = std::fs::metadata(&canon_file)
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .map(DateTime::<Utc>::from);
+        let modified = meta.modified().ok().map(DateTime::<Utc>::from);
         return Some(((*rel).to_string(), canon_file, raw, modified));
     }
     None
@@ -164,24 +227,36 @@ pub async fn resolve_project_product_spec(
     project: &Project,
     kb: &dyn KnowledgeBase,
 ) -> ResolvedProductSpec {
-    let local_root = project.local_repo_path().filter(|p| p.is_dir());
+    let local_root = project.local_repo_path();
 
-    if let Some(ref root) = local_root
-        && let Some((rel, abs, content, updated_at)) = read_repo_product_spec(root)
-    {
-        let total_chars = content.chars().count();
-        return ResolvedProductSpec {
-            project_id: project.id.to_string(),
-            exists: true,
-            source_kind: ProductSpecSourceKind::RepoFile,
-            relative_path: Some(rel),
-            absolute_path: Some(abs.display().to_string()),
-            content,
-            total_chars,
-            truncated_for_prompt: total_chars > MAX_PRODUCT_SPEC_INJECT_CHARS,
-            updated_at,
-        };
+    if let Some(ref root) = local_root {
+        let root_bg = root.clone();
+        let disk_read = tokio::task::spawn_blocking(move || {
+            if !root_bg.is_dir() {
+                return (false, None);
+            }
+            (true, read_repo_product_spec(&root_bg))
+        })
+        .await
+        .unwrap_or((false, None));
+
+        if let (true, Some((rel, abs, content, updated_at))) = disk_read {
+            let total_chars = content.chars().count();
+            return ResolvedProductSpec {
+                project_id: project.id.to_string(),
+                exists: true,
+                source_kind: ProductSpecSourceKind::RepoFile,
+                relative_path: Some(rel),
+                absolute_path: Some(abs.display().to_string()),
+                content,
+                total_chars,
+                truncated_for_prompt: total_chars > MAX_PRODUCT_SPEC_INJECT_CHARS,
+                updated_at,
+            };
+        }
     }
+
+    let existing_local_root = local_root.filter(|p| p.is_dir());
 
     if let Ok(Some(doc)) = kb.read_doc(&project.id, PRODUCT_SPEC_KB_SLUG).await
         && !doc.content.trim().is_empty()
@@ -191,10 +266,10 @@ pub async fn resolve_project_product_spec(
             project_id: project.id.to_string(),
             exists: true,
             source_kind: ProductSpecSourceKind::KbFallback,
-            relative_path: local_root
+            relative_path: existing_local_root
                 .as_ref()
                 .map(|_| CANONICAL_PRODUCT_SPEC_REL_PATH.to_string()),
-            absolute_path: local_root
+            absolute_path: existing_local_root
                 .as_ref()
                 .map(|r| r.join(CANONICAL_PRODUCT_SPEC_REL_PATH).display().to_string()),
             content: doc.content,
@@ -209,7 +284,7 @@ pub async fn resolve_project_product_spec(
         exists: false,
         source_kind: ProductSpecSourceKind::Missing,
         relative_path: Some(CANONICAL_PRODUCT_SPEC_REL_PATH.to_string()),
-        absolute_path: local_root
+        absolute_path: existing_local_root
             .as_ref()
             .map(|r| r.join(CANONICAL_PRODUCT_SPEC_REL_PATH).display().to_string()),
         content: String::new(),
@@ -222,6 +297,10 @@ pub async fn resolve_project_product_spec(
 /// Write the operator-approved Product Spec directly to the project's local repository filesystem
 /// (`docs/PRODUCT_SPEC.md`, or existing root `PRODUCT_SPEC.md` if that already exists without
 /// `docs/PRODUCT_SPEC.md`) AND mirror a read-only cache copy into KB `product-spec`.
+///
+/// Serializes per-project writes with a per-project async mutex, offloads blocking FS I/O via
+/// `spawn_blocking`, uses symlink-safe fsynced [`anvil_protocol::atomic_write_file`], and
+/// propagates KB write failures whenever no local repo file was written.
 pub async fn write_project_product_spec(
     project: &Project,
     kb: &dyn KnowledgeBase,
@@ -244,56 +323,78 @@ pub async fn write_project_product_spec(
         format!("{content}\n")
     };
 
-    let local_root = project.local_repo_path().filter(|p| p.is_dir());
-    let mut written_repo_file: Option<(String, PathBuf)> = None;
+    let project_lock = spec_project_lock(project.id.as_str());
+    let _spec_guard = project_lock.lock().await;
 
-    if let Some(ref root) = local_root {
-        let canon_root = std::fs::canonicalize(root)
-            .map_err(|e| format!("canonicalize workspace {}: {e}", root.display()))?;
-        // Prefer canonical `docs/PRODUCT_SPEC.md`; only keep root `PRODUCT_SPEC.md` if it already
-        // exists on disk and `docs/PRODUCT_SPEC.md` does not yet exist.
-        let rel = if root.join(CANONICAL_PRODUCT_SPEC_REL_PATH).is_file() {
-            CANONICAL_PRODUCT_SPEC_REL_PATH.to_string()
-        } else if root.join("PRODUCT_SPEC.md").is_file() {
-            "PRODUCT_SPEC.md".to_string()
-        } else {
-            CANONICAL_PRODUCT_SPEC_REL_PATH.to_string()
-        };
-        let target = root.join(&rel);
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("create spec dir {}: {e}", parent.display()))?;
-            let canon_parent = std::fs::canonicalize(parent)
-                .map_err(|e| format!("canonicalize spec dir {}: {e}", parent.display()))?;
-            if !canon_parent.starts_with(&canon_root) {
+    let local_root = project.local_repo_path();
+    let written_repo_file: Option<(String, PathBuf)> = if let Some(root) = local_root {
+        let normalized_bg = normalized.clone();
+        tokio::task::spawn_blocking(move || -> std::result::Result<Option<(String, PathBuf)>, String> {
+            if !root.is_dir() {
+                return Ok(None);
+            }
+            let canon_root = std::fs::canonicalize(&root)
+                .map_err(|e| format!("canonicalize workspace {}: {e}", root.display()))?;
+            // Prefer canonical `docs/PRODUCT_SPEC.md`; only keep root `PRODUCT_SPEC.md` if it
+            // already exists on disk and `docs/PRODUCT_SPEC.md` does not yet exist.
+            let rel = if root.join(CANONICAL_PRODUCT_SPEC_REL_PATH).is_file() {
+                CANONICAL_PRODUCT_SPEC_REL_PATH.to_string()
+            } else if root.join("PRODUCT_SPEC.md").is_file() {
+                "PRODUCT_SPEC.md".to_string()
+            } else {
+                CANONICAL_PRODUCT_SPEC_REL_PATH.to_string()
+            };
+            let target = canon_root.join(&rel);
+            if let Some(parent) = target.parent() {
+                // Reject symlinked intermediate directory (e.g. `docs -> /outside`).
+                if let Ok(pmeta) = std::fs::symlink_metadata(parent)
+                    && pmeta.file_type().is_symlink()
+                {
+                    return Err(format!(
+                        "refusing to write Product Spec through symlinked directory {}",
+                        parent.display()
+                    ));
+                }
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("create spec dir {}: {e}", parent.display()))?;
+                let canon_parent = std::fs::canonicalize(parent)
+                    .map_err(|e| format!("canonicalize spec dir {}: {e}", parent.display()))?;
+                if !canon_parent.starts_with(&canon_root) {
+                    return Err(format!(
+                        "refusing to write Product Spec outside workspace root ({})",
+                        canon_parent.display()
+                    ));
+                }
+            }
+            // Reject symlink at target path.
+            if let Ok(meta) = std::fs::symlink_metadata(&target)
+                && meta.file_type().is_symlink()
+            {
                 return Err(format!(
-                    "refusing to write Product Spec outside workspace root ({})",
-                    canon_parent.display()
+                    "refusing to write Product Spec through symlink {}",
+                    target.display()
                 ));
             }
-        }
-        // Reject symlink at target path.
-        if let Ok(meta) = std::fs::symlink_metadata(&target)
-            && meta.file_type().is_symlink()
-        {
-            return Err(format!(
-                "refusing to write Product Spec through symlink {}",
-                target.display()
-            ));
-        }
-        let tmp_path = target.with_extension("md.anvil-tmp");
-        std::fs::write(&tmp_path, &normalized)
-            .map_err(|e| format!("write temp spec {}: {e}", tmp_path.display()))?;
-        std::fs::rename(&tmp_path, &target)
-            .map_err(|e| format!("replace spec {}: {e}", target.display()))?;
-        written_repo_file = Some((rel, target));
-    }
+            anvil_protocol::atomic_write_file(&target, normalized_bg.as_bytes())
+                .map_err(|e| format!("atomically write spec {}: {e}", target.display()))?;
+            Ok(Some((rel, target)))
+        })
+        .await
+        .map_err(|e| format!("Product Spec write task failed: {e}"))??
+    } else {
+        None
+    };
 
     // Mirror to KB `product-spec` so remote/offline surfaces still see the latest spec.
+    // When no local repository file was written, propagate KB persistence errors rather than
+    // silently returning `Ok(exists: true)`.
     let title = format!("Product Spec — {}", project.name);
-    let _ = kb
+    let kb_res = kb
         .write_doc(&project.id, PRODUCT_SPEC_KB_SLUG, &title, &normalized)
         .await;
+    if written_repo_file.is_none() {
+        kb_res.map_err(|e| format!("failed to write Product Spec to KB fallback: {e}"))?;
+    }
 
     let now = Utc::now();
     let final_chars = normalized.chars().count();
@@ -512,7 +613,99 @@ mod tests {
         assert!(is_reserved_product_spec_kb_slug("product-spec"));
         assert!(is_reserved_product_spec_kb_slug("Product_Spec.md"));
         assert!(is_reserved_product_spec_kb_slug("PRODUCTSPEC"));
+        assert!(is_reserved_product_spec_kb_slug("product--spec"));
+        assert!(is_reserved_product_spec_kb_slug("product spec"));
+        assert!(is_reserved_product_spec_kb_slug("product.spec"));
+        assert!(is_reserved_product_spec_kb_slug("-product-spec-"));
         assert!(!is_reserved_product_spec_kb_slug("api-spec"));
+    }
+
+    #[tokio::test]
+    async fn h6_product_spec_caps_reads_rejects_symlinks_and_propagates_kb_failure() {
+        use crate::error::ProjectError;
+        use crate::types::{KbDoc, ProjectId};
+
+        struct FailingKb;
+
+        #[async_trait::async_trait]
+        impl KnowledgeBase for FailingKb {
+            async fn ensure_project_kb(&self, _project: &Project) -> crate::error::Result<()> {
+                Ok(())
+            }
+            async fn list_docs(&self, _project_id: &ProjectId) -> crate::error::Result<Vec<KbDoc>> {
+                Ok(Vec::new())
+            }
+            async fn read_doc(
+                &self,
+                _project_id: &ProjectId,
+                _slug: &str,
+            ) -> crate::error::Result<Option<KbDoc>> {
+                Ok(None)
+            }
+            async fn write_doc(
+                &self,
+                _project_id: &ProjectId,
+                _slug: &str,
+                _title: &str,
+                _content: &str,
+            ) -> crate::error::Result<KbDoc> {
+                Err(ProjectError::KnowledgeBase("simulated KB write failure".into()))
+            }
+            async fn search_docs(
+                &self,
+                _project_id: &ProjectId,
+                _query: &str,
+            ) -> crate::error::Result<Vec<KbDoc>> {
+                Ok(Vec::new())
+            }
+            async fn summarize_kb(
+                &self,
+                _project_id: &ProjectId,
+                _max_chars: usize,
+            ) -> crate::error::Result<String> {
+                Ok(String::new())
+            }
+        }
+
+        // 1. Without a local workspace, KB write failure MUST propagate as Err (never Ok(exists:true)).
+        let no_repo_proj = Project::new("kb-only", "KB Only");
+        let err = write_project_product_spec(&no_repo_proj, &FailingKb, "# Spec\nBody\n")
+            .await
+            .expect_err("KB failure without repo file must propagate");
+        assert!(err.contains("KB fallback") || err.contains("simulated KB write failure"));
+
+        // 2. Oversized on-disk Product Spec (> MAX_PRODUCT_SPEC_READ_BYTES) is skipped safely.
+        let tmp = std::env::temp_dir().join(format!(
+            "anvil-spec-h6-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(tmp.join("docs")).unwrap();
+        let big = vec![b'x'; (MAX_PRODUCT_SPEC_READ_BYTES as usize) + 1024];
+        std::fs::write(tmp.join("docs/PRODUCT_SPEC.md"), &big).unwrap();
+        assert!(read_repo_product_spec(&tmp).is_none());
+        let _ = std::fs::remove_file(tmp.join("docs/PRODUCT_SPEC.md"));
+
+        // 3. Symlinked target or symlinked docs dir escaping workspace is rejected on read & write.
+        #[cfg(unix)]
+        {
+            let outside = tmp.join("outside-secret.md");
+            std::fs::write(&outside, "# Outside Secret\n").unwrap();
+            let repo = tmp.join("repo");
+            std::fs::create_dir_all(repo.join("docs")).unwrap();
+            std::os::unix::fs::symlink(&outside, repo.join("docs/PRODUCT_SPEC.md")).unwrap();
+            assert!(read_repo_product_spec(&repo).is_none());
+
+            let proj = Project::new("sym-proj", "Sym")
+                .with_workspace(WorkspaceBinding::local(repo.display().to_string()));
+            let kb = InMemoryKnowledgeBase::new();
+            let write_err = write_project_product_spec(&proj, &kb, "# Attempt\n")
+                .await
+                .expect_err("writing through symlink must fail");
+            assert!(write_err.contains("symlink"));
+            assert_eq!(std::fs::read_to_string(&outside).unwrap(), "# Outside Secret\n");
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[tokio::test]
