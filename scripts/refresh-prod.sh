@@ -119,9 +119,6 @@ in_anvil_agentd_cgroup() {
 }
 
 should_detach() {
-  if [[ "$APPLY_ONLY" -eq 1 ]]; then
-    return 1
-  fi
   if [[ "$DETACH_MODE" == "never" ]]; then
     return 1
   fi
@@ -356,7 +353,7 @@ spawn_detached_apply() {
   fi
   systemctl --user reset-failed "$REFRESH_UNIT" >/dev/null 2>&1 || true
 
-  local passthrough=(--apply-only --delay "$delay_secs" --bind-host "$BIND_HOST")
+  local passthrough=(--apply-only --no-detach --delay "$delay_secs" --bind-host "$BIND_HOST")
   [[ "$SKIP_UI" -eq 1 ]] && passthrough+=(--skip-ui)
   [[ "$FRESH_START" -eq 1 ]] && passthrough+=(--fresh-start)
   [[ "$ALLOW_BRANCH" -eq 1 ]] && passthrough+=(--allow-branch)
@@ -454,21 +451,21 @@ if [[ "$APPLY_ONLY" -eq 0 ]]; then
 
   echo "[2/6] Building optimized --release binaries (anvil-agentd, anvil-viz-server)..."
   cargo build --release --bin anvil-agentd --bin anvil-viz-server
-
-  if should_detach; then
-    spawn_detached_apply "refresh" "$COMMIT_SHORT"
-    exit 0
-  fi
-fi
-
-if [[ -n "$DETACH_DELAY" && "$DETACH_DELAY" =~ ^[0-9]+$ && "$DETACH_DELAY" -gt 0 ]]; then
-  echo "Waiting ${DETACH_DELAY}s grace delay before swapping & restarting prod..."
-  sleep "$DETACH_DELAY"
 fi
 
 if [[ ! -x "$REPO_ROOT/target/release/anvil-agentd" || ! -x "$REPO_ROOT/target/release/anvil-viz-server" ]]; then
   echo "ERROR: Release binaries missing under $REPO_ROOT/target/release — run without --apply-only first." >&2
   exit 1
+fi
+
+if should_detach; then
+  spawn_detached_apply "refresh" "$COMMIT_SHORT"
+  exit 0
+fi
+
+if [[ -n "$DETACH_DELAY" && "$DETACH_DELAY" =~ ^[0-9]+$ && "$DETACH_DELAY" -gt 0 ]]; then
+  echo "Waiting ${DETACH_DELAY}s grace delay before swapping & restarting prod..."
+  sleep "$DETACH_DELAY"
 fi
 
 echo "[3/6] Backing up .prev artifacts and atomically installing release binaries & UI bundle..."
