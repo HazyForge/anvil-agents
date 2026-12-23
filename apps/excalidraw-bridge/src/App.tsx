@@ -76,6 +76,8 @@ import { AgentCockpitModal, type CockpitTab } from "./AgentCockpitModal";
 import { TimeTravelView } from "./TimeTravelView";
 import { EventArchivesModal } from "./EventArchivesModal";
 import { FloatingWindow } from "./FloatingWindow";
+import { GlobalPauseBanner, GlobalPauseButton, useGlobalPause } from "./GlobalPauseControls";
+import { projectPauseControl } from "./globalPause";
 import { ProductSpecPanel } from "./ProductSpecPanel";
 import {
   clampDockWidth,
@@ -3109,6 +3111,15 @@ export default function App() {
     }, isError ? 4200 : 2600);
   }, []);
 
+  const globalPause = useGlobalPause(showToast);
+  const { receive: receiveGlobalPause, refresh: refreshGlobalPause } = globalPause;
+  const allPaused = Boolean(globalPause.state?.global_paused);
+  const playingRecording = Boolean(activeRecording);
+  useEffect(() => {
+    // Live updates are ignored during playback, so catch up when it ends.
+    if (connectedToRustServer && !playingRecording) void refreshGlobalPause();
+  }, [connectedToRustServer, playingRecording, refreshGlobalPause]);
+
   const applyBundleJson = useCallback((bundleJson: string) => {
     const parsed = JSON.parse(bundleJson) as {
       scene: RenderScene;
@@ -3892,6 +3903,7 @@ export default function App() {
               typeof msg.baseline_event_count === "number" ? msg.baseline_event_count : 0
             );
             setArchiveState(msg.archive_state ?? null);
+            receiveGlobalPause(msg.global_pause);
             if (Array.isArray(msg.ops_runs)) {
               setOpsRuns(msg.ops_runs);
             }
@@ -3965,6 +3977,8 @@ export default function App() {
                 })
                 .catch(() => {});
             }
+          } else if (msg.kind === "global_pause_updated") {
+            receiveGlobalPause(msg.state);
           } else if (msg.kind === "ops_code_event") {
             setOpsRuns((prev) => applyOpsCodeStreamEvent(prev, msg.event));
           } else if (msg.kind === "browser_handoff_updated") {
@@ -6790,6 +6804,9 @@ export default function App() {
             )}
           </div>
           <div className="live-iso-hud-group">
+            {!showcaseMode && !activeRecording && (
+              <GlobalPauseButton controller={globalPause} connected={connectedToRustServer} />
+            )}
             {!showcaseMode && (
               <button
                 type="button"
@@ -7036,6 +7053,9 @@ export default function App() {
           >
             Σ {formatCompactTokens(telemetry?.run_tokens?.total.total_tokens ?? 0)}
           </button>
+          {!showcaseMode && !activeRecording && (
+            <GlobalPauseButton controller={globalPause} connected={connectedToRustServer} />
+          )}
           {!showcaseMode && (
             <button
               type="button"
@@ -7204,6 +7224,10 @@ export default function App() {
           )}
         </div>
       </header>
+      )}
+
+      {!showcaseMode && !activeRecording && (
+        <GlobalPauseBanner controller={globalPause} connected={connectedToRustServer} />
       )}
 
       {!showcaseMode &&
@@ -9452,6 +9476,11 @@ export default function App() {
                                 const binding =
                                   props?.git_repo?.state === "acquired" ? props.git_repo.value : null;
                                 const paused = Boolean(props?.builder_paused);
+                                const pauseControl = projectPauseControl(
+                                  globalPause.state,
+                                  project.id,
+                                  paused
+                                );
                                 const harness = props?.preferred_harness ?? "pi";
                                 const shortModel = (props?.preferred_model ?? "google-ai-ultra/gemini-4-neon")
                                   .split("/")
@@ -9596,7 +9625,7 @@ export default function App() {
                                         <>
                                           <button
                                             className="mini-btn"
-                                            disabled={!connectedToRustServer}
+                                            disabled={!connectedToRustServer || allPaused}
                                             onClick={() =>
                                               runServerAction(() => bridgeApi.triggerFeeder(project.id))
                                             }
@@ -9607,13 +9636,17 @@ export default function App() {
                                           <button
                                             className="mini-btn"
                                             disabled={!connectedToRustServer}
+                                            title={pauseControl.title}
                                             onClick={() =>
                                               runServerAction(() =>
-                                                bridgeApi.setBuilderPaused(project.id, !paused)
+                                                bridgeApi.setBuilderPaused(
+                                                  project.id,
+                                                  pauseControl.nextPaused
+                                                )
                                               )
                                             }
                                           >
-                                            {paused ? "Resume" : "Pause"}
+                                            {pauseControl.label}
                                           </button>
                                           {(() => {
                                             const locked = props?.machine_locked !== false;
@@ -10277,6 +10310,11 @@ export default function App() {
                             const gitState = ts?.gitState ?? liveProps?.git_repo?.state ?? "missing";
                             const status = ts?.status ?? (gitState === "acquired" ? "idle" : "unbound");
                             const paused = Boolean(liveProps?.builder_paused);
+                            const pauseControl = projectPauseControl(
+                              globalPause.state,
+                              project.id,
+                              paused
+                            );
                             const liveHarness = liveProps?.preferred_harness ?? ts?.harness ?? "pi";
                             const shownHarness = ts?.harness ?? liveHarness;
                             const isSelected = activePiProjectId === project.id;
@@ -10861,7 +10899,7 @@ export default function App() {
                                     <>
                                       <button
                                         className="mini-btn green"
-                                        disabled={!connectedToRustServer}
+                                        disabled={!connectedToRustServer || allPaused}
                                         onClick={() =>
                                           runServerAction(() => bridgeApi.triggerFeeder(project.id))
                                         }
@@ -10871,13 +10909,17 @@ export default function App() {
                                       <button
                                         className="mini-btn"
                                         disabled={!connectedToRustServer}
+                                        title={pauseControl.title}
                                         onClick={() =>
                                           runServerAction(() =>
-                                            bridgeApi.setBuilderPaused(project.id, !paused)
+                                            bridgeApi.setBuilderPaused(
+                                              project.id,
+                                              pauseControl.nextPaused
+                                            )
                                           )
                                         }
                                       >
-                                        {paused ? "Resume" : "Pause"}
+                                        {pauseControl.label}
                                       </button>
                                       {(() => {
                                         const locked = liveProps?.machine_locked !== false;

@@ -19,8 +19,12 @@ private struct RootContainerView: View {
     var body: some View {
         Group {
             if store.isPaired {
-                PairedTabsContainerView(store: store)
-                    .environment(store.guidelines.productSpec)
+                VStack(spacing: 0) {
+                    GlobalPauseBannerView(store: store.globalPause)
+                    PairedTabsContainerView(store: store)
+                        .environment(store.guidelines.productSpec)
+                }
+                    .modifier(GlobalPausePromptModifier(store: store.globalPause))
                     .sheet(item: $store.discussContext) { ctx in
                         InboxDiscussSheetView(store: store, context: ctx)
                     }

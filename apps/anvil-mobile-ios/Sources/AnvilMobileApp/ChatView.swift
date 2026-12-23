@@ -262,6 +262,10 @@ struct ChatView: View {
                         } label: {
                             Label("Reconnect & Sync", systemImage: "arrow.clockwise")
                         }
+
+                        Divider()
+
+                        GlobalPauseMenuButton(store: store.globalPause)
                     } label: {
                         TopologyHeaderView(
                             phase: store.connectionPhase,

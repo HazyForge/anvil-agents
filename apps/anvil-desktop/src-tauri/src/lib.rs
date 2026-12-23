@@ -59,6 +59,8 @@ pub fn run() {
             commands::resolve_pending_reply,
             commands::search_chat_archive,
             commands::set_builder_paused,
+            commands::pause_all,
+            commands::resume_all,
             commands::set_project_machine_lock,
             commands::set_project_focus_order,
             commands::abort_builder,

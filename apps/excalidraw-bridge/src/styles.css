@@ -11459,3 +11459,76 @@ textarea:focus-visible,
   text-decoration: underline dotted rgba(100, 116, 139, 0.45);
   text-underline-offset: 2px;
 }
+
+/* Global Pause All / Resume All */
+.global-pause-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.global-pause-btn.is-paused {
+  background: #b45309;
+  border-color: #b45309;
+  color: #ffffff;
+}
+.global-pause-btn.is-paused:hover:not(:disabled) {
+  background: #92400e;
+}
+.global-pause-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+.global-pause-banner {
+  flex-shrink: 0;
+  z-index: 24;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 16px;
+  padding: 7px 12px;
+  background: #fffbeb;
+  border-bottom: 1px solid #fcd34d;
+  color: #78350f;
+  font-size: 12px;
+}
+.global-pause-banner.is-error {
+  background: #fef2f2;
+  border-bottom-color: #fca5a5;
+  color: #991b1b;
+}
+.global-pause-copy {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.global-pause-error {
+  color: #b91c1c;
+  font-weight: 600;
+}
+.global-pause-reason {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.global-pause-reason input {
+  width: min(280px, 60vw);
+  padding: 4px 8px;
+  border: 1px solid #d6a84a;
+  border-radius: 7px;
+  background: #ffffff;
+  color: #0f172a;
+  font: inherit;
+}
+.app-shell.live-iso-mode .global-pause-banner {
+  /* The live HUD can wrap over the top of the canvas, so sit above the zoom controls instead. */
+  position: fixed;
+  right: 10px;
+  bottom: calc(max(14px, env(safe-area-inset-bottom)) + 44px);
+  left: 10px;
+  z-index: 30;
+  border: 1px solid #fcd34d;
+  border-radius: 10px;
+}

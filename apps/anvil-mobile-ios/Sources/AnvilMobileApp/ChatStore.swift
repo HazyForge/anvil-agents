@@ -125,6 +125,7 @@ final class ChatStore {
     var showAsideSheet: Bool = false
 
     @ObservationIgnored let guidelines: GuidelinesStore
+    @ObservationIgnored let globalPause = GlobalPauseStore()
     @ObservationIgnored private let core: AnvilMobileClient
     @ObservationIgnored private var observerBridge: ObserverBridge?
     @ObservationIgnored private var stateEpoch: UInt64 = 0
@@ -142,6 +143,9 @@ final class ChatStore {
         }
         self.observerBridge = bridge
         core.setObserver(observer: bridge)
+        globalPause.onResult = { [weak self] message in
+            self?.showInboxToast(message)
+        }
         guidelines.productSpec.onCardResolved = { [weak self] message, _ in
             self?.inboxAddressedCount += 1
             self?.showInboxToast(message)
@@ -1193,6 +1197,7 @@ final class ChatStore {
         showAsideSheet = false
         showPushSettingsSheet = false
         guidelines.reset()
+        globalPause.reset()
         selectedTab = .chat
         isPaired = false
         pairingError = nil
@@ -1204,9 +1209,10 @@ final class ChatStore {
             || snapshot.stateEpoch != stateEpoch
             || (snapshot.connectionPhase == .disconnected && snapshot.serverUrl.isEmpty)
         hasAppliedSnapshot = true
-        stateEpoch = snapshot.stateEpoch
-
         let becameConnected = connectionPhase != .connected && snapshot.connectionPhase == .connected
+        let lostConnection = connectionPhase == .connected && snapshot.connectionPhase != .connected
+        let runtimeSwitched = snapshot.stateEpoch != stateEpoch
+        stateEpoch = snapshot.stateEpoch
         if connectionPhase != snapshot.connectionPhase {
             connectionPhase = snapshot.connectionPhase
         }
@@ -1218,6 +1224,17 @@ final class ChatStore {
             refreshAsideThreads()
             syncCurrentDevicePushTokenIfReady()
             guidelines.onConnected(isTabActive: selectedTab == .guidelines)
+            if let saved = KeychainStore.load() {
+                globalPause.connect(
+                    baseURL: snapshot.serverUrl.isEmpty ? saved.baseURL : snapshot.serverUrl,
+                    bearerToken: saved.bearerToken
+                )
+            }
+        } else if lostConnection {
+            globalPause.disconnect()
+        } else if runtimeSwitched && snapshot.connectionPhase == .connected {
+            // Switching profile or resetting the runtime can change the pause without an event.
+            Task { await globalPause.refresh() }
         }
         if activeProfileId != snapshot.activeProfileId {
             activeProfileId = snapshot.activeProfileId

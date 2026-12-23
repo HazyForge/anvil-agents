@@ -7,6 +7,7 @@ import type {
 } from "../types";
 import { XIcon } from "./AnvilIcon";
 import { ExecutionInboxPane } from "./ExecutionInboxPane";
+import { projectPauseControl } from "../utils/globalPause";
 import { OpenProductSpecContext } from "./ProductSpecModal";
 import { OpsInlineCard } from "./OpsInlineCard";
 
@@ -68,6 +69,7 @@ export const RunsProjectsDrawer: React.FC<RunsProjectsDrawerProps> = ({
   onOpenAside,
 }) => {
   const openProductSpec = useContext(OpenProductSpecContext);
+  const globalPause = snapshot.health?.global_pause ?? null;
   const [expandedProject, setExpandedProject] = useState<string | null>(focusedProjectId);
   const [steerDrafts, setSteerDrafts] = useState<Record<string, string>>({});
   const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -184,7 +186,11 @@ export const RunsProjectsDrawer: React.FC<RunsProjectsDrawerProps> = ({
               <>
                 {snapshot.active_runs.map((run) => {
                   const project = snapshot.projects.find((p) => p.project_id === run.project_id);
-                  const isPaused = project?.builder_paused ?? false;
+                  const pauseControl = projectPauseControl(
+                    globalPause,
+                    run.project_id,
+                    project?.builder_paused ?? false
+                  );
                   return (
                     <div
                       key={run.run_key}
@@ -226,14 +232,15 @@ export const RunsProjectsDrawer: React.FC<RunsProjectsDrawerProps> = ({
                           <button
                             type="button"
                             className="btn-ghost-xs"
+                            title={pauseControl.title}
                             disabled={busyKey === `pause-${run.project_id}`}
                             onClick={() =>
                               void runAction(`pause-${run.project_id}`, () =>
-                                onPauseBuilder(run.project_id, !isPaused)
+                                onPauseBuilder(run.project_id, pauseControl.nextPaused)
                               )
                             }
                           >
-                            {isPaused ? "Resume" : "Pause"}
+                            {pauseControl.label}
                           </button>
                           <button
                             type="button"
@@ -360,6 +367,11 @@ export const RunsProjectsDrawer: React.FC<RunsProjectsDrawerProps> = ({
                 const locked = p.machine_locked !== false;
                 const hostLabel = resolveHostLabel(p.workspace_host);
                 const rank = p.focus_rank ?? idx + 1;
+                const pauseControl = projectPauseControl(
+                  globalPause,
+                  p.project_id,
+                  p.builder_paused
+                );
                 return (
                   <div
                     key={p.project_id}
@@ -504,19 +516,25 @@ export const RunsProjectsDrawer: React.FC<RunsProjectsDrawerProps> = ({
                           <button
                             type="button"
                             className="btn-ghost-xs"
+                            title={pauseControl.title}
                             disabled={busyKey === `p-pause-${p.project_id}`}
                             onClick={() =>
                               void runAction(`p-pause-${p.project_id}`, () =>
-                                onPauseBuilder(p.project_id, !p.builder_paused)
+                                onPauseBuilder(p.project_id, pauseControl.nextPaused)
                               )
                             }
                           >
-                            {p.builder_paused ? "Resume Builder" : "Pause Builder"}
+                            {globalPause?.global_paused
+                              ? pauseControl.label
+                              : `${pauseControl.label} Builder`}
                           </button>
                           <button
                             type="button"
                             className="btn-ghost-xs"
-                            disabled={busyKey === `p-feed-${p.project_id}`}
+                            disabled={
+                              busyKey === `p-feed-${p.project_id}` ||
+                              Boolean(globalPause?.global_paused)
+                            }
                             onClick={() =>
                               void runAction(`p-feed-${p.project_id}`, () =>
                                 onTriggerFeeder(p.project_id)

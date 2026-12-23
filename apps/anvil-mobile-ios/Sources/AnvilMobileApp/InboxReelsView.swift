@@ -315,6 +315,8 @@ struct InboxReelsView: View {
                     .disabled(store.inboxCurating)
                     .accessibilityLabel("Run Inbox Steward curation")
 
+                    GlobalPauseIconButton(store: store.globalPause)
+
                     Button {
                         store.showPushSettingsSheet = true
                     } label: {

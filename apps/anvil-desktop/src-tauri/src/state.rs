@@ -6,7 +6,7 @@ use anvil_protocol::{
     BrowserHandoffSessionDto, BrowserHandoffStatus, ChatActivityState, ChatStackSummaryDto,
     ChatTimelineEntry, ChatTimelinePage, ChatWidgetDto, ClientSurface, ClusterResourcesSnapshot,
     ClusterStatus, DaemonEvent, DaemonEventEnvelope, DaemonHealthDto, EventCursor,
-    ExecutionInboxDto, GoalDirectorOverviewDto, GoalDispatchStatus, NodeRole, PendingReplyItem,
+    ExecutionInboxDto, GlobalPauseStateDto, GoalDirectorOverviewDto, GoalDispatchStatus, NodeRole, PendingReplyItem,
     PmInboxItemDto, ProfileCatalogDto, ProjectOverviewDto, QuestionPromptDto, ReplyContextDto,
     SubscriptionQuotasSnapshot,
 };
@@ -420,6 +420,14 @@ impl DesktopStateStore {
         }
         if cluster.is_some() {
             self.cluster = cluster;
+        }
+    }
+
+    /// Adopt daemon-wide Pause All state carried on the health record.
+    pub fn set_global_pause(&mut self, state: GlobalPauseStateDto) {
+        if let Some(ref mut h) = self.health {
+            h.global_paused = state.global_paused;
+            h.global_pause = Some(state);
         }
     }
 
@@ -1227,6 +1235,7 @@ impl DesktopStateStore {
                     c.leader_addr = leader_addr;
                 }
             }
+            DaemonEvent::GlobalPauseChanged { state } => self.set_global_pause(state),
             DaemonEvent::PeerStatusChanged { peer } => {
                 if let Some(ref mut c) = self.cluster {
                     if let Some(existing) =
@@ -1608,6 +1617,9 @@ impl DesktopStateStore {
                     .map(|h| role_label(&h.role))
                     .unwrap_or("online");
                 let mut parts = vec![format!("{node_name} ({role})")];
+                if self.health.as_ref().is_some_and(|h| h.global_paused) {
+                    parts.push("all work paused".to_string());
+                }
                 if active_run_count > 0 {
                     parts.push(format!(
                         "{active_run_count} active {}",
@@ -1971,6 +1983,54 @@ mod tests {
             destination: event.destination().map(ToString::to_string),
             event,
         }
+    }
+
+    #[test]
+    fn global_pause_event_updates_health_and_status_line() {
+        let mut store = DesktopStateStore::new(DesktopConfig::default());
+        store.set_phase(ConnectionPhase::Connected, None);
+        let health: DaemonHealthDto = serde_json::from_value(serde_json::json!({
+            "ok": true,
+            "service": "anvil-agentd",
+            "protocol_version": 1,
+            "node": { "node_id": "node-1", "label": "test-node", "created_at": Utc::now() },
+            "role": NodeRole::Electing { term: 1 },
+            "head_cursor": EventCursor::ZERO,
+            "llm_configured": false,
+            "llm_provider": "none",
+            "llm_model": "none",
+            "mesh_provider": "static",
+            "mesh_online": false,
+        }))
+        .expect("health without pause fields (older daemon)");
+        store.set_health_and_cluster(Some(health), None);
+        assert!(!store.snapshot().health.unwrap().global_paused);
+
+        let paused = GlobalPauseStateDto {
+            global_paused: true,
+            reason: Some("demo".into()),
+            prior_project_paused: BTreeMap::from([("atlas".to_string(), true)]),
+            ..Default::default()
+        };
+        let _ = store.apply_envelope(make_env(
+            1,
+            DaemonEvent::GlobalPauseChanged {
+                state: paused.clone(),
+            },
+        ));
+        let snap = store.snapshot();
+        assert!(snap.attention.status_line.contains("all work paused"));
+        assert_eq!(snap.health.unwrap().global_pause, Some(paused));
+
+        let _ = store.apply_envelope(make_env(
+            2,
+            DaemonEvent::GlobalPauseChanged {
+                state: GlobalPauseStateDto::default(),
+            },
+        ));
+        let snap = store.snapshot();
+        assert!(!snap.attention.status_line.contains("paused"));
+        assert!(!snap.health.unwrap().global_paused);
     }
 
     #[test]

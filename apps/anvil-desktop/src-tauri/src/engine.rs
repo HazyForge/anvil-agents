@@ -9,7 +9,8 @@ use anvil_protocol::{
     BrowserHandoffFrameDto, BrowserHandoffInput, ChatArchiveSearchHitDto, ChatAsideAnchorDto,
     ChatAsideThreadDto, ChatStackSummaryDto,
     ClientRequest, ClientResponsePayload, ClientSurface, ContextCompositionReportDto, DaemonEvent,
-    DaemonWireFrame, DiscoveredMeshPeer, ExecutionInboxDto, GlobalGoalDto, GoalDirectorConfigDto,
+    DaemonWireFrame, DiscoveredMeshPeer, ExecutionInboxDto, GlobalGoalDto, GlobalPauseStateDto,
+    GoalDirectorConfigDto,
     GoalDirectorOverviewDto, GoalDispatchDto, InterAgentMessageDto, InterAgentRouteRequestDto,
     InterventionActionDto, PeerFsDiffResponse,
     PeerFsTreeResponse, QuestionAnswerDto, QuestionPromptDto, ReconciliationStrategy,
@@ -743,6 +744,73 @@ impl DesktopEngine {
         let _ = self.refresh_execution_inbox_inner(&conn).await;
         self.emit_and_sync_tray(app);
         Ok(self.snapshot())
+    }
+
+    /// Pause every project and background loop on the daemon. With `abort_active = false` an
+    /// already-active pause only has its reason updated.
+    pub async fn pause_all(
+        &self,
+        app: &AppHandle,
+        reason: Option<String>,
+        abort_active: bool,
+    ) -> Result<serde_json::Value, String> {
+        self.global_pause_rpc(
+            app,
+            ClientRequest::PauseAll {
+                reason,
+                abort_active,
+            },
+        )
+        .await
+    }
+
+    pub async fn resume_all(&self, app: &AppHandle) -> Result<serde_json::Value, String> {
+        self.global_pause_rpc(app, ClientRequest::ResumeAll).await
+    }
+
+    async fn global_pause_rpc(
+        &self,
+        app: &AppHandle,
+        request: ClientRequest,
+    ) -> Result<serde_json::Value, String> {
+        let conn = self.active_connection()?;
+        let result = transport::call_rpc(
+            &self.http,
+            &conn.base_url,
+            conn.bearer_token.as_deref(),
+            request,
+            None,
+        )
+        .await;
+        // Re-read rather than adopt the action's own response: pausing can take a while, and
+        // another client may have resumed since.
+        let tok = conn.bearer_token.as_deref();
+        let (current, projects) = tokio::join!(
+            transport::call_rpc(
+                &self.http,
+                &conn.base_url,
+                tok,
+                ClientRequest::GetGlobalPause,
+                None,
+            ),
+            transport::fetch_projects(&self.http, &conn.base_url, tok),
+        );
+        if self.active_connection().is_ok_and(|c| c.id == conn.id) {
+            let mut guard = self.store.lock().unwrap();
+            if let Ok(ClientResponsePayload::Json(v)) = current
+                && let Ok(state) = serde_json::from_value::<GlobalPauseStateDto>(v)
+            {
+                guard.set_global_pause(state);
+            }
+            if let Ok(projects) = projects {
+                guard.set_projects(projects);
+            }
+        }
+        self.emit_and_sync_tray(app);
+        match result.map_err(|e| e.to_string())? {
+            ClientResponsePayload::Json(v) => Ok(v),
+            other => Err(format!("unexpected Pause All response: {other:?}")),
+        }
     }
 
     pub async fn set_project_machine_lock(

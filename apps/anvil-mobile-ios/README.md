@@ -22,6 +22,7 @@ This iOS app keeps **100% of chat business logic in Rust** ([`crates/anvil-mobil
   - `PushNotificationManager.swift` — APNs device token bridge, live app badge counts, local notification fallback, and deep links into Inbox Reels
   - `InboxReelsView.swift` / `InboxDiscussSheetView.swift` / `PushSettingsSheetView.swift` — vertical swipe Reels Execution Inbox, Direct Discuss + Aside sheet, and push preference controls
   - `ProductSpecStore.swift` / `ProductSpecViews.swift` — read, create, and amend `docs/PRODUCT_SPEC.md` (Guidelines → Product Spec) and resolve per-change/conflict cards in Chat and Inbox Reels. Saving and resolving need the `admin` device scope; default pairings can read and send changes for review
+  - `GlobalPauseClient.swift` / `GlobalPauseStore.swift` / `GlobalPauseViews.swift` — Pause All / Resume All and the paused banner. Exception to the Rust-only networking rule: this calls `/v1/runtime/pause` and `/v1/runtime/resume` and follows `global_pause_changed` over its own `/v1/ws` connection in Swift
   - `PairingView.swift` — pairing code & server URL entry
   - `ChatView.swift` / `QueueReceiptCardView.swift` — message bubbles, Markdown, queue receipts, pending-reply chips, activity pill, and composer
 

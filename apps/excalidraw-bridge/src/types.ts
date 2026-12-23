@@ -1693,6 +1693,29 @@ export interface ScheduledTaskSnapshot {
   updated_at?: string;
 }
 
+/** Daemon-wide Pause All state, shared live by every connected client. */
+export interface GlobalPauseStateDto {
+  global_paused: boolean;
+  paused_at?: string | null;
+  reason?: string | null;
+  paused_by?: string | null;
+  /** Each project's own pause setting from before Pause All; restored by Resume All. */
+  prior_project_paused?: Record<string, boolean>;
+}
+
+export interface GlobalPauseActionResultDto {
+  state: GlobalPauseStateDto;
+  changed: boolean;
+  projects_affected: number;
+  active_builders_aborted: number;
+  agent_hall_tasks_aborted: number;
+  leases_released: number;
+  work_items_requeued: number;
+  projects_resumed: number;
+  projects_kept_paused: number;
+  projects_woken: number;
+}
+
 export type ServerWireMsg =
   | {
       kind: "snapshot";
@@ -1713,6 +1736,11 @@ export type ServerWireMsg =
       chat_processing_failures?: ChatProcessingFailureDto[];
       baseline_event_count?: number;
       archive_state?: ProfileArchiveStateDto | null;
+      global_pause?: GlobalPauseStateDto | null;
+    }
+  | {
+      kind: "global_pause_updated";
+      state: GlobalPauseStateDto;
     }
   | {
       kind: "event";

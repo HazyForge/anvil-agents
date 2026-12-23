@@ -119,6 +119,24 @@ pub async fn set_builder_paused(
 }
 
 #[tauri::command]
+pub async fn pause_all(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+    reason: Option<String>,
+    abort_active: bool,
+) -> Result<serde_json::Value, String> {
+    engine.pause_all(&app, reason, abort_active).await
+}
+
+#[tauri::command]
+pub async fn resume_all(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+) -> Result<serde_json::Value, String> {
+    engine.resume_all(&app).await
+}
+
+#[tauri::command]
 pub async fn set_project_machine_lock(
     app: AppHandle,
     engine: State<'_, Arc<DesktopEngine>>,

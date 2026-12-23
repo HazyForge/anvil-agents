@@ -21,6 +21,7 @@ import type {
   DesktopSnapshot,
   DiscoveredMeshPeer,
   GlobalGoalDto,
+  GlobalPauseActionResultDto,
   GoalDirectorConfigDto,
   GoalDispatchDto,
   InterAgentMessageDto,
@@ -78,6 +79,11 @@ export const desktopApi = {
 
   setBuilderPaused: (projectId: string, paused: boolean) =>
     invoke<DesktopSnapshot>("set_builder_paused", { projectId, paused }),
+
+  pauseAll: (reason?: string | null, abortActive = true) =>
+    invoke<GlobalPauseActionResultDto>("pause_all", { reason: reason ?? null, abortActive }),
+
+  resumeAll: () => invoke<GlobalPauseActionResultDto>("resume_all"),
 
   setProjectMachineLock: (projectId: string, locked: boolean) =>
     invoke<DesktopSnapshot>("set_project_machine_lock", { projectId, locked }),

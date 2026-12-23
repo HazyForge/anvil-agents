@@ -91,6 +91,27 @@ export interface DaemonHealthDto {
   active_profile_id?: string | null;
   active_profile_name?: string | null;
   state_epoch?: number;
+  global_paused?: boolean;
+  global_pause?: GlobalPauseStateDto | null;
+}
+
+/** Daemon-wide Pause All state, shared live by every connected client. */
+export interface GlobalPauseStateDto {
+  global_paused: boolean;
+  paused_at?: string | null;
+  reason?: string | null;
+  paused_by?: string | null;
+  /** Each project's own pause setting from before Pause All; restored by Resume All. */
+  prior_project_paused?: Record<string, boolean>;
+}
+
+export interface GlobalPauseActionResultDto {
+  state: GlobalPauseStateDto;
+  changed: boolean;
+  active_builders_aborted: number;
+  work_items_requeued: number;
+  projects_resumed: number;
+  projects_kept_paused: number;
 }
 
 export interface PeerInfo {

@@ -6,6 +6,8 @@ import type {
   StageProductSpecChangesResponse,
 } from "@anvil/ui";
 import type {
+  GlobalPauseActionResultDto,
+  GlobalPauseStateDto,
   ActiveSessionDto,
   AgentDirectoryDto,
   AgentEntityDescriptorDto,
@@ -512,6 +514,13 @@ export const bridgeApi = {
     }),
   dismissGitRepo: (project_id: string) =>
     postJson("/api/projects/workspace/dismiss", { project_id }),
+  getGlobalPause: () => getJson<GlobalPauseStateDto>("/api/runtime/pause"),
+  pauseAll: (reason?: string, abortActive = true) =>
+    postJson<GlobalPauseActionResultDto>("/api/runtime/pause", {
+      reason,
+      abort_active: abortActive,
+    }),
+  resumeAll: () => postJson<GlobalPauseActionResultDto>("/api/runtime/resume"),
   setBuilderPaused: (project_id: string, paused: boolean) =>
     postJson("/api/projects/builder/pause", { project_id, paused }),
   setProjectMachineLock: (project_id: string, locked: boolean) =>

@@ -4854,3 +4854,58 @@ button {
 .aside-send-btn {
   flex-shrink: 0;
 }
+
+/* Global Pause All / Resume All */
+.global-pause-btn {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.global-pause-btn:hover:not(:disabled) {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+.global-pause-btn.is-paused,
+.global-pause-btn.is-paused:hover:not(:disabled) {
+  background: var(--amber-bg);
+  border-color: var(--amber-border);
+  color: var(--amber);
+  font-weight: 650;
+}
+
+.global-pause-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.btn-ghost-xs:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.connection-banner.global-pause-banner {
+  background: var(--amber-bg);
+  border-bottom-color: var(--amber-border);
+  flex-wrap: wrap;
+}
+
+.global-pause-banner strong {
+  color: var(--amber);
+}
+
+.global-pause-error {
+  margin-top: 3px;
+  color: var(--danger);
+}

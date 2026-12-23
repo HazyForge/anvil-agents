@@ -24,6 +24,7 @@ import {
 import { ChatAsidePanel } from "./ChatAsidePanel";
 import { ChatMarkdown } from "./ChatMarkdown";
 import { OpsActivityTray } from "./OpsInlineCard";
+import { GlobalPauseBanner, GlobalPauseButton, useGlobalPause } from "./GlobalPauseControls";
 import { QuestionPromptCard } from "./QuestionPromptCard";
 import { QueueReceiptCard } from "./QueueReceiptCard";
 import {
@@ -128,6 +129,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   onDismissQuestion,
 }) => {
   const [draftsByProfile, setDraftsByProfile] = useState<Record<string, string>>({});
+  const globalPause = useGlobalPause(snapshot);
   const runtimeProfileKey = `${snapshot.health?.active_profile_id ?? snapshot.profile_catalog?.active_profile_id ?? "main"}:${snapshot.active_destination}`;
   const draft = draftsByProfile[runtimeProfileKey] ?? "";
   const setDraft = (next: string) =>
@@ -512,6 +514,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
             </button>
           )}
 
+          <GlobalPauseButton controller={globalPause} />
+
           <select
             className="worker-select"
             value={snapshot.selected_worker ?? ""}
@@ -607,6 +611,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
           </div>
         </div>
       )}
+
+      <GlobalPauseBanner controller={globalPause} />
 
       {waitingHandoffs.length > 0 && (
         <div className="handoff-banner-wrap">
