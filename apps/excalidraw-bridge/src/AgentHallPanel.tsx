@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { bridgeApi } from "./client";
+import { InlineCodeText } from "./InlineCodeText";
 import { resolveFocusRestoreTarget } from "./studioA11y";
+import { isProtectedBuiltinAgent } from "./studioPolish";
 import type { AgentProfileSnapshot, ProjectSnapshot } from "./types";
 
 interface AgentHallPanelProps {
@@ -78,10 +80,10 @@ const MODEL_PRESETS: ModelPresetOption[] = [
   },
   {
     id: "big_opus",
-    label: "Big / Smart · Claude Opus 5.5 (Claude)",
+    label: "Big / Smart · Claude Opus 5.6 (Claude)",
     tier: "big",
     harness: "claude",
-    model: "claude-opus-5-5",
+    model: "claude-opus-5-6",
   },
 ];
 
@@ -531,7 +533,7 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
   };
 
   const renderAgentCard = (p: AgentProfileSnapshot) => {
-    const isBuiltin = p.origin === "builtin";
+    const isBuiltin = isProtectedBuiltinAgent(p);
     const isOperator = !p.origin || p.origin === "operator";
     const isTrier = p.agent_kind === "human_trier";
     const isProducer = p.agent_kind === "artifact_producer";
@@ -600,10 +602,13 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
               </span>
               <span className="agent-hall-pill model-pill">{modelLabel}</span>
             </div>
-            <p className="agent-hall-desc">{p.description}</p>
+            <p className="agent-hall-desc">
+              <InlineCodeText text={p.description} codeClassName="agent-hall-inline-code" />
+            </p>
             {p.pm_context && (
               <p className="agent-hall-pm-context">
-                <strong>PM Context:</strong> {p.pm_context}
+                <strong>PM Context:</strong>{" "}
+                <InlineCodeText text={p.pm_context} codeClassName="agent-hall-inline-code" />
               </p>
             )}
             <div className="agent-hall-meta-row">
@@ -654,13 +659,15 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
             <button type="button" className="btn" onClick={() => void handleToggleEnabled(p)}>
               {p.enabled ? "Pause" : "Resume"}
             </button>
-            <button
-              type="button"
-              className="btn red agent-hall-delete-btn"
-              onClick={() => void handleDelete(p)}
-            >
-              Delete
-            </button>
+            {!isBuiltin && (
+              <button
+                type="button"
+                className="btn red agent-hall-delete-btn"
+                onClick={() => void handleDelete(p)}
+              >
+                Delete
+              </button>
+            )}
           </div>
         </div>
 

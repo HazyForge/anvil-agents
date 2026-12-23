@@ -75,6 +75,7 @@ import {
   type InboxFilter,
   type InboxLayout,
 } from "./studioNavigation";
+import { formatCompactTokens } from "./studioPolish";
 import { ClusterCapacityView } from "./ClusterCapacityView";
 import { ContextTransparencyView, type ContextViewMode } from "./ContextTransparencyView";
 import { AgentCockpitModal, type CockpitTab } from "./AgentCockpitModal";
@@ -291,14 +292,6 @@ function formatRecordingAge(unixMs: number): string {
   if (diffHr < 24) return `${diffHr}h ago`;
   const diffDay = Math.floor(diffHr / 24);
   return `${diffDay}d old`;
-}
-
-function formatCompactTokens(count: number): string {
-  if (!Number.isFinite(count) || count <= 0) return "0";
-  if (count < 1_000) return String(Math.round(count));
-  if (count < 10_000) return `${(count / 1_000).toFixed(2)}k`;
-  if (count < 1_000_000) return `${(count / 1_000).toFixed(1)}k`;
-  return `${(count / 1_000_000).toFixed(2)}M`;
 }
 
 function formatExactTokens(count: number): string {
@@ -2173,6 +2166,8 @@ export default function App() {
   const [agentProfiles, setAgentProfiles] = useState<AgentProfileSnapshot[]>([]);
   const [schedulesRefreshNonce, setSchedulesRefreshNonce] = useState<number>(0);
   const [scheduledTasks, setScheduledTasks] = useState<ScheduledTaskSnapshot[]>([]);
+  const [schedulesHydrated, setSchedulesHydrated] = useState<boolean>(false);
+  const [snapshotHydrated, setSnapshotHydrated] = useState<boolean>(showcaseMode);
   const [highlightedContextId, setHighlightedContextId] = useState<string | null>(null);
   const [buildingModels, setBuildingModels] = useState<Record<string, string>>({});
   const composableContextsCount = composableContexts.length;
@@ -2263,6 +2258,7 @@ export default function App() {
   const [quotasError, setQuotasError] = useState<string | null>(null);
   const [goalsRefreshNonce, setGoalsRefreshNonce] = useState(0);
   const [activeGoalsCount, setActiveGoalsCount] = useState(0);
+  const [goalsHydrated, setGoalsHydrated] = useState(false);
   const [pendingGoalVetosCount, setPendingGoalVetosCount] = useState(0);
   const [liveGoalDispatchStatuses, setLiveGoalDispatchStatuses] = useState<
     Record<string, GoalDispatchStatus>
@@ -2308,6 +2304,7 @@ export default function App() {
 
   const applyGoalsOverviewState = useCallback((ov: GoalDirectorOverviewDto) => {
     setActiveGoalsCount(ov.goals.filter((g) => g.status === "active").length);
+    setGoalsHydrated(true);
     setPendingGoalVetosCount(
       ov.dispatches.filter(
         (d) => d.status === "pending_veto" || d.status === "awaiting_approval"
@@ -3954,6 +3951,7 @@ export default function App() {
             }
             if (Array.isArray(msg.scheduled_tasks)) {
               setScheduledTasks(msg.scheduled_tasks);
+              setSchedulesHydrated(true);
             }
             if (Array.isArray(msg.agent_profiles)) {
               setAgentProfiles(msg.agent_profiles);
@@ -3975,6 +3973,7 @@ export default function App() {
                 setUnreadReplies(0);
                 setActiveHandoffId(null);
                 setActiveGoalsCount(0);
+                setGoalsHydrated(false);
                 setPendingGoalVetosCount(0);
                 setLiveGoalDispatchStatuses({});
                 setContextsRefreshNonce((n) => n + 1);
@@ -3998,6 +3997,7 @@ export default function App() {
             setEventFeed([...filtered].reverse().slice(0, 120));
             lastStepAtRef.current = Date.now();
             renderAtCursor(filtered, filtered.length, true);
+            setSnapshotHydrated(true);
           } else if (msg.kind === "event") {
             handleIncomingEvent(msg.event, msg.global_context_prompt, msg.global_context);
             if (msg.event.type === "scheduled_task_changed") {
@@ -4005,7 +4005,10 @@ export default function App() {
               void bridgeApi
                 .listSchedules()
                 .then((res) => {
-                  if (Array.isArray(res?.tasks)) setScheduledTasks(res.tasks);
+                  if (Array.isArray(res?.tasks)) {
+                    setScheduledTasks(res.tasks);
+                    setSchedulesHydrated(true);
+                  }
                 })
                 .catch(() => {});
             } else if (msg.event.type === "agent_profile_changed") {
@@ -6796,6 +6799,8 @@ export default function App() {
 
   const inboxCount = executionInbox?.total_count ?? 0;
   const inboxCritical = executionInbox?.critical_count ?? 0;
+  const tokenMetricReady =
+    showcaseMode || Boolean(activeRecording) || (snapshotHydrated && Boolean(telemetry?.run_tokens));
 
   // Keep the current tab visible when the tab bar overflows, including as badges widen it.
   useEffect(() => {
@@ -6850,12 +6855,12 @@ export default function App() {
               className={`token-metric-pill ${tokenPopoverOpen ? "active" : ""}`}
               onClick={() => setTokenPopoverOpen((open) => !open)}
               title={
-                telemetry?.run_tokens
+                tokenMetricReady && telemetry?.run_tokens
                   ? `Run Total Tokens: ${formatExactTokens(telemetry.run_tokens.total.total_tokens)} (${formatExactTokens(telemetry.run_tokens.total.input_tokens)} in / ${formatExactTokens(telemetry.run_tokens.total.output_tokens)} out${telemetry.run_tokens.total.cached_input_tokens > 0 ? ` · ${formatExactTokens(telemetry.run_tokens.total.cached_input_tokens)} cached` : ""}) — Click for per-lane & per-project breakdown`
-                  : "Run Total Tokens — Click for breakdown"
+                  : "Loading run token telemetry…"
               }
             >
-              Σ {formatCompactTokens(telemetry?.run_tokens?.total.total_tokens ?? 0)} tok
+              Σ {tokenMetricReady ? formatCompactTokens(telemetry?.run_tokens?.total.total_tokens ?? 0) : "—"} tok
             </button>
             {!showcaseMode && (
               <button
@@ -7132,9 +7137,13 @@ export default function App() {
           <button
             className={`token-metric-pill ${tokenPopoverOpen ? "active" : ""}`}
             onClick={() => setTokenPopoverOpen((open) => !open)}
-            title="Run Total Tokens — Click for breakdown"
+            title={
+              tokenMetricReady
+                ? "Run Total Tokens — Click for breakdown"
+                : "Loading run token telemetry…"
+            }
           >
-            Σ {formatCompactTokens(telemetry?.run_tokens?.total.total_tokens ?? 0)}
+            Σ {tokenMetricReady ? formatCompactTokens(telemetry?.run_tokens?.total.total_tokens ?? 0) : "—"}
           </button>
           {!showcaseMode && !activeRecording && (
             <GlobalPauseButton controller={globalPause} connected={connectedToRustServer} />
@@ -8193,7 +8202,7 @@ export default function App() {
                         setGoalsRefreshNonce((n) => n + 1);
                       }}
                     >
-                      Goals ({activeGoalsCount})
+                      Goals ({goalsHydrated ? activeGoalsCount : "—"})
                     </button>
                     <button
                       type="button"
@@ -8203,7 +8212,7 @@ export default function App() {
                         setSchedulesRefreshNonce((n) => n + 1);
                       }}
                     >
-                      Schedules ({armedSchedulesCount})
+                      Schedules ({schedulesHydrated ? armedSchedulesCount : "—"})
                     </button>
                     <button
                       type="button"
@@ -8243,7 +8252,10 @@ export default function App() {
                       refreshVersion={schedulesRefreshNonce}
                       onFocusSchedulerOnMap={() => focusIsoFromAnywhere("scheduler")}
                       onToast={showToast}
-                      onTasksChanged={(nextTasks) => setScheduledTasks(nextTasks)}
+                      onTasksChanged={(nextTasks) => {
+                        setScheduledTasks(nextTasks);
+                        setSchedulesHydrated(true);
+                      }}
                     />
                   )}
                 </div>

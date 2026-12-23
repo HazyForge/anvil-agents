@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { bridgeApi } from "./client";
+import { formatCompactTokens } from "./studioPolish";
 import type {
   EventArchiveMetaDto,
   EventArchiveOverviewDto,
@@ -37,12 +38,6 @@ function formatAge(tsMs: number): string {
   if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
   if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
   return `${Math.floor(diffSec / 86400)}d ago`;
-}
-
-function formatCompactTokens(tokens: number): string {
-  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(2)}M`;
-  if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1)}k`;
-  return String(tokens);
 }
 
 const KEEP_RECENT_OPTIONS: { value: number; label: string; hint: string }[] = [

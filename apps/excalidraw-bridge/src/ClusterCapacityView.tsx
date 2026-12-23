@@ -581,34 +581,29 @@ export const ClusterCapacityView: React.FC<ClusterCapacityViewProps> = ({
                             ? `next retry ${new Date(b.next_retry_at).toLocaleTimeString()}`
                             : "next retry unknown";
                           return (
-                            <div
+                            <article
                               key={`${ag.project_id}:${ag.harness}:${idx}`}
-                              className="wb-clickable-row"
-                              role="button"
-                              tabIndex={0}
-                              onClick={() =>
-                                onInspectBuilding(`builder:${ag.project_id}:${ag.harness}`)
-                              }
-                              onKeyDown={(e) => {
-                                if (e.key === "Enter" || e.key === " ") {
-                                  e.preventDefault();
-                                  onInspectBuilding(`builder:${ag.project_id}:${ag.harness}`);
-                                }
-                              }}
+                              className="wb-active-agent-card"
                             >
                               <div className="wb-iv-head">
-                                <strong>
+                                <button
+                                  type="button"
+                                  className="wb-agent-title-btn"
+                                  onClick={() =>
+                                    onInspectBuilding(`builder:${ag.project_id}:${ag.harness}`)
+                                  }
+                                  title={`Inspect ${ag.project_id} (${ag.harness}) builder`}
+                                >
                                   {ag.project_id} ({ag.harness})
-                                </strong>
+                                </button>
                                 <div className="wb-chip-wrap">
                                   {ag.work_item_id && onOpenWorkItem && (
                                     <button
                                       type="button"
                                       className="btn-link-chip"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        onOpenWorkItem(ag.project_id, ag.work_item_id!);
-                                      }}
+                                      onClick={() =>
+                                        onOpenWorkItem(ag.project_id, ag.work_item_id!)
+                                      }
                                     >
                                       Work {ag.work_item_id}
                                     </button>
@@ -642,7 +637,7 @@ export const ClusterCapacityView: React.FC<ClusterCapacityViewProps> = ({
                                   Backoff: {b.reason} · {retryLabel}
                                 </div>
                               )}
-                            </div>
+                            </article>
                           );
                         })}
                       </div>

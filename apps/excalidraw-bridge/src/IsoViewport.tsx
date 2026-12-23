@@ -21,6 +21,7 @@ import type {
   WorktreeHoverMeta,
 } from "./types";
 import { bridgeApi } from "./client";
+import { InlineCodeText } from "./InlineCodeText";
 import {
   flattenContextPieces,
   getContextOriginStyle,
@@ -4622,7 +4623,8 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
                           </div>
                         )}
                         <div>
-                          <span>Why included:</span> {activeContextPiece.selection_reason}
+                          <span>Why included:</span>{" "}
+                          <InlineCodeText text={activeContextPiece.selection_reason} />
                         </div>
                       </div>
                       {verbatim && (

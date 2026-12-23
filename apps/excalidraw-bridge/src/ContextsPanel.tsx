@@ -1673,7 +1673,7 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
               />
               {[
                 { label: "GPT-6.3 Astra", harness: "codex", model: "gpt-6.3-astra" },
-                { label: "Claude Opus", harness: "claude", model: "claude-opus-5-5" },
+                { label: "Claude Opus", harness: "claude", model: "claude-opus-5-6" },
                 { label: "Gemini 4 Neon", harness: "agy", model: "gemini-4-neon-high" },
               ].map((preset) => (
                 <button

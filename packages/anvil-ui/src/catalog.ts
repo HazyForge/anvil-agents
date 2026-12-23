@@ -33,7 +33,7 @@ export interface ModelCatalogSnapshot {
 export const FALLBACK_BUILDER_DEFAULT_MODEL_BY_HARNESS: Record<string, string> = {
   pi: "google-ai-ultra/gemini-4-neon",
   codex: "gpt-6.3-astra",
-  claude: "claude-opus-5-5",
+  claude: "claude-opus-5-6",
   agy: "gemini-4-neon-high",
   master: "agy:gemini-4-neon-high -> codex:gpt-6.3-astra",
 };
@@ -53,12 +53,12 @@ export const FALLBACK_BUILDER_MODEL_PRESETS: Record<string, ModelPresetOption[]>
     { label: "Hydrogen High", model: "gemini-4-hydrogen-high" },
     { label: "Hydrogen Low (Search)", model: "gemini-4-hydrogen-low" },
     { label: "Carbon High", model: "gemini-4-carbon-high" },
-    { label: "Claude Opus 5.5 (3P)", model: "claude-opus-5-5-high" },
+    { label: "Claude Opus 5.6 (3P)", model: "claude-opus-5-6-high" },
     { label: "Claude Sonnet 5.5 (3P)", model: "claude-sonnet-5-5-high" },
     { label: "Claude Sonnet 5.5 Low (3P Search)", model: "claude-sonnet-5-5-low" },
   ],
   claude: [
-    { label: "Claude Opus 5.5", model: "claude-opus-5-5" },
+    { label: "Claude Opus 5.6", model: "claude-opus-5-6" },
     { label: "Claude Sonnet 5.5", model: "claude-sonnet-5-5" },
     { label: "Claude Haiku 5.5 (Search)", model: "claude-haiku-5-5" },
     { label: "Claude Sonnet 4.6", model: "claude-sonnet-4-6" },
@@ -80,8 +80,8 @@ export const FALLBACK_BUILDER_MODEL_PRESETS: Record<string, ModelPresetOption[]>
       label: "Neon (Pi) → GPT-6.3 Astra",
       model: "pi:google-ai-ultra/gemini-4-neon -> codex:gpt-6.3-astra",
     },
-    { label: "Claude Opus → GPT-6.3 Astra", model: "claude:claude-opus-5-5 -> codex:gpt-6.3-astra" },
-    { label: "Neon (Agy) → Claude Opus 5.5", model: "agy:gemini-4-neon-high -> claude:claude-opus-5-5" },
+    { label: "Claude Opus → GPT-6.3 Astra", model: "claude:claude-opus-5-6 -> codex:gpt-6.3-astra" },
+    { label: "Neon (Agy) → Claude Opus 5.6", model: "agy:gemini-4-neon-high -> claude:claude-opus-5-6" },
   ],
 };
 
@@ -89,7 +89,7 @@ export const FALLBACK_LLM_BUILDING_MODEL_PRESETS: ModelPresetOption[] = [
   { label: "Pi · Gemini 4 Neon (XHigh)", model: "pi/google-ai-ultra/gemini-4-neon:xhigh" },
   { label: "Pi · Gemini 4 Neon", model: "pi/google-ai-ultra/gemini-4-neon" },
   { label: "Pi · Gemini 4 Hydrogen (Fast)", model: "pi/google-ai-ultra/gemini-4-hydrogen" },
-  { label: "Agy 3P · Claude Opus 5.5 (High)", model: "agy/claude-opus-5-5-high" },
+  { label: "Agy 3P · Claude Opus 5.6 (High)", model: "agy/claude-opus-5-6-high" },
   { label: "Agy 3P · Claude Sonnet 5.5 (High)", model: "agy/claude-sonnet-5-5-high" },
   { label: "Agy 3P · Claude Sonnet 5.5 (Low)", model: "agy/claude-sonnet-5-5-low" },
   { label: "Agy · Gemini 4 Neon (XHigh)", model: "agy/gemini-4-neon-xhigh" },

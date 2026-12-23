@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { bridgeApi } from "./client";
+import { InlineCodeText } from "./InlineCodeText";
+import { formatCompactTokens, reconcileDeckSelection } from "./studioPolish";
 import type {
   AgentDirectoryDto,
   AgentEntityDescriptorDto,
@@ -99,12 +101,6 @@ function formatActor(actor?: SettingActorDto | string | null): string {
     case "system_migration":
       return "system";
   }
-}
-
-function formatCompactTokens(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
-  return String(n);
 }
 
 function formatShortTime(iso?: string | null): string {
@@ -477,6 +473,19 @@ export const AgentCockpitModal: React.FC<AgentCockpitModalProps> = ({
       );
     });
   }, [directory, rosterSearch, rosterFilter]);
+
+  // Keep inspected unit synced with the active filter so switching categories never leaves a hidden unit displayed.
+  useEffect(() => {
+    if (!open || forgeMode || !directory) return;
+    const nextId =
+      reconcileDeckSelection(
+        filteredEntities.map((e) => e.entity_id),
+        selectedEntityId || null
+      ) ?? "";
+    if (nextId !== selectedEntityId) {
+      setSelectedEntityId(nextId);
+    }
+  }, [open, forgeMode, directory, filteredEntities, selectedEntityId]);
 
   const diffLines = useMemo(() => {
     if (!selectedPromptEntry) return [];
@@ -969,6 +978,8 @@ export const AgentCockpitModal: React.FC<AgentCockpitModalProps> = ({
                   <button
                     key={key}
                     type="button"
+                    role="tab"
+                    aria-selected={rosterFilter === key}
                     className={`fd-filter-chip ${rosterFilter === key ? "active" : ""}`}
                     onClick={() => setRosterFilter(key)}
                   >
@@ -1211,7 +1222,27 @@ export const AgentCockpitModal: React.FC<AgentCockpitModalProps> = ({
                 </form>
               </section>
             ) : !selectedEntity ? (
-              <div className="fd-empty-note">SELECT ANY UNIT FROM THE ROSTER TO INSPECT</div>
+              <div className="fd-empty-note">
+                {directory && filteredEntities.length === 0 ? (
+                  <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 10 }}>
+                    <span>NO UNITS MATCH THE CURRENT FILTER</span>
+                    {(rosterFilter !== "all" || rosterSearch.trim()) && (
+                      <button
+                        type="button"
+                        className="fd-skew-btn"
+                        onClick={() => {
+                          setRosterFilter("all");
+                          setRosterSearch("");
+                        }}
+                      >
+                        <span>SHOW ALL UNITS</span>
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  "SELECT ANY UNIT FROM THE ROSTER TO INSPECT"
+                )}
+              </div>
             ) : (
               <>
                 {/* SELECTED UNIT HERO BANNER */}
@@ -1243,7 +1274,9 @@ export const AgentCockpitModal: React.FC<AgentCockpitModalProps> = ({
                         )}
                       </div>
                       <h2 className="fd-hero-title">{selectedEntity.display_name}</h2>
-                      <p className="fd-hero-desc">{selectedEntity.description}</p>
+                      <p className="fd-hero-desc">
+                        <InlineCodeText text={selectedEntity.description} codeClassName="fd-inline-code" />
+                      </p>
                     </div>
                   </div>
 
@@ -1970,7 +2003,9 @@ export const AgentCockpitModal: React.FC<AgentCockpitModalProps> = ({
                                 </span>
                               </button>
                               <div className="fd-ctx-meta-line">
-                                <span>{item.selection_reason}</span>
+                                <span>
+                                  <InlineCodeText text={item.selection_reason} codeClassName="fd-inline-code" />
+                                </span>
                                 {item.origin_location && (
                                   <code className="fd-mono">{item.origin_location}</code>
                                 )}

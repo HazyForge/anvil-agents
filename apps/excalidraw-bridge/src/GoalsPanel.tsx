@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { bridgeApi } from "./client";
+import { truncatePreview } from "./dockWindowing";
 import { isShortBurstQuotaWindow } from "./QuotasResourcesModal";
 import { sanitizePromptCachePercentages } from "./studioFormatters";
+import { formatCompactTokens } from "./studioPolish";
 import type {
   GlobalGoalDto,
   GlobalGoalKind,
@@ -48,9 +50,7 @@ function fmtSecs(secs?: number | null): string {
 }
 
 function fmtTokens(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
-  return String(n);
+  return formatCompactTokens(n, 1);
 }
 
 function fmtCountdown(executeAt?: string | null, nowMs?: number): string {
@@ -102,6 +102,7 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
   const [editingGoalId, setEditingGoalId] = useState<string | null>(null);
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [expandedGoalId, setExpandedGoalId] = useState<string | null>(null);
+  const [latestDecisionExpanded, setLatestDecisionExpanded] = useState(false);
 
   // Create / edit goal form state
   const [title, setTitle] = useState("");
@@ -564,24 +565,35 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
             </span>
           </div>
         )}
-        {overview?.config.last_decision_summary && (
-          <div
-            style={{
-              fontSize: 11,
-              color: "#334155",
-              background: "#f8fafc",
-              border: "1px solid #e2e8f0",
-              borderRadius: 6,
-              padding: "6px 8px",
-              marginBottom: 8,
-            }}
-          >
-            <strong>Latest decision:</strong>{" "}
-            {renderInlineDecisionMarkdown(
-              sanitizePromptCachePercentages(overview.config.last_decision_summary)
-            )}
-          </div>
-        )}
+        {overview?.config.last_decision_summary && (() => {
+          const fullDecision = sanitizePromptCachePercentages(
+            overview.config.last_decision_summary
+          );
+          const isLong = fullDecision.length > 220;
+          const shownDecision =
+            isLong && !latestDecisionExpanded
+              ? truncatePreview(fullDecision, 220)
+              : fullDecision;
+          return (
+            <div
+              className="wb-latest-decision-box"
+              title={fullDecision}
+            >
+              <strong>Latest decision:</strong>{" "}
+              {renderInlineDecisionMarkdown(shownDecision)}
+              {isLong && (
+                <button
+                  type="button"
+                  className="btn-ghost-xs wb-inline-expand-btn"
+                  aria-expanded={latestDecisionExpanded}
+                  onClick={() => setLatestDecisionExpanded((v) => !v)}
+                >
+                  {latestDecisionExpanded ? "Show less" : "Show full"}
+                </button>
+              )}
+            </div>
+          );
+        })()}
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
           <button
             type="button"
@@ -840,7 +852,7 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
       {/* Global Goals List */}
       <div className="card">
         <div className="card-title">
-          <span>Global Goals ({goals.length})</span>
+          <span>Global Goals ({overview ? goals.length : "—"})</span>
         </div>
         {goals.length === 0 ? (
           <div style={{ fontSize: 11.5, color: "#64748b" }}>

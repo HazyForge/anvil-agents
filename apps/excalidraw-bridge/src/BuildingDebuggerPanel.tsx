@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { bridgeApi } from "./client";
+import { InlineCodeText } from "./InlineCodeText";
+import { formatCompactTokens } from "./studioPolish";
 import {
   flattenContextPieces,
   getContextOriginStyle,
@@ -46,9 +48,7 @@ function fmtDuration(ms: number): string {
 }
 
 function fmtTokens(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
-  return String(n);
+  return formatCompactTokens(n, 2);
 }
 
 function fmtTime(iso?: string | null): string {
@@ -163,7 +163,9 @@ export const ContextBreakdownCard: React.FC<{ report: ContextCompositionReportDt
                     </span>
                   )}
                 </div>
-                <div className="wb-context-reason">Why: {item.selection_reason}</div>
+                <div className="wb-context-reason">
+                  Why: <InlineCodeText text={item.selection_reason} />
+                </div>
                 {fullText && (
                   <>
                     <div className="wb-context-actions-row">
@@ -318,7 +320,7 @@ export const ContextBreakdownCard: React.FC<{ report: ContextCompositionReportDt
                     </div>
                   )}
                   <div>
-                    <span>Why included:</span> {activePiece.selection_reason}
+                    <span>Why included:</span> <InlineCodeText text={activePiece.selection_reason} />
                   </div>
                 </div>
                 {verbatim && (
@@ -1085,7 +1087,7 @@ export const BuildingDebuggerPanel: React.FC<BuildingDebuggerPanelProps> = ({
                     className="wb-input"
                     value={ivNewModel}
                     onChange={(e) => setIvNewModel(e.target.value)}
-                    placeholder="e.g. gpt-6.2-sol or claude-opus-5-5"
+                    placeholder="e.g. gpt-6.2-sol or claude-opus-5-6"
                   />
                   <button
                     type="button"

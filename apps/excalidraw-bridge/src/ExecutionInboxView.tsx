@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import {
   ProductSpecChangeCard,
   normalizeQuestionMultiSelect,
@@ -6,6 +6,7 @@ import {
 } from "@anvil/ui";
 import { ChatMarkdown } from "./ChatMarkdown";
 import { bridgeApi } from "./client";
+import { truncatePreview } from "./dockWindowing";
 import {
   hasQuestionAnswer,
   hiddenTechnicalDetails,
@@ -14,6 +15,7 @@ import {
 } from "./inboxQuestions";
 import { renderSpecMarkdown, studioProductSpecApi } from "./ProductSpecPanel";
 import type { InboxFilter, InboxLayout } from "./studioNavigation";
+import { INBOX_CARDS_PAGE_SIZE, paginateItems } from "./studioPolish";
 import { VoiceCallModal } from "./VoiceCallModal";
 import {
   collectReviewableTargets,
@@ -159,6 +161,12 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
   const [restoringId, setRestoringId] = useState<string | null>(null);
   const [expandedBundles, setExpandedBundles] = useState<Record<string, boolean>>({});
   const [expandedTechDetails, setExpandedTechDetails] = useState<Record<string, boolean>>({});
+  const [stewardSummaryExpanded, setStewardSummaryExpanded] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const deferredSearch = useDeferredValue(searchQuery);
+  const [projectFilter, setProjectFilter] = useState<string>("all");
+  const [cardsPage, setCardsPage] = useState(1);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const [voiceModalOpen, setVoiceModalOpen] = useState(false);
 
   const runStewardCuration = async () => {
@@ -363,10 +371,60 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
     };
   }, [inbox, activeEntries]);
 
+  const projectOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const entry of activeEntries) {
+      const pid = entry.project_id?.trim();
+      if (!pid) continue;
+      const mdName =
+        typeof entry.metadata?.project_name === "string" && entry.metadata.project_name.trim()
+          ? entry.metadata.project_name.trim()
+          : pid;
+      if (!map.has(pid)) map.set(pid, mdName);
+    }
+    return Array.from(map.entries()).sort((a, b) => a[1].localeCompare(b[1]));
+  }, [activeEntries]);
+
+  const hasSecondaryFilter = projectFilter !== "all" || deferredSearch.trim().length > 0;
+
+  const scopedEntries = useMemo(() => {
+    const q = deferredSearch.trim().toLowerCase();
+    if (projectFilter === "all" && !q) return activeEntries;
+    return activeEntries.filter((e) => {
+      if (projectFilter !== "all" && e.project_id !== projectFilter) return false;
+      if (!q) return true;
+      const projName =
+        typeof e.metadata?.project_name === "string" ? e.metadata.project_name : "";
+      const hay = [
+        e.title,
+        e.summary,
+        e.id,
+        e.project_id ?? "",
+        projName,
+        e.work_item_id ?? "",
+        e.operator_brief?.headline ?? "",
+        e.operator_brief?.what_was_done ?? "",
+      ]
+        .join("\n")
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }, [activeEntries, projectFilter, deferredSearch]);
+
+  const scopedCounts = useMemo(
+    () => (hasSecondaryFilter ? computeInboxCategoryCounts(scopedEntries) : liveCounts),
+    [hasSecondaryFilter, scopedEntries, liveCounts]
+  );
+
   const filteredEntries = useMemo(() => {
-    if (filter === "all") return activeEntries;
-    return activeEntries.filter((e) => e.category === filter);
-  }, [activeEntries, filter]);
+    if (filter === "all") return scopedEntries;
+    return scopedEntries.filter((e) => e.category === filter);
+  }, [scopedEntries, filter]);
+
+  const pagedGridEntries = useMemo(
+    () => paginateItems(filteredEntries, cardsPage, INBOX_CARDS_PAGE_SIZE),
+    [filteredEntries, cardsPage]
+  );
 
   const reviewableInFilter = useMemo(
     () => collectReviewableTargets(filteredEntries),
@@ -381,8 +439,9 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
 
   useEffect(() => {
     setTriageIndex(0);
+    setCardsPage(1);
     setEmptyAnswerId(null);
-  }, [filter]);
+  }, [filter, projectFilter, deferredSearch]);
 
   useEffect(() => {
     if (viewMode !== "triage" || filteredEntries.length <= 1) return;
@@ -1349,30 +1408,56 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
 
       {inbox?.steward_status && (
         <div className="wb-steward-strip">
-          <div className="wb-chip-wrap">
-            <span className="wb-pill-steward">
-              ✦ Inbox Steward · {inbox.steward_status.active_model || "default"}
-            </span>
-            <span className="wb-meta-xs">
-              {inbox.steward_status.total_passes} pass
-              {inbox.steward_status.total_passes === 1 ? "" : "es"} ·{" "}
-              {inbox.steward_status.total_zero_llm_skips} zero-LLM skip
-              {inbox.steward_status.total_zero_llm_skips === 1 ? "" : "s"} ·{" "}
-              {inbox.steward_status.active_curations_count} curated
-            </span>
+          <div className="wb-steward-strip-body">
+            <div className="wb-chip-wrap">
+              <span className="wb-pill-steward">
+                ✦ Inbox Steward · {inbox.steward_status.active_model || "default"}
+              </span>
+              <span
+                className="wb-meta-xs"
+                title="Live open attention items vs entries currently curated (bundled, snoozed, or hidden) by Inbox Steward. Steward's last-pass note reflects the snapshot at the time of that pass."
+              >
+                {liveCounts.total} open · {inbox.steward_status.active_curations_count} curated by
+                Steward · {inbox.steward_status.total_passes} pass
+                {inbox.steward_status.total_passes === 1 ? "" : "es"} ·{" "}
+                {inbox.steward_status.total_zero_llm_skips} zero-LLM skip
+                {inbox.steward_status.total_zero_llm_skips === 1 ? "" : "s"}
+                {inbox.steward_status.last_run_at
+                  ? ` · last pass ${fmtTime(inbox.steward_status.last_run_at)}`
+                  : ""}
+              </span>
+              {inbox.steward_status.last_error && (
+                <span className="wb-pill-danger" title={inbox.steward_status.last_error}>
+                  Steward error
+                </span>
+              )}
+            </div>
             {(() => {
               const stewardSummary = unwrapStewardText(inbox.steward_status.last_summary);
-              return stewardSummary ? (
-                <span className="wb-meta-xs wb-steward-summary" title={stewardSummary}>
-                  — {stewardSummary}
-                </span>
-              ) : null;
+              if (!stewardSummary) return null;
+              const isLong = stewardSummary.length > 180;
+              const visibleText =
+                isLong && !stewardSummaryExpanded
+                  ? truncatePreview(stewardSummary, 180)
+                  : stewardSummary;
+              return (
+                <div className="wb-steward-summary-row">
+                  <span className="wb-meta-xs wb-steward-summary" title={stewardSummary}>
+                    Last pass: {visibleText}
+                  </span>
+                  {isLong && (
+                    <button
+                      type="button"
+                      className="btn-ghost-xs wb-inline-expand-btn"
+                      aria-expanded={stewardSummaryExpanded}
+                      onClick={() => setStewardSummaryExpanded((v) => !v)}
+                    >
+                      {stewardSummaryExpanded ? "Show less" : "Show full"}
+                    </button>
+                  )}
+                </div>
+              );
             })()}
-            {inbox.steward_status.last_error && (
-              <span className="wb-pill-danger" title={inbox.steward_status.last_error}>
-                Steward error
-              </span>
-            )}
           </div>
           <button
             type="button"
@@ -1385,34 +1470,85 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
       )}
 
       <div className="wb-filter-bar">
-        {CATEGORY_META.map((cat) => {
-          const count =
-            cat.id === "all"
-              ? liveCounts.total
-              : (liveCounts.byCategory as Record<string, number>)[cat.id] ?? 0;
-          return (
+        <div className="wb-filter-pills">
+          {CATEGORY_META.map((cat) => {
+            const count =
+              cat.id === "all"
+                ? scopedCounts.total
+                : (scopedCounts.byCategory as Record<string, number>)[cat.id] ?? 0;
+            return (
+              <button
+                key={cat.id}
+                type="button"
+                className={`wb-filter-pill ${filter === cat.id ? "active" : ""}`}
+                onClick={() => setFilter(cat.id)}
+              >
+                <span>{cat.label}</span>
+                <span className="wb-pill-count">{count}</span>
+              </button>
+            );
+          })}
+        </div>
+        <div className="wb-inbox-filter-controls">
+          <input
+            type="search"
+            className="wb-input wb-inbox-search-input"
+            aria-label="Search inbox"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Search inbox title, summary, ID…"
+          />
+          <select
+            className="wb-select wb-inbox-project-select"
+            aria-label="Filter inbox by project"
+            value={projectFilter}
+            onChange={(e) => setProjectFilter(e.target.value)}
+          >
+            <option value="all">All projects</option>
+            {projectOptions.map(([id, label]) => (
+              <option key={id} value={id}>
+                {label}
+              </option>
+            ))}
+          </select>
+          {hasSecondaryFilter && (
             <button
-              key={cat.id}
               type="button"
-              className={`wb-filter-pill ${filter === cat.id ? "active" : ""}`}
-              onClick={() => setFilter(cat.id)}
+              className="btn-ghost-xs"
+              onClick={() => {
+                setSearchQuery("");
+                setProjectFilter("all");
+              }}
             >
-              <span>{cat.label}</span>
-              <span className="wb-pill-count">{count}</span>
+              Clear
             </button>
-          );
-        })}
+          )}
+        </div>
       </div>
 
-      <div className="wb-view-scroll">
+      <div ref={scrollContainerRef} className="wb-view-scroll">
         {filteredEntries.length === 0 ? (
           <div className="wb-empty-hero">
-            <h3>Inbox zero</h3>
+            <h3>{hasSecondaryFilter ? "No matching inbox items" : "Inbox zero"}</h3>
             <p className="wb-muted">
-              {addressedCount > 0
-                ? `All clear — you addressed ${addressedCount} item${addressedCount === 1 ? "" : "s"} in this sweep.`
-                : "No items currently require attention in this category."}
+              {hasSecondaryFilter
+                ? "No open inbox entries match your current search or project filter."
+                : addressedCount > 0
+                  ? `All clear — you addressed ${addressedCount} item${addressedCount === 1 ? "" : "s"} in this sweep.`
+                  : "No items currently require attention in this category."}
             </p>
+            {hasSecondaryFilter && (
+              <button
+                type="button"
+                className="btn-secondary-sm"
+                onClick={() => {
+                  setSearchQuery("");
+                  setProjectFilter("all");
+                }}
+              >
+                Clear filters
+              </button>
+            )}
           </div>
         ) : viewMode === "triage" && focusedEntry ? (
           <div className="wb-triage-shell">
@@ -1490,9 +1626,85 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
             )}
           </div>
         ) : (
-          <div className="wb-inbox-grid">
-            {filteredEntries.map((entry) => renderEntryCard(entry, false))}
-          </div>
+          <>
+            {pagedGridEntries.totalPages > 1 && (
+              <nav
+                className="wb-pagination-bar wb-pagination-card"
+                aria-label="Inbox cards pages"
+                data-testid="inbox-cards-pagination"
+              >
+                <span className="wb-meta-xs">
+                  Showing {pagedGridEntries.startIndex + 1}–{pagedGridEntries.endIndex} of{" "}
+                  {pagedGridEntries.totalCount} cards
+                </span>
+                <div className="wb-pagination-actions">
+                  <button
+                    type="button"
+                    className="btn-secondary-sm"
+                    disabled={pagedGridEntries.page <= 1}
+                    onClick={() => {
+                      setCardsPage(pagedGridEntries.page - 1);
+                      if (scrollContainerRef.current) scrollContainerRef.current.scrollTop = 0;
+                    }}
+                  >
+                    ← Prev
+                  </button>
+                  <span className="wb-meta-xs">
+                    Page {pagedGridEntries.page} of {pagedGridEntries.totalPages}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn-secondary-sm"
+                    disabled={pagedGridEntries.page >= pagedGridEntries.totalPages}
+                    onClick={() => {
+                      setCardsPage(pagedGridEntries.page + 1);
+                      if (scrollContainerRef.current) scrollContainerRef.current.scrollTop = 0;
+                    }}
+                  >
+                    Next →
+                  </button>
+                </div>
+              </nav>
+            )}
+            <div className="wb-inbox-grid">
+              {pagedGridEntries.items.map((entry) => renderEntryCard(entry, false))}
+            </div>
+            {pagedGridEntries.totalPages > 1 && (
+              <nav className="wb-pagination-bar wb-pagination-card" aria-label="Inbox cards pages footer">
+                <span className="wb-meta-xs">
+                  Showing {pagedGridEntries.startIndex + 1}–{pagedGridEntries.endIndex} of{" "}
+                  {pagedGridEntries.totalCount} cards
+                </span>
+                <div className="wb-pagination-actions">
+                  <button
+                    type="button"
+                    className="btn-secondary-sm"
+                    disabled={pagedGridEntries.page <= 1}
+                    onClick={() => {
+                      setCardsPage(pagedGridEntries.page - 1);
+                      if (scrollContainerRef.current) scrollContainerRef.current.scrollTop = 0;
+                    }}
+                  >
+                    ← Prev
+                  </button>
+                  <span className="wb-meta-xs">
+                    Page {pagedGridEntries.page} of {pagedGridEntries.totalPages}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn-secondary-sm"
+                    disabled={pagedGridEntries.page >= pagedGridEntries.totalPages}
+                    onClick={() => {
+                      setCardsPage(pagedGridEntries.page + 1);
+                      if (scrollContainerRef.current) scrollContainerRef.current.scrollTop = 0;
+                    }}
+                  >
+                    Next →
+                  </button>
+                </div>
+              </nav>
+            )}
+          </>
         )}
 
         {(inbox?.curated_entries?.length ?? 0) > 0 && (

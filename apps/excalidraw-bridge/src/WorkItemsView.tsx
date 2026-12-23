@@ -1,8 +1,9 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { bridgeApi } from "./client";
 import { ChatMarkdown } from "./ChatMarkdown";
 import { resolveFocusRestoreTarget } from "./studioA11y";
 import { buildNodeLabelMap, resolveNodeDisplay } from "./studioFormatters";
+import { pageForItemIndex, paginateItems, WORK_ITEMS_PAGE_SIZE } from "./studioPolish";
 import type {
   CheckpointRecoveryAssessmentDto,
   ExecutionCheckpointDto,
@@ -84,6 +85,9 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
   const [filterProject, setFilterProject] = useState<string>("all");
   const [filterStatus, setFilterStatus] = useState<string>("all");
   const [search, setSearch] = useState("");
+  const deferredSearch = useDeferredValue(search);
+  const [listPage, setListPage] = useState(1);
+  const masterListRef = useRef<HTMLDivElement | null>(null);
   const [loading, setLoading] = useState(false);
 
   // Evidence form (ANV-23 / ANV-31 canonical backend kinds)
@@ -230,7 +234,7 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
   }, [items]);
 
   const filteredItems = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     return items.filter((i) => {
       if (filterProject !== "all" && i.project_id !== filterProject) return false;
       if (filterStatus !== "all" && i.status !== filterStatus) return false;
@@ -244,7 +248,33 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
       }
       return true;
     });
-  }, [items, filterProject, filterStatus, search]);
+  }, [items, filterProject, filterStatus, deferredSearch]);
+
+  useEffect(() => {
+    setListPage(1);
+  }, [filterProject, filterStatus, deferredSearch]);
+
+  useEffect(() => {
+    if (!initialSelection) return;
+    const idx = filteredItems.findIndex(
+      (row) =>
+        row.project_id === initialSelection.projectId &&
+        row.work_item_id === initialSelection.workItemId
+    );
+    if (idx >= 0) {
+      setListPage(pageForItemIndex(idx, WORK_ITEMS_PAGE_SIZE));
+    }
+  }, [initialSelection, filteredItems]);
+
+  const pagedItems = useMemo(
+    () => paginateItems(filteredItems, listPage, WORK_ITEMS_PAGE_SIZE),
+    [filteredItems, listPage]
+  );
+
+  const goToListPage = useCallback((nextPage: number) => {
+    setListPage(nextPage);
+    if (masterListRef.current) masterListRef.current.scrollTop = 0;
+  }, []);
 
   const handleAttachEvidence = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -530,8 +560,8 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
             </div>
           </div>
 
-          <div className="wb-master-list">
-            {filteredItems.map((row) => {
+          <div ref={masterListRef} className="wb-master-list">
+            {pagedItems.items.map((row) => {
               const isSel =
                 selected?.projectId === row.project_id &&
                 selected?.workItemId === row.work_item_id;
@@ -588,6 +618,34 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
               </div>
             )}
           </div>
+          {pagedItems.totalPages > 1 && (
+            <nav className="wb-pagination-bar" aria-label="Work items pages" data-testid="work-items-pagination">
+              <span className="wb-meta-xs">
+                {pagedItems.startIndex + 1}–{pagedItems.endIndex} of {pagedItems.totalCount}
+              </span>
+              <div className="wb-pagination-actions">
+                <button
+                  type="button"
+                  className="btn-ghost-xs"
+                  disabled={pagedItems.page <= 1}
+                  onClick={() => goToListPage(pagedItems.page - 1)}
+                >
+                  ← Prev
+                </button>
+                <span className="wb-meta-xs">
+                  {pagedItems.page} / {pagedItems.totalPages}
+                </span>
+                <button
+                  type="button"
+                  className="btn-ghost-xs"
+                  disabled={pagedItems.page >= pagedItems.totalPages}
+                  onClick={() => goToListPage(pagedItems.page + 1)}
+                >
+                  Next →
+                </button>
+              </div>
+            </nav>
+          )}
         </aside>
 
         {/* Right Detail */}
