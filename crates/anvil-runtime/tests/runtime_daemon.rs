@@ -3307,7 +3307,9 @@ async fn follower_replicates_schedules_models_and_clean_profile_switches_and_rec
     let leader = AnvilRuntime::start(test_config(Some(dir_leader.clone()), "node-leader"))
         .await
         .expect("start leader");
-    let follower = AnvilRuntime::start(test_config(Some(dir_follower.clone()), "node-follower"))
+    let mut follower_cfg = test_config(Some(dir_follower.clone()), "node-follower");
+    follower_cfg.static_peers = vec!["http://127.0.0.1:4180".into()];
+    let follower = AnvilRuntime::start(follower_cfg)
         .await
         .expect("start follower");
 

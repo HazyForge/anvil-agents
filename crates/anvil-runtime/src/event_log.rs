@@ -1673,27 +1673,37 @@ impl DaemonStore {
         Ok(effective_conflicts)
     }
 
-    /// Load persisted election `(term, voted_for)` metadata across restarts.
+    /// Load persisted election `(term, voted_for)` metadata atomically in a single query (`M6`).
+    /// Fails closed if a non-empty `'term'` value cannot be parsed as `u64` or if storage fails.
     pub fn load_election_state(&self) -> Result<(u64, Option<NodeId>)> {
         self.with_conn(|conn| {
-            let term: u64 = conn
-                .query_row(
-                    "SELECT value FROM cluster_meta WHERE key = 'term'",
-                    [],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()
-                .map_err(sqlite_err)?
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0);
-            let voted_for = conn
-                .query_row(
-                    "SELECT value FROM cluster_meta WHERE key = 'voted_for'",
-                    [],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()
-                .map_err(sqlite_err)?
+            let mut stmt = conn
+                .prepare("SELECT key, value FROM cluster_meta WHERE key IN ('term', 'voted_for')")
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(sqlite_err)?;
+            let mut raw_term: Option<String> = None;
+            let mut raw_voted_for: Option<String> = None;
+            for row in rows {
+                let (k, v) = row.map_err(sqlite_err)?;
+                match k.as_str() {
+                    "term" => raw_term = Some(v),
+                    "voted_for" => raw_voted_for = Some(v),
+                    _ => {}
+                }
+            }
+            let term = match raw_term.as_deref().map(str::trim) {
+                None | Some("") => 0,
+                Some(s) => s.parse::<u64>().map_err(|e| {
+                    RuntimeError::Storage(format!(
+                        "corrupt persisted election term '{s}' in cluster_meta: {e}"
+                    ))
+                })?,
+            };
+            let voted_for = raw_voted_for
+                .as_deref()
+                .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(NodeId::new);
             Ok((term, voted_for))
@@ -2954,22 +2964,63 @@ impl DaemonStore {
         })
     }
 
-    /// Look up a cached idempotent wire response by `idempotency_key`.
-    pub fn get_idempotency(&self, key: &str) -> Result<Option<DaemonWireFrame>> {
+    /// Encode an idempotent response together with its SHA-256 request-parameter digest (`H3`).
+    pub fn encode_idempotency_envelope(
+        frame: &DaemonWireFrame,
+        request_digest: &str,
+    ) -> Result<String> {
+        let env = serde_json::json!({
+            "__anvil_idem_v": 2,
+            "request_digest": request_digest,
+            "response": frame,
+        });
+        Ok(serde_json::to_string(&env)?)
+    }
+
+    /// Look up a non-expired (<= 7d TTL) cached idempotent wire response and optional SHA-256
+    /// request-parameter digest by `idempotency_key` (`H3`).
+    pub fn get_idempotency_entry(
+        &self,
+        key: &str,
+    ) -> Result<Option<(DaemonWireFrame, Option<String>)>> {
+        let cutoff = Utc::now() - Duration::days(7);
         self.with_conn(|conn| {
-            let raw: Option<String> = conn
+            let row: Option<(String, String)> = conn
                 .query_row(
-                    "SELECT response_json FROM idempotency_keys WHERE key = ?1",
+                    "SELECT response_json, created_at FROM idempotency_keys WHERE key = ?1",
                     params![key],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()
                 .map_err(sqlite_err)?;
-            match raw {
-                Some(s) => Ok(Some(serde_json::from_str(&s)?)),
-                None => Ok(None),
+            let Some((raw, created_at_str)) = row else {
+                return Ok(None);
+            };
+            if parse_ts(&created_at_str) < cutoff {
+                return Ok(None);
             }
+            let val: serde_json::Value = serde_json::from_str(&raw)?;
+            if val
+                .get("__anvil_idem_v")
+                .and_then(|v| v.as_u64())
+                .is_some_and(|v| v == 2)
+                && let Some(resp_val) = val.get("response")
+            {
+                let frame: DaemonWireFrame = serde_json::from_value(resp_val.clone())?;
+                let digest = val
+                    .get("request_digest")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                return Ok(Some((frame, digest)));
+            }
+            let frame: DaemonWireFrame = serde_json::from_value(val)?;
+            Ok(Some((frame, None)))
         })
+    }
+
+    /// Look up a non-expired (<= 7d TTL) cached idempotent wire response by `idempotency_key`.
+    pub fn get_idempotency(&self, key: &str) -> Result<Option<DaemonWireFrame>> {
+        Ok(self.get_idempotency_entry(key)?.map(|(frame, _)| frame))
     }
 
     /// Record an idempotent wire response so retries return the exact original outcome.
@@ -4301,6 +4352,187 @@ impl DaemonStore {
                 Some(s) => Ok(Some(serde_json::from_str(&s)?)),
                 None => Ok(None),
             }
+        })
+    }
+
+    /// Atomically transition a `Failed` Goal Dispatch back to `PendingVeto` using a SQL CAS
+    /// (`WHERE id = ?1 AND status = 'failed'`) inside an `IMMEDIATE` transaction so concurrent
+    /// `ExecuteGoalDispatchNow` retries can never double-dispatch (`M4`).
+    pub fn atomic_retry_failed_goal_dispatch(
+        &self,
+        dispatch_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<GoalDispatchDto> {
+        self.with_conn(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
+            let raw: Option<String> = tx
+                .query_row(
+                    "SELECT dispatch_json FROM goal_dispatches WHERE id = ?1",
+                    params![dispatch_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            let Some(raw) = raw else {
+                return Err(RuntimeError::NotFound(format!(
+                    "Goal dispatch `{dispatch_id}` not found"
+                )));
+            };
+            let mut dispatch: GoalDispatchDto = serde_json::from_str(&raw)?;
+            if dispatch.status != GoalDispatchStatus::Failed {
+                return Err(RuntimeError::Conflict(format!(
+                    "Goal dispatch `{dispatch_id}` is `{}` (cannot retry as failed)",
+                    dispatch.status.as_str()
+                )));
+            }
+            let parent_raw: Option<String> = tx
+                .query_row(
+                    "SELECT goal_json FROM global_goals WHERE id = ?1",
+                    params![&dispatch.goal_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            let parent_active = parent_raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<GlobalGoalDto>(s).ok())
+                .is_some_and(|g| g.status == GlobalGoalStatus::Active);
+            if !parent_active {
+                return Err(RuntimeError::InvalidArgument(format!(
+                    "Parent Global Goal `{}` was deleted or is no longer active",
+                    dispatch.goal_id
+                )));
+            }
+            dispatch.status = GoalDispatchStatus::PendingVeto;
+            dispatch.execute_at = None;
+            dispatch.resolved_at = None;
+            dispatch.resolution_note = None;
+            let json = serde_json::to_string(&dispatch)?;
+            let changed = tx
+                .execute(
+                    "UPDATE goal_dispatches
+                     SET status = 'pending_veto', execute_at = NULL, dispatch_json = ?2, updated_at = ?3
+                     WHERE id = ?1 AND status = 'failed'",
+                    params![dispatch_id, json, format_ts(&now)],
+                )
+                .map_err(sqlite_err)?;
+            if changed == 0 {
+                return Err(RuntimeError::Conflict(format!(
+                    "Goal dispatch `{dispatch_id}` changed state concurrently and cannot be retried"
+                )));
+            }
+            tx.commit().map_err(sqlite_err)?;
+            Ok(dispatch)
+        })
+    }
+
+    /// Atomically enforce per-track deduplication and `max_concurrent` cap before inserting a new
+    /// staged Goal Dispatch inside a single `BEGIN IMMEDIATE` transaction (`M4`).
+    pub fn stage_goal_dispatch_atomic(
+        &self,
+        dispatch: &GoalDispatchDto,
+        max_concurrent: usize,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let json = serde_json::to_string(dispatch)?;
+        let exec_at = dispatch.execute_at.as_ref().map(format_ts);
+        let created_s = format_ts(&dispatch.created_at);
+        let now_s = format_ts(&now);
+        self.with_conn(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
+            let parent_raw: Option<String> = tx
+                .query_row(
+                    "SELECT goal_json FROM global_goals WHERE id = ?1",
+                    params![&dispatch.goal_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            let parent_active = parent_raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<GlobalGoalDto>(s).ok())
+                .is_some_and(|g| g.status == GlobalGoalStatus::Active);
+            if !parent_active {
+                return Err(RuntimeError::InvalidArgument(format!(
+                    "Parent Global Goal `{}` was deleted or is no longer active",
+                    dispatch.goal_id
+                )));
+            }
+
+            let existing_rows: Vec<GoalDispatchDto> = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT dispatch_json FROM goal_dispatches
+                         WHERE status IN ('pending_veto', 'awaiting_approval', 'dispatched')
+                         ORDER BY created_at DESC",
+                    )
+                    .map_err(sqlite_err)?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(sqlite_err)?;
+                let mut out = Vec::new();
+                for r in rows {
+                    let raw = r.map_err(sqlite_err)?;
+                    if let Ok(d) = serde_json::from_str::<GoalDispatchDto>(&raw) {
+                        out.push(d);
+                    }
+                }
+                out
+            };
+
+            if let Some(existing) = existing_rows.iter().find(|d| {
+                d.goal_id == dispatch.goal_id
+                    && d.project_id == dispatch.project_id
+                    && d.dispatch_mode == dispatch.dispatch_mode
+                    && (!dispatch.dispatch_mode.is_direct_agent_pass()
+                        || d.target_agent_profile_id == dispatch.target_agent_profile_id)
+            }) {
+                return Err(RuntimeError::Conflict(format!(
+                    "Goal `{}` already has a `{}` `{}` dispatch (`{}`) for project `{}`",
+                    dispatch.goal_title,
+                    existing.status.as_str(),
+                    existing.dispatch_mode.as_str(),
+                    existing.id,
+                    dispatch.project_id
+                )));
+            }
+
+            let in_flight_count = existing_rows
+                .iter()
+                .filter(|d| {
+                    matches!(
+                        d.status,
+                        GoalDispatchStatus::Dispatched | GoalDispatchStatus::PendingVeto
+                    )
+                })
+                .count();
+            if in_flight_count >= max_concurrent {
+                return Err(RuntimeError::Conflict(format!(
+                    "max concurrent quota runs ({max_concurrent}) already active"
+                )));
+            }
+
+            tx.execute(
+                "INSERT INTO goal_dispatches (
+                    id, goal_id, status, execute_at, dispatch_json, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    dispatch.id,
+                    dispatch.goal_id,
+                    dispatch.status.as_str(),
+                    exec_at,
+                    json,
+                    created_s,
+                    now_s,
+                ],
+            )
+            .map_err(sqlite_err)?;
+            tx.commit().map_err(sqlite_err)?;
+            Ok(())
         })
     }
 
@@ -5852,6 +6084,214 @@ impl DaemonStore {
                 updated.push(qp);
             }
             Ok(updated)
+        })
+    }
+
+    /// Atomically admit a candidate [`QuestionPromptDto`] inside a single `BEGIN IMMEDIATE`
+    /// transaction so concurrent producers can never mint duplicate open cards for the same
+    /// `(project_id, topic_key)` or `(project_id, fingerprint)` (`M4`).
+    pub fn admit_question_prompt_atomic(
+        &self,
+        mut candidate: QuestionPromptDto,
+        cooldown_hours: u64,
+        now: DateTime<Utc>,
+    ) -> Result<crate::inbox_ingress::QuestionAdmissionResult> {
+        let first_q = candidate.questions.first().map(|q| q.question.as_str());
+        let topic_key = crate::inbox_ingress::derive_question_topic_key(
+            candidate.topic_key.as_deref(),
+            candidate.project_id.as_deref(),
+            &candidate.title,
+            first_q,
+        );
+        let fingerprint = candidate
+            .fingerprint
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                crate::inbox_ingress::compute_question_fingerprint(
+                    &candidate.title,
+                    &candidate.questions,
+                )
+            });
+        candidate.topic_key = Some(topic_key.clone());
+        candidate.fingerprint = Some(fingerprint.clone());
+        let norm_pid = candidate
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        self.with_conn(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
+
+            // 1a. Fast indexed lookup for an open prompt matching `(project_id, topic_key)`.
+            let open_by_topic: Vec<String> = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT prompt_json FROM question_prompts
+                         WHERE status = 'pending' AND topic_key = ?1
+                         ORDER BY updated_at DESC",
+                    )
+                    .map_err(sqlite_err)?;
+                let rows = stmt
+                    .query_map(params![&topic_key], |r| r.get::<_, String>(0))
+                    .map_err(sqlite_err)?;
+                rows.filter_map(|r| r.ok()).collect()
+            };
+            for raw in open_by_topic {
+                if let Ok(mut existing) = serde_json::from_str::<QuestionPromptDto>(&raw) {
+                    let same_proj = match (norm_pid.as_deref(), existing.project_id.as_deref()) {
+                        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b.trim()),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    if same_proj && existing.status.is_open() {
+                        existing.title = candidate.title.clone();
+                        if candidate.summary.is_some() {
+                            existing.summary = candidate.summary.clone();
+                        }
+                        if !candidate.questions.is_empty() {
+                            existing.questions = candidate.questions.clone();
+                        }
+                        existing.topic_key = Some(topic_key.clone());
+                        existing.fingerprint = Some(fingerprint.clone());
+                        upsert_question_prompt_conn(&tx, &existing, None)?;
+                        tx.commit().map_err(sqlite_err)?;
+                        return Ok(
+                            crate::inbox_ingress::QuestionAdmissionResult::UpdatedExisting(
+                                existing,
+                            ),
+                        );
+                    }
+                }
+            }
+
+            // 1b. Guard against open exact-fingerprint duplicates (e.g. legacy rows pre-topic_key).
+            let all_open: Vec<String> = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT prompt_json FROM question_prompts
+                         WHERE status = 'pending'
+                         ORDER BY updated_at DESC",
+                    )
+                    .map_err(sqlite_err)?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(sqlite_err)?;
+                rows.filter_map(|r| r.ok()).collect()
+            };
+            for raw in all_open {
+                if let Ok(mut existing) = serde_json::from_str::<QuestionPromptDto>(&raw) {
+                    if !existing.status.is_open() {
+                        continue;
+                    }
+                    let same_proj = match (
+                        norm_pid.as_deref(),
+                        existing
+                            .project_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty()),
+                    ) {
+                        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    if !same_proj {
+                        continue;
+                    }
+                    let existing_tk = crate::inbox_ingress::derive_question_topic_key(
+                        existing.topic_key.as_deref(),
+                        existing.project_id.as_deref(),
+                        &existing.title,
+                        existing.questions.first().map(|q| q.question.as_str()),
+                    );
+                    let existing_fp = existing
+                        .fingerprint
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| {
+                            crate::inbox_ingress::compute_question_fingerprint(
+                                &existing.title,
+                                &existing.questions,
+                            )
+                        });
+                    if existing_tk == topic_key || existing_fp == fingerprint {
+                        existing.title = candidate.title.clone();
+                        if candidate.summary.is_some() {
+                            existing.summary = candidate.summary.clone();
+                        }
+                        if !candidate.questions.is_empty() {
+                            existing.questions = candidate.questions.clone();
+                        }
+                        existing.topic_key = Some(topic_key.clone());
+                        existing.fingerprint = Some(fingerprint.clone());
+                        upsert_question_prompt_conn(&tx, &existing, None)?;
+                        tx.commit().map_err(sqlite_err)?;
+                        return Ok(
+                            crate::inbox_ingress::QuestionAdmissionResult::UpdatedExisting(
+                                existing,
+                            ),
+                        );
+                    }
+                }
+            }
+
+            // 2. Suppress recently answered/dismissed identical `(project_id, topic_key, fingerprint)`.
+            if cooldown_hours > 0 {
+                let since_s = format_ts(&(now - Duration::hours(cooldown_hours.min(24 * 7) as i64)));
+                let resolved_raws: Vec<String> = {
+                    let mut stmt = tx
+                        .prepare(
+                            "SELECT prompt_json FROM question_prompts
+                             WHERE status IN ('answered', 'answered_by_pm', 'dismissed')
+                               AND topic_key = ?1
+                               AND updated_at >= ?2
+                             ORDER BY updated_at DESC
+                             LIMIT 20",
+                        )
+                        .map_err(sqlite_err)?;
+                    let rows = stmt
+                        .query_map(params![&topic_key, &since_s], |r| r.get::<_, String>(0))
+                        .map_err(sqlite_err)?;
+                    rows.filter_map(|r| r.ok()).collect()
+                };
+                for raw in resolved_raws {
+                    if let Ok(prev) = serde_json::from_str::<QuestionPromptDto>(&raw) {
+                        let same_proj = match (norm_pid.as_deref(), prev.project_id.as_deref()) {
+                            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b.trim()),
+                            (None, None) => true,
+                            _ => false,
+                        };
+                        let same_fp = fingerprint.is_empty()
+                            || prev
+                                .fingerprint
+                                .as_deref()
+                                .is_some_and(|saved| saved == fingerprint);
+                        if same_proj && same_fp {
+                            let answer_summary =
+                                crate::inbox_ingress::format_prompt_answer_summary(&prev);
+                            tx.commit().map_err(sqlite_err)?;
+                            return Ok(
+                                crate::inbox_ingress::QuestionAdmissionResult::AlreadyResolved {
+                                    prompt: prev,
+                                    answer_summary,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+
+            // 3. Admit and persist as a fresh open prompt.
+            upsert_question_prompt_conn(&tx, &candidate, None)?;
+            tx.commit().map_err(sqlite_err)?;
+            Ok(crate::inbox_ingress::QuestionAdmissionResult::AdmittedNew(
+                candidate,
+            ))
         })
     }
 

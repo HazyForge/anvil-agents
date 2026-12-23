@@ -1440,7 +1440,40 @@ async fn aa017_09_duplicate_event_delivery() {
         },
     };
 
-    // Apply the exact same envelope 5 times consecutively!
+    // C3: While this node still holds leadership, `apply_replicated_event` MUST fail closed.
+    let leader_err = daemon.runtime.apply_replicated_event(env.clone()).await;
+    assert!(
+        leader_err.is_err(),
+        "C3: active Leader must refuse apply_replicated_event"
+    );
+
+    // Step down into Follower via a higher-term Leader heartbeat before testing replicated delivery.
+    let next_term = daemon.runtime.leadership().current_term() + 1;
+    let (hb_resp, _) = daemon.runtime.leadership().handle_heartbeat(
+        anvil_protocol::PeerHeartbeatRequest {
+            term: next_term,
+            leader_id: NodeId::new("node-remote-leader"),
+            leader_label: "remote-leader".into(),
+            leader_addr: "http://127.0.0.1:49999".into(),
+            head_cursor: EventCursor::new(next_term, env.cursor.seq),
+            known_peers: Vec::new(),
+            leader_harnesses: Vec::new(),
+            mesh_provider: None,
+            leader_platform: anvil_protocol::NodePlatform::default(),
+            state_epoch: daemon.runtime.state_epoch(),
+            quorum_size: 1,
+            lease_duration_ms: 4_000,
+            leader_build: None,
+            staged_releases: Vec::new(),
+            auto_update_enabled: None,
+        },
+        daemon.runtime.head_cursor(),
+        None,
+    );
+    assert!(hb_resp.accepted);
+    assert!(!daemon.runtime.leadership().is_leader());
+
+    // Apply the exact same envelope 5 times consecutively on the Follower!
     let first = daemon.runtime.apply_replicated_event(env.clone()).await.unwrap();
     assert!(first, "first application should apply");
     for _ in 0..4 {

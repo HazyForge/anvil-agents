@@ -2215,12 +2215,12 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             .as_acquired()
                             .map(|b| b.path.as_str());
 
-                        let mut lease = match reg
+                        let prev_lease = reg
                             .get_active_lease_for_harness(&pid, harness)
                             .await
                             .ok()
-                            .flatten()
-                        {
+                            .flatten();
+                        let mut lease = match prev_lease.clone() {
                             Some(existing) => existing,
                             None => {
                                 let mut created = StackLease::new(
@@ -2308,6 +2308,19 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                         )
                                         .await
                                     {
+                                        // C4: Roll back the committed `Active` lease so worker
+                                        // rejection never leaves a dangling active lease in DB.
+                                        if let Some(mut prev) = prev_lease {
+                                            prev.updated_at = chrono::Utc::now();
+                                            let _ = reg.upsert_lease(prev).await;
+                                        } else if lease.state.is_open() {
+                                            lease.state = LeaseState::Released;
+                                            lease.note = Some(format!(
+                                                "Rolled back after worker refused lease launch permissions: {err}"
+                                            ));
+                                            lease.updated_at = chrono::Utc::now();
+                                            let _ = reg.upsert_lease(lease).await;
+                                        }
                                         return Ok(ToolOutput::error(format!(
                                             "worker refused lease launch permissions for {harness} on `{}`: {err}",
                                             binding.worker_id
@@ -5250,7 +5263,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                             }
                                         })
                                         .unwrap_or_default();
-                                    StackLease::new(
+                                    let mut created = StackLease::new(
                                         format!(
                                             "lease-{}-{}-{}",
                                             pid,
@@ -5263,7 +5276,11 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                         target_harness,
                                         proj.stack_revision,
                                         active_ids,
-                                    )
+                                    );
+                                    if !binding.path.trim().is_empty() {
+                                        created.worktree_path = Some(binding.path.clone());
+                                    }
+                                    created
                                 }
                             };
 
@@ -5275,7 +5292,11 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                     "Escalated to user after {MAX_NEGOTIATION_ROUNDS} negotiation rounds: {reason}"
                                 ));
                                 lease.updated_at = chrono::Utc::now();
-                                let _ = reg.upsert_lease(lease.clone()).await;
+                                if let Err(e) = reg.upsert_lease(lease.clone()).await {
+                                    return Ok(ToolOutput::error(format!(
+                                        "failed to save escalated waiting_for_user lease: {e}"
+                                    )));
+                                }
                                 sync_all_active_stack_contracts(&reg, &w, &pid, &binding, Some(target_harness)).await;
                                 return Ok(ToolOutput::text(format!(
                                     "Negotiation round cap ({MAX_NEGOTIATION_ROUNDS}) reached on {}. Transitioned lease to `waiting_for_user` — DO NOT steer again; ask the user concisely via `publish_update(kind=\"question\", requires_reply=true)`.",

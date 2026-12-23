@@ -932,27 +932,38 @@ impl AnvilRuntime {
                     db_changes: Vec::new(),
                 };
                 self.upsert_in_flight_span(building_id, span);
-                // ANV-22: Record real project/work-item placement decision on actual builder dispatch!
-                let rt_place = self.clone();
-                let pid_owned = project_id.clone();
-                let wid_owned = work_ids.first().cloned();
-                let worker_owned = worker_id.clone();
-                let summary_owned = format!(
-                    "Dispatched {harness} ({model}) for [{}]: {}",
-                    work_ids.join(", "),
-                    truncate_preview(prompt_preview, 100)
-                );
-                tokio::spawn(async move {
-                    let _ = rt_place
-                        .evaluate_and_record_placement(
-                            Some(&pid_owned),
-                            wid_owned.as_deref(),
-                            None,
-                            Some(&worker_owned),
-                            &summary_owned,
-                        )
-                        .await;
-                });
+                // ANV-22 / H15: Record real project/work-item placement decision on actual builder
+                // dispatch, tracked & fenced on `(is_writable_leader(), term, epoch)`.
+                if self.leadership.is_writable_leader() {
+                    let rt_place = self.clone();
+                    let start_term = self.leadership.current_term();
+                    let start_epoch = self.state_epoch();
+                    let pid_owned = project_id.clone();
+                    let wid_owned = work_ids.first().cloned();
+                    let worker_owned = worker_id.clone();
+                    let summary_owned = format!(
+                        "Dispatched {harness} ({model}) for [{}]: {}",
+                        work_ids.join(", "),
+                        truncate_preview(prompt_preview, 100)
+                    );
+                    self.spawn_tracked_control_plane_task(async move {
+                        if !rt_place.leadership().is_writable_leader()
+                            || rt_place.leadership().current_term() != start_term
+                            || rt_place.state_epoch() != start_epoch
+                        {
+                            return;
+                        }
+                        let _ = rt_place
+                            .evaluate_and_record_placement(
+                                Some(&pid_owned),
+                                wid_owned.as_deref(),
+                                None,
+                                Some(&worker_owned),
+                                &summary_owned,
+                            )
+                            .await;
+                    });
+                }
             }
             CategorizerEvent::SpecialistAgentUpdated {
                 call_id,
@@ -1308,28 +1319,46 @@ impl AnvilRuntime {
             .signed_duration_since(span.started_at)
             .num_milliseconds()
             .max(0) as u64;
-        // ANV-23: Automatically extract test/build/deployment command checks from builder tool calls
-        // and attach them as durable WorkVerificationEvidence on the span's work item!
-        if let Some(wid_str) = span.work_item_id.clone()
+        // ANV-23 / H15: Automatically extract test/build/deployment command checks from builder tool
+        // calls and attach them as durable WorkVerificationEvidence on the span's work item,
+        // strictly tracked and fenced on `(is_writable_leader(), term, epoch)`.
+        if self.leadership.is_writable_leader()
+            && let Some(wid_str) = span.work_item_id.clone()
             && !span.tool_calls.is_empty()
         {
             let verification_ev = extract_command_verification_evidence(&span.tool_calls, harness);
             if !verification_ev.is_empty() {
                 let rt = self.clone();
+                let start_term = self.leadership.current_term();
+                let start_epoch = self.state_epoch();
                 let pid = ProjectId::new(project_id);
                 let wid = WorkItemId::new(wid_str);
-                tokio::spawn(async move {
+                self.spawn_tracked_control_plane_task(async move {
                     for ev in verification_ev {
+                        if !rt.leadership().is_writable_leader()
+                            || rt.leadership().current_term() != start_term
+                            || rt.state_epoch() != start_epoch
+                        {
+                            return;
+                        }
                         if let Ok(saved) = rt
                             .registry()
-                            .record_verification_evidence_with_broadcast(&pid, &wid, ev.clone(), false)
+                            .record_verification_evidence_with_broadcast(
+                                &pid,
+                                &wid,
+                                ev.clone(),
+                                false,
+                            )
                             .await
                             && rt.leadership().is_writable_leader()
+                            && rt.leadership().current_term() == start_term
+                            && rt.state_epoch() == start_epoch
                         {
                             let _ = rt.emit_event(DaemonEvent::WorkEvidenceRecorded {
                                 project_id: pid.to_string(),
                                 work_item_id: wid.to_string(),
-                                evidence_json: serde_json::to_value(&ev).unwrap_or_else(|_| json!({})),
+                                evidence_json: serde_json::to_value(&ev)
+                                    .unwrap_or_else(|_| json!({})),
                                 work_item_json: serde_json::to_value(&saved).ok(),
                             });
                         }
@@ -6843,6 +6872,9 @@ impl AnvilRuntime {
                 project.stack_revision,
                 claimed_ids,
             );
+            if !target_binding.path.trim().is_empty() {
+                lease.worktree_path = Some(target_binding.path.clone());
+            }
             lease.baseline_git_head = assessment.current_git_head.clone().or_else(|| cp.git_head.clone());
             lease.note = Some(format!("Resumed from checkpoint {}", cp.checkpoint_id));
             match self.registry().upsert_lease(lease.clone()).await {
@@ -6866,10 +6898,20 @@ impl AnvilRuntime {
                         owned_paths: lease.owned_paths.clone(),
                         extra_env: Default::default(),
                     };
-                    let _ = self
+                    if let Err(err) = self
                         .workers()
                         .configure_launch_scope(&pid, &wid_obj, chosen_harness, launch_scope)
-                        .await;
+                        .await
+                    {
+                        lease.state = anvil_projects::LeaseState::Released;
+                        lease.note = Some(format!("Recovery launch scope rejected: {err}"));
+                        lease.updated_at = Utc::now();
+                        let _ = self.registry().upsert_lease(lease).await;
+                        return Err(RuntimeError::Conflict(format!(
+                            "cannot resume checkpoint '{}': worker refused launch scope: {err}",
+                            cp.checkpoint_id
+                        )));
+                    }
                     match self
                         .workers()
                         .ensure_managed_thread(&pid, &target_binding, chosen_harness, &chosen_model)
@@ -7307,7 +7349,19 @@ impl AnvilRuntime {
                                 new_access = lease.access;
                             }
                             lease.updated_at = Utc::now();
-                            let _ = self.registry().upsert_lease(lease).await;
+                            // C4: Propagate transactional DB lease conflict / storage errors instead
+                            // of silently dropping them and steering a conflicting worker.
+                            self.registry()
+                                .upsert_lease(lease)
+                                .await
+                                .map_err(|e| match e {
+                                    anvil_projects::ProjectError::InvalidTransition(msg) => {
+                                        RuntimeError::Conflict(format!(
+                                            "cannot modify lease scope: {msg}"
+                                        ))
+                                    }
+                                    other => RuntimeError::Storage(other.to_string()),
+                                })?;
                         }
                     }
 

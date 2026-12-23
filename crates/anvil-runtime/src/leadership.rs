@@ -37,8 +37,9 @@ struct LeadershipState {
     cluster_health: ClusterHealthState,
     degraded_reason: Option<String>,
     pending_reconciliation: Option<ReconciliationSummaryDto>,
-    /// True after winning an election until takeover lease/worker ownership reconciliation finishes (ANV-27).
-    reconciling_takeover: bool,
+    /// Refcount > 0 after winning an election until takeover lease/worker ownership reconciliation
+    /// finishes (ANV-27 / H2). Managed via [`TakeoverReconciliationGuard`] RAII drop guards.
+    reconciling_takeover_count: usize,
     /// True once graceful daemon shutdown begins so no new mutations/elections start while
     /// teardown events finish committing and replicate to online followers.
     draining_shutdown: bool,
@@ -49,6 +50,24 @@ struct LeadershipState {
     self_platform: NodePlatform,
     self_build: Option<NodeBuildInfo>,
     self_update_status: Option<PeerUpdateNodeStatus>,
+}
+
+/// Refcounted RAII guard that holds the takeover reconciliation write barrier open until dropped
+/// (even across early returns, task cancellations, or panics) (`H2`).
+pub struct TakeoverReconciliationGuard {
+    state: Arc<RwLock<LeadershipState>>,
+    active: bool,
+}
+
+impl Drop for TakeoverReconciliationGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+            guard.reconciling_takeover_count =
+                guard.reconciling_takeover_count.saturating_sub(1);
+        }
+    }
 }
 
 /// Thread-safe cluster role, peer directory, and host-availability oracle.
@@ -63,9 +82,12 @@ pub struct LeadershipController {
 }
 
 impl LeadershipController {
-    /// Construct a controller. When `configured_peer_addrs` is empty and `allow_dynamic_peers` is
-    /// false, starts immediately as `Leader` (1-node cluster). When peers are configured, starts
-    /// in `Electing` / waiting for leader discovery so the peer loop cleanly elects one leader.
+    /// Construct a controller. When `configured_peer_addrs` is empty and `self_platform` is voting,
+    /// starts immediately as `Leader` (1-node cluster). When peers are configured, starts in
+    /// `Electing` / waiting for leader discovery so the peer loop cleanly elects one leader.
+    ///
+    /// Propagates storage/parse errors on persisted `(term, voted_for)` and pending reconciliation
+    /// so corrupt election state can never silently reset to term 0 (`M6`).
     pub fn new(
         self_node: NodeIdentity,
         self_advertise_addr: Option<String>,
@@ -74,26 +96,24 @@ impl LeadershipController {
         self_harnesses: Vec<String>,
         self_platform: NodePlatform,
         store: Arc<DaemonStore>,
-    ) -> Self {
-        let (persisted_term, persisted_vote) = store.load_election_state().unwrap_or((0, None));
+    ) -> crate::error::Result<Self> {
+        let (persisted_term, persisted_vote) = store.load_election_state()?;
         let was_previously_leader_at_boot = store
-            .get_meta("last_role")
-            .ok()
-            .flatten()
+            .get_meta("last_role")?
             .as_deref()
             == Some("leader");
         let is_non_voting = self_platform.is_non_voting();
         let single_node = configured_peer_addrs.is_empty() && !is_non_voting;
         let persisted_reconciliation = if single_node || is_non_voting {
-            let _ = store.save_pending_reconciliation(None);
+            store.save_pending_reconciliation(None)?;
             None
         } else {
-            store.load_pending_reconciliation().ok().flatten()
+            store.load_pending_reconciliation()?
         };
         let initial_term = persisted_term.max(1);
         let role = if single_node {
-            let _ = store.save_election_state(initial_term, Some(&self_node.node_id));
-            let _ = store.set_meta("last_role", "leader");
+            store.save_election_state(initial_term, Some(&self_node.node_id))?;
+            store.set_meta("last_role", "leader")?;
             NodeRole::Leader {
                 term: initial_term,
                 elected_at: Utc::now(),
@@ -114,7 +134,7 @@ impl LeadershipController {
             None => (ClusterHealthState::Healthy, None),
         };
 
-        Self {
+        Ok(Self {
             self_node,
             self_advertise_addr,
             failover_policy,
@@ -131,7 +151,7 @@ impl LeadershipController {
                 cluster_health: initial_health,
                 degraded_reason: initial_degraded_reason,
                 pending_reconciliation: persisted_reconciliation,
-                reconciling_takeover: false,
+                reconciling_takeover_count: 0,
                 draining_shutdown: false,
                 peers_by_id: HashMap::new(),
                 peers_by_addr: HashMap::new(),
@@ -141,7 +161,7 @@ impl LeadershipController {
                 self_build: None,
                 self_update_status: None,
             })),
-        }
+        })
     }
 
     pub fn self_node(&self) -> &NodeIdentity {
@@ -285,7 +305,7 @@ impl LeadershipController {
             return false;
         }
         if guard.pending_reconciliation.is_some()
-            || guard.reconciling_takeover
+            || guard.reconciling_takeover_count > 0
             || guard.draining_shutdown
         {
             return false;
@@ -308,32 +328,63 @@ impl LeadershipController {
         }
     }
 
-    /// True when this node holds leadership (even during the brief pre-dispatch takeover
+    /// True when this node holds valid leadership (even during the brief pre-dispatch takeover
     /// reconciliation phase before `is_writable_leader()` opens to normal writes).
+    /// Also enforces `!draining_shutdown` and continuing quorum lease authority (`H12`).
     pub fn is_leader_for_takeover_reconciliation(&self) -> bool {
+        let requires_quorum = self.requires_quorum();
         let guard = self.state.read().expect("leadership lock");
-        guard.role.is_leader()
-            && !guard.self_platform.is_non_voting()
-            && guard.pending_reconciliation.is_none()
-            && !matches!(
+        if !guard.role.is_leader()
+            || guard.self_platform.is_non_voting()
+            || guard.pending_reconciliation.is_some()
+            || guard.draining_shutdown
+            || matches!(
                 guard.cluster_health,
                 ClusterHealthState::PartitionedSuspended
                     | ClusterHealthState::DegradedNoQuorum
                     | ClusterHealthState::Reconciling
             )
+        {
+            return false;
+        }
+        if requires_quorum {
+            guard
+                .lease_valid_until
+                .is_some_and(|until| Instant::now() <= until)
+        } else {
+            true
+        }
     }
 
-    /// Block autonomous execution & mutating writes while takeover ownership reconciliation runs (ANV-27).
+    /// Enter takeover reconciliation barrier, returning a refcounted RAII guard that releases on
+    /// `Drop` so panics, cancellations, and overlapping reconcilers never leak or prematurely
+    /// lift the write barrier (`H2`).
+    pub fn enter_takeover_reconciliation(&self) -> TakeoverReconciliationGuard {
+        let mut guard = self.state.write().expect("leadership lock");
+        guard.reconciling_takeover_count = guard.reconciling_takeover_count.saturating_add(1);
+        TakeoverReconciliationGuard {
+            state: Arc::clone(&self.state),
+            active: true,
+        }
+    }
+
+    /// Refcounted manual toggle for takeover reconciliation barrier (prefer
+    /// [`Self::enter_takeover_reconciliation`] for RAII safety).
     pub fn set_takeover_reconciliation(&self, active: bool) {
         let mut guard = self.state.write().expect("leadership lock");
-        guard.reconciling_takeover = active;
+        if active {
+            guard.reconciling_takeover_count = guard.reconciling_takeover_count.saturating_add(1);
+        } else {
+            guard.reconciling_takeover_count = guard.reconciling_takeover_count.saturating_sub(1);
+        }
     }
 
     pub fn is_reconciling_takeover(&self) -> bool {
         self.state
             .read()
             .expect("leadership lock")
-            .reconciling_takeover
+            .reconciling_takeover_count
+            > 0
     }
 
     /// Enter graceful shutdown drain mode: rejects new mutating RPCs and elections while keeping
@@ -1446,8 +1497,14 @@ impl LeadershipController {
         let keep_self_leader_and_bump =
             same_term_dual_leader_self_wins || stale_two_node_takeover;
 
-        let accepted = guard.self_platform.is_non_voting()
-            || (req.term >= guard.term && !keep_self_leader_and_bump);
+        // C1: Non-voting (`--worker-only` / `--sandbox`) peers MUST enforce monotonic term
+        // (`req.term > 0 && req.term >= guard.term`, matching `record_non_voting_leader_discovery`)
+        // so stale leaders can NEVER downgrade `guard.term` and defeat `authorize_leader_fencing()`.
+        let accepted = if guard.self_platform.is_non_voting() {
+            req.term > 0 && req.term >= guard.term
+        } else {
+            req.term >= guard.term && !keep_self_leader_and_bump
+        };
         let mut role_changed = false;
 
         if keep_self_leader_and_bump {
@@ -1504,7 +1561,7 @@ impl LeadershipController {
                 NodeRole::Electing { .. } => None,
             };
             let prev_term = guard.term;
-            if req.term != guard.term && (req.term > guard.term || guard.self_platform.is_non_voting()) {
+            if req.term > guard.term {
                 guard.term = req.term;
                 guard.voted_for = None;
                 let _ = self.store.save_election_state(guard.term, None);
@@ -2134,7 +2191,8 @@ mod tests {
             vec!["codex".into()],
             NodePlatform::default(),
             store_a,
-        );
+        )
+        .unwrap();
         // Simulate Leader winning term 1 with 1 voting peer (2 votes total: self + peer).
         let vote_req = leader.begin_election(EventCursor::new(0, 0));
         let term = vote_req.term;
@@ -2200,7 +2258,8 @@ mod tests {
             vec!["codex".into()],
             sbx_plat,
             store_sbx,
-        );
+        )
+        .unwrap();
         assert!(sbx.is_sandbox());
         assert!(!sbx.is_leader());
         assert!(!sbx.election_timeout_elapsed(Duration::ZERO));
@@ -2260,7 +2319,8 @@ mod tests {
             vec!["codex".into()],
             NodePlatform::default(),
             store_leader,
-        );
+        )
+        .unwrap();
         assert!(leader.is_leader());
         let initial_term = leader.role().term();
         assert_eq!(leader.total_voting_nodes(), 1);
@@ -2313,7 +2373,8 @@ mod tests {
             vec!["codex".into()],
             worker_plat,
             store_worker,
-        );
+        )
+        .unwrap();
         assert!(worker.is_worker_only());
         assert!(worker.is_non_voting());
         assert!(!worker.is_sandbox());
@@ -2374,7 +2435,8 @@ mod tests {
             vec!["codex".into()],
             NodePlatform::default(),
             Arc::clone(&store),
-        );
+        )
+        .unwrap();
         let summary = anvil_protocol::ReconciliationSummaryDto {
             detected_at: Utc::now(),
             local_term: 2,
@@ -2400,7 +2462,8 @@ mod tests {
             vec!["codex".into()],
             NodePlatform::default(),
             Arc::clone(&store),
-        );
+        )
+        .unwrap();
         let loaded = restarted
             .pending_reconciliation()
             .expect("pending reconciliation must survive restart");
@@ -2426,7 +2489,8 @@ mod tests {
             vec!["codex".into()],
             NodePlatform::default(),
             Arc::clone(&store),
-        );
+        )
+        .unwrap();
 
         let mk_vote = |term: u64, cid: &str, cursor: EventCursor| PeerVoteRequest {
             term,
@@ -2469,7 +2533,8 @@ mod tests {
             vec!["codex".into()],
             NodePlatform::default(),
             Arc::clone(&store),
-        );
+        )
+        .unwrap();
         let r_dup = restarted.handle_vote_request(
             mk_vote(4, "cand-other", EventCursor::new(4, 999)),
             EventCursor::new(3, 1),
@@ -2511,7 +2576,8 @@ mod tests {
             vec!["codex".into()],
             NodePlatform::default(),
             store,
-        );
+        )
+        .unwrap();
         assert_eq!(node_a.total_voting_nodes(), 2);
         assert!(!node_a.requires_quorum());
 
@@ -2573,7 +2639,8 @@ mod tests {
             vec!["codex".into()],
             NodePlatform::default(),
             store_a,
-        );
+        )
+        .unwrap();
         let b = LeadershipController::new(
             test_identity("node-beta", "beta"),
             Some("http://127.0.0.1:4181".into()),
@@ -2582,7 +2649,8 @@ mod tests {
             vec!["codex".into()],
             NodePlatform::default(),
             store_b,
-        );
+        )
+        .unwrap();
         let ta = a.begin_election(EventCursor::new(1, 5)).term;
         let tb = b.begin_election(EventCursor::new(1, 5)).term;
         assert_eq!(ta, tb);
@@ -2630,7 +2698,8 @@ mod tests {
             vec!["codex".into()],
             plat,
             store,
-        );
+        )
+        .unwrap();
         assert!(matches!(worker.role(), NodeRole::Electing { .. }));
 
         let changed = worker.record_non_voting_leader_discovery(&PeerAnnounceResponse {
@@ -2651,5 +2720,167 @@ mod tests {
                 ..
             } if leader_id.as_str() == "node-leader"
         ));
+    }
+
+    #[test]
+    fn phase_b_c1_non_voting_heartbeat_enforces_monotonic_term() {
+        let store = Arc::new(DaemonStore::open_in_memory().unwrap());
+        let mut plat = NodePlatform::default();
+        plat.worker_only = true;
+        let worker = LeadershipController::new(
+            test_identity("node-worker", "archlinux"),
+            Some("http://127.0.0.1:4181".into()),
+            FailoverPolicy::Auto,
+            vec!["http://127.0.0.1:4180".into()],
+            vec!["codex".into()],
+            plat,
+            store,
+        )
+        .unwrap();
+
+        let mk_hb = |term: u64, lid: &str, addr: &str| PeerHeartbeatRequest {
+            term,
+            leader_id: NodeId::new(lid),
+            leader_label: lid.into(),
+            leader_addr: addr.into(),
+            head_cursor: EventCursor::new(term, 10),
+            known_peers: Vec::new(),
+            leader_harnesses: vec!["codex".into()],
+            mesh_provider: None,
+            leader_platform: NodePlatform::default(),
+            state_epoch: 0,
+            quorum_size: 1,
+            lease_duration_ms: 4_000,
+            leader_build: None,
+            staged_releases: Vec::new(),
+            auto_update_enabled: None,
+        };
+
+        // Term 0 heartbeat rejected even on fresh non-voting worker.
+        let (r0, changed0) = worker.handle_heartbeat(
+            mk_hb(0, "node-zero", "http://127.0.0.1:4190"),
+            EventCursor::new(0, 0),
+            None,
+        );
+        assert!(!r0.accepted && !changed0);
+
+        // Term 7 heartbeat accepted -> establishes authoritative leader & term 7.
+        let (r7, changed7) = worker.handle_heartbeat(
+            mk_hb(7, "node-leader-new", "http://127.0.0.1:4180"),
+            EventCursor::new(0, 0),
+            None,
+        );
+        assert!(r7.accepted && changed7);
+        assert_eq!(worker.current_term(), 7);
+        assert_eq!(worker.leader_id(), Some(NodeId::new("node-leader-new")));
+
+        // C1: Stale lower-term heartbeat (term 5) MUST be rejected and NEVER downgrade guard.term or leader_id!
+        let (r5, changed5) = worker.handle_heartbeat(
+            mk_hb(5, "node-leader-stale", "http://127.0.0.1:4189"),
+            EventCursor::new(0, 0),
+            None,
+        );
+        assert!(!r5.accepted && !changed5);
+        assert_eq!(r5.term, 7);
+        assert_eq!(worker.current_term(), 7);
+        assert_eq!(
+            worker.leader_id(),
+            Some(NodeId::new("node-leader-new")),
+            "C1: stale leader heartbeat must not overwrite non-voting follower's active leader"
+        );
+
+        // Higher term 8 heartbeat accepted cleanly.
+        let (r8, changed8) = worker.handle_heartbeat(
+            mk_hb(8, "node-leader-v8", "http://127.0.0.1:4182"),
+            EventCursor::new(0, 0),
+            None,
+        );
+        assert!(r8.accepted && changed8);
+        assert_eq!(worker.current_term(), 8);
+        assert_eq!(worker.leader_id(), Some(NodeId::new("node-leader-v8")));
+    }
+
+    #[test]
+    fn phase_b_h2_and_h12_refcounted_takeover_guard_and_draining_quorum_fencing() {
+        let store = Arc::new(DaemonStore::open_in_memory().unwrap());
+        let leader = LeadershipController::new(
+            test_identity("node-a", "ubuntu-wsl"),
+            Some("http://127.0.0.1:4180".into()),
+            FailoverPolicy::Quorum,
+            vec![
+                "http://127.0.0.1:4181".into(),
+                "http://127.0.0.1:4182".into(),
+            ],
+            vec!["codex".into()],
+            NodePlatform::default(),
+            store,
+        )
+        .unwrap();
+        let term = leader.begin_election(EventCursor::new(0, 0)).term;
+        assert_eq!(
+            leader.complete_election_with_lease(term, 2, 2, term, Duration::from_secs(5)),
+            Some(term)
+        );
+        assert!(leader.is_writable_leader());
+        assert!(leader.is_leader_for_takeover_reconciliation());
+
+        // H2: Refcounted RAII guards keep barrier active until ALL guards drop (even across panic).
+        let g1 = leader.enter_takeover_reconciliation();
+        assert!(leader.is_reconciling_takeover());
+        assert!(!leader.is_writable_leader());
+        assert!(leader.is_leader_for_takeover_reconciliation());
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g2 = leader.enter_takeover_reconciliation();
+            panic!("simulated panic during nested takeover reconciliation");
+        }));
+        assert!(panic_res.is_err());
+        assert!(
+            leader.is_reconciling_takeover(),
+            "H2: outer guard must remain active after inner guard unwinds"
+        );
+        drop(g1);
+        assert!(
+            !leader.is_reconciling_takeover(),
+            "H2: barrier must release once final guard drops"
+        );
+        assert!(leader.is_writable_leader());
+
+        // H12: Draining shutdown must block `is_leader_for_takeover_reconciliation()`.
+        leader.set_draining_shutdown(true);
+        assert!(!leader.is_leader_for_takeover_reconciliation());
+        assert!(!leader.is_writable_leader());
+        leader.set_draining_shutdown(false);
+        assert!(leader.is_leader_for_takeover_reconciliation());
+    }
+
+    #[test]
+    fn phase_b_m6_corrupt_persisted_term_fails_closed() {
+        let store = Arc::new(DaemonStore::open_in_memory().unwrap());
+        store
+            .save_election_state(9, Some(&NodeId::new("node-cand")))
+            .unwrap();
+        let (term, voted) = store.load_election_state().unwrap();
+        assert_eq!(term, 9);
+        assert_eq!(voted, Some(NodeId::new("node-cand")));
+
+        // Corrupt persisted 'term' -> MUST fail closed instead of resetting to 0!
+        store.set_meta("term", "corrupt-term-xyz").unwrap();
+        assert!(
+            store.load_election_state().is_err(),
+            "M6: load_election_state must fail closed on unparseable non-empty term"
+        );
+        let err = LeadershipController::new(
+            test_identity("node-a", "ubuntu-wsl"),
+            Some("http://127.0.0.1:4180".into()),
+            FailoverPolicy::Auto,
+            Vec::new(),
+            vec!["codex".into()],
+            NodePlatform::default(),
+            Arc::clone(&store),
+        );
+        assert!(
+            err.is_err(),
+            "M6: LeadershipController::new must propagate corrupt term storage error"
+        );
     }
 }

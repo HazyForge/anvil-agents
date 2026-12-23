@@ -1184,3 +1184,341 @@ async fn h6_idempotency_replicates_across_failover_and_m1_revocation_blocks_on_n
     let _ = std::fs::remove_dir_all(&dir_a);
     let _ = std::fs::remove_dir_all(&dir_b);
 }
+
+#[tokio::test]
+async fn phase_b_c1_m1_non_voting_stale_heartbeat_fencing_and_ops_ws_cancel_on_leader_change() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+    let tok = format!("tok-phaseb-c1-m1-{}", Uuid::new_v4().simple());
+    let dir_worker = temp_dir("phaseb-c1-m1-worker");
+    let port_worker = free_port();
+    let addr_worker = format!("http://127.0.0.1:{port_worker}");
+
+    let mut cfg = cluster_cfg(
+        dir_worker.clone(),
+        "node-worker-c1",
+        port_worker,
+        vec!["http://127.0.0.1:49991".into()],
+        &tok,
+    );
+    cfg.worker_only = true;
+    let daemon = DaemonServer::start(cfg).await.unwrap();
+
+    // 1. Sync non-voting worker to Leader A at term 5 via `/v1/peer/heartbeat`.
+    let http = reqwest::Client::new();
+    let mk_hb = |term: u64, lid: &str, addr: &str| anvil_protocol::PeerHeartbeatRequest {
+        term,
+        leader_id: anvil_protocol::NodeId::new(lid),
+        leader_label: lid.into(),
+        leader_addr: addr.into(),
+        head_cursor: anvil_protocol::EventCursor::new(term, 1),
+        known_peers: Vec::new(),
+        leader_harnesses: Vec::new(),
+        mesh_provider: None,
+        leader_platform: anvil_protocol::NodePlatform::default(),
+        state_epoch: 0,
+        quorum_size: 1,
+        lease_duration_ms: 4_000,
+        leader_build: None,
+        staged_releases: Vec::new(),
+        auto_update_enabled: None,
+    };
+
+    let hb_a: anvil_protocol::PeerHeartbeatResponse = http
+        .post(format!("{addr_worker}/v1/peer/heartbeat"))
+        .header(CLUSTER_TOKEN_HEADER, &tok)
+        .json(&mk_hb(5, "node-leader-a", "http://127.0.0.1:49991"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(hb_a.accepted);
+    assert_eq!(daemon.runtime.leadership().current_term(), 5);
+
+    // 2. C1: Stale Leader B sends lower-term (term 3) heartbeat -> MUST BE REJECTED!
+    let hb_stale: anvil_protocol::PeerHeartbeatResponse = http
+        .post(format!("{addr_worker}/v1/peer/heartbeat"))
+        .header(CLUSTER_TOKEN_HEADER, &tok)
+        .json(&mk_hb(3, "node-leader-stale", "http://127.0.0.1:49992"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !hb_stale.accepted,
+        "C1: non-voting worker must reject lower-term heartbeat"
+    );
+    assert_eq!(daemon.runtime.leadership().current_term(), 5);
+
+    // 3. M1: `TakeDeltaSinceLastCheck` is mutating and fenced! Stale Leader B rejected with 409,
+    //    current Leader A at term 5 passes fencing (200 OK).
+    let delta_req = PeerWorkerRpcRequest::TakeDeltaSinceLastCheck {
+        harness: HarnessKind::Codex,
+        project_id: ProjectId::new("proj-m1"),
+    };
+    assert!(
+        delta_req.is_mutating_exec(),
+        "M1: TakeDeltaSinceLastCheck must be classified as mutating exec"
+    );
+    let stale_delta_resp = http
+        .post(format!("{addr_worker}/v1/peer/worker/rpc"))
+        .header(CLUSTER_TOKEN_HEADER, &tok)
+        .header(LEADER_TERM_HEADER, "3")
+        .header(LEADER_ID_HEADER, "node-leader-stale")
+        .json(&delta_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        stale_delta_resp.status(),
+        reqwest::StatusCode::CONFLICT,
+        "M1/C1: stale leader must be fenced on TakeDeltaSinceLastCheck"
+    );
+    let ok_delta_resp = http
+        .post(format!("{addr_worker}/v1/peer/worker/rpc"))
+        .header(CLUSTER_TOKEN_HEADER, &tok)
+        .header(LEADER_TERM_HEADER, "5")
+        .header(LEADER_ID_HEADER, "node-leader-a")
+        .json(&delta_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_delta_resp.status(), reqwest::StatusCode::OK);
+
+    // 4. M1: `/v1/peer/ops/ws` re-verifies fencing on `Start` after upgrade!
+    let ws_url = format!("ws://127.0.0.1:{port_worker}/v1/peer/ops/ws");
+    let mut ws_req = ws_url.as_str().into_client_request().unwrap();
+    ws_req
+        .headers_mut()
+        .insert(CLUSTER_TOKEN_HEADER, tok.parse().unwrap());
+    ws_req
+        .headers_mut()
+        .insert(LEADER_TERM_HEADER, "5".parse().unwrap());
+    ws_req
+        .headers_mut()
+        .insert(LEADER_ID_HEADER, "node-leader-a".parse().unwrap());
+    let (mut ws_stream, _) = tokio_tungstenite::connect_async(ws_req)
+        .await
+        .expect("upgrade ops ws with valid leader term 5");
+
+    // Advance worker to Leader C at term 6 AFTER upgrade but BEFORE `Start` frame arrives!
+    let hb_c: anvil_protocol::PeerHeartbeatResponse = http
+        .post(format!("{addr_worker}/v1/peer/heartbeat"))
+        .header(CLUSTER_TOKEN_HEADER, &tok)
+        .json(&mk_hb(6, "node-leader-c", "http://127.0.0.1:49993"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(hb_c.accepted);
+
+    let start_frame = anvil_protocol::PeerOpsWsClientFrame::Start {
+        request: anvil_protocol::OpsCodeExecRequest {
+            exec_id: "ops-m1-stale-start".into(),
+            language: anvil_protocol::OpsCodeLanguage::Bash,
+            code: "echo should-not-run".into(),
+            args: Vec::new(),
+            cwd: None,
+            timeout_secs: Some(5),
+            target_node: Some("node-worker-c1".into()),
+            principal: anvil_protocol::OpsCallerPrincipal::default(),
+        },
+    };
+    ws_stream
+        .send(WsMsg::Text(serde_json::to_string(&start_frame).unwrap().into()))
+        .await
+        .unwrap();
+    let first_msg = tokio::time::timeout(Duration::from_secs(3), ws_stream.next())
+        .await
+        .expect("ops ws error frame timeout")
+        .expect("ws frame")
+        .expect("ws ok");
+    let txt = first_msg.into_text().unwrap();
+    let parsed: anvil_protocol::PeerOpsWsServerFrame = serde_json::from_str(&txt).unwrap();
+    assert!(
+        matches!(parsed, anvil_protocol::PeerOpsWsServerFrame::Error { ref message, .. } if message.contains("fenced")),
+        "M1: ops ws must reject Start after leader/term changed post-upgrade, got {parsed:?}"
+    );
+
+    // 5. M1: An already-running `/v1/peer/ops/ws` script is cancelled immediately on leader/term change!
+    let mut ws_req2 = ws_url.as_str().into_client_request().unwrap();
+    ws_req2
+        .headers_mut()
+        .insert(CLUSTER_TOKEN_HEADER, tok.parse().unwrap());
+    ws_req2
+        .headers_mut()
+        .insert(LEADER_TERM_HEADER, "6".parse().unwrap());
+    ws_req2
+        .headers_mut()
+        .insert(LEADER_ID_HEADER, "node-leader-c".parse().unwrap());
+    let (mut ws_stream2, _) = tokio_tungstenite::connect_async(ws_req2)
+        .await
+        .expect("upgrade ops ws with leader C term 6");
+    let long_start = anvil_protocol::PeerOpsWsClientFrame::Start {
+        request: anvil_protocol::OpsCodeExecRequest {
+            exec_id: "ops-m1-running-cancel".into(),
+            language: anvil_protocol::OpsCodeLanguage::Bash,
+            code: "sleep 30".into(),
+            args: Vec::new(),
+            cwd: None,
+            timeout_secs: Some(30),
+            target_node: Some("node-worker-c1".into()),
+            principal: anvil_protocol::OpsCallerPrincipal::default(),
+        },
+    };
+    ws_stream2
+        .send(WsMsg::Text(serde_json::to_string(&long_start).unwrap().into()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    // Leader D takes over at term 7 while `sleep 30` is running!
+    let hb_d: anvil_protocol::PeerHeartbeatResponse = http
+        .post(format!("{addr_worker}/v1/peer/heartbeat"))
+        .header(CLUSTER_TOKEN_HEADER, &tok)
+        .json(&mk_hb(7, "node-leader-d", "http://127.0.0.1:49994"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(hb_d.accepted);
+
+    let mut saw_fenced_cancel = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(500), ws_stream2.next()).await {
+            Ok(Some(Ok(WsMsg::Text(txt)))) => {
+                if let Ok(anvil_protocol::PeerOpsWsServerFrame::Error { message, .. }) =
+                    serde_json::from_str(&txt)
+                    && message.contains("cancelled running remote ops script")
+                {
+                    saw_fenced_cancel = true;
+                    break;
+                }
+            }
+            Ok(Some(Ok(WsMsg::Close(_)))) | Ok(None) => break,
+            _ => {}
+        }
+    }
+    assert!(
+        saw_fenced_cancel,
+        "M1: running /v1/peer/ops/ws script must be cancelled upon leader/term change"
+    );
+
+    daemon.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir_worker);
+}
+
+#[tokio::test]
+async fn phase_b_h2_same_node_dual_leader_term_bump_skips_destructive_reconcile() {
+    let tok = format!("tok-phaseb-h2-bump-{}", Uuid::new_v4().simple());
+    let dir_a = temp_dir("phaseb-h2-leader");
+    let port_a = free_port();
+    let addr_a = format!("http://127.0.0.1:{port_a}");
+
+    let cfg_a = cluster_cfg(dir_a.clone(), "node-h2-leader", port_a, Vec::new(), &tok);
+    let daemon_a = DaemonServer::start(cfg_a).await.unwrap();
+    assert!(daemon_a.runtime.leadership().is_leader());
+
+    // Seed a project + active lease with NO live worker process — if destructive takeover
+    // reconciliation ran on a same-node dual-leader term bump, this active lease would be released!
+    let pid = ProjectId::new("h2-bump-proj");
+    daemon_a
+        .runtime
+        .registry()
+        .register_project(Project::new(pid.clone(), "H2 Bump Proj"))
+        .await
+        .unwrap();
+    let wi = daemon_a
+        .runtime
+        .registry()
+        .enqueue(&pid, NewWorkItem::new("In-flight task", "Keep active"))
+        .await
+        .unwrap();
+    daemon_a
+        .runtime
+        .registry()
+        .sync_work_status(&pid, &wi.id, anvil_projects::WorkItemStatus::Active, None)
+        .await
+        .unwrap();
+    let lease = StackLease::new(
+        "lease-h2-keep",
+        pid.clone(),
+        "thr-h2-keep",
+        WorkerId::local(),
+        HarnessKind::Codex,
+        1,
+        vec![wi.id.clone()],
+    );
+    daemon_a
+        .runtime
+        .registry()
+        .upsert_lease(lease)
+        .await
+        .unwrap();
+    daemon_a.runtime.flush_project_events().await;
+
+    let before_term = daemon_a.runtime.leadership().current_term();
+    let my_seq = daemon_a.runtime.head_cursor().seq;
+    assert!(my_seq > 0);
+
+    // Stale partitioned peer claims leadership at `before_term + 1` with strictly older cursor `(0, 0)`!
+    // In 2-node Availability mode, node-h2-leader MUST stay Leader and bump its term to `before_term + 2`
+    // WITHOUT triggering destructive takeover reconciliation that would release `lease-h2-keep`.
+    let http = reqwest::Client::new();
+    let hb_resp: anvil_protocol::PeerHeartbeatResponse = http
+        .post(format!("{addr_a}/v1/peer/heartbeat"))
+        .header(CLUSTER_TOKEN_HEADER, &tok)
+        .json(&anvil_protocol::PeerHeartbeatRequest {
+            term: before_term + 1,
+            leader_id: anvil_protocol::NodeId::new("node-stale-partitioned"),
+            leader_label: "stale-peer".into(),
+            leader_addr: "http://127.0.0.1:49995".into(),
+            head_cursor: anvil_protocol::EventCursor::new(0, 0),
+            known_peers: Vec::new(),
+            leader_harnesses: Vec::new(),
+            mesh_provider: None,
+            leader_platform: anvil_protocol::NodePlatform::default(),
+            state_epoch: 0,
+            quorum_size: 1,
+            lease_duration_ms: 4_000,
+            leader_build: None,
+            staged_releases: Vec::new(),
+            auto_update_enabled: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert!(!hb_resp.accepted);
+    assert!(daemon_a.runtime.leadership().is_leader());
+    assert_eq!(daemon_a.runtime.leadership().current_term(), before_term + 2);
+
+    let active_leases = daemon_a
+        .runtime
+        .registry()
+        .list_active_leases(&pid)
+        .await
+        .unwrap();
+    assert_eq!(
+        active_leases.len(),
+        1,
+        "H2: same-node dual-leader term bump must NOT destructively release active leases"
+    );
+    assert_eq!(active_leases[0].lease_id, "lease-h2-keep");
+
+    daemon_a.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir_a);
+}

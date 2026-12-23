@@ -58,6 +58,9 @@ pub struct PeerMeshManager {
     mesh_discovery_interval: Duration,
     snapshot_synced: Arc<AtomicBool>,
     force_full_snapshot_replace: Arc<AtomicBool>,
+    /// Serializes follower snapshot & incremental event pulls so concurrent callers can never
+    /// interleave out of order or race on `force_full_snapshot_replace` (`C3`).
+    replication_lock: Arc<Mutex<()>>,
     missed_heartbeats: Arc<Mutex<HashMap<String, u32>>>,
     remote_worker_relays: Arc<Mutex<HashMap<String, Arc<PeerWorkerEventRelay>>>>,
     /// Verified reachable HTTP base URLs keyed by peer `node_id` (e.g. from `--peer` or live
@@ -99,6 +102,7 @@ impl PeerMeshManager {
             mesh_discovery_interval,
             snapshot_synced: Arc::new(AtomicBool::new(false)),
             force_full_snapshot_replace: Arc::new(AtomicBool::new(false)),
+            replication_lock: Arc::new(Mutex::new(())),
             missed_heartbeats: Arc::new(Mutex::new(HashMap::new())),
             remote_worker_relays: Arc::new(Mutex::new(HashMap::new())),
             reachable_peer_addrs: Arc::new(Mutex::new(HashMap::new())),
@@ -390,11 +394,11 @@ impl PeerMeshManager {
             }
 
             if mgr.runtime.leadership().is_leader_for_takeover_reconciliation() {
-                mgr.runtime.leadership().set_takeover_reconciliation(true);
+                let takeover_guard = mgr.runtime.leadership().enter_takeover_reconciliation();
                 mgr.runtime
                     .reconcile_workers_on_leadership_takeover_with_options(false)
                     .await;
-                mgr.runtime.leadership().set_takeover_reconciliation(false);
+                drop(takeover_guard);
                 mgr.runtime.refresh_workspace_host_statuses().await;
                 let _ = mgr.runtime.resume_failover_requeued_projects().await;
             } else {
@@ -1387,10 +1391,10 @@ impl PeerMeshManager {
         let lease_duration = (self.heartbeat_interval * 4)
             .max(self.election_timeout)
             .max(Duration::from_millis(800));
-        // ANV-27: Arm takeover reconciliation barrier BEFORE flipping role to Leader so zero
-        // autonomous dispatches or mutating client writes can slip in before lease ownership
-        // is reconciled across surviving peers.
-        self.runtime.leadership().set_takeover_reconciliation(true);
+        // ANV-27 / H2: Arm refcounted RAII takeover reconciliation barrier BEFORE flipping role to
+        // Leader so zero autonomous dispatches or mutating client writes can slip in before lease
+        // ownership is reconciled across surviving peers (automatically released on Drop/panic).
+        let takeover_guard = self.runtime.leadership().enter_takeover_reconciliation();
         if let Some(won_term) = self.runtime.leadership().complete_election_with_lease(
             election_term,
             votes_granted,
@@ -1407,13 +1411,13 @@ impl PeerMeshManager {
             );
             self.snapshot_synced.store(true, Ordering::SeqCst);
             self.runtime.notify_leadership_changed().await;
-            self.runtime.leadership().set_takeover_reconciliation(false);
+            drop(takeover_guard);
             self.runtime.emit_cluster_quorum_changed();
             self.broadcast_heartbeats(peers).await;
             let _ = self.runtime.resume_failover_requeued_projects().await;
             let _ = self.runtime.replay_pending_specialist_handoffs().await;
         } else {
-            self.runtime.leadership().set_takeover_reconciliation(false);
+            drop(takeover_guard);
             if let Some((addr_used, vresp)) = discovered_active_leader
                 && self
                     .runtime
@@ -1484,6 +1488,10 @@ impl PeerMeshManager {
     }
 
     pub async fn replicate_once_from_leader(&self, leader_addr: &str) -> Result<usize, String> {
+        // C3: Serialize all snapshot and incremental replication runs so concurrent callers
+        // (periodic loop, ReconcileCluster, post-forward catch-up) cannot interleave out of order
+        // or race on `force_full_snapshot_replace`.
+        let _rep_guard = self.replication_lock.lock().await;
         // ANV-07: Never replicate from a remote leader if we are currently Leader ourselves, and
         // do NOT silently overwrite diverged local state while explicit reconciliation is pending.
         if self.runtime.leadership().is_leader()
@@ -1618,13 +1626,28 @@ impl PeerMeshManager {
                     .await
                     .map_err(|e| format!("snapshot decode task failed: {e}"))??;
                     let count = snap.events.len();
+                    // C3: Re-check leadership & term BEFORE consuming `force_full_snapshot_replace`
+                    // or applying snapshot so an in-flight pull can never overwrite a newly elected
+                    // Leader's commits.
+                    if self.runtime.leadership().is_leader()
+                        || snap.term < self.runtime.leadership().current_term()
+                    {
+                        return Ok(0);
+                    }
                     let do_force = self
                         .force_full_snapshot_replace
                         .swap(false, Ordering::SeqCst);
-                    self.runtime
+                    if let Err(err) = self
+                        .runtime
                         .apply_snapshot_with_options(snap, do_force)
                         .await
-                        .map_err(|e| e.to_string())?;
+                    {
+                        if do_force && !self.runtime.leadership().is_leader() {
+                            self.force_full_snapshot_replace
+                                .store(true, Ordering::SeqCst);
+                        }
+                        return Err(err.to_string());
+                    }
                     self.snapshot_synced.store(true, Ordering::SeqCst);
                     return Ok(count);
                 }
@@ -1734,13 +1757,18 @@ impl PeerMeshManager {
             let has_more = batch.has_more;
             let mut page_applied = 0usize;
             for env in batch.events {
-                if self
-                    .runtime
-                    .apply_replicated_event(env)
-                    .await
-                    .unwrap_or(false)
+                if self.runtime.leadership().is_leader()
+                    || batch.term < self.runtime.leadership().current_term()
                 {
-                    page_applied += 1;
+                    return Ok(total_applied);
+                }
+                match self.runtime.apply_replicated_event(env).await {
+                    Ok(true) => page_applied += 1,
+                    Ok(false) => {}
+                    Err(_) if self.runtime.leadership().is_leader() => {
+                        return Ok(total_applied);
+                    }
+                    Err(err) => return Err(err.to_string()),
                 }
             }
             total_applied += page_applied;
@@ -2176,6 +2204,8 @@ impl PeerOpsPort for PeerMeshManager {
                             .emit_event(DaemonEvent::PeerStatusChanged { peer });
                     }
                     if stepped_down {
+                        // H15: Always suspend conflicting execution on `connect_peer` step-down!
+                        self.runtime.suspend_conflicting_execution().await;
                         self.runtime.notify_leadership_changed().await;
                     } else {
                         self.runtime.refresh_workspace_host_statuses().await;

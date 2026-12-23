@@ -304,10 +304,16 @@ const META_KNOWN_PEER_ENDPOINTS: &str = "runtime:known_peer_endpoints_json";
 /// recover cleanly across restarts/failover (`M2`).
 const META_IN_FLIGHT_ONE_SHOT_TASKS: &str = "runtime:in_flight_one_shot_tasks_json";
 
-/// RAII cleanup guard for an active leader-side in-flight idempotency slot (`H6`).
+/// Maximum allowed byte length of a client-supplied `idempotency_key` (`H3`).
+const MAX_IDEMPOTENCY_KEY_LEN: usize = 256;
+
+/// Value stored in the leader-side in-flight idempotency coalescing map: `(request_digest, tx)` (`H3`).
+type InFlightIdemEntry = (String, tokio::sync::watch::Sender<Option<DaemonWireFrame>>);
+
+/// RAII cleanup guard for an active leader-side in-flight idempotency slot (`H6` / `H3`).
 /// Guarantees the slot is removed on normal completion, error, cancellation, or panic.
 struct InFlightIdemGuard {
-    map: Arc<std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<Option<DaemonWireFrame>>>>>,
+    map: Arc<std::sync::Mutex<HashMap<String, InFlightIdemEntry>>>,
     key: String,
     tx: Option<tokio::sync::watch::Sender<Option<DaemonWireFrame>>>,
 }
@@ -519,6 +525,8 @@ pub struct AnvilRuntime {
     core: Arc<std::sync::RwLock<RuntimeCore>>,
     lifecycle_lock: Arc<Mutex<()>>,
     divergence_flag_lock: Arc<Mutex<()>>,
+    /// Serializes leadership takeover reconciliation and periodic limbo watchdog passes (`H2`/`H12`).
+    takeover_reconcile_lock: Arc<Mutex<()>>,
     leadership: Arc<LeadershipController>,
     mesh: Arc<dyn MeshNetworkAdapter>,
     peer_ops: Arc<std::sync::RwLock<Option<Arc<dyn PeerOpsPort>>>>,
@@ -530,6 +538,10 @@ pub struct AnvilRuntime {
     building_models_fallback: Arc<std::sync::RwLock<BTreeMap<String, String>>>,
     tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
     agent_hall_tasks: AgentHallTaskTracker,
+    /// Tracks detached control-plane turns (PM floor turns, SystemOps scheduled/async turns,
+    /// Efficiency Architect sidecar turns, post-builder evidence/placement tasks, answered question
+    /// follow-ups) so leadership demotion, shutdown, and runtime reset/replace abort them cleanly (`H15`).
+    control_plane_tasks: AgentHallTaskTracker,
     host_status_cache: Arc<Mutex<HashMap<ProjectId, WorkspaceHostStatus>>>,
     stack_drained_watermarks: Arc<Mutex<HashMap<(ProjectId, String), String>>>,
     timer_last_fired: Arc<Mutex<HashMap<(ProjectId, String), std::time::Instant>>>,
@@ -570,9 +582,8 @@ pub struct AnvilRuntime {
     booted_at: chrono::DateTime<Utc>,
     /// Barrier channel to deterministically drain `ProjectRegistry` -> `daemon_events` forwarding (`C6`).
     proj_flush_tx: Arc<std::sync::RwLock<Option<mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>>>,
-    /// Leader-side in-flight idempotency request coalescing map (`H6`).
-    in_flight_idempotency:
-        Arc<std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<Option<DaemonWireFrame>>>>>,
+    /// Leader-side in-flight idempotency request coalescing map (`H6` / `H3`).
+    in_flight_idempotency: Arc<std::sync::Mutex<HashMap<String, InFlightIdemEntry>>>,
     /// Remote worker `NodeId`s whose open leases are preserved across startup until PeerMesh + HTTP bind
     /// and the bounded announce/probe grace window complete (`C8`).
     deferred_startup_remote_owners: Arc<Mutex<HashSet<String>>>,
@@ -782,7 +793,7 @@ impl AnvilRuntime {
             local_harnesses,
             self_platform,
             Arc::clone(&daemon_store),
-        ));
+        )?);
 
         let persisted_building_models = load_meta_string_map(&daemon_store, "building_models_json");
         let persisted_telemetry_watch = daemon_store
@@ -928,6 +939,7 @@ impl AnvilRuntime {
             core: Arc::new(std::sync::RwLock::new(core)),
             lifecycle_lock: Arc::new(Mutex::new(())),
             divergence_flag_lock: Arc::new(Mutex::new(())),
+            takeover_reconcile_lock: Arc::new(Mutex::new(())),
             leadership,
             mesh,
             peer_ops: Arc::new(std::sync::RwLock::new(None)),
@@ -939,6 +951,7 @@ impl AnvilRuntime {
             building_models_fallback,
             tasks: Arc::new(Mutex::new(Vec::new())),
             agent_hall_tasks: AgentHallTaskTracker::default(),
+            control_plane_tasks: AgentHallTaskTracker::default(),
             host_status_cache: Arc::new(Mutex::new(HashMap::new())),
             stack_drained_watermarks: Arc::new(Mutex::new(HashMap::new())),
             timer_last_fired: Arc::new(Mutex::new(HashMap::new())),
@@ -1024,9 +1037,11 @@ impl AnvilRuntime {
         // cleanly to followers. Arm takeover reconciliation barrier while local startup cleanup runs.
         let run_single_node_startup_reconcile = config.static_peers.is_empty()
             && runtime.leadership.is_leader_for_takeover_reconciliation();
-        if run_single_node_startup_reconcile {
-            runtime.leadership.set_takeover_reconciliation(true);
-        }
+        let startup_takeover_guard = if run_single_node_startup_reconcile {
+            Some(runtime.leadership.enter_takeover_reconciliation())
+        } else {
+            None
+        };
 
         runtime
             .spawn_background_loops(
@@ -1049,8 +1064,8 @@ impl AnvilRuntime {
                 .await;
             runtime.reconcile_stale_pending_replies_and_emit();
             runtime.flush_project_events().await;
-            runtime.leadership.set_takeover_reconciliation(false);
         }
+        drop(startup_takeover_guard);
 
         if config.static_peers.is_empty() && runtime.leadership.is_writable_leader() {
             let _ = runtime.resume_failover_requeued_projects().await;
@@ -2146,20 +2161,11 @@ impl AnvilRuntime {
             )
         };
 
-        // 1. Stop any running builders, ingress/outbound workers, and wiring tasks.
-        if let Ok(projects) = old_registry.list_projects().await {
-            for p in projects {
-                let wid = p
-                    .properties
-                    .git_repo
-                    .as_acquired()
-                    .map(|b| b.worker_id.clone())
-                    .unwrap_or_else(WorkerId::local);
-                let _ = old_workers
-                    .abort(&p.id, &wid, p.properties.preferred_harness)
-                    .await;
-            }
-        }
+        // 1. Stop ALL parallel active leased builders, active threads, local snapshots, tracked
+        //    Agent Hall & control-plane turns, in-flight idempotency slots, ingress/outbound
+        //    workers, and background wiring tasks (`H3` / `H15`).
+        self.abort_all_active_builders_and_tasks(&old_registry, &old_workers)
+            .await;
         let _ = old_ingress.shutdown().await;
         let _ = old_outbound.shutdown().await;
         {
@@ -2168,6 +2174,11 @@ impl AnvilRuntime {
                 h.abort();
             }
         }
+        self.in_flight_idempotency
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.deferred_startup_remote_owners.lock().await.clear();
         self.host_status_cache.lock().await.clear();
         self.browser.clear_handoffs().await;
         if let Ok(mut cache) = self.chat_activity_cache.write() {
@@ -2669,23 +2680,14 @@ impl AnvilRuntime {
             )
         };
 
-        // 3. Stop running builders, ingress/outbound buses, and background loops.
+        // 3. Stop ALL parallel active leased builders, active threads, local snapshots, tracked
+        //    Agent Hall & control-plane turns, in-flight idempotency slots, ingress/outbound
+        //    buses, and background loops (`H3` / `H15`).
         //    From this point onward, ANY error MUST execute the unified recovery block below to
         //    roll back state AND unconditionally restart ingress, outbound bus, and background
         //    loops so the daemon never stays wedged with torn-down tasks (`H1`).
-        if let Ok(projects) = old_registry.list_projects().await {
-            for p in projects {
-                let wid = p
-                    .properties
-                    .git_repo
-                    .as_acquired()
-                    .map(|b| b.worker_id.clone())
-                    .unwrap_or_else(WorkerId::local);
-                let _ = old_workers
-                    .abort(&p.id, &wid, p.properties.preferred_harness)
-                    .await;
-            }
-        }
+        self.abort_all_active_builders_and_tasks(&old_registry, &old_workers)
+            .await;
         let _ = old_ingress.shutdown().await;
         let _ = old_outbound.shutdown().await;
         {
@@ -2694,6 +2696,11 @@ impl AnvilRuntime {
                 h.abort();
             }
         }
+        self.in_flight_idempotency
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.deferred_startup_remote_owners.lock().await.clear();
         self.host_status_cache.lock().await.clear();
         self.browser.clear_handoffs().await;
         if let Ok(mut cache) = self.chat_activity_cache.write() {
@@ -5587,6 +5594,11 @@ impl AnvilRuntime {
         &self,
         req: crate::efficiency_architect::EfficiencyArchitectRequest,
     ) -> anvil_categorizer::Result<crate::efficiency_architect::EfficiencyArchitectOutput> {
+        if !self.leadership.is_writable_leader() {
+            return Err(anvil_categorizer::CategorizerError::NotConfigured(
+                "Efficiency Architect refused: node is not writable leader.".to_string(),
+            ));
+        }
         if !self.enable_live_llm {
             return Err(anvil_categorizer::CategorizerError::NotConfigured(
                 "Live LLM is disabled on this runtime.".to_string(),
@@ -6614,7 +6626,11 @@ impl AnvilRuntime {
             origin: Some(origin),
         };
 
-        self.daemon_store.upsert_goal_dispatch(&dispatch)?;
+        self.daemon_store.stage_goal_dispatch_atomic(
+            &dispatch,
+            effective_max_concurrent,
+            now,
+        )?;
         goal.push_note(GoalProgressNoteDto {
             id: format!("gn-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
             timestamp: now,
@@ -6785,7 +6801,7 @@ impl AnvilRuntime {
 
     /// Execute a staged pre-flight, awaiting-approval, or failed Goal Director dispatch immediately.
     pub async fn execute_goal_dispatch_now(&self, dispatch_id: &str) -> Result<GoalDispatchDto> {
-        let mut dispatch = self
+        let dispatch = self
             .daemon_store
             .get_goal_dispatch(dispatch_id)?
             .ok_or_else(|| {
@@ -6805,16 +6821,19 @@ impl AnvilRuntime {
                 dispatch.goal_id
             )));
         }
-        if is_retry_failed {
-            dispatch.status = GoalDispatchStatus::PendingVeto;
-            dispatch.execute_at = None;
-            dispatch.resolved_at = None;
-            dispatch.resolution_note = None;
-            self.daemon_store.upsert_goal_dispatch(&dispatch)?;
+        let dispatch = if is_retry_failed {
+            // M4: Atomic SQL CAS (`WHERE id = ?1 AND status = 'failed'`) inside an IMMEDIATE tx so
+            // concurrent retries can never double-dispatch a failed Goal Dispatch.
+            let updated = self
+                .daemon_store
+                .atomic_retry_failed_goal_dispatch(dispatch_id, Utc::now())?;
             let _ = self.emit_event(DaemonEvent::GoalDispatchUpdated {
-                dispatch: dispatch.clone(),
+                dispatch: updated.clone(),
             });
-        }
+            updated
+        } else {
+            dispatch
+        };
         self.dispatch_goal_to_project(dispatch, true).await
     }
 
@@ -7315,6 +7334,9 @@ impl AnvilRuntime {
         pm_outcome: &str,
         summary: &str,
     ) -> bool {
+        if !self.leadership.is_writable_leader() {
+            return false;
+        }
         let Ok(Some(mut dispatch)) = self.daemon_store.get_goal_dispatch(dispatch_id) else {
             return false;
         };
@@ -7594,6 +7616,9 @@ impl AnvilRuntime {
             anvil_categorizer::CategorizerError,
         >,
     ) {
+        if !self.leadership.is_writable_leader() {
+            return;
+        }
         let Ok(Some(mut dispatch)) = self.daemon_store.get_goal_dispatch(dispatch_id) else {
             return;
         };
@@ -10501,8 +10526,84 @@ impl AnvilRuntime {
         });
     }
 
-    /// Suspend conflicting local & remote builder execution whenever leadership is lost (AA-003 / ANV-07).
+    /// Abort ALL tracked Agent Hall & control-plane tasks plus ALL parallel active leased builders,
+    /// active threads, and live local active snapshots across every project (`H15`).
+    async fn abort_all_active_builders_and_tasks(
+        &self,
+        registry: &ProjectRegistry,
+        workers: &WorkerRegistry,
+    ) {
+        let aborted_hall = self.agent_hall_tasks.abort_all();
+        let aborted_cp = self.control_plane_tasks.abort_all();
+        if aborted_hall > 0 || aborted_cp > 0 {
+            tracing::info!(
+                aborted_hall,
+                aborted_cp,
+                "aborted tracked Agent Hall and control-plane tasks"
+            );
+        }
+        let mut aborted: HashSet<(ProjectId, WorkerId, HarnessKind)> = HashSet::new();
+        if let Ok(projects) = registry.list_projects().await {
+            for p in projects {
+                if let Ok(active_leases) = registry.list_active_leases(&p.id).await {
+                    for lease in active_leases {
+                        let key = (p.id.clone(), lease.worker_id.clone(), lease.harness_kind);
+                        if aborted.insert(key) {
+                            let _ = workers
+                                .abort(&p.id, &lease.worker_id, lease.harness_kind)
+                                .await;
+                        }
+                    }
+                }
+                if let Ok(threads) = registry.list_threads(&p.id).await {
+                    for t in threads {
+                        if t.status.is_active_turn() {
+                            let key = (p.id.clone(), t.worker_id.clone(), t.harness_kind);
+                            if aborted.insert(key) {
+                                let _ = workers
+                                    .abort(&p.id, &t.worker_id, t.harness_kind)
+                                    .await;
+                            }
+                        }
+                    }
+                }
+                let wid = p
+                    .properties
+                    .git_repo
+                    .as_acquired()
+                    .map(|b| b.worker_id.clone())
+                    .unwrap_or_else(WorkerId::local);
+                let key = (p.id.clone(), wid.clone(), p.properties.preferred_harness);
+                if aborted.insert(key) {
+                    let _ = workers
+                        .abort(&p.id, &wid, p.properties.preferred_harness)
+                        .await;
+                }
+            }
+        }
+        for snap in workers.list_local_active_snapshots().await {
+            if snap.is_busy {
+                let _ = workers
+                    .abort(&snap.project_id, &WorkerId::local(), snap.harness_kind)
+                    .await;
+            }
+        }
+    }
+
+    /// Suspend conflicting local & remote builder execution whenever leadership is lost (AA-003 / ANV-07 / H15).
     pub async fn suspend_conflicting_execution(&self) {
+        let aborted_hall = self.agent_hall_tasks.abort_all();
+        let aborted_cp = self.control_plane_tasks.abort_all();
+        if aborted_hall > 0 || aborted_cp > 0 {
+            tracing::info!(
+                aborted_hall,
+                aborted_cp,
+                "aborted tracked Agent Hall and control-plane tasks during leadership step-down"
+            );
+        }
+        self.deferred_startup_remote_owners.lock().await.clear();
+
+        let shared_postgres = self.database_url.is_some();
         let mut aborted: HashSet<(ProjectId, WorkerId, HarnessKind)> = HashSet::new();
         if let Ok(projects) = self.registry().list_projects().await {
             for p in projects {
@@ -10527,7 +10628,9 @@ impl AnvilRuntime {
                                     .abort(&p.id, &t.worker_id, t.harness_kind)
                                     .await;
                             }
-                            if self.workers().is_local_worker(&t.worker_id).await {
+                            // H15: Under shared PostgreSQL, a demoted node MUST NOT directly write
+                            // `upsert_thread` to the shared database (the new Leader owns DB state).
+                            if !shared_postgres && self.workers().is_local_worker(&t.worker_id).await {
                                 t.status = ThreadStatus::Idle;
                                 t.active_tool = None;
                                 t.active_turn_id = None;
@@ -10930,21 +11033,29 @@ impl AnvilRuntime {
     }
 
     /// Emit `LeadershipChanged`, reconcile active worker processes on takeover (AA-003),
-    /// abort tracked detached Agent Hall tasks if demoted from writable leader,
+    /// abort tracked detached Agent Hall & control-plane tasks if demoted from writable leader,
     /// and refresh project host statuses after an election or role step-down.
     pub async fn notify_leadership_changed(&self) {
+        self.notify_leadership_changed_with_options(true).await;
+    }
+
+    /// Variant allowing callers to skip destructive takeover reconciliation on same-node
+    /// dual-leader / stale-takeover term bumps while still emitting `LeadershipChanged` (`H2`).
+    pub async fn notify_leadership_changed_with_options(&self, run_takeover_reconcile: bool) {
         let role = self.leadership.role();
         let term = self.leadership.current_term();
         let leader_id = self.leadership.leader_id();
         let leader_addr = self.leadership.leader_addr();
-        if !self.leadership.is_writable_leader() {
+        if !self.leadership.is_writable_leader() && !self.leadership.is_reconciling_takeover() {
             let aborted_hall = self.agent_hall_tasks.abort_all();
-            if aborted_hall > 0 {
+            let aborted_cp = self.control_plane_tasks.abort_all();
+            if aborted_hall > 0 || aborted_cp > 0 {
                 tracing::info!(
                     aborted_hall,
+                    aborted_cp,
                     term,
                     role = ?role,
-                    "aborted tracked Agent Hall tasks after leadership demotion"
+                    "aborted tracked Agent Hall and control-plane tasks after leadership demotion"
                 );
             }
         }
@@ -10954,11 +11065,17 @@ impl AnvilRuntime {
             leader_id,
             leader_addr,
         });
-        if self.leadership.is_leader_for_takeover_reconciliation() {
+        if run_takeover_reconcile && self.leadership.is_leader_for_takeover_reconciliation() {
             self.reconcile_workers_on_leadership_takeover().await;
             self.reconcile_stale_pending_replies_and_emit();
         }
         self.refresh_workspace_host_statuses().await;
+    }
+
+    /// Acquire the serialization mutex shared by takeover reconciliation and periodic limbo
+    /// watchdog passes (`H2` / `H12`).
+    pub(crate) async fn lock_takeover_reconciliation(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.takeover_reconcile_lock.lock().await
     }
 
     /// Spawn a detached Agent Hall background task tracked for clean cancellation on daemon
@@ -10970,14 +11087,33 @@ impl AnvilRuntime {
         self.agent_hall_tasks.spawn(fut);
     }
 
+    /// Spawn a detached control-plane turn/task tracked for clean cancellation on leadership
+    /// demotion, daemon shutdown, and runtime reset/replace (`H15`).
+    pub(crate) fn spawn_tracked_control_plane_task<F>(&self, fut: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        self.control_plane_tasks.spawn(fut);
+    }
+
     /// Abort all currently tracked Agent Hall background tasks and return how many were aborted.
     pub fn cancel_agent_hall_tasks(&self) -> usize {
         self.agent_hall_tasks.abort_all()
     }
 
+    /// Abort all currently tracked control-plane tasks and return how many were aborted (`H15`).
+    pub fn cancel_control_plane_tasks(&self) -> usize {
+        self.control_plane_tasks.abort_all()
+    }
+
     /// Number of tracked detached Agent Hall background tasks currently running.
     pub fn active_agent_hall_task_count(&self) -> usize {
         self.agent_hall_tasks.active_count()
+    }
+
+    /// Number of tracked detached control-plane background tasks currently running (`H15`).
+    pub fn active_control_plane_task_count(&self) -> usize {
+        self.control_plane_tasks.active_count()
     }
 
     /// Heal any legacy/orphaned `pending_replies` rows still marked `resolved = 0` whose paired
@@ -11122,9 +11258,18 @@ impl AnvilRuntime {
         &self,
         defer_remote_owners: bool,
     ) {
+        // H2: Serialize concurrent takeover reconciliation calls and pin every mutation batch to
+        // `(is_leader_for_takeover_reconciliation(), start_term)` so demotion or term advance
+        // mid-reconciliation aborts immediately without partial/stale mutations.
+        let _reconcile_guard = self.takeover_reconcile_lock.lock().await;
         if !self.leadership.is_leader_for_takeover_reconciliation() {
             return;
         }
+        let start_term = self.leadership.current_term();
+        let still_valid_leader = || {
+            self.leadership.is_leader_for_takeover_reconciliation()
+                && self.leadership.current_term() == start_term
+        };
         let self_nid = self.identity.node_id.as_str().to_string();
         let cluster = self.cluster_status().await;
         let mut online_node_ids: HashSet<String> = HashSet::new();
@@ -11192,6 +11337,10 @@ impl AnvilRuntime {
             }
         }
 
+        if !still_valid_leader() {
+            return;
+        }
+
         let mut adopted_keys: HashSet<(ProjectId, String, HarnessKind)> = HashSet::new();
         let mut adopted_work_ids: HashSet<(ProjectId, WorkItemId)> = HashSet::new();
         let mut deferred_remote_owners: HashSet<String> = HashSet::new();
@@ -11204,6 +11353,9 @@ impl AnvilRuntime {
 
         if let Ok(projects) = self.registry().list_projects().await {
             for proj in projects {
+                if !still_valid_leader() {
+                    return;
+                }
                 let active_leases = self
                     .registry()
                     .list_active_leases(&proj.id)
@@ -11211,6 +11363,9 @@ impl AnvilRuntime {
                     .unwrap_or_default();
                 let mut released_work_ids: Vec<WorkItemId> = Vec::new();
                 for mut lease in active_leases {
+                    if !still_valid_leader() {
+                        return;
+                    }
                     let owner_wid = if lease.worker_id.is_local() {
                         self_nid.clone()
                     } else {
@@ -11245,6 +11400,8 @@ impl AnvilRuntime {
                         let _ = self.registry().upsert_lease(lease).await;
                     } else if owner_online && let Some(live_snap) = live_busy.get(&key) {
                         // Adopt the still-running builder without dispatching any duplicate!
+                        // L3: Preserve active_tool, active_turn_id, provider_backoff, and paired_state,
+                        // setting ThreadStatus::Waiting when provider_backoff is present.
                         adopted_keys.insert(key);
                         for wid in &lease.claimed_work_ids {
                             adopted_work_ids.insert((proj.id.clone(), wid.clone()));
@@ -11259,7 +11416,15 @@ impl AnvilRuntime {
                         );
                         t.requested_model = live_snap.requested_model.clone();
                         t.effective_permissions = live_snap.effective_permissions.clone();
-                        t.status = ThreadStatus::Busy;
+                        t.active_tool = live_snap.active_tool.clone();
+                        t.active_turn_id = live_snap.active_turn_id.clone();
+                        t.provider_backoff = live_snap.provider_backoff.clone();
+                        t.paired_state = live_snap.paired_state.clone();
+                        t.status = if t.provider_backoff.is_some() {
+                            ThreadStatus::Waiting
+                        } else {
+                            ThreadStatus::Busy
+                        };
                         t.active_work_ids = lease.claimed_work_ids.clone();
                         t.rolling_summary = live_snap.rolling_summary.clone();
                         let _ = self.registry().upsert_thread(t).await;
@@ -11337,6 +11502,9 @@ impl AnvilRuntime {
                     }
                 }
                 for wid in candidate_work_ids {
+                    if !still_valid_leader() {
+                        return;
+                    }
                     if adopted_work_ids.contains(&(proj.id.clone(), wid.clone())) {
                         continue;
                     }
@@ -11388,6 +11556,9 @@ impl AnvilRuntime {
 
                 // H8: Also reconcile any stale Busy/Waiting thread rows that have no live busy
                 // process (skipping remote owners protected by startup grace or probe failure).
+                if !still_valid_leader() {
+                    return;
+                }
                 if let Ok(threads) = self.registry().list_threads(&proj.id).await {
                     for mut t in threads {
                         let t_wid = if t.worker_id.is_local() {
@@ -11415,6 +11586,9 @@ impl AnvilRuntime {
             }
         }
 
+        if !still_valid_leader() {
+            return;
+        }
         if defer_remote_owners {
             *self.deferred_startup_remote_owners.lock().await = deferred_remote_owners;
         } else {
@@ -11423,6 +11597,9 @@ impl AnvilRuntime {
 
         // Abort any orphaned live busy processes that have NO matching adopted open lease!
         for ((pid, wid, hk), _) in live_busy {
+            if !still_valid_leader() {
+                return;
+            }
             if !adopted_keys.contains(&(pid.clone(), wid.clone(), hk)) {
                 let target_wid = if wid == self_nid {
                     WorkerId::local()
@@ -11433,15 +11610,27 @@ impl AnvilRuntime {
             }
         }
 
+        if !still_valid_leader() {
+            return;
+        }
         // H5: Rehydrate surviving open `BuilderHarness` prompts into `pending_builder_questions`
         // and expire any orphaned prompts whose lease was released or is absent.
         self.rehydrate_pending_builder_questions().await;
 
+        if !still_valid_leader() {
+            return;
+        }
         // M2: Recover interrupted in-flight `OneShot` schedules and pre-boot `Dispatched`
         // `GoalDispatch`es so restart/failover never silently drops or permanently wedges them.
         let _ = self.reconcile_recovered_one_shot_schedules().await;
+        if !still_valid_leader() {
+            return;
+        }
         let _ = self.reconcile_pre_boot_goal_dispatches().await;
 
+        if !still_valid_leader() {
+            return;
+        }
         // C6: Flush all ProjectRegistry events emitted above into `daemon_events` before returning.
         self.flush_project_events().await;
     }
@@ -12122,16 +12311,30 @@ impl AnvilRuntime {
         }
 
         let is_admin = AuthScope::set_allows(caller_scopes, AuthScope::Admin);
-        // H6: Exclude scope-exempt and read-only (`View`) ops from idempotency cache, and scope
-        // storage keys by `(op_kind, required_scope, caller_device_or_admin)` so lower-privilege
-        // or different callers can never read or poison another principal's cached response.
-        let scoped_idem = if !is_scope_exempt && needed_scope != AuthScope::View {
-            frame
+        // H6 / H3: Exclude scope-exempt and read-only (`View`) ops from idempotency cache, cap
+        // raw key length, compute a SHA-256 request-parameter digest to detect conflicting reuse,
+        // and scope storage keys by `(op_kind, required_scope, caller_device_or_admin)`.
+        let scoped_idem: Option<(String, String)> = if !is_scope_exempt
+            && needed_scope != AuthScope::View
+        {
+            match frame
                 .idempotency_key
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(|raw| {
+            {
+                Some(raw) if raw.len() > MAX_IDEMPOTENCY_KEY_LEN => {
+                    return DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(
+                            WireErrorCode::InvalidRequest,
+                            format!(
+                                "idempotency_key exceeds maximum length of {MAX_IDEMPOTENCY_KEY_LEN} bytes"
+                            ),
+                        ),
+                    );
+                }
+                Some(raw) => {
                     let principal = caller_device_id
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
@@ -12143,31 +12346,60 @@ impl AnvilRuntime {
                                 "anon".to_string()
                             }
                         });
-                    format!(
+                    let storage_key = format!(
                         "v2|{}|{}|{}|{}",
                         frame.request.op_name(),
                         needed_scope.as_str(),
                         principal,
                         raw
-                    )
-                })
+                    );
+                    let req_bytes =
+                        serde_json::to_vec(&frame.request).unwrap_or_default();
+                    let req_digest = crate::readiness::sha256_hex(&req_bytes);
+                    Some((storage_key, req_digest))
+                }
+                None => None,
+            }
         } else {
             None
         };
 
-        // Check idempotency cache before performing any mutating work.
-        if let Some(ref idem_storage_key) = scoped_idem
-            && let Ok(Some(cached)) = self.daemon_store.get_idempotency(idem_storage_key)
+        let check_cached_idem = |key: &str, req_digest: &str| -> Option<DaemonWireFrame> {
+            match self.daemon_store.get_idempotency_entry(key) {
+                Ok(Some((cached, stored_digest))) => {
+                    if let Some(ref d) = stored_digest
+                        && d != req_digest
+                    {
+                        Some(DaemonWireFrame::err(
+                            req_id.clone(),
+                            WireError::new(
+                                WireErrorCode::Conflict,
+                                "idempotency_key reused with different request parameters",
+                            ),
+                        ))
+                    } else {
+                        Some(retag_cached_response(cached, req_id.clone()))
+                    }
+                }
+                _ => None,
+            }
+        };
+
+        // Check durable idempotency cache (outside any StdMutex) before performing mutating work.
+        if let Some((ref idem_storage_key, ref req_digest)) = scoped_idem
+            && let Some(resp) = check_cached_idem(idem_storage_key, req_digest)
         {
-            return retag_cached_response(cached, req_id);
+            return resp;
         }
+
+        let needs_leader = request_requires_leader(&frame.request);
 
         // ANV-07: Enforce continuing quorum lease authority before executing any leader-routed write.
         if self.leadership.enforce_leader_lease() {
             self.suspend_conflicting_execution().await;
             self.notify_leadership_changed().await;
         }
-        if request_requires_leader(&frame.request) && !self.leadership.is_writable_leader() {
+        if needs_leader && !self.leadership.is_writable_leader() {
             let health = self.leadership.cluster_health();
             let detail = if health.is_degraded() {
                 format!(
@@ -12188,51 +12420,101 @@ impl AnvilRuntime {
             );
         }
 
-        // H6: Leader-side in-flight coalescing map so concurrent retries sharing an idempotency
-        // key execute exactly once and all receive the identical response.
+        // H6 / H3: Leader-side in-flight coalescing map with zero DB I/O under `StdMutex`,
+        // leader-authority re-check on every retry iteration, and parameter-digest conflict check.
         let mut in_flight_guard: Option<InFlightIdemGuard> = None;
-        if let Some(ref idem_storage_key) = scoped_idem {
+        if let Some((ref idem_storage_key, ref req_digest)) = scoped_idem {
             loop {
-                let maybe_waiter = {
+                // Re-check leader lease authority on every coalescing retry (e.g. if previous owner
+                // dropped due to demotion or reset).
+                if self.leadership.enforce_leader_lease() {
+                    self.suspend_conflicting_execution().await;
+                    self.notify_leadership_changed().await;
+                }
+                if needs_leader && !self.leadership.is_writable_leader() {
+                    return DaemonWireFrame::err(
+                        req_id,
+                        WireError::not_leader(
+                            self.leadership.leader_addr(),
+                            format!(
+                                "node '{}' lost writable leadership while awaiting idempotency slot",
+                                self.identity.node_id
+                            ),
+                        ),
+                    );
+                }
+
+                // Durable DB lookup strictly OUTSIDE `in_flight_idempotency.lock()` (`StdMutex`).
+                if let Some(resp) = check_cached_idem(idem_storage_key, req_digest) {
+                    return resp;
+                }
+
+                enum SlotAction {
+                    Acquired,
+                    Wait(tokio::sync::watch::Receiver<Option<DaemonWireFrame>>),
+                    DigestConflict,
+                }
+                let action = {
                     let mut map = self
                         .in_flight_idempotency
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    if let Ok(Some(cached)) = self.daemon_store.get_idempotency(idem_storage_key) {
-                        return retag_cached_response(cached, req_id);
-                    }
-                    if let Some(existing_tx) = map.get(idem_storage_key) {
-                        Some(existing_tx.subscribe())
+                    if let Some((existing_digest, existing_tx)) = map.get(idem_storage_key) {
+                        if existing_digest != req_digest {
+                            SlotAction::DigestConflict
+                        } else {
+                            SlotAction::Wait(existing_tx.subscribe())
+                        }
                     } else {
                         let (tx, _rx) = tokio::sync::watch::channel(None);
-                        map.insert(idem_storage_key.clone(), tx.clone());
+                        map.insert(idem_storage_key.clone(), (req_digest.clone(), tx.clone()));
                         in_flight_guard = Some(InFlightIdemGuard {
                             map: Arc::clone(&self.in_flight_idempotency),
                             key: idem_storage_key.clone(),
                             tx: Some(tx),
                         });
-                        None
+                        SlotAction::Acquired
                     }
                 };
-                match maybe_waiter {
-                    None => break,
-                    Some(mut rx) => {
+
+                match action {
+                    SlotAction::DigestConflict => {
+                        return DaemonWireFrame::err(
+                            req_id,
+                            WireError::new(
+                                WireErrorCode::Conflict,
+                                "idempotency_key reused concurrently with different request parameters",
+                            ),
+                        );
+                    }
+                    SlotAction::Acquired => {
+                        // Post-acquisition durable check (outside StdMutex) closes the narrow
+                        // window where a prior owner committed to DB right before we inserted.
+                        if let Some(resp) = check_cached_idem(idem_storage_key, req_digest) {
+                            if let Some(guard) = in_flight_guard.take() {
+                                if matches!(&resp, DaemonWireFrame::Response { ok: true, .. }) {
+                                    guard.finish(resp.clone());
+                                }
+                            }
+                            return resp;
+                        }
+                        break;
+                    }
+                    SlotAction::Wait(mut rx) => {
                         if let Ok(val) = rx.wait_for(|v| v.is_some()).await
                             && let Some(frame) = val.as_ref()
                         {
                             return retag_cached_response(frame.clone(), req_id);
                         }
-                        // Owner dropped without delivering (panic/cancel); re-check durable cache & retry.
-                        if let Ok(Some(cached)) =
-                            self.daemon_store.get_idempotency(idem_storage_key)
-                        {
-                            return retag_cached_response(cached, req_id);
-                        }
+                        // Owner dropped without delivering (panic/cancel/demotion/reset); loop back
+                        // to re-verify leader lease and durable cache cleanly.
                     }
                 }
             }
         }
 
+        let exec_term = self.leadership.current_term();
+        let exec_epoch = self.state_epoch();
         let response = self
             .dispatch_request_inner(
                 &req_id,
@@ -12244,9 +12526,14 @@ impl AnvilRuntime {
             )
             .await;
 
-        if let Some(ref idem_storage_key) = scoped_idem
+        let still_valid_for_idem = (!needs_leader || self.leadership.is_writable_leader())
+            && self.leadership.current_term() == exec_term
+            && self.state_epoch() == exec_epoch;
+        if let Some((ref idem_storage_key, ref req_digest)) = scoped_idem
+            && still_valid_for_idem
             && matches!(&response, DaemonWireFrame::Response { ok: true, .. })
-            && let Ok(response_json) = serde_json::to_string(&response)
+            && let Ok(response_json) =
+                DaemonStore::encode_idempotency_envelope(&response, req_digest)
         {
             if self
                 .daemon_store
@@ -12262,7 +12549,9 @@ impl AnvilRuntime {
         }
 
         if let Some(guard) = in_flight_guard {
-            guard.finish(response.clone());
+            if still_valid_for_idem {
+                guard.finish(response.clone());
+            }
         }
 
         response
@@ -12824,8 +13113,16 @@ impl AnvilRuntime {
                         // project- and work-item-linked placements in `FeederDispatched` / `ReassignMachine`).
                         if is_user_msg && target_worker.is_some() {
                             let rt_place = self.clone();
+                            let start_term = self.leadership.current_term();
+                            let start_epoch = self.state_epoch();
                             let target_w = target_worker.clone();
-                            tokio::spawn(async move {
+                            self.spawn_tracked_control_plane_task(async move {
+                                if !rt_place.leadership().is_writable_leader()
+                                    || rt_place.leadership().current_term() != start_term
+                                    || rt_place.state_epoch() != start_epoch
+                                {
+                                    return;
+                                }
                                 let _ = rt_place
                                     .evaluate_and_record_placement(
                                         None,
@@ -17949,6 +18246,21 @@ impl AnvilRuntime {
         force_full_replace: bool,
     ) -> Result<()> {
         let _lifecycle = self.lifecycle_lock.lock().await;
+        // C3: Fail closed inside `lifecycle_lock` if this node is currently Leader or if the
+        // snapshot originated from an older election term, preventing in-flight follower pulls
+        // from ever overwriting newly elected Leader commits.
+        if self.leadership.is_leader() {
+            return Err(RuntimeError::Conflict(
+                "refusing to apply follower snapshot while node holds leadership".to_string(),
+            ));
+        }
+        let current_term = self.leadership.current_term();
+        if snapshot.term < current_term {
+            return Err(RuntimeError::Conflict(format!(
+                "refusing stale follower snapshot from term {} < current term {}",
+                snapshot.term, current_term
+            )));
+        }
         let local_head = self.head_cursor();
         let local_epoch = self.state_epoch();
         let (local_profile_id, _) = self.profiles.active_profile_info();
@@ -18181,6 +18493,26 @@ impl AnvilRuntime {
     /// Apply one replicated `(term, seq)` event from the Leader onto a Follower peer's local stores.
     /// Returns `Ok(true)` if newly applied.
     pub async fn apply_replicated_event(&self, envelope: DaemonEventEnvelope) -> Result<bool> {
+        // C3: Fail closed if this node holds leadership or is frozen pending divergence
+        // reconciliation, or if a higher-seq event carries a lower term than our applied head.
+        if self.leadership.is_leader() {
+            return Err(RuntimeError::Conflict(
+                "refusing to apply replicated event while node holds leadership".to_string(),
+            ));
+        }
+        if self.leadership.pending_reconciliation().is_some() {
+            return Err(RuntimeError::Conflict(
+                "refusing to apply replicated event while partition reconciliation is pending"
+                    .to_string(),
+            ));
+        }
+        let local_head = self.head_cursor();
+        if envelope.cursor.seq > local_head.seq && envelope.cursor.term < local_head.term {
+            return Err(RuntimeError::Conflict(format!(
+                "refusing stale replicated event seq={} from term {} < local head term {}",
+                envelope.cursor.seq, envelope.cursor.term, local_head.term
+            )));
+        }
         let inserted = self.daemon_store.insert_replicated_event(&envelope)?;
         if !inserted {
             return Ok(false);
@@ -19138,11 +19470,17 @@ impl AnvilRuntime {
         Ok(true)
     }
 
-    /// Gracefully stop background loops, tracked Agent Hall tasks, local builder subprocesses, and drain ingress.
+    /// Gracefully stop background loops, tracked Agent Hall & control-plane tasks, local builder
+    /// subprocesses, and drain ingress.
     pub async fn shutdown(&self) {
         let aborted_hall = self.agent_hall_tasks.abort_all();
-        if aborted_hall > 0 {
-            tracing::info!(aborted_hall, "aborted tracked Agent Hall tasks on shutdown");
+        let aborted_cp = self.control_plane_tasks.abort_all();
+        if aborted_hall > 0 || aborted_cp > 0 {
+            tracing::info!(
+                aborted_hall,
+                aborted_cp,
+                "aborted tracked Agent Hall and control-plane tasks on shutdown"
+            );
         }
         self.workers().shutdown_all_local_projects().await;
         let _ = self.ingress().shutdown().await;
@@ -20022,12 +20360,20 @@ impl AnvilRuntime {
                                 )
                                 .await;
                         }
-                        if let Some(did) = quota_brief_dispatch_id {
+                        if let Some(did) = quota_brief_dispatch_id
+                            && rt_after.leadership.is_writable_leader()
+                            && rt_after.leadership.current_term() == turn_term
+                            && rt_after.state_epoch() == turn_epoch
+                        {
                             rt_after
                                 .reconcile_goal_dispatch_after_pm_turn(&did, &pid_after, outcome)
                                 .await;
                         }
-                        if let Some(req_id) = builder_q_req_id {
+                        if let Some(req_id) = builder_q_req_id
+                            && rt_after.leadership.is_writable_leader()
+                            && rt_after.leadership.current_term() == turn_term
+                            && rt_after.state_epoch() == turn_epoch
+                        {
                             // Fail-safe: if the PM turn finished/errored without resolving or
                             // proxying the builder's blocking question, surface it directly to the
                             // user in Chat so the coding builder never deadlocks.
@@ -20039,7 +20385,7 @@ impl AnvilRuntime {
                     if durable {
                         specialist_turns.spawn(turn);
                     } else {
-                        tokio::spawn(turn);
+                        rt.spawn_tracked_control_plane_task(turn);
                     }
                 }
             }));
@@ -22257,12 +22603,18 @@ impl AnvilRuntime {
             }));
         }
 
-        // 7. BurstPipeline consumer + CategorizerEvent forwarder.
+        // 7. BurstPipeline consumer + CategorizerEvent forwarder (H15: gated on writable leader,
+        //    term, and state_epoch so demoted/reset nodes never process bursts or emit stale events).
         if let Some(pipe) = pipeline {
             let rt_pipe = self.clone();
             let pipe_runner = pipe.clone();
             tasks.push(tokio::spawn(async move {
                 while let Some(burst) = burst_rx.recv().await {
+                    if !rt_pipe.leadership.is_writable_leader() {
+                        continue;
+                    }
+                    let burst_term = rt_pipe.leadership.current_term();
+                    let burst_epoch = rt_pipe.state_epoch();
                     let dest = burst
                         .messages
                         .last()
@@ -22271,7 +22623,14 @@ impl AnvilRuntime {
                     let msg_ids: Vec<String> =
                         burst.messages.iter().map(|m| m.id.to_string()).collect();
                     rt_pipe.record_burst_destination(&burst.id.to_string(), dest.clone(), msg_ids.clone());
-                    match pipe_runner.process_burst(&burst).await {
+                    let res = pipe_runner.process_burst(&burst).await;
+                    if !rt_pipe.leadership.is_writable_leader()
+                        || rt_pipe.leadership.current_term() != burst_term
+                        || rt_pipe.state_epoch() != burst_epoch
+                    {
+                        continue;
+                    }
+                    match res {
                         Ok(processed) => {
                             // If every clause was silent (e.g. DroppedFluff) and nothing was published
                             // onto OutboundChatBus, explicitly return chat activity to Idle so the
@@ -22330,6 +22689,9 @@ impl AnvilRuntime {
             let rt = self.clone();
             tasks.push(tokio::spawn(async move {
                 while let Some(burst) = burst_rx.recv().await {
+                    if !rt.leadership.is_writable_leader() {
+                        continue;
+                    }
                     let dest = burst
                         .messages
                         .last()
@@ -23890,11 +24252,11 @@ impl AnvilRuntime {
             let reason = trigger_reason.to_string();
             let rid = run_id.clone();
             let _sched_guard = self.in_flight_schedules.acquire(ops_key);
-            tokio::spawn(async move {
+            self.spawn_tracked_control_plane_task(async move {
                 let _sched_guard = _sched_guard;
                 let (ev_tx, mut ev_rx) = broadcast::channel::<CategorizerEvent>(128);
                 let rt_fwd = rt.clone();
-                let fwd_task = tokio::spawn(async move {
+                let fwd_task = AbortOnDropHandle::new(tokio::spawn(async move {
                     loop {
                         match ev_rx.recv().await {
                             Ok(ev) => rt_fwd.forward_categorizer_event(ev),
@@ -23904,7 +24266,7 @@ impl AnvilRuntime {
                             Err(broadcast::error::RecvError::Closed) => break,
                         }
                     }
-                });
+                }));
 
                 let mut global_context = rt.registry().global_context().await.unwrap_or_default();
                 global_context.nodes = rt.cluster_node_summaries().await;
@@ -24039,7 +24401,7 @@ impl AnvilRuntime {
                 }
 
                 drop(ev_tx);
-                let _ = fwd_task.await;
+                fwd_task.finish().await;
             });
         }
         run_id
@@ -25615,7 +25977,7 @@ impl ProjectSystemOpsPort for RuntimeProjectSystemOpsBridge {
             let target_hint = req.target_node.clone();
             let pkt_id = packet_id.clone();
 
-            tokio::spawn(async move {
+            self.runtime.spawn_tracked_control_plane_task(async move {
                 let outcome = Self::run_ops_once(
                     runtime.clone(),
                     ops_agent,
@@ -25923,6 +26285,9 @@ impl AnvilRuntime {
     }
 
     async fn ensure_builder_question_proxied_if_still_triaging(&self, request_id: &str) {
+        if !self.leadership.is_writable_leader() {
+            return;
+        }
         let still_triaging = self
             .pending_builder_questions
             .lock()
@@ -26593,10 +26958,18 @@ impl AnvilRuntime {
                 });
             }
             let rt_clone = self.clone();
+            let start_term = self.leadership.current_term();
+            let start_epoch = self.state_epoch();
             let prompt_clone = prompt.clone();
             let answer_payload = formatted_agent.clone();
             let dest_clone = dest.clone();
-            tokio::spawn(async move {
+            self.spawn_tracked_control_plane_task(async move {
+                if !rt_clone.leadership().is_writable_leader()
+                    || rt_clone.leadership().current_term() != start_term
+                    || rt_clone.state_epoch() != start_epoch
+                {
+                    return;
+                }
                 let summary_line = prompt_clone
                     .summary
                     .as_deref()
@@ -31091,6 +31464,7 @@ mod builder_error_tests {
             Vec::new(),
         );
         waiting_lease.state = LeaseState::WaitingForUser;
+        waiting_lease.owned_paths = vec!["backend/**".into()];
         waiting_lease.created_at = old_ts;
         waiting_lease.updated_at = old_ts;
         rt.registry().store().upsert_lease(&waiting_lease).await.unwrap();
@@ -31136,6 +31510,7 @@ mod builder_error_tests {
             Vec::new(),
         );
         neg_lease.state = LeaseState::Negotiating;
+        neg_lease.owned_paths = vec!["frontend/**".into()];
         neg_lease.created_at = old_ts;
         neg_lease.updated_at = old_ts;
         rt.registry().store().upsert_lease(&neg_lease).await.unwrap();
@@ -31685,6 +32060,707 @@ mod builder_error_tests {
         rt.checkpoint_wal_for_shutdown().await;
         rt.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn phase_b_c3_apply_snapshot_and_replicated_event_fail_closed_on_leader_and_stale_term() {
+        let leader = AnvilRuntime::start(AnvilRuntimeConfig {
+            node_id: Some("node-c3-leader".into()),
+            node_label: Some("c3-leader".into()),
+            enable_live_llm: false,
+            ..AnvilRuntimeConfig::default()
+        })
+        .await
+        .unwrap();
+        assert!(leader.leadership().is_leader());
+
+        let snap = leader.export_snapshot().await.unwrap();
+        // C3: Active Leader must reject follower snapshot application.
+        assert!(
+            leader.apply_snapshot_with_options(snap.clone(), false).await.is_err(),
+            "C3: Leader must refuse apply_snapshot_with_options"
+        );
+        // C3: Active Leader must reject replicated events.
+        let ev = DaemonEventEnvelope {
+            cursor: EventCursor::new(leader.leadership().current_term(), 99),
+            origin_node: NodeId::new("node-other"),
+            timestamp: Utc::now(),
+            topic: anvil_protocol::SubscriptionTopic::Cluster,
+            destination: None,
+            event: DaemonEvent::RuntimeReset,
+        };
+        assert!(
+            leader.apply_replicated_event(ev.clone()).await.is_err(),
+            "C3: Leader must refuse apply_replicated_event"
+        );
+
+        // Follower at term 5 must reject stale snapshot from term 4 and accept term 5.
+        let follower = AnvilRuntime::start(AnvilRuntimeConfig {
+            node_id: Some("node-c3-follower".into()),
+            node_label: Some("c3-follower".into()),
+            static_peers: vec!["http://127.0.0.1:4180".into()],
+            enable_live_llm: false,
+            ..AnvilRuntimeConfig::default()
+        })
+        .await
+        .unwrap();
+        let (hb, _) = follower.leadership().handle_heartbeat(
+            anvil_protocol::PeerHeartbeatRequest {
+                term: 5,
+                leader_id: NodeId::new("node-c3-leader"),
+                leader_label: "c3-leader".into(),
+                leader_addr: "http://127.0.0.1:4180".into(),
+                head_cursor: EventCursor::new(5, 1),
+                known_peers: Vec::new(),
+                leader_harnesses: Vec::new(),
+                mesh_provider: None,
+                leader_platform: NodePlatform::default(),
+                state_epoch: 0,
+                quorum_size: 1,
+                lease_duration_ms: 4_000,
+                leader_build: None,
+                staged_releases: Vec::new(),
+                auto_update_enabled: None,
+            },
+            follower.head_cursor(),
+            None,
+        );
+        assert!(hb.accepted);
+
+        let mut stale_snap = snap.clone();
+        stale_snap.term = 4;
+        assert!(
+            follower.apply_snapshot_with_options(stale_snap, false).await.is_err(),
+            "C3: Follower at term 5 must refuse stale snapshot from term 4"
+        );
+        let mut current_snap = snap;
+        current_snap.term = 5;
+        follower
+            .apply_snapshot_with_options(current_snap, false)
+            .await
+            .expect("C3: Follower at term 5 should accept term 5 snapshot");
+
+        leader.shutdown().await;
+        follower.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn phase_b_h3_idempotency_digest_conflict_key_cap_ttl_and_reset_clear() {
+        let rt = AnvilRuntime::start(AnvilRuntimeConfig {
+            node_id: Some("node-h3".into()),
+            node_label: Some("h3".into()),
+            enable_live_llm: false,
+            ..AnvilRuntimeConfig::default()
+        })
+        .await
+        .unwrap();
+        let pid = ProjectId::new("h3-proj");
+        rt.registry()
+            .register_project(Project::new(pid.clone(), "H3 Proj"))
+            .await
+            .unwrap();
+
+        // 1. Over-length idempotency key (> 256 bytes) rejected with InvalidRequest.
+        let too_long = "k".repeat(MAX_IDEMPOTENCY_KEY_LEN + 1);
+        let over_resp = rt
+            .execute_request(
+                ClientRequestFrame {
+                    request_id: "r-long".into(),
+                    idempotency_key: Some(too_long),
+                    request: ClientRequest::EnqueueWork {
+                        project_id: pid.to_string(),
+                        title: "T".into(),
+                        prompt: "P".into(),
+                        priority: 1,
+                    },
+                },
+                true,
+            )
+            .await;
+        assert!(matches!(
+            over_resp,
+            DaemonWireFrame::Response {
+                ok: false,
+                error: Some(ref e),
+                ..
+            } if e.code == WireErrorCode::InvalidRequest
+        ));
+
+        // 2. First request succeeds; identical retry returns cached ok; different parameters return Conflict!
+        let r1 = rt
+            .execute_request(
+                ClientRequestFrame {
+                    request_id: "r-1".into(),
+                    idempotency_key: Some("idem-h3-key".into()),
+                    request: ClientRequest::EnqueueWork {
+                        project_id: pid.to_string(),
+                        title: "Alpha".into(),
+                        prompt: "Do alpha".into(),
+                        priority: 5,
+                    },
+                },
+                true,
+            )
+            .await;
+        assert!(matches!(r1, DaemonWireFrame::Response { ok: true, .. }));
+
+        let r2_same = rt
+            .execute_request(
+                ClientRequestFrame {
+                    request_id: "r-2".into(),
+                    idempotency_key: Some("idem-h3-key".into()),
+                    request: ClientRequest::EnqueueWork {
+                        project_id: pid.to_string(),
+                        title: "Alpha".into(),
+                        prompt: "Do alpha".into(),
+                        priority: 5,
+                    },
+                },
+                true,
+            )
+            .await;
+        assert!(matches!(r2_same, DaemonWireFrame::Response { ok: true, .. }));
+
+        let r3_diff = rt
+            .execute_request(
+                ClientRequestFrame {
+                    request_id: "r-3".into(),
+                    idempotency_key: Some("idem-h3-key".into()),
+                    request: ClientRequest::EnqueueWork {
+                        project_id: pid.to_string(),
+                        title: "Beta-DIFFERENT".into(),
+                        prompt: "Do beta".into(),
+                        priority: 5,
+                    },
+                },
+                true,
+            )
+            .await;
+        assert!(
+            matches!(
+                r3_diff,
+                DaemonWireFrame::Response {
+                    ok: false,
+                    error: Some(ref e),
+                    ..
+                } if e.code == WireErrorCode::Conflict
+            ),
+            "H3: reusing idempotency_key with different request parameters must return Conflict, got {r3_diff:?}"
+        );
+
+        // 3. 7-day TTL enforced directly in `get_idempotency` even before maintenance pass runs.
+        let old_ts = (Utc::now() - chrono::Duration::days(8)).to_rfc3339();
+        let valid_json = serde_json::to_string(&r1).unwrap();
+        rt.store()
+            .restore_idempotency_keys(&[crate::event_log::StoredIdempotencyRow {
+                key: "expired-8d-key".into(),
+                response_json: valid_json,
+                created_at: old_ts,
+            }])
+            .unwrap();
+        assert!(
+            rt.store().get_idempotency("expired-8d-key").unwrap().is_none(),
+            "H3: get_idempotency must enforce 7-day TTL"
+        );
+
+        rt.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn phase_b_h13_h15_efficiency_fencing_control_plane_abort_and_modify_scope_conflict() {
+        // 1. Follower fences Efficiency Architect and sidecar error notifications.
+        let follower = AnvilRuntime::start(AnvilRuntimeConfig {
+            node_id: Some("node-h13-f".into()),
+            node_label: Some("h13-f".into()),
+            static_peers: vec!["http://127.0.0.1:4180".into()],
+            enable_live_llm: false,
+            ..AnvilRuntimeConfig::default()
+        })
+        .await
+        .unwrap();
+        assert!(!follower.is_writable_leader());
+        let err = follower
+            .invoke_efficiency_architect(crate::efficiency_architect::EfficiencyArchitectRequest {
+                call_id: "eff-1".into(),
+                directive: "audit".into(),
+                project_id: None,
+                error_context: None,
+                hop_depth: 0,
+                visited_chain: Vec::new(),
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not writable leader"));
+
+        crate::efficiency_architect::maybe_notify_efficiency_architect_on_error(
+            &follower,
+            "system_ops",
+            Some("proj-x".into()),
+            "boom".into(),
+        );
+        assert_eq!(
+            follower.active_control_plane_task_count(),
+            0,
+            "H13: non-leader must not spawn Efficiency Architect sidecar tasks"
+        );
+        follower.shutdown().await;
+
+        // 2. H15: Tracked control-plane tasks abort cleanly on suspend_conflicting_execution & reset.
+        let leader = AnvilRuntime::start(AnvilRuntimeConfig {
+            node_id: Some("node-h15-l".into()),
+            node_label: Some("h15-l".into()),
+            enable_live_llm: false,
+            ..AnvilRuntimeConfig::default()
+        })
+        .await
+        .unwrap();
+        leader.spawn_tracked_control_plane_task(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        assert_eq!(leader.active_control_plane_task_count(), 1);
+        leader.suspend_conflicting_execution().await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            leader.active_control_plane_task_count(),
+            0,
+            "H15: suspend_conflicting_execution must abort tracked control-plane tasks"
+        );
+
+        // 3. C4: ModifyScope propagating DB conflict error when widening into a sibling lease.
+        let pid = ProjectId::new("h15-c4-proj");
+        leader
+            .registry()
+            .register_project(Project::new(pid.clone(), "H15 C4"))
+            .await
+            .unwrap();
+        let mut l1 = StackLease::new(
+            "lease-m-1",
+            pid.clone(),
+            "thr-1",
+            WorkerId::local(),
+            HarnessKind::Codex,
+            1,
+            vec![],
+        );
+        l1.owned_paths = vec!["backend/**".into()];
+        let mut l2 = StackLease::new(
+            "lease-m-2",
+            pid.clone(),
+            "thr-2",
+            WorkerId::local(),
+            HarnessKind::Agy,
+            1,
+            vec![],
+        );
+        l2.owned_paths = vec!["frontend/**".into()];
+        leader.registry().upsert_lease(l1).await.unwrap();
+        leader.registry().upsert_lease(l2).await.unwrap();
+
+        let widen_res = leader
+            .execute_intervention(anvil_protocol::InterventionActionDto::ModifyScope {
+                project_id: pid.to_string(),
+                work_item_id: None,
+                prompt_override: None,
+                priority: None,
+                owned_paths: Some(vec!["frontend/**".into(), "backend/**".into()]),
+                access: None,
+            })
+            .await;
+        assert!(
+            matches!(widen_res, Err(RuntimeError::Conflict(_))),
+            "C4: ModifyScope must propagate Conflict when widening overlaps sibling ReadWrite lease, got {widen_res:?}"
+        );
+        leader.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn phase_b_m4_atomic_goal_dispatch_retry_cas_stage_cap_and_question_admission() {
+        let store = Arc::new(DaemonStore::open_in_memory().unwrap());
+        let now = Utc::now();
+        let goal = GlobalGoalDto {
+            id: "goal-m4".into(),
+            title: "M4 Goal".into(),
+            description: "desc".into(),
+            kind: anvil_protocol::GlobalGoalKind::Evergreen,
+            status: GlobalGoalStatus::Active,
+            priority: 5,
+            target_projects: vec!["proj-m4".into()],
+            excluded_projects: vec![],
+            preferred_providers: vec![],
+            preferred_harnesses: vec![],
+            autonomy: GoalAutonomyMode::PreFlightVeto,
+            cooldown_secs: 600,
+            last_dispatched_at: None,
+            dispatch_count: 0,
+            completed_count: 0,
+            vetoed_count: 0,
+            created_at: now,
+            updated_at: now,
+            progress_notes: vec![],
+        };
+        store.upsert_global_goal(goal).unwrap();
+
+        let mk_disp = |id: &str, proj: &str, status: GoalDispatchStatus| GoalDispatchDto {
+            id: id.into(),
+            goal_id: "goal-m4".into(),
+            goal_title: "M4 Goal".into(),
+            project_id: proj.into(),
+            title: format!("Dispatch {id}"),
+            prompt: "p".into(),
+            provider: "openai-codex".into(),
+            window_id: None,
+            required_harness: "codex".into(),
+            required_model: None,
+            rationale: "r".into(),
+            status,
+            created_at: now,
+            execute_at: None,
+            dispatched_at: None,
+            resolved_at: None,
+            resolution_note: None,
+            signal_id: None,
+            work_item_id: None,
+            remaining_percent_at_plan: None,
+            reset_after_secs_at_plan: None,
+            pacing_mode: None,
+            urgency_score: None,
+            entropy_posture: None,
+            pm_outcome: None,
+            dispatch_mode: anvil_protocol::QuotaDispatchMode::PmReviewBrief,
+            target_agent_profile_id: None,
+            origin: None,
+        };
+
+        // 1. Atomic Failed -> PendingVeto CAS allows strictly ONE winner across concurrent retries!
+        let failed = mk_disp("gd-m4-fail", "proj-m4", GoalDispatchStatus::Failed);
+        store.upsert_goal_dispatch(&failed).unwrap();
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let st = Arc::clone(&store);
+            handles.push(tokio::task::spawn_blocking(move || {
+                st.atomic_retry_failed_goal_dispatch("gd-m4-fail", now)
+            }));
+        }
+        let mut ok_count = 0usize;
+        let mut err_count = 0usize;
+        for h in handles {
+            match h.await.unwrap() {
+                Ok(d) => {
+                    assert_eq!(d.status, GoalDispatchStatus::PendingVeto);
+                    ok_count += 1;
+                }
+                Err(_) => err_count += 1,
+            }
+        }
+        assert_eq!(ok_count, 1, "M4: exactly one concurrent retry CAS must win");
+        assert_eq!(err_count, 5);
+
+        // 2. Atomic stage_goal_dispatch enforces max_concurrent=2 inside IMMEDIATE tx.
+        let d2 = mk_disp("gd-m4-2", "proj-m4-b", GoalDispatchStatus::PendingVeto);
+        store.stage_goal_dispatch_atomic(&d2, 2, now).unwrap();
+        let d3_over_cap = mk_disp("gd-m4-3", "proj-m4-c", GoalDispatchStatus::PendingVeto);
+        assert!(
+            matches!(
+                store.stage_goal_dispatch_atomic(&d3_over_cap, 2, now),
+                Err(RuntimeError::Conflict(_))
+            ),
+            "M4: stage_goal_dispatch_atomic must reject exceeding max_concurrent cap"
+        );
+
+        // 3. Concurrent admit_question_prompt produces strictly 1 open row in DB.
+        let mut q_handles = Vec::new();
+        for i in 0..8 {
+            let st = Arc::clone(&store);
+            q_handles.push(tokio::task::spawn_blocking(move || {
+                let qp = QuestionPromptDto {
+                    prompt_id: format!("qp-m4-{i}"),
+                    source: QuestionPromptSource::AnvilAgent,
+                    title: "Deploy target".into(),
+                    summary: Some("Choose environment".into()),
+                    project_id: Some("proj-m4".into()),
+                    harness: None,
+                    worker_id: None,
+                    thread_id: None,
+                    destination: Some("local_chat".into()),
+                    topic_key: Some("deploy_target".into()),
+                    fingerprint: None,
+                    superseded_by: None,
+                    questions: vec![StructuredQuestionDto {
+                        id: "q1".into(),
+                        header: None,
+                        question: "Which env?".into(),
+                        options: vec![],
+                        multi_select: false,
+                        allow_other: true,
+                        is_secret: false,
+                    }],
+                    status: QuestionPromptStatus::Pending,
+                    answers: vec![],
+                    resolved_by: None,
+                    created_at: now,
+                    resolved_at: None,
+                    origin_voice_call_id: None,
+                    origin_voice_excerpt: None,
+                };
+                crate::inbox_ingress::admit_question_prompt(&st, qp, 12, now)
+            }));
+        }
+        let mut admitted_new = 0usize;
+        for h in q_handles {
+            if matches!(
+                h.await.unwrap().unwrap(),
+                crate::inbox_ingress::QuestionAdmissionResult::AdmittedNew(_)
+            ) {
+                admitted_new += 1;
+            }
+        }
+        assert_eq!(admitted_new, 1, "M4: strictly one concurrent admission may create a new card");
+        let open = store.list_question_prompts(Some("local_chat"), false).unwrap();
+        assert_eq!(open.len(), 1, "M4: concurrent admissions must not mint duplicate open cards");
+    }
+
+    #[tokio::test]
+    async fn phase_b_l3_takeover_adoption_preserves_backoff_waiting_and_turn_fields() {
+        use anvil_projects::{DEFAULT_MASTER_PAIR_SPEC, PairedHarnessState, ProviderBackoffState};
+        use anvil_workers::{
+            BuilderLaunchScope, BuilderUserInputResolution, CanonicalThreadEvent, DispatchMode,
+            ExternalSessionSummary, HarnessCapabilities, RawHarnessEmit, Result as WorkerResult,
+            ThreadSnapshot, WorkerHarnessAdapter, WorkspaceCheckResult, WorkspaceEvidence,
+        };
+        use async_trait::async_trait;
+
+        struct WaitingSnapAdapter {
+            worker_id: WorkerId,
+            snap: ThreadSnapshot,
+            events_tx: broadcast::Sender<CanonicalThreadEvent>,
+            raw_tx: broadcast::Sender<RawHarnessEmit>,
+        }
+        #[async_trait]
+        impl WorkerHarnessAdapter for WaitingSnapAdapter {
+            fn worker_id(&self) -> &WorkerId {
+                &self.worker_id
+            }
+            fn harness_kind(&self) -> HarnessKind {
+                self.snap.harness_kind
+            }
+            fn capabilities(&self) -> HarnessCapabilities {
+                HarnessCapabilities {
+                    harness_kind: self.snap.harness_kind,
+                    transport: "test".into(),
+                    contract_injection: "test".into(),
+                    native_follow_up_queue: false,
+                    supports_mid_turn_steer: true,
+                    native_plan_stream: false,
+                    side_thread_strategy: "mock".into(),
+                    default_model: "gpt-6.3-astra".into(),
+                    persist_external_sessions: None,
+                }
+            }
+            fn subscribe(&self) -> broadcast::Receiver<CanonicalThreadEvent> {
+                self.events_tx.subscribe()
+            }
+            fn subscribe_raw(&self) -> broadcast::Receiver<RawHarnessEmit> {
+                self.raw_tx.subscribe()
+            }
+            async fn verify_workspace(&self, _path: &str) -> WorkerResult<WorkspaceCheckResult> {
+                Ok(WorkspaceCheckResult {
+                    exists: true,
+                    is_git_repo: true,
+                    default_branch: Some("master".into()),
+                    git_remote: None,
+                })
+            }
+            async fn inspect_workspace_diff(&self, path: &str) -> WorkerResult<WorkspaceEvidence> {
+                Ok(WorkspaceEvidence {
+                    workspace_path: path.into(),
+                    exists: true,
+                    is_git_repo: true,
+                    branch: Some("master".into()),
+                    head_commit: None,
+                    status_short: String::new(),
+                    diff_stat: String::new(),
+                    changed_files: Vec::new(),
+                    recent_commits: Vec::new(),
+                    worktrees: Vec::new(),
+                })
+            }
+            async fn init_git_workspace(&self, path: &str) -> WorkerResult<WorkspaceBinding> {
+                Ok(WorkspaceBinding {
+                    worker_id: self.worker_id.clone(),
+                    path: path.to_string(),
+                    verified_git: true,
+                    default_branch: Some("master".into()),
+                    git_remote: None,
+                })
+            }
+            async fn sync_stack_contract(&self, _: &ProjectId, _: &str) -> WorkerResult<()> {
+                Ok(())
+            }
+            async fn configure_launch_scope(
+                &self,
+                _: &ProjectId,
+                _: BuilderLaunchScope,
+            ) -> WorkerResult<()> {
+                Ok(())
+            }
+            async fn consult_side_thread(
+                &self,
+                _: &WorkspaceBinding,
+                _: &str,
+                _: &str,
+            ) -> WorkerResult<String> {
+                Ok(String::new())
+            }
+            async fn discover_external_sessions(
+                &self,
+                _: &ProjectId,
+                _: &WorkspaceBinding,
+                _: usize,
+            ) -> WorkerResult<Vec<ExternalSessionSummary>> {
+                Ok(vec![])
+            }
+            async fn ensure_managed_thread(
+                &self,
+                pid: &ProjectId,
+                _: &WorkspaceBinding,
+                model: &str,
+            ) -> WorkerResult<TrackedThread> {
+                Ok(TrackedThread::new_managed(
+                    self.snap.thread_id.clone(),
+                    pid.clone(),
+                    self.worker_id.clone(),
+                    self.snap.harness_kind,
+                    self.snap.session_ref.clone(),
+                    model,
+                ))
+            }
+            async fn dispatch(
+                &self,
+                _: &ProjectId,
+                _: DispatchMode,
+                _: &str,
+            ) -> WorkerResult<String> {
+                Ok("turn-l3".into())
+            }
+            async fn respond_to_user_input(
+                &self,
+                _: &ProjectId,
+                _: &str,
+                _: BuilderUserInputResolution,
+            ) -> WorkerResult<()> {
+                Ok(())
+            }
+            async fn abort(&self, _: &ProjectId) -> WorkerResult<()> {
+                Ok(())
+            }
+            async fn clear_queue(&self, _: &ProjectId) -> WorkerResult<()> {
+                Ok(())
+            }
+            async fn thread_snapshot(&self, _: &ProjectId) -> WorkerResult<Option<ThreadSnapshot>> {
+                Ok(Some(self.snap.clone()))
+            }
+            async fn list_active_snapshots(&self) -> Vec<ThreadSnapshot> {
+                vec![self.snap.clone()]
+            }
+            async fn take_delta_since_last_check(
+                &self,
+                _: &ProjectId,
+            ) -> WorkerResult<Option<(String, ThreadSnapshot)>> {
+                Ok(None)
+            }
+            async fn shutdown_project(&self, _: &ProjectId) -> WorkerResult<()> {
+                Ok(())
+            }
+        }
+
+        let pid = ProjectId::new("l3-proj");
+        let backoff = ProviderBackoffState {
+            reason: "429 rate limited".into(),
+            attempt: Some(2),
+            max_attempts: Some(5),
+            retry_delay_ms: Some(30_000),
+            next_retry_at: Some(Utc::now() + chrono::Duration::seconds(30)),
+            updated_at: Utc::now(),
+        };
+        let spec = anvil_projects::MasterHarnessSpec::parse(DEFAULT_MASTER_PAIR_SPEC).unwrap();
+        let paired = PairedHarnessState::from_spec(&spec);
+        let live_snap = ThreadSnapshot {
+            project_id: pid.clone(),
+            thread_id: "thr-l3-live".into(),
+            worker_id: WorkerId::local(),
+            harness_kind: HarnessKind::Codex,
+            model: "gpt-6.3-astra".into(),
+            requested_model: Some("gpt-6.3-astra:high".into()),
+            effective_permissions: None,
+            session_ref: "sess-l3".into(),
+            is_busy: true,
+            active_turn_id: Some("turn-l3-42".into()),
+            provider_backoff: Some(backoff.clone()),
+            paired_state: Some(paired.clone()),
+            active_tool: Some("bash".into()),
+            pending_steering: 0,
+            pending_follow_up: 0,
+            tool_calls_since_start: 3,
+            input_tokens: 100,
+            output_tokens: 50,
+            cached_input_tokens: 0,
+            rolling_summary: "working".into(),
+            last_reasoning_summary: None,
+            last_assistant_text: None,
+            updated_at: Utc::now(),
+        };
+
+        let rt = AnvilRuntime::start(AnvilRuntimeConfig {
+            node_id: Some("node-l3".into()),
+            node_label: Some("l3".into()),
+            enable_live_llm: false,
+            ..AnvilRuntimeConfig::default()
+        })
+        .await
+        .unwrap();
+        let (events_tx, _) = broadcast::channel(8);
+        let (raw_tx, _) = broadcast::channel(8);
+        rt.workers()
+            .register(Arc::new(WaitingSnapAdapter {
+                worker_id: WorkerId::local(),
+                snap: live_snap,
+                events_tx,
+                raw_tx,
+            }))
+            .await;
+        rt.registry()
+            .register_project(Project::new(pid.clone(), "L3 Proj"))
+            .await
+            .unwrap();
+        let lease = StackLease::new(
+            "lease-l3",
+            pid.clone(),
+            "thr-l3-live",
+            WorkerId::local(),
+            HarnessKind::Codex,
+            1,
+            vec![],
+        );
+        rt.registry().upsert_lease(lease).await.unwrap();
+
+        rt.reconcile_workers_on_leadership_takeover().await;
+
+        let threads = rt.registry().list_threads(&pid).await.unwrap();
+        let adopted = threads
+            .iter()
+            .find(|t| t.thread_id == "thr-l3-live")
+            .expect("L3: live busy thread must be adopted on takeover");
+        assert_eq!(
+            adopted.status,
+            ThreadStatus::Waiting,
+            "L3: adopted thread with provider_backoff must have ThreadStatus::Waiting"
+        );
+        assert_eq!(adopted.active_tool.as_deref(), Some("bash"));
+        assert_eq!(adopted.active_turn_id.as_deref(), Some("turn-l3-42"));
+        assert_eq!(adopted.provider_backoff, Some(backoff));
+        assert_eq!(adopted.paired_state, Some(paired));
+
+        rt.shutdown().await;
     }
 }
 

@@ -1471,13 +1471,23 @@ pub async fn reconcile_limbo_projects_once(
     grace_secs: i64,
 ) -> LimboReconciliationReport {
     let mut report = LimboReconciliationReport::default();
+    // H12: Serialize limbo watchdog against leadership takeover reconciliation so the two never
+    // race and double-release/double-requeue leases, and fence every mutation batch on
+    // `(is_writable_leader(), start_term)`.
+    let _reconcile_guard = rt.lock_takeover_reconciliation().await;
     if !rt.is_writable_leader() {
         return report;
     }
+    let start_term = rt.leadership().current_term();
+    let still_valid_leader =
+        || rt.is_writable_leader() && rt.leadership().current_term() == start_term;
 
     let now = Utc::now();
     let self_nid = rt.node_id().as_str().to_string();
     let (live_busy, _, online_nodes, probe_failed_nodes) = collect_live_busy_builders(rt).await;
+    if !still_valid_leader() {
+        return report;
+    }
     report.skipped_probe_failed_nodes = probe_failed_nodes.iter().cloned().collect();
     report.skipped_probe_failed_nodes.sort();
 
@@ -1486,6 +1496,9 @@ pub async fn reconcile_limbo_projects_once(
     };
 
     for proj in projects {
+        if !still_valid_leader() {
+            return report;
+        }
         report.projects_checked += 1;
         if proj.properties.builder_paused {
             continue;
@@ -1577,6 +1590,9 @@ pub async fn reconcile_limbo_projects_once(
                     released_work_ids.push(wid.clone());
                 }
             }
+            if !still_valid_leader() {
+                return report;
+            }
             lease.state = LeaseState::Released;
             lease.note = Some(reason.clone());
             lease.updated_at = now;
@@ -1650,6 +1666,9 @@ pub async fn reconcile_limbo_projects_once(
 
         let mut requeued_for_proj: Vec<WorkItemId> = Vec::new();
         for wid in candidate_work_ids {
+            if !still_valid_leader() {
+                return report;
+            }
             if surviving_work_ids.contains(&wid) {
                 continue;
             }

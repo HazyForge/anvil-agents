@@ -62,6 +62,7 @@ pub use types::{
     is_human_trier_agent, is_valid_reasoning_effort, lease_scope_paths_overlap,
     node_is_healthy_disk_migration_target, node_under_disk_pressure,
     normalize_agy_model_and_effort, normalize_claude_model_and_effort, normalize_lease_scope_path,
+    normalize_worktree_path,
     resolve_node_placement, resolve_node_placement_detailed,
     resolve_project_agent_tuning, sanitize_profile_id, split_model_and_effort,
 };

@@ -577,13 +577,38 @@ async fn c4_h6_h10_m8_m9_l1_daemon_rpc_security_invariants() {
                 request_id: "chat-a-2".into(),
                 idempotency_key: Some("chat-idem-1".into()),
                 request: ClientRequest::CreateChat {
-                    title: Some("Device A Chat Retry".into()),
+                    title: Some("Device A Chat".into()),
                 },
             },
             &[AuthScope::View, AuthScope::Execute],
             Some("dev-a"),
         )
         .await;
+    let dev_a_conflict = daemon
+        .runtime
+        .execute_request_with_scopes(
+            ClientRequestFrame {
+                request_id: "chat-a-conflict".into(),
+                idempotency_key: Some("chat-idem-1".into()),
+                request: ClientRequest::CreateChat {
+                    title: Some("Device A Chat Different Params".into()),
+                },
+            },
+            &[AuthScope::View, AuthScope::Execute],
+            Some("dev-a"),
+        )
+        .await;
+    assert!(
+        matches!(
+            dev_a_conflict,
+            DaemonWireFrame::Response {
+                ok: false,
+                error: Some(ref e),
+                ..
+            } if e.code == WireErrorCode::Conflict
+        ),
+        "H3: same device reusing idempotency_key with different params must return Conflict, got {dev_a_conflict:?}"
+    );
     let dev_b_chat = daemon
         .runtime
         .execute_request_with_scopes(

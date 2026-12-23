@@ -9,7 +9,7 @@
 use anvil_protocol::{
     InboxEntryDto, QuestionPromptDto, QuestionPromptStatus, StructuredQuestionDto,
 };
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 
 use crate::error::Result;
@@ -286,107 +286,11 @@ pub fn format_prompt_answer_summary(prompt: &QuestionPromptDto) -> String {
 ///   answered or dismissed within `cooldown_hours`, returning the operator's prior decision.
 pub fn admit_question_prompt(
     store: &DaemonStore,
-    mut candidate: QuestionPromptDto,
+    candidate: QuestionPromptDto,
     cooldown_hours: u64,
     now: DateTime<Utc>,
 ) -> Result<QuestionAdmissionResult> {
-    let first_q = candidate.questions.first().map(|q| q.question.as_str());
-    let topic_key = derive_question_topic_key(
-        candidate.topic_key.as_deref(),
-        candidate.project_id.as_deref(),
-        &candidate.title,
-        first_q,
-    );
-    let fingerprint = candidate
-        .fingerprint
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| compute_question_fingerprint(&candidate.title, &candidate.questions));
-
-    candidate.topic_key = Some(topic_key.clone());
-    candidate.fingerprint = Some(fingerprint.clone());
-
-    // 1. Check for an already-open prompt on the same `(project_id, topic_key)`.
-    if let Some(mut existing) =
-        store.find_open_question_by_topic(candidate.project_id.as_deref(), &topic_key)?
-    {
-        existing.title = candidate.title.clone();
-        if candidate.summary.is_some() {
-            existing.summary = candidate.summary.clone();
-        }
-        if !candidate.questions.is_empty() {
-            existing.questions = candidate.questions.clone();
-        }
-        existing.topic_key = Some(topic_key);
-        existing.fingerprint = Some(fingerprint);
-        store.upsert_question_prompt(&existing, None)?;
-        return Ok(QuestionAdmissionResult::UpdatedExisting(existing));
-    }
-
-    // Also guard against open exact-fingerprint duplicates within the same project even if an
-    // older prompt predates `topic_key` backfill.
-    let open_prompts = store.list_question_prompts(None, false).unwrap_or_default();
-    for mut existing in open_prompts {
-        if !existing.status.is_open() {
-            continue;
-        }
-        let same_proj = match (
-            candidate.project_id.as_deref().map(str::trim),
-            existing.project_id.as_deref().map(str::trim),
-        ) {
-            (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() => a.eq_ignore_ascii_case(b),
-            (None, None) => true,
-            _ => false,
-        };
-        if !same_proj {
-            continue;
-        }
-        let existing_tk = derive_question_topic_key(
-            existing.topic_key.as_deref(),
-            existing.project_id.as_deref(),
-            &existing.title,
-            existing.questions.first().map(|q| q.question.as_str()),
-        );
-        let existing_fp = existing
-            .fingerprint
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| compute_question_fingerprint(&existing.title, &existing.questions));
-        if existing_tk == topic_key || existing_fp == fingerprint {
-            existing.title = candidate.title.clone();
-            if candidate.summary.is_some() {
-                existing.summary = candidate.summary.clone();
-            }
-            if !candidate.questions.is_empty() {
-                existing.questions = candidate.questions.clone();
-            }
-            existing.topic_key = Some(topic_key);
-            existing.fingerprint = Some(fingerprint);
-            store.upsert_question_prompt(&existing, None)?;
-            return Ok(QuestionAdmissionResult::UpdatedExisting(existing));
-        }
-    }
-
-    // 2. Check for a recently answered/dismissed prompt with the exact same topic & fingerprint.
-    if cooldown_hours > 0 {
-        let since = now - Duration::hours(cooldown_hours.min(24 * 7) as i64);
-        if let Some(prev) = store.find_recent_resolved_question_by_topic(
-            candidate.project_id.as_deref(),
-            &topic_key,
-            &fingerprint,
-            since,
-        )? {
-            let answer_summary = format_prompt_answer_summary(&prev);
-            return Ok(QuestionAdmissionResult::AlreadyResolved {
-                prompt: prev,
-                answer_summary,
-            });
-        }
-    }
-
-    // 3. Admit and persist as a fresh open prompt.
-    store.upsert_question_prompt(&candidate, None)?;
-    Ok(QuestionAdmissionResult::AdmittedNew(candidate))
+    store.admit_question_prompt_atomic(candidate, cooldown_hours, now)
 }
 
 /// Build a compact markdown block summarizing currently open and recently answered operator
@@ -453,6 +357,7 @@ fn truncate_single_line(raw: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Duration;
     use anvil_protocol::{QuestionAnswerDto, QuestionOptionDto, QuestionPromptSource};
 
     fn sample_prompt(

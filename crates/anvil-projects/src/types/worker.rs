@@ -1741,30 +1741,96 @@ pub struct StackLease {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Normalize a path prefix or glob pattern (e.g. `./backend/**` -> `backend`) for overlap checks.
+/// Normalize a path prefix or glob pattern (e.g. `./backend/**` -> `backend`,
+/// `src/./a/../b//c` -> `src/b/c`, `src/*.rs` -> `src`, `src/**/foo.rs` -> `src`) for overlap checks (`C4`).
+///
+/// Fails closed to whole-repo `""` when path traversal escapes above repo root (`../...`) or
+/// begins with a glob wildcard (`*.rs`, `**`).
 pub fn normalize_lease_scope_path(raw: &str) -> String {
-    let mut s = raw.trim().replace('\\', "/");
-    while let Some(rest) = s.strip_prefix("./") {
-        s = rest.to_string();
-    }
-    while let Some(rest) = s.strip_prefix('/') {
-        s = rest.to_string();
-    }
-    loop {
-        if let Some(rest) = s.strip_suffix("/**") {
-            s = rest.to_string();
-        } else if let Some(rest) = s.strip_suffix("/*") {
-            s = rest.to_string();
-        } else if let Some(rest) = s.strip_suffix('/') {
-            s = rest.to_string();
-        } else {
+    let replaced = raw.trim().replace('\\', "/");
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in replaced.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if segments.pop().is_none() {
+                // Traversal escapes repo root -> fail closed to whole-repo scope.
+                return String::new();
+            }
+            continue;
+        }
+        // Stop at the first glob wildcard segment so patterns like `src/*.rs`, `src/**/foo.rs`,
+        // `crates/*/src/lib.rs`, or `src/file?.rs` lock their enclosing static directory prefix.
+        if seg.contains('*')
+            || seg.contains('?')
+            || seg.contains('[')
+            || seg.contains(']')
+            || seg.contains('{')
+            || seg.contains('}')
+        {
             break;
         }
+        segments.push(seg);
     }
-    if s == "*" || s == "**" || s == "." {
-        String::new()
+    segments.join("/")
+}
+
+/// Canonicalize/normalize a workspace or worktree filesystem path for equality comparison (`C4`).
+///
+/// Uses `std::fs::canonicalize` when the path exists locally (resolving symlinks, `.`, `..`,
+/// and trailing slashes) and falls back to lexical normalization (`\\` -> `/`, collapse `//`,
+/// resolve `.`/`..`, strip trailing `/`) for remote or synthetic paths.
+pub fn normalize_worktree_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let resolved = std::fs::canonicalize(trimmed)
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| trimmed.to_string());
+    let replaced = resolved.replace('\\', "/");
+    let stripped_unc = replaced.strip_prefix("//?/").unwrap_or(&replaced);
+    let is_abs_unix = stripped_unc.starts_with('/');
+    let mut drive_prefix: Option<String> = None;
+    let mut rest = stripped_unc;
+    if !is_abs_unix {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            drive_prefix = Some(rest[..2].to_ascii_uppercase());
+            rest = &rest[2..];
+        }
+    }
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in rest.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if !segments.is_empty() && *segments.last().unwrap() != ".." {
+                segments.pop();
+            } else if !is_abs_unix && drive_prefix.is_none() {
+                segments.push("..");
+            }
+            continue;
+        }
+        segments.push(seg);
+    }
+    if let Some(drive) = drive_prefix {
+        if segments.is_empty() {
+            format!("{drive}/")
+        } else {
+            format!("{drive}/{}", segments.join("/"))
+        }
+    } else if is_abs_unix {
+        if segments.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", segments.join("/"))
+        }
     } else {
-        s
+        segments.join("/")
     }
 }
 
@@ -1919,14 +1985,14 @@ impl StackLease {
             .worktree_path
             .as_deref()
             .or(default_workspace_path)
-            .map(str::trim)
-            .unwrap_or("");
+            .map(normalize_worktree_path)
+            .unwrap_or_default();
         let other_ws = other
             .worktree_path
             .as_deref()
             .or(default_workspace_path)
-            .map(str::trim)
-            .unwrap_or("");
+            .map(normalize_worktree_path)
+            .unwrap_or_default();
         let same_worktree = my_ws == other_ws || my_ws.is_empty() || other_ws.is_empty();
 
         let mut overlapping_paths = Vec::new();

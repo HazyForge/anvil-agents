@@ -142,6 +142,7 @@ impl PeerWorkerRpcRequest {
                 | Self::RespondToUserInput { .. }
                 | Self::Abort { .. }
                 | Self::ClearQueue { .. }
+                | Self::TakeDeltaSinceLastCheck { .. }
                 | Self::ShutdownProject { .. }
         )
     }

@@ -6785,7 +6785,13 @@ async fn anv27_snapshot_recovery_and_active_build_failover_countable_side_effect
 
     // 1. Verify SNAPSHOT RECOVERY on a brand-new cold node matches Ubuntu's leases & work state!
     let snapshot = daemon_wsl.runtime.export_snapshot().await.expect("export leader snapshot");
-    let cfg_cold = fast_node_config(dir_cold.clone(), "node-cold-ab", port_cold, vec![], None);
+    let cfg_cold = fast_node_config(
+        dir_cold.clone(),
+        "node-cold-ab",
+        port_cold,
+        vec!["http://127.0.0.1:49999".into()],
+        None,
+    );
     let daemon_cold = DaemonServer::start(cfg_cold).await.expect("start cold node");
     daemon_cold.runtime.apply_snapshot(snapshot).await.expect("apply snapshot to cold node");
     let u_sum = daemon_wsl.runtime.build_operational_state_summary().await;

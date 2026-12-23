@@ -310,6 +310,11 @@ impl<M: Model + Clone + 'static> HarnessEfficiencyArchitectAgent<M> {
                     let rt = rt.clone();
                     let visited = visited.clone();
                     async move {
+                        if !rt.is_writable_leader() {
+                            return Ok(ToolOutput::error(
+                                "FENCED: node is no longer writable leader; refusing inter-agent route",
+                            ));
+                        }
                         let req = InterAgentRouteRequestDto {
                             from_entity_id: "efficiency_architect".to_string(),
                             target_entity_id: args["target_entity_id"].as_str().map(str::to_string),
@@ -352,6 +357,11 @@ impl<M: Model + Clone + 'static> HarnessEfficiencyArchitectAgent<M> {
                 move |args: Value, _ctx| {
                     let rt = rt.clone();
                     async move {
+                        if !rt.is_writable_leader() {
+                            return Ok(ToolOutput::error(
+                                "FENCED: node is no longer writable leader; refusing prompt patch",
+                            ));
+                        }
                         let prompt_id = args["prompt_id"].as_str().unwrap_or("");
                         let override_text = args["override_text"].as_str().unwrap_or("");
                         let rationale = args["rationale"].as_str().unwrap_or("").to_string();
@@ -400,6 +410,11 @@ impl<M: Model + Clone + 'static> HarnessEfficiencyArchitectAgent<M> {
                 move |args: Value, _ctx| {
                     let rt = rt.clone();
                     async move {
+                        if !rt.is_writable_leader() {
+                            return Ok(ToolOutput::error(
+                                "FENCED: node is no longer writable leader; refusing self-improvement dock",
+                            ));
+                        }
                         if !rt.prompt_overrides().has_privilege(
                             "efficiency_architect",
                             &[],
@@ -527,6 +542,11 @@ impl<M: Model + Clone + 'static> HarnessEfficiencyArchitectAgent<M> {
                 move |args: Value, _ctx| {
                     let rt = rt.clone();
                     async move {
+                        if !rt.is_writable_leader() {
+                            return Ok(ToolOutput::error(
+                                "FENCED: node is no longer writable leader; refusing custom entity creation",
+                            ));
+                        }
                         let req = CreateCustomEntityRequestDto {
                             id: None,
                             name: args["name"].as_str().unwrap_or("").to_string(),
@@ -583,6 +603,15 @@ impl<M: Model + Clone + 'static> HarnessEfficiencyArchitectAgent<M> {
         req: EfficiencyArchitectRequest,
         events: Option<&broadcast::Sender<CategorizerEvent>>,
     ) -> CategorizerResult<EfficiencyArchitectOutput> {
+        // H13: Refuse Efficiency Architect runs on non-writable / Follower nodes so demoted nodes
+        // can never mutate prompts, dock signals, or persist spans.
+        if !self.runtime.is_writable_leader() {
+            return Err(CategorizerError::NotConfigured(
+                "Efficiency Architect refused: node is not writable leader".to_string(),
+            ));
+        }
+        let start_term = self.runtime.leadership().current_term();
+        let start_epoch = self.runtime.state_epoch();
         let started_at = Utc::now();
         let tool_calls_executed = Arc::new(AtomicUsize::new(0));
         let hook = FactoryToolCapabilityHook::new(
@@ -669,10 +698,17 @@ impl<M: Model + Clone + 'static> HarnessEfficiencyArchitectAgent<M> {
             failure_detail: None,
             db_changes: Vec::new(),
         };
-        let _ = self.runtime.store().upsert_execution_span(&span);
-        let _ = self
-            .runtime
-            .emit_event(anvil_protocol::DaemonEvent::ExecutionSpanRecorded { span });
+        // H13: Only persist execution span & emit event if this node still holds writable
+        // leadership in the exact `(term, state_epoch)` that started the run.
+        if self.runtime.is_writable_leader()
+            && self.runtime.leadership().current_term() == start_term
+            && self.runtime.state_epoch() == start_epoch
+        {
+            let _ = self.runtime.store().upsert_execution_span(&span);
+            let _ = self
+                .runtime
+                .emit_event(anvil_protocol::DaemonEvent::ExecutionSpanRecorded { span });
+        }
 
         Ok(EfficiencyArchitectOutput {
             summary,
@@ -693,6 +729,12 @@ pub fn maybe_notify_efficiency_architect_on_error(
     project_id: Option<String>,
     error_summary: String,
 ) {
+    // H13: Fence sidecar notifications on writable leadership BEFORE writing cooldowns or spawning.
+    if !runtime.is_writable_leader() {
+        return;
+    }
+    let start_term = runtime.leadership().current_term();
+    let start_epoch = runtime.state_epoch();
     let now = Utc::now();
     let scope_key = project_id.as_deref().unwrap_or(source_entity);
     let autonomy = AutonomyEngine::new(Arc::clone(runtime.store()));
@@ -711,7 +753,13 @@ pub fn maybe_notify_efficiency_architect_on_error(
     );
     let rt = runtime.clone();
     let src = source_entity.to_string();
-    tokio::spawn(async move {
+    runtime.spawn_tracked_control_plane_task(async move {
+        if !rt.is_writable_leader()
+            || rt.leadership().current_term() != start_term
+            || rt.state_epoch() != start_epoch
+        {
+            return;
+        }
         let req = InterAgentRouteRequestDto {
             from_entity_id: src,
             target_entity_id: Some("efficiency_architect".to_string()),

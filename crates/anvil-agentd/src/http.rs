@@ -2136,17 +2136,14 @@ async fn handle_ws(
 
 // --- Symmetric Peer Mesh Routes (`/v1/peer/*`) ---
 
-/// Reject un-fenced, stale-term, or obsolete-leader mutating peer execution RPCs (`C7` / `AA-003`).
+/// Reject un-fenced, stale-term, or obsolete-leader mutating peer execution RPCs (`C7` / `AA-003` / `M1`).
 ///
-/// Strictly fails closed:
-/// - Requires both `x-anvil-leader-term` (positive u64) and non-empty `x-anvil-leader-id`.
-/// - When `Leader`: rejects any caller whose `leader_id != self_id` regardless of `caller_term`,
-///   and rejects stale/mismatched self terms.
-/// - When `Follower`: requires exact `caller_term == term && caller_id == leader_id`.
-/// - When `Electing`: rejects unconditionally (`409 Conflict`).
-fn authorize_leader_fencing(state: &HttpState, headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
-    let leadership = state.mesh.runtime().leadership();
-    let local_term = leadership.current_term();
+/// Strictly fails closed and returns the verified `(caller_term, caller_id)` so upgraded streams
+/// (such as `/v1/peer/ops/ws`) can continue re-verifying fencing post-upgrade.
+fn authorize_leader_fencing(
+    state: &HttpState,
+    headers: &HeaderMap,
+) -> Result<(u64, String), (StatusCode, String)> {
     let caller_term = headers
         .get(crate::peer_mesh::LEADER_TERM_HEADER)
         .and_then(|v| v.to_str().ok())
@@ -2166,54 +2163,9 @@ fn authorize_leader_fencing(state: &HttpState, headers: &HeaderMap) -> Result<()
         ));
     };
 
-    if ct < local_term {
-        return Err((
-            StatusCode::CONFLICT,
-            format!("fenced obsolete leader: caller term {ct} < local term {local_term}"),
-        ));
-    }
-
-    match leadership.role() {
-        anvil_protocol::NodeRole::Follower {
-            term, leader_id, ..
-        } => {
-            if ct != term || cid != leader_id.as_str() {
-                return Err((
-                    StatusCode::CONFLICT,
-                    format!(
-                        "fenced obsolete leader: caller ('{cid}', term {ct}) does not match active leader ('{leader_id}', term {term})"
-                    ),
-                ));
-            }
-        }
-        anvil_protocol::NodeRole::Leader { term, .. } => {
-            let self_id = state.mesh.runtime().identity().node_id.as_str();
-            if cid != self_id {
-                return Err((
-                    StatusCode::CONFLICT,
-                    format!(
-                        "fenced obsolete leader: caller '{cid}' (term {ct}) rejected because this node '{self_id}' holds leadership at term {term}"
-                    ),
-                ));
-            }
-            if ct != term {
-                return Err((
-                    StatusCode::CONFLICT,
-                    format!(
-                        "fenced stale self-leader RPC: caller term {ct} != current leader term {term}"
-                    ),
-                ));
-            }
-        }
-        anvil_protocol::NodeRole::Electing { term } => {
-            // ANV-27: Reject mutating execution RPCs while node has no established leader/election in progress.
-            return Err((
-                StatusCode::CONFLICT,
-                format!("fenced mutating RPC: peer is currently electing at term {term}"),
-            ));
-        }
-    }
-    Ok(())
+    crate::remote_ops::verify_leader_fencing_for_runtime(state.mesh.runtime(), ct, cid)
+        .map_err(|msg| (StatusCode::CONFLICT, msg))?;
+    Ok((ct, cid.to_string()))
 }
 
 async fn peer_vote(
@@ -2356,7 +2308,14 @@ async fn peer_heartbeat(
         )
         .await;
     if role_changed {
-        state.mesh.runtime().notify_leadership_changed().await;
+        // H2: Same-node dual-leader / stale-takeover term bumps keep this node as continuous
+        // Leader; skip destructive takeover reconciliation while still emitting `LeadershipChanged`.
+        let same_node_leader_bump = was_leader && is_now_leader;
+        state
+            .mesh
+            .runtime()
+            .notify_leadership_changed_with_options(!same_node_leader_bump)
+            .await;
     }
     (
         StatusCode::OK,
@@ -2591,14 +2550,17 @@ async fn peer_ops_ws(
     if let Err(code) = authorize_peer(&state, &headers) {
         return code.into_response();
     }
-    if let Err((code, _)) = authorize_leader_fencing(&state, &headers) {
-        return code.into_response();
-    }
+    let (caller_term, caller_leader_id) = match authorize_leader_fencing(&state, &headers) {
+        Ok(pair) => pair,
+        Err((code, _)) => return code.into_response(),
+    };
     let rt = state.mesh.runtime().clone();
     let has_token = state.mesh.cluster_token().is_some();
     ws.max_message_size(WS_MAX_MESSAGE_BYTES)
         .max_frame_size(WS_MAX_FRAME_BYTES)
-        .on_upgrade(move |socket| serve_peer_ops_exec_ws(rt, has_token, socket))
+        .on_upgrade(move |socket| {
+            serve_peer_ops_exec_ws(rt, has_token, caller_term, caller_leader_id, socket)
+        })
 }
 
 async fn peer_ops_events_ws(

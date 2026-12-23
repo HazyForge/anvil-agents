@@ -1140,6 +1140,12 @@ async fn work_item_terminal_guards_readonly_lease_fencing_and_reopen_clear_assig
     let w1_after = reg.get_work_item(&pid, &w1.id).await.unwrap().unwrap();
     assert_eq!(w1_after.status, WorkItemStatus::Cancelled);
 
+    // Release the cancelled item's whole-workspace ReadWrite lease before opening another RW lease
+    // on a different harness/worker in section 3 (enforced transactionally by C4).
+    let mut lease_rw_closed = lease_rw.clone();
+    lease_rw_closed.state = LeaseState::Released;
+    reg.upsert_lease(lease_rw_closed).await.unwrap();
+
     // 2. ReadOnly lease must not settle work items to Completed/Failed.
     let w2 = reg
         .enqueue(&pid, NewWorkItem::new("Readonly Guard", "Cannot settle via ro lease"))
@@ -1385,6 +1391,149 @@ async fn temporary_model_override_persists_in_sqlite_enforces_exact_expiry_bound
     assert_eq!(matched_clear.properties.preferred_harness, HarnessKind::Agy);
     assert_eq!(matched_clear.properties.preferred_model, "gemini-4-neon-xhigh");
     assert!(matched_clear.properties.strict_model_lock);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn phase_b_c4_path_normalization_globs_worktree_canonicalization_and_transactional_db_conflicts()
+{
+    use anvil_projects::{
+        lease_scope_paths_overlap, normalize_lease_scope_path, normalize_worktree_path,
+    };
+
+    // 1. Path & glob normalization (`.`, `..`, `//`, root-escape, file globs).
+    assert_eq!(normalize_lease_scope_path("./src//a/../b/./c/"), "src/b/c");
+    assert_eq!(normalize_lease_scope_path("src/*.rs"), "src");
+    assert_eq!(normalize_lease_scope_path("src/**/foo.rs"), "src");
+    assert_eq!(normalize_lease_scope_path("crates/*/src/lib.rs"), "crates");
+    assert_eq!(normalize_lease_scope_path("*.rs"), "");
+    assert_eq!(normalize_lease_scope_path("../outside"), "");
+    assert_eq!(normalize_lease_scope_path("src/../../outside"), "");
+
+    assert!(lease_scope_paths_overlap("src/*.rs", "src/main.rs"));
+    assert!(lease_scope_paths_overlap("src/**/foo.rs", "src/nested/foo.rs"));
+    assert!(lease_scope_paths_overlap("src/./a/../b//file.rs", "src/b/file.rs"));
+    assert!(lease_scope_paths_overlap("../outside", "docs/readme.md"));
+    assert!(!lease_scope_paths_overlap("src/*.rs", "docs/readme.md"));
+
+    // 2. Worktree path canonicalization (trailing slash, dot segments, real symlinks).
+    assert_eq!(
+        normalize_worktree_path("/repo/pulse-flags/"),
+        normalize_worktree_path("/repo/pulse-flags")
+    );
+    assert_eq!(
+        normalize_worktree_path("/repo//pulse-flags/./sub/.."),
+        "/repo/pulse-flags"
+    );
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "anvil-c4-lease-test-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let real_ws = tmp_dir.join("real-repo");
+    std::fs::create_dir_all(&real_ws).unwrap();
+    #[cfg(unix)]
+    {
+        let link_ws = tmp_dir.join("link-repo");
+        std::os::unix::fs::symlink(&real_ws, &link_ws).unwrap();
+        assert_eq!(
+            normalize_worktree_path(link_ws.to_str().unwrap()),
+            normalize_worktree_path(real_ws.to_str().unwrap()),
+            "C4: symlinked worktree_path must canonicalize to the real workspace path"
+        );
+    }
+
+    // 3. Transactional SQLite `upsert_lease_returning_displaced` enforces full `conflicts_with`:
+    //    whole-workspace locks, overlapping owned_paths/globs, and canonicalized worktree_path.
+    let db_path = tmp_dir.join("projects.db");
+    let store = Arc::new(SqliteProjectStore::open(&db_path).unwrap());
+    let kb = Arc::new(InMemoryKnowledgeBase::new());
+    let git = Arc::new(NoopGitLogReader);
+    let reg = ProjectRegistry::new(store, kb, git);
+    let pid = ProjectId::new("c4-proj");
+    let mut proj = Project::new(pid.clone(), "C4 Project");
+    proj.properties.git_repo = PropertyState::Acquired(WorkspaceBinding {
+        worker_id: WorkerId::local(),
+        path: real_ws.to_string_lossy().into_owned(),
+        verified_git: true,
+        git_remote: None,
+        default_branch: Some("master".into()),
+    });
+    reg.register_project(proj).await.unwrap();
+
+    // Lease A: scoped to `src/*.rs` with trailing slash on worktree_path.
+    let mut lease_a = StackLease::new(
+        "lease-c4-a",
+        pid.clone(),
+        "thr-a",
+        WorkerId::local(),
+        HarnessKind::Codex,
+        1,
+        vec![],
+    );
+    lease_a.owned_paths = vec!["src/*.rs".into()];
+    lease_a.worktree_path = Some(format!("{}/", real_ws.to_string_lossy()));
+    reg.upsert_lease(lease_a.clone()).await.unwrap();
+
+    // Lease B: overlapping `src/./foo/../main.rs` on canonical path (no trailing slash) -> MUST REJECT!
+    let mut lease_b_overlap = StackLease::new(
+        "lease-c4-b-overlap",
+        pid.clone(),
+        "thr-b",
+        WorkerId::local(),
+        HarnessKind::Agy,
+        1,
+        vec![],
+    );
+    lease_b_overlap.owned_paths = vec!["src/./foo/../main.rs".into()];
+    lease_b_overlap.worktree_path = Some(real_ws.to_string_lossy().into_owned());
+    assert!(
+        reg.upsert_lease(lease_b_overlap).await.is_err(),
+        "C4: SQLite tx must reject overlapping normalized owned_paths on canonicalized worktree"
+    );
+
+    // Lease C: whole-workspace ReadWrite (empty owned_paths) on same worktree -> MUST REJECT!
+    let lease_c_whole = StackLease::new(
+        "lease-c4-c-whole",
+        pid.clone(),
+        "thr-c",
+        WorkerId::local(),
+        HarnessKind::Claude,
+        1,
+        vec![],
+    );
+    assert!(
+        reg.upsert_lease(lease_c_whole).await.is_err(),
+        "C4: SQLite tx must reject whole-workspace ReadWrite lease against active scoped ReadWrite lease"
+    );
+
+    // Lease D: disjoint `docs/**` on same worktree -> MUST ALLOW!
+    let mut lease_d_disjoint = StackLease::new(
+        "lease-c4-d-disjoint",
+        pid.clone(),
+        "thr-d",
+        WorkerId::local(),
+        HarnessKind::Agy,
+        1,
+        vec![],
+    );
+    lease_d_disjoint.owned_paths = vec!["docs/**".into()];
+    lease_d_disjoint.worktree_path = Some(real_ws.to_string_lossy().into_owned());
+    reg.upsert_lease(lease_d_disjoint).await.unwrap();
+
+    // Lease E: ReadOnly on whole workspace -> MUST ALLOW!
+    let mut lease_e_ro = StackLease::new(
+        "lease-c4-e-ro",
+        pid.clone(),
+        "thr-e",
+        WorkerId::local(),
+        HarnessKind::Claude,
+        1,
+        vec![],
+    );
+    lease_e_ro.access = LeaseAccess::ReadOnly;
+    reg.upsert_lease(lease_e_ro).await.unwrap();
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

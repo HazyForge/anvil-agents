@@ -850,16 +850,20 @@ impl ProjectStore for PostgresProjectStore {
     async fn upsert_lease_returning_displaced(&self, lease: &StackLease) -> Result<Vec<StackLease>> {
         let mut client = self.pool.get().await.map_err(pool_err)?;
         let tx = client.transaction().await.map_err(pg_err)?;
-        let exists = tx
+        let props_row = tx
             .query_opt(
-                "SELECT 1 FROM projects WHERE id = $1 FOR UPDATE",
+                "SELECT properties_json FROM projects WHERE id = $1 FOR UPDATE",
                 &[&lease.project_id.as_str()],
             )
             .await
             .map_err(pg_err)?;
-        if exists.is_none() {
+        let Some(props_row) = props_row else {
             return Err(ProjectError::ProjectNotFound(lease.project_id.to_string()));
-        }
+        };
+        let props_json: String = props_row.get(0);
+        let default_ws_path: Option<String> = serde_json::from_str::<ProjectProperties>(&props_json)
+            .ok()
+            .and_then(|p| p.git_repo.as_acquired().map(|b| b.path.clone()));
 
         let mut displaced: Vec<StackLease> = Vec::new();
         if lease.state.is_open() {
@@ -882,47 +886,56 @@ impl ProjectStore for PostgresProjectStore {
                 )));
             }
 
-            if lease.access == LeaseAccess::ReadWrite && !lease.claimed_work_ids.is_empty() {
+            // AA-003 / C4: Transactionally enforce full `StackLease::conflicts_with`
+            // (`claimed_work_ids`, `owned_paths`, whole-repo locks, and canonicalized
+            // `worktree_path`) under row locks (`FOR UPDATE`).
+            if lease.access == LeaseAccess::ReadWrite {
                 let rows = tx
                     .query(
-                        "SELECT lease_id, worker_id, harness_kind, claimed_work_ids_json, access
+                        "SELECT project_id, lease_id, thread_id, worker_id, harness_kind, stack_revision,
+                                claimed_work_ids_json, state, negotiation_round, baseline_git_head, note,
+                                role, owned_paths_json, worktree_path, access, skills_json, context_policy,
+                                created_at, updated_at
                          FROM project_leases
                          WHERE project_id = $1
                            AND lease_id != $2
-                           AND state IN ('active', 'negotiating', 'waiting_for_user')",
+                           AND state IN ('active', 'negotiating', 'waiting_for_user')
+                         FOR UPDATE",
                         &[&lease.project_id.as_str(), &lease.lease_id],
                     )
                     .await
                     .map_err(pg_err)?;
-                for row in rows {
-                    let other_id: String = row.get(0);
-                    let other_wid: String = row.get(1);
-                    let other_hk: String = row.get(2);
-                    let other_claimed_json: String = row.get(3);
-                    let other_access: String = row.get(4);
-                    if other_wid == lease.worker_id.as_str()
-                        && other_hk == lease.harness_kind.as_str()
+                for row in &rows {
+                    let other = map_lease_row_pg(row)?;
+                    if let Some(conflict) =
+                        lease.conflicts_with(&other, default_ws_path.as_deref())
                     {
-                        continue;
-                    }
-                    if other_access != "read_write" {
-                        continue;
-                    }
-                    let other_claimed: Vec<WorkItemId> =
-                        serde_json::from_str(&other_claimed_json).unwrap_or_default();
-                    let overlap: Vec<String> = lease
-                        .claimed_work_ids
-                        .iter()
-                        .filter(|w| other_claimed.contains(w))
-                        .map(|w| w.to_string())
-                        .collect();
-                    if !overlap.is_empty() {
+                        let mut reasons = Vec::new();
+                        if !conflict.overlapping_work_ids.is_empty() {
+                            let ids: Vec<String> = conflict
+                                .overlapping_work_ids
+                                .iter()
+                                .map(|w| w.to_string())
+                                .collect();
+                            reasons.push(format!("work item(s) [{}]", ids.join(", ")));
+                        }
+                        if conflict.whole_workspace_conflict {
+                            reasons.push("whole-workspace write lock".to_string());
+                        } else if !conflict.overlapping_paths.is_empty() {
+                            reasons.push(format!(
+                                "overlapping owned_paths [{}]",
+                                conflict.overlapping_paths.join(", ")
+                            ));
+                        }
                         return Err(ProjectError::InvalidTransition(format!(
-                            "work item(s) [{}] already claimed by active ReadWrite lease '{}' ({}@{})",
-                            overlap.join(", "),
-                            other_id,
-                            other_hk,
-                            other_wid
+                            "lease '{}' ({}@{}) conflicts with active ReadWrite lease '{}' ({}@{}): {}",
+                            lease.lease_id,
+                            lease.harness_kind,
+                            lease.worker_id,
+                            other.lease_id,
+                            other.harness_kind,
+                            other.worker_id,
+                            reasons.join("; ")
                         )));
                     }
                 }

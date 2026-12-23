@@ -105,7 +105,7 @@ pub use inbox_steward::{
     InboxStewardCoordinator, InboxStewardPassOutput, InboxStewardTrigger, apply_inbox_curations,
     is_protected_critical_entry, run_inbox_steward_pass, spawn_inbox_steward_loop,
 };
-pub use leadership::LeadershipController;
+pub use leadership::{LeadershipController, TakeoverReconciliationGuard};
 pub use mesh::{
     AutoMeshAdapter, MeshNetworkAdapter, NetBirdMeshAdapter, StaticMeshAdapter,
     TailscaleMeshAdapter, build_mesh_adapter, parse_netbird_status_json,

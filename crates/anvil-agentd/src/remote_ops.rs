@@ -25,10 +25,64 @@ use tracing::{debug, warn};
 
 use crate::peer_mesh::{CLUSTER_TOKEN_HEADER, LEADER_ID_HEADER, LEADER_TERM_HEADER, PeerMeshManager};
 
+/// Verify that `(caller_term, caller_id)` still matches this peer's active authoritative leader
+/// (used both at HTTP upgrade and post-upgrade on `/v1/peer/ops/ws` `Start` + during execution) (`M1`).
+pub(crate) fn verify_leader_fencing_for_runtime(
+    runtime: &AnvilRuntime,
+    caller_term: u64,
+    caller_id: &str,
+) -> Result<(), String> {
+    if caller_term == 0 || caller_id.trim().is_empty() {
+        return Err(
+            "fenced mutating RPC: missing required x-anvil-leader-term or x-anvil-leader-id header"
+                .to_string(),
+        );
+    }
+    let leadership = runtime.leadership();
+    let local_term = leadership.current_term();
+    if caller_term < local_term {
+        return Err(format!(
+            "fenced obsolete leader: caller term {caller_term} < local term {local_term}"
+        ));
+    }
+    match leadership.role() {
+        anvil_protocol::NodeRole::Follower {
+            term, leader_id, ..
+        } => {
+            if caller_term != term || caller_id != leader_id.as_str() {
+                return Err(format!(
+                    "fenced obsolete leader: caller ('{caller_id}', term {caller_term}) does not match active leader ('{leader_id}', term {term})"
+                ));
+            }
+        }
+        anvil_protocol::NodeRole::Leader { term, .. } => {
+            let self_id = runtime.identity().node_id.as_str();
+            if caller_id != self_id {
+                return Err(format!(
+                    "fenced obsolete leader: caller '{caller_id}' (term {caller_term}) rejected because this node '{self_id}' holds leadership at term {term}"
+                ));
+            }
+            if caller_term != term {
+                return Err(format!(
+                    "fenced stale self-leader RPC: caller term {caller_term} != current leader term {term}"
+                ));
+            }
+        }
+        anvil_protocol::NodeRole::Electing { term } => {
+            return Err(format!(
+                "fenced mutating RPC: peer is currently electing at term {term}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Serve one streaming remote ops execution session on this peer host (`GET /v1/peer/ops/ws`).
 pub async fn serve_peer_ops_exec_ws(
     runtime: AnvilRuntime,
     has_cluster_token: bool,
+    caller_term: u64,
+    caller_leader_id: String,
     mut socket: AxumWebSocket,
 ) {
     // 1. Wait for initial `Start` frame (bounded wait so idle connections never linger).
@@ -80,6 +134,21 @@ pub async fn serve_peer_ops_exec_ws(
         }
     };
 
+    // M1: Re-verify `(caller_term, caller_leader_id)` right on `Start` before launching any script
+    // so leadership changes between HTTP upgrade and `Start` fail closed immediately.
+    if let Err(msg) = verify_leader_fencing_for_runtime(&runtime, caller_term, &caller_leader_id) {
+        let err_frame = PeerOpsWsServerFrame::Error {
+            exec_id: start_req.exec_id.clone(),
+            message: msg,
+        };
+        if let Ok(txt) = serde_json::to_string(&err_frame) {
+            let _ = socket.send(AxumWsMessage::Text(txt.into())).await;
+        }
+        let _ = socket.send(AxumWsMessage::Close(None)).await;
+        return;
+    }
+
+    let exec_id_for_fence = start_req.exec_id.clone();
     let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<PeerOpsWsServerFrame>();
     let (cancel_tx, cancel_rx) = watch::channel(false);
 
@@ -96,9 +165,44 @@ pub async fn serve_peer_ops_exec_ws(
             .await
     });
 
-    // 2. Pump server frames out while watching for remote cancel / disconnect.
+    // 2. Pump server frames out while watching for remote cancel, disconnect, OR leader/term
+    //    change on this peer (`M1`: immediately cancel running ops scripts when leadership changes).
+    let mut events_rx = runtime.subscribe();
+    let mut fence_tick = tokio::time::interval(Duration::from_millis(200));
+    fence_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut fenced_cancelled = false;
     loop {
         tokio::select! {
+            _ = fence_tick.tick(), if !fenced_cancelled => {
+                if let Err(reason) = verify_leader_fencing_for_runtime(&runtime, caller_term, &caller_leader_id) {
+                    warn!(exec_id = %exec_id_for_fence, %reason, "M1: cancelling running peer ops script after leader/term change");
+                    fenced_cancelled = true;
+                    let _ = cancel_tx.send(true);
+                    let err_frame = PeerOpsWsServerFrame::Error {
+                        exec_id: exec_id_for_fence.clone(),
+                        message: format!("cancelled running remote ops script: {reason}"),
+                    };
+                    if let Ok(txt) = serde_json::to_string(&err_frame) {
+                        let _ = socket.send(AxumWsMessage::Text(txt.into())).await;
+                    }
+                }
+            }
+            ev = events_rx.recv(), if !fenced_cancelled => {
+                if matches!(ev, Ok(env) if matches!(env.event, DaemonEvent::LeadershipChanged { .. }))
+                    && let Err(reason) = verify_leader_fencing_for_runtime(&runtime, caller_term, &caller_leader_id)
+                {
+                    warn!(exec_id = %exec_id_for_fence, %reason, "M1: cancelling running peer ops script on LeadershipChanged");
+                    fenced_cancelled = true;
+                    let _ = cancel_tx.send(true);
+                    let err_frame = PeerOpsWsServerFrame::Error {
+                        exec_id: exec_id_for_fence.clone(),
+                        message: format!("cancelled running remote ops script: {reason}"),
+                    };
+                    if let Ok(txt) = serde_json::to_string(&err_frame) {
+                        let _ = socket.send(AxumWsMessage::Text(txt.into())).await;
+                    }
+                }
+            }
             maybe_frame = frame_rx.recv() => {
                 match maybe_frame {
                     Some(frame) => {
