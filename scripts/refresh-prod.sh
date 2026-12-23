@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -Eeuo pipefail
 
 # Canonical local "prod" (`master`) build, install, and refresh script.
 #
@@ -220,7 +220,6 @@ ensure_postgres_ready_if_configured() {
 }
 
 restart_prod_services() {
-  ensure_postgres_ready_if_configured
   stop_prod_services
   systemctl --user daemon-reload
   systemctl --user enable anvil-agentd.service anvil-viz-server.service >/dev/null 2>&1 || true
@@ -407,6 +406,7 @@ if [[ "$ROLLBACK_ONLY" -eq 1 ]]; then
   restore_prev_artifacts 1
 
   echo "[2/3] Restarting prod systemd user services and verifying health..."
+  ensure_postgres_ready_if_configured
   restart_prod_services
   if ! verify_prod_health; then
     echo "ERROR: Prod services failed health check even after rollback!" >&2
@@ -468,8 +468,32 @@ if [[ -n "$DETACH_DELAY" && "$DETACH_DELAY" =~ ^[0-9]+$ && "$DETACH_DELAY" -gt 0
   sleep "$DETACH_DELAY"
 fi
 
-echo "[3/6] Backing up .prev artifacts and atomically installing release binaries & UI bundle..."
+# C8: Verify PostgreSQL availability BEFORE replacing live binaries or UI artifacts so an
+# unreachable DB aborts cleanly without leaving new binaries on disk alongside an old runtime.
+ensure_postgres_ready_if_configured
+
 HAS_PREV_BINS=0
+UI_SWAPPED=0
+SWAP_IN_PROGRESS=0
+ROLLBACK_TRAP_ACTIVE=0
+
+refresh_err_rollback_trap() {
+  local exit_code="$?"
+  trap - ERR
+  if [[ "$SWAP_IN_PROGRESS" -eq 1 && "$ROLLBACK_TRAP_ACTIVE" -eq 0 ]]; then
+    ROLLBACK_TRAP_ACTIVE=1
+    echo "ERROR: Prod refresh failed mid-swap (exit=$exit_code)." >&2
+    if [[ "$HAS_PREV_BINS" -eq 1 ]]; then
+      echo "AUTOMATIC ERR ROLLBACK: Restoring previous known-good .prev binaries & UI..." >&2
+      restore_prev_artifacts "$UI_SWAPPED" || true
+      restart_prod_services || true
+    fi
+  fi
+  exit "$exit_code"
+}
+trap refresh_err_rollback_trap ERR
+
+echo "[3/6] Backing up .prev artifacts and atomically installing release binaries & UI bundle..."
 if [[ -x "$BIN_DIR/anvil-agentd" && -x "$BIN_DIR/anvil-viz-server" ]]; then
   install -m 0755 "$BIN_DIR/anvil-agentd" "$BIN_DIR/anvil-agentd.prev.new"
   mv -f "$BIN_DIR/anvil-agentd.prev.new" "$BIN_DIR/anvil-agentd.prev"
@@ -478,13 +502,14 @@ if [[ -x "$BIN_DIR/anvil-agentd" && -x "$BIN_DIR/anvil-viz-server" ]]; then
   HAS_PREV_BINS=1
 fi
 
+SWAP_IN_PROGRESS=1
+
 install -m 0755 "$REPO_ROOT/target/release/anvil-agentd" "$BIN_DIR/anvil-agentd.new"
 mv -f "$BIN_DIR/anvil-agentd.new" "$BIN_DIR/anvil-agentd"
 
 install -m 0755 "$REPO_ROOT/target/release/anvil-viz-server" "$BIN_DIR/anvil-viz-server.new"
 mv -f "$BIN_DIR/anvil-viz-server.new" "$BIN_DIR/anvil-viz-server"
 
-UI_SWAPPED=0
 if [[ "$SKIP_UI" -eq 0 && -d "$REPO_ROOT/apps/excalidraw-bridge/dist" ]]; then
   UI_TMP="${PROD_UI_DIR}.new.$$"
   UI_OLD="${PROD_UI_DIR}.old.$$"
@@ -558,6 +583,8 @@ echo "[5/6] Reloading and restarting prod systemd user services (preserving pers
 restart_prod_services
 
 if ! verify_prod_health; then
+  SWAP_IN_PROGRESS=0
+  trap - ERR
   echo "ERROR: New prod build (commit $COMMIT_SHORT) failed health verification!" >&2
   echo "--- Recent service journal ---" >&2
   journalctl --user -u anvil-agentd.service -u anvil-viz-server.service -n 30 --no-pager >&2 || true
@@ -573,6 +600,9 @@ if ! verify_prod_health; then
   fi
   exit 1
 fi
+
+SWAP_IN_PROGRESS=0
+trap - ERR
 
 if [[ "$FRESH_START" -eq 1 ]]; then
   echo "Applying --fresh-start via Leader ResetRuntime RPC (preserving node.json, paired devices, and peers)..."

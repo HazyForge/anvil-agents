@@ -867,6 +867,10 @@ pub async fn apply_local_repo_bundle_with_options(
     let existed_dir = p.is_dir();
     tokio::fs::create_dir_all(&p).await?;
 
+    // M10: Serialize concurrent bundle applications targeting the same canonical repo path
+    // so git refs, index, and working-tree mutations never race.
+    let _repo_sync_guard = repo_sync_mutex(&p).lock_owned().await;
+
     let target_existed_git = existed_dir
         && git_ok(&p, &["rev-parse", "--is-inside-work-tree"])
             .await
@@ -948,6 +952,17 @@ pub async fn apply_local_repo_bundle_with_options(
         .into_owned();
     let repo_dir = PathBuf::from(&resolved_path);
 
+    // M10: Recover from any prior interrupted `read-tree --reset -u` -> `reset --mixed` crash
+    // before inspecting `.git/index`, so wedged staged entries from a crashed sync are restored
+    // cleanly to HEAD without raising false staged-index conflicts.
+    if target_existed_git {
+        recover_interrupted_sync_sentinel(&repo_dir).await;
+    }
+
+    // M10: Isolate each sync's fetched refs under a unique UUID prefix so concurrent or
+    // interrupted syncs never collide or delete each other's incoming refs.
+    let incoming_prefix = format!("refs/anvil/incoming/{}", Uuid::new_v4().simple());
+
     // Inspect target's live state BEFORE mutating any branch, ref, index, or working-tree file.
     let target_branch_before = if target_existed_git {
         git_ok(&repo_dir, &["symbolic-ref", "--short", "HEAD"])
@@ -1003,7 +1018,7 @@ pub async fn apply_local_repo_bundle_with_options(
         None
     };
 
-    // Fetch bundle objects into isolated `refs/anvil/incoming/*` namespaces ONLY (zero mutation
+    // Fetch bundle objects into isolated `refs/anvil/incoming/<uuid>/*` namespaces ONLY (zero mutation
     // to HEAD, refs/heads/*, refs/tags/*, index, or working tree).
     let mut fetched = FetchedBundleRefs::default();
     if !empty_repo && !bundle_bytes.is_empty() {
@@ -1013,9 +1028,16 @@ pub async fn apply_local_repo_bundle_with_options(
         ));
         tokio::fs::write(&tmp_bundle, bundle_bytes).await?;
 
-        let apply_res = fetch_bundle_into_incoming(&repo_dir, &tmp_bundle).await;
+        let apply_res =
+            fetch_bundle_into_incoming(&repo_dir, &tmp_bundle, &incoming_prefix).await;
         let _ = std::fs::remove_file(&tmp_bundle);
-        fetched = apply_res?;
+        fetched = match apply_res {
+            Ok(f) => f,
+            Err(err) => {
+                cleanup_incoming_refs_prefix(&repo_dir, &incoming_prefix).await;
+                return Err(err);
+            }
+        };
     }
 
     // Determine incoming branch, HEAD commit OID, and desired source tree OID.
@@ -1051,7 +1073,7 @@ pub async fn apply_local_repo_bundle_with_options(
         if let Some(oid) = resolved_sync_oid {
             Some(oid)
         } else if let Some(sref) = sync_ref {
-            let incoming_sync_ref = incoming_sync_ref_name(sref);
+            let incoming_sync_ref = incoming_sync_ref_name(&incoming_prefix, sref);
             git_ok(&repo_dir, &["rev-parse", "--verify", &incoming_sync_ref])
                 .await
                 .ok()
@@ -1234,7 +1256,7 @@ pub async fn apply_local_repo_bundle_with_options(
         && !target_has_unmerged
         && (target_branch.is_none() || target_branch_before == target_branch)
     {
-        cleanup_incoming_refs(&repo_dir).await;
+        cleanup_incoming_refs_prefix(&repo_dir, &incoming_prefix).await;
         return Ok(AppliedRepoBundle {
             resolved_path,
             branch: target_branch_before.or(target_branch),
@@ -1264,7 +1286,7 @@ pub async fn apply_local_repo_bundle_with_options(
         && target_tree_before == desired_source_tree_oid
         && (target_branch.is_none() || target_branch_before == target_branch)
     {
-        cleanup_incoming_refs(&repo_dir).await;
+        cleanup_incoming_refs_prefix(&repo_dir, &incoming_prefix).await;
         return Ok(AppliedRepoBundle {
             resolved_path,
             branch: target_branch_before.or(target_branch),
@@ -1633,7 +1655,7 @@ pub async fn apply_local_repo_bundle_with_options(
                 detected_at: Utc::now(),
             };
 
-            cleanup_incoming_refs(&repo_dir).await;
+            cleanup_incoming_refs_prefix(&repo_dir, &incoming_prefix).await;
             return Ok(AppliedRepoBundle {
                 resolved_path,
                 branch: target_branch_before,
@@ -1657,7 +1679,7 @@ pub async fn apply_local_repo_bundle_with_options(
             )
             .await;
         }
-        cleanup_incoming_refs(&repo_dir).await;
+        cleanup_incoming_refs_prefix(&repo_dir, &incoming_prefix).await;
         return Ok(AppliedRepoBundle {
             resolved_path,
             branch: branch.map(ToString::to_string),
@@ -1828,21 +1850,38 @@ pub async fn apply_local_repo_bundle_with_options(
     if has_dirty_snapshot
         && let Some(ref sync_oid) = effective_sync_oid
     {
+        // M10: Write `.git/anvil-sync-in-progress` BEFORE `read-tree --reset -u` and remove it
+        // ONLY after `reset --mixed` restores the index, so a crash mid-window is recovered cleanly.
+        let sentinel_path = sync_sentinel_path(&repo_dir).await;
+        let sentinel_body = target_head_oid.as_deref().unwrap_or("unborn");
+        if let Some(ref sp) = sentinel_path {
+            let _ = tokio::fs::write(sp, format!("{sentinel_body}\n")).await;
+        }
         // 1. Materialize exact snapshot tree (modifications, additions, AND deletions) onto disk.
-        git_ok(&repo_dir, &["read-tree", "--reset", "-u", sync_oid]).await?;
+        let read_res = git_ok(&repo_dir, &["read-tree", "--reset", "-u", sync_oid]).await;
+        if let Err(err) = read_res {
+            cleanup_incoming_refs_prefix(&repo_dir, &incoming_prefix).await;
+            return Err(err);
+        }
         // 2. Restore index & HEAD back to clean HEAD (or unborn empty index) so dirty edits appear
         //    as clean working-tree modifications with ZERO WIP commits in `git log`.
-        if let Some(ref head_oid) = target_head_oid {
-            git_ok(&repo_dir, &["reset", "--mixed", head_oid]).await?;
+        let reset_res = if let Some(ref head_oid) = target_head_oid {
+            git_ok(&repo_dir, &["reset", "--mixed", head_oid]).await
         } else {
-            let _ =
-                git_ok(&repo_dir, &["rm", "--cached", "-r", "-q", "--ignore-unmatch", "."]).await;
+            git_ok(&repo_dir, &["rm", "--cached", "-r", "-q", "--ignore-unmatch", "."]).await
+        };
+        if let Err(err) = reset_res {
+            cleanup_incoming_refs_prefix(&repo_dir, &incoming_prefix).await;
+            return Err(err);
+        }
+        if let Some(ref sp) = sentinel_path {
+            let _ = tokio::fs::remove_file(sp).await;
         }
         dirty_restored = true;
     }
 
     // Clean up temporary incoming staging refs.
-    cleanup_incoming_refs(&repo_dir).await;
+    cleanup_incoming_refs_prefix(&repo_dir, &incoming_prefix).await;
 
     let final_ev = inspect_local_workspace_diff(&resolved_path).await?;
     let restored_files_count = final_ev.changed_files.len();
@@ -1872,15 +1911,66 @@ struct FetchedBundleRefs {
     sync_refs: Vec<(String, String)>,
 }
 
-fn incoming_sync_ref_name(orig_ref: &str) -> String {
+fn incoming_sync_ref_name(incoming_prefix: &str, orig_ref: &str) -> String {
     let suffix = orig_ref
         .strip_prefix("refs/anvil/sync/")
         .unwrap_or(orig_ref);
-    format!("refs/anvil/incoming/sync/{}", sanitize_sync_ref_segment(suffix))
+    format!("{incoming_prefix}/sync/{}", sanitize_sync_ref_segment(suffix))
 }
 
-async fn fetch_bundle_into_incoming(repo_dir: &Path, bundle_path: &Path) -> Result<FetchedBundleRefs> {
-    cleanup_incoming_refs(repo_dir).await;
+fn repo_sync_mutex(repo_dir: &Path) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    let canonical = std::fs::canonicalize(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf());
+    let map = LOCKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    std::sync::Arc::clone(
+        guard
+            .entry(canonical)
+            .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(()))),
+    )
+}
+
+async fn sync_sentinel_path(repo_dir: &Path) -> Option<PathBuf> {
+    let raw = git_ok(repo_dir, &["rev-parse", "--git-dir"]).await.ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let git_dir = PathBuf::from(trimmed);
+    let resolved = if git_dir.is_absolute() {
+        git_dir
+    } else {
+        repo_dir.join(git_dir)
+    };
+    Some(resolved.join("anvil-sync-in-progress"))
+}
+
+async fn recover_interrupted_sync_sentinel(repo_dir: &Path) {
+    let Some(sentinel) = sync_sentinel_path(repo_dir).await else {
+        return;
+    };
+    if !sentinel.is_file() {
+        return;
+    }
+    let head_exists = git_ok(repo_dir, &["rev-parse", "--verify", "HEAD^{commit}"])
+        .await
+        .is_ok();
+    if head_exists {
+        let _ = git_ok(repo_dir, &["reset", "--mixed", "HEAD"]).await;
+    } else {
+        let _ = git_ok(repo_dir, &["rm", "--cached", "-r", "-q", "--ignore-unmatch", "."]).await;
+    }
+    let _ = tokio::fs::remove_file(&sentinel).await;
+}
+
+async fn fetch_bundle_into_incoming(
+    repo_dir: &Path,
+    bundle_path: &Path,
+    incoming_prefix: &str,
+) -> Result<FetchedBundleRefs> {
+    cleanup_incoming_refs_prefix(repo_dir, incoming_prefix).await;
 
     let bundle_str = bundle_path.to_string_lossy().into_owned();
     let heads_listing = git_ok(repo_dir, &["bundle", "list-heads", &bundle_str]).await?;
@@ -1901,10 +1991,15 @@ async fn fetch_bundle_into_incoming(repo_dir: &Path, bundle_path: &Path) -> Resu
         } else if refname.starts_with("refs/tags/") {
             has_tags = true;
         } else if refname.starts_with("refs/anvil/sync/") {
-            sync_refs.push((refname.to_string(), incoming_sync_ref_name(refname)));
+            sync_refs.push((
+                refname.to_string(),
+                incoming_sync_ref_name(incoming_prefix, refname),
+            ));
         }
     }
 
+    let heads_prefix = format!("{incoming_prefix}/heads");
+    let tags_prefix = format!("{incoming_prefix}/tags");
     let mut fetch_args: Vec<String> = vec![
         "fetch".into(),
         "--force".into(),
@@ -1912,17 +2007,17 @@ async fn fetch_bundle_into_incoming(repo_dir: &Path, bundle_path: &Path) -> Resu
         bundle_str,
     ];
     if has_heads {
-        fetch_args.push("+refs/heads/*:refs/anvil/incoming/heads/*".into());
+        fetch_args.push(format!("+refs/heads/*:{heads_prefix}/*"));
     }
     if has_tags {
-        fetch_args.push("+refs/tags/*:refs/anvil/incoming/tags/*".into());
+        fetch_args.push(format!("+refs/tags/*:{tags_prefix}/*"));
     }
     for (orig, incoming) in &sync_refs {
         fetch_args.push(format!("+{orig}:{incoming}"));
     }
     if fetch_args.len() == 4 {
         // Only HEAD was in the bundle
-        fetch_args.push("+HEAD:refs/anvil/incoming/HEAD".into());
+        fetch_args.push(format!("+HEAD:{incoming_prefix}/HEAD"));
     }
 
     if let Err(err_msg) = run_git_owned(repo_dir, &fetch_args).await {
@@ -1932,12 +2027,13 @@ async fn fetch_bundle_into_incoming(repo_dir: &Path, bundle_path: &Path) -> Resu
     }
 
     let mut result = FetchedBundleRefs::default();
+    let heads_strip = format!("{heads_prefix}/");
     if let Ok(raw) = git_ok(
         repo_dir,
         &[
             "for-each-ref",
             "--format=%(refname) %(objectname)",
-            "refs/anvil/incoming/heads",
+            &heads_prefix,
         ],
     )
     .await
@@ -1945,19 +2041,20 @@ async fn fetch_bundle_into_incoming(repo_dir: &Path, bundle_path: &Path) -> Resu
         for line in raw.lines() {
             let mut parts = line.split_whitespace();
             if let (Some(r), Some(oid)) = (parts.next(), parts.next())
-                && let Some(short) = r.strip_prefix("refs/anvil/incoming/heads/")
+                && let Some(short) = r.strip_prefix(&heads_strip)
                 && is_valid_oid(oid)
             {
                 result.heads.push((short.to_string(), oid.to_string()));
             }
         }
     }
+    let tags_strip = format!("{tags_prefix}/");
     if let Ok(raw) = git_ok(
         repo_dir,
         &[
             "for-each-ref",
             "--format=%(refname) %(objectname)",
-            "refs/anvil/incoming/tags",
+            &tags_prefix,
         ],
     )
     .await
@@ -1965,7 +2062,7 @@ async fn fetch_bundle_into_incoming(repo_dir: &Path, bundle_path: &Path) -> Resu
         for line in raw.lines() {
             let mut parts = line.split_whitespace();
             if let (Some(r), Some(oid)) = (parts.next(), parts.next())
-                && let Some(short) = r.strip_prefix("refs/anvil/incoming/tags/")
+                && let Some(short) = r.strip_prefix(&tags_strip)
                 && is_valid_oid(oid)
             {
                 result.tags.push((short.to_string(), oid.to_string()));
@@ -2395,14 +2492,10 @@ async fn matches_existing_sync_ref_tree(
     false
 }
 
-async fn cleanup_incoming_refs(repo_dir: &Path) {
+async fn cleanup_incoming_refs_prefix(repo_dir: &Path, prefix: &str) {
     if let Ok(raw) = git_ok(
         repo_dir,
-        &[
-            "for-each-ref",
-            "--format=%(refname)",
-            "refs/anvil/incoming",
-        ],
+        &["for-each-ref", "--format=%(refname)", prefix],
     )
     .await
     {
@@ -4446,5 +4539,103 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dst_sym);
             let _ = std::fs::remove_dir_all(&outside);
         }
+    }
+
+    #[tokio::test]
+    async fn m10_concurrent_apply_serialized_uuid_refs_cleaned_and_sentinel_recovers_index() {
+        let src = temp_repo_dir("m10-src");
+        let dst = temp_repo_dir("m10-dst");
+
+        git_ok(&src, &["init", "-b", "main"]).await.unwrap();
+        git_ok(&src, &["config", "user.email", "t@example.com"])
+            .await
+            .unwrap();
+        git_ok(&src, &["config", "user.name", "Test"])
+            .await
+            .unwrap();
+        std::fs::write(src.join("app.txt"), "v1\n").unwrap();
+        git_ok(&src, &["add", "."]).await.unwrap();
+        git_ok(&src, &["commit", "-m", "init"]).await.unwrap();
+        std::fs::write(src.join("app.txt"), "v1-dirty\n").unwrap();
+
+        let exported = export_local_repo_bundle(&src.to_string_lossy(), "src-node", &[], true)
+            .await
+            .unwrap();
+        let bytes = exported.bundle_bytes.clone();
+
+        // 1. Two concurrent applies to the same canonical destination repo serialize cleanly
+        //    and leave zero `refs/anvil/incoming/*` refs behind.
+        let dst_str = dst.to_string_lossy().into_owned();
+        let (r1, r2) = tokio::join!(
+            apply_local_repo_bundle_with_options(
+                &dst_str,
+                exported.branch.as_deref(),
+                exported.head_commit.as_deref(),
+                exported.sync_ref.as_deref(),
+                exported.sync_commit.as_deref(),
+                exported.has_dirty_snapshot,
+                exported.empty_repo,
+                &bytes,
+                ApplyRepoBundleOptions::default(),
+            ),
+            apply_local_repo_bundle_with_options(
+                &dst_str,
+                exported.branch.as_deref(),
+                exported.head_commit.as_deref(),
+                exported.sync_ref.as_deref(),
+                exported.sync_commit.as_deref(),
+                exported.has_dirty_snapshot,
+                exported.empty_repo,
+                &bytes,
+                ApplyRepoBundleOptions::default(),
+            ),
+        );
+        let r1 = r1.expect("concurrent apply 1");
+        let r2 = r2.expect("concurrent apply 2");
+        assert!(r1.conflict.is_none());
+        assert!(r2.conflict.is_none());
+        assert_eq!(std::fs::read_to_string(dst.join("app.txt")).unwrap(), "v1-dirty\n");
+        let lingering = git_ok(
+            &dst,
+            &["for-each-ref", "--format=%(refname)", "refs/anvil/incoming"],
+        )
+        .await
+        .unwrap();
+        assert!(
+            lingering.trim().is_empty(),
+            "M10: no lingering refs/anvil/incoming/* should remain, got: {lingering}"
+        );
+
+        // 2. Simulate a crash between `read-tree --reset -u` and `reset --mixed` by staging a
+        //    dirty edit into `.git/index` and leaving `.git/anvil-sync-in-progress` on disk.
+        git_ok(&dst, &["add", "app.txt"]).await.unwrap();
+        let sentinel = dst.join(".git/anvil-sync-in-progress");
+        std::fs::write(&sentinel, "interrupted\n").unwrap();
+        assert!(sentinel.is_file());
+
+        // Next sync MUST automatically recover the wedged index, remove the sentinel, and succeed
+        // without reporting a false staged-index conflict!
+        let recovered = apply_local_repo_bundle_with_options(
+            &dst_str,
+            exported.branch.as_deref(),
+            exported.head_commit.as_deref(),
+            exported.sync_ref.as_deref(),
+            exported.sync_commit.as_deref(),
+            exported.has_dirty_snapshot,
+            exported.empty_repo,
+            &bytes,
+            ApplyRepoBundleOptions::default(),
+        )
+        .await
+        .expect("sentinel recovery apply");
+        assert!(
+            recovered.conflict.is_none(),
+            "M10: sentinel recovery must clear wedged index instead of raising conflict: {:?}",
+            recovered.conflict
+        );
+        assert!(!sentinel.exists(), "M10: sentinel must be removed after recovery");
+
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&dst);
     }
 }

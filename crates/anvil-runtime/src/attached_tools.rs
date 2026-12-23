@@ -381,6 +381,10 @@ pub struct PendingSelfUpdateReceipt {
     pub update_id: String,
     pub entity_id: String,
     pub project_id: String,
+    /// Node that initiated the self-update (`C8`), so Followers or sibling nodes on shared
+    /// PostgreSQL never consume another node's pending self-update receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_node_id: Option<String>,
     pub from_git_sha: Option<String>,
     pub target_git_sha: String,
     pub reason: String,
@@ -424,11 +428,22 @@ pub struct SelfUpdateOutcomeRecord {
 #[derive(Clone)]
 pub struct EntityAttachedToolManager {
     store: Arc<DaemonStore>,
+    /// Single-flight guard serializing `self_update_from_source` (`update` / `rollback`) (`C8`).
+    self_update_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl EntityAttachedToolManager {
     pub fn new(store: Arc<DaemonStore>) -> Self {
-        Self { store }
+        Self {
+            store,
+            self_update_lock: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    /// Try to acquire the single-flight lock for a local self-update or rollback (`C8`).
+    /// Returns `None` if another self-update/rollback is already in progress.
+    pub fn try_lock_self_update(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        Arc::clone(&self.self_update_lock).try_lock_owned().ok()
     }
 
     /// Resolve all effective attached tools for `entity_id` (merging built-in defaults, operator
@@ -689,6 +704,19 @@ impl EntityAttachedToolManager {
         }
     }
 
+    pub fn peek_pending_self_update(&self) -> Option<PendingSelfUpdateReceipt> {
+        let _g = store_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let raw = self
+            .store
+            .get_meta(META_SELF_UPDATE_PENDING_RECEIPT_JSON)
+            .ok()
+            .flatten()?;
+        if raw.trim().is_empty() {
+            return None;
+        }
+        serde_json::from_str::<PendingSelfUpdateReceipt>(&raw).ok()
+    }
+
     pub fn take_pending_self_update(&self) -> Option<PendingSelfUpdateReceipt> {
         let _g = store_lock().lock().unwrap_or_else(|e| e.into_inner());
         let raw = self
@@ -703,6 +731,29 @@ impl EntityAttachedToolManager {
             .store
             .set_meta(META_SELF_UPDATE_PENDING_RECEIPT_JSON, "");
         serde_json::from_str::<PendingSelfUpdateReceipt>(&raw).ok()
+    }
+
+    pub fn take_pending_self_update_if_matching(
+        &self,
+        expected_update_id: &str,
+    ) -> Option<PendingSelfUpdateReceipt> {
+        let _g = store_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let raw = self
+            .store
+            .get_meta(META_SELF_UPDATE_PENDING_RECEIPT_JSON)
+            .ok()
+            .flatten()?;
+        if raw.trim().is_empty() {
+            return None;
+        }
+        let receipt = serde_json::from_str::<PendingSelfUpdateReceipt>(&raw).ok()?;
+        if receipt.update_id != expected_update_id {
+            return None;
+        }
+        let _ = self
+            .store
+            .set_meta(META_SELF_UPDATE_PENDING_RECEIPT_JSON, "");
+        Some(receipt)
     }
 
     pub fn save_last_self_update_outcome(&self, outcome: &SelfUpdateOutcomeRecord) {
@@ -1074,7 +1125,24 @@ impl ProjectAttachedToolsPort for RuntimeProjectAttachedToolsPort {
 ///   to `.prev`), records `rolled_back`, attaches the tail of `last-prod-refresh.log`, and docks
 ///   a high-signal rollback diagnostic packet straight back to the originating project's PM!
 pub async fn verify_pending_self_update_on_boot(runtime: &AnvilRuntime, running: &NodeBuildInfo) {
-    let Some(receipt) = runtime.attached_tools().take_pending_self_update() else {
+    // C8: Never consume the receipt while non-leader / reconciling (otherwise docked resume and
+    // rollback signals are silently dropped by `floor_rx` or stolen by a Follower on shared PG).
+    if !runtime.leadership().is_writable_leader() {
+        return;
+    }
+    let Some(peeked) = runtime.attached_tools().peek_pending_self_update() else {
+        return;
+    };
+    if let Some(target_node) = peeked.target_node_id.as_deref()
+        && !target_node.is_empty()
+        && target_node != runtime.identity().node_id.as_str()
+    {
+        return;
+    }
+    let Some(receipt) = runtime
+        .attached_tools()
+        .take_pending_self_update_if_matching(&peeked.update_id)
+    else {
         return;
     };
     let observed = running.git_sha.trim().to_string();
@@ -1621,30 +1689,57 @@ struct BusyBuilderState {
     do_not_interrupt_reason: Option<String>,
 }
 
+const DEFAULT_DRAIN_WATCHDOG_EXTRA_SECS: u64 = 120;
+
 struct DrainGuard {
     runtime: AnvilRuntime,
-    disarmed: bool,
+    guard: Option<anvil_workers::WorkerDrainGuard>,
 }
 
 impl DrainGuard {
     fn arm(runtime: AnvilRuntime) -> Self {
-        runtime.workers().set_draining_for_update(true);
+        let guard = runtime.workers().enter_draining_for_update();
         Self {
             runtime,
-            disarmed: false,
+            guard: Some(guard),
         }
     }
 
-    fn disarm(&mut self) {
-        self.disarmed = true;
+    /// Hand the refcounted drain guard to a bounded watchdog task after scheduling a detached
+    /// refresh/rollback (`C8`). Normally systemd stops this process within `delay_secs`; if the
+    /// detached unit fails before stopping this process, the watchdog releases the drain guard
+    /// and clears the stale pending receipt so builders are never permanently wedged.
+    fn disarm_with_watchdog(
+        mut self,
+        delay_secs: u64,
+        expected_update_id: String,
+        watchdog_extra_secs: u64,
+    ) {
+        let Some(worker_guard) = self.guard.take() else {
+            return;
+        };
+        let rt = self.runtime.clone();
+        let wait_secs = delay_secs.saturating_add(watchdog_extra_secs);
+        tokio::spawn(async move {
+            let _worker_guard = worker_guard;
+            tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+            let cleared = rt
+                .attached_tools()
+                .take_pending_self_update_if_matching(&expected_update_id)
+                .is_some();
+            warn!(
+                update_id = %expected_update_id,
+                wait_secs,
+                cleared_pending_receipt = cleared,
+                "self-update detached refresh watchdog expired while daemon is still running; releasing drain gate"
+            );
+        });
     }
 }
 
 impl Drop for DrainGuard {
     fn drop(&mut self) {
-        if !self.disarmed {
-            self.runtime.workers().set_draining_for_update(false);
-        }
+        let _ = self.guard.take();
     }
 }
 
@@ -1731,10 +1826,20 @@ async fn execute_self_update_from_source(
             Ok(serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string()))
         }
         "rollback" => {
+            let _single_flight = runtime
+                .attached_tools()
+                .try_lock_self_update()
+                .ok_or_else(|| {
+                    "Another self-update or rollback is already in progress; wait for it to finish before starting another.".to_string()
+                })?;
             let delay_secs = args["delay_secs"]
                 .as_u64()
                 .unwrap_or(DEFAULT_DETACH_DELAY_SECS)
                 .clamp(2, 30);
+            let watchdog_extra_secs = config
+                .get("drain_watchdog_extra_secs")
+                .and_then(Value::as_u64)
+                .unwrap_or(DEFAULT_DRAIN_WATCHDOG_EXTRA_SECS);
             let notify_active = args["notify_active_builders"].as_bool().unwrap_or(true);
             let drain_timeout = args["drain_timeout_secs"]
                 .as_u64()
@@ -1742,7 +1847,7 @@ async fn execute_self_update_from_source(
                 .min(MAX_DRAIN_TIMEOUT_SECS);
             let interrupt_if_safe = args["interrupt_if_safe"].as_bool().unwrap_or(false);
 
-            let mut drain_guard = DrainGuard::arm(runtime.clone());
+            let drain_guard = DrainGuard::arm(runtime.clone());
             let drain_res = coordinate_cooperative_drain(
                 runtime,
                 ".prev rollback",
@@ -1778,6 +1883,7 @@ async fn execute_self_update_from_source(
                 update_id: update_id.clone(),
                 entity_id: entity_id.to_string(),
                 project_id: project_id.to_string(),
+                target_node_id: Some(runtime.identity().node_id.to_string()),
                 from_git_sha: running_build.as_ref().map(|b| b.git_sha.clone()),
                 target_git_sha: "rollback:.prev".to_string(),
                 reason: reason.clone(),
@@ -1801,14 +1907,17 @@ async fn execute_self_update_from_source(
             }
             let out = run_script_with_timeout(&refresh_script, &cmd_args, &repo_root, 60).await?;
             if !out.success {
-                let _ = runtime.attached_tools().take_pending_self_update();
+                let _ = runtime
+                    .attached_tools()
+                    .take_pending_self_update_if_matching(&update_id);
                 return Err(format!(
                     "detached rollback trigger failed (exit={:?}): {}",
                     out.exit_code, out.combined_output
                 ));
             }
-            // Keep drain gate armed until the detached unit stops this process in `delay_secs`.
-            drain_guard.disarm();
+            // Keep drain gate armed until the detached unit stops this process in `delay_secs`,
+            // with a bounded watchdog reset in case the detached unit fails before stopping us.
+            drain_guard.disarm_with_watchdog(delay_secs, update_id.clone(), watchdog_extra_secs);
             let payload = json!({
                 "ok": true,
                 "action": "rollback",
@@ -1821,6 +1930,12 @@ async fn execute_self_update_from_source(
             Ok(serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string()))
         }
         "update" => {
+            let _single_flight = runtime
+                .attached_tools()
+                .try_lock_self_update()
+                .ok_or_else(|| {
+                    "Another self-update or rollback is already in progress; wait for it to finish before starting another.".to_string()
+                })?;
             let allow_branch = args["allow_branch"].as_bool().unwrap_or(false);
             let force_rebuild = args["force_rebuild"].as_bool().unwrap_or(false);
             let notify_active = args["notify_active_builders"].as_bool().unwrap_or(true);
@@ -1833,6 +1948,10 @@ async fn execute_self_update_from_source(
                 .as_u64()
                 .unwrap_or(DEFAULT_DETACH_DELAY_SECS)
                 .clamp(2, 30);
+            let watchdog_extra_secs = config
+                .get("drain_watchdog_extra_secs")
+                .and_then(Value::as_u64)
+                .unwrap_or(DEFAULT_DRAIN_WATCHDOG_EXTRA_SECS);
 
             if !allow_branch && git_info.branch != "master" {
                 return Err(format!(
@@ -1943,7 +2062,7 @@ async fn execute_self_update_from_source(
             }
 
             // Phase 2: Enter transient drain gate + cooperative stopping-point protocol.
-            let mut drain_guard = DrainGuard::arm(runtime.clone());
+            let drain_guard = DrainGuard::arm(runtime.clone());
             let drain_res = coordinate_cooperative_drain(
                 runtime,
                 &git_info.head_short,
@@ -1994,6 +2113,7 @@ async fn execute_self_update_from_source(
                 update_id: update_id.clone(),
                 entity_id: entity_id.to_string(),
                 project_id: project_id.to_string(),
+                target_node_id: Some(runtime.identity().node_id.to_string()),
                 from_git_sha: running_build.as_ref().map(|b| b.git_sha.clone()),
                 target_git_sha: git_info.head_short.clone(),
                 reason: reason.clone(),
@@ -2025,15 +2145,18 @@ async fn execute_self_update_from_source(
             let apply_out =
                 run_script_with_timeout(&refresh_script, &script_args, &repo_root, 60).await?;
             if !apply_out.success {
-                let _ = runtime.attached_tools().take_pending_self_update();
+                let _ = runtime
+                    .attached_tools()
+                    .take_pending_self_update_if_matching(&update_id);
                 return Err(format!(
                     "detached prod refresh scheduling failed (exit={:?}):\n{}",
                     apply_out.exit_code, apply_out.combined_output
                 ));
             }
 
-            // Keep transient worker drain active during the short grace window until systemd stops us.
-            drain_guard.disarm();
+            // Keep transient worker drain active during the short grace window until systemd stops
+            // us, with a bounded watchdog fallback if the detached unit fails before stopping us.
+            drain_guard.disarm_with_watchdog(delay_secs, update_id.clone(), watchdog_extra_secs);
             let payload = json!({
                 "ok": true,
                 "action": "update",
@@ -2251,7 +2374,9 @@ async fn poll_builders_until_settled(
     timeout_secs: u64,
 ) -> (Vec<String>, Vec<BusyBuilderState>) {
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-    let mut settled_set: HashSet<String> = HashSet::new();
+    // C8: Key by `(project_id, thread_id)` so a multi-builder project where one builder settles
+    // never drops a sibling busy builder (or its `DO NOT INTERRUPT:` pushback) on the same project!
+    let mut settled_set: HashSet<(String, String)> = HashSet::new();
 
     loop {
         let live = runtime.workers().list_local_active_snapshots().await;
@@ -2278,7 +2403,7 @@ async fn poll_builders_until_settled(
                     still_busy_count += 1;
                 }
                 _ => {
-                    settled_set.insert(b.project_id.to_string());
+                    settled_set.insert(key);
                 }
             }
         }
@@ -2286,10 +2411,18 @@ async fn poll_builders_until_settled(
         if still_busy_count == 0 || any_dni_detected || Instant::now() >= deadline {
             let remaining: Vec<BusyBuilderState> = busy
                 .iter()
-                .filter(|b| !settled_set.contains(b.project_id.as_str()))
+                .filter(|b| !settled_set.contains(&(b.project_id.to_string(), b.thread_id.clone())))
                 .cloned()
                 .collect();
-            let mut settled: Vec<String> = settled_set.into_iter().collect();
+            let remaining_projects: HashSet<&str> =
+                remaining.iter().map(|b| b.project_id.as_str()).collect();
+            let mut settled: Vec<String> = settled_set
+                .into_iter()
+                .map(|(pid, _)| pid)
+                .filter(|pid| !remaining_projects.contains(pid.as_str()))
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
             settled.sort();
             return (settled, remaining);
         }
@@ -3157,6 +3290,7 @@ mod tests {
                 update_id: "upd-ok".into(),
                 entity_id: "project_manager:anvil-agents".into(),
                 project_id: "anvil-agents".into(),
+                target_node_id: Some(runtime.identity().node_id.to_string()),
                 from_git_sha: Some("aaaa111".into()),
                 target_git_sha: "bbbb222".into(),
                 reason: "ship fix".into(),
@@ -3188,6 +3322,7 @@ mod tests {
                 update_id: "upd-rb".into(),
                 entity_id: "project_manager:anvil-agents".into(),
                 project_id: "anvil-agents".into(),
+                target_node_id: Some(runtime.identity().node_id.to_string()),
                 from_git_sha: Some("bbbb222".into()),
                 target_git_sha: "cccc333".into(),
                 reason: "bad build".into(),
@@ -3588,5 +3723,374 @@ mod tests {
 
         runtime.shutdown().await;
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn c8_multi_builder_settled_key_preserves_dni_and_refcounted_drain_and_node_guard() {
+        use anvil_projects::{HarnessKind, TrackedThread, WorkerId, WorkspaceBinding};
+        use anvil_workers::ports::WorkerHarnessAdapter;
+        use anvil_workers::{
+            BuilderLaunchScope, BuilderUserInputResolution, CanonicalThreadEvent, DispatchMode,
+            ExternalSessionSummary, HarnessCapabilities, RawHarnessEmit, Result as WorkerResult,
+            ThreadSnapshot, WorkspaceCheckResult, WorkspaceEvidence,
+        };
+        use tokio::sync::broadcast;
+
+        struct MultiBuilderStubAdapter {
+            worker_id: WorkerId,
+            snaps: Vec<ThreadSnapshot>,
+            ev_tx: broadcast::Sender<CanonicalThreadEvent>,
+            raw_tx: broadcast::Sender<RawHarnessEmit>,
+        }
+
+        #[async_trait::async_trait]
+        impl WorkerHarnessAdapter for MultiBuilderStubAdapter {
+            fn worker_id(&self) -> &WorkerId {
+                &self.worker_id
+            }
+            fn harness_kind(&self) -> HarnessKind {
+                HarnessKind::Codex
+            }
+            fn capabilities(&self) -> HarnessCapabilities {
+                HarnessCapabilities {
+                    harness_kind: HarnessKind::Codex,
+                    transport: "test".into(),
+                    contract_injection: "test".into(),
+                    native_follow_up_queue: false,
+                    supports_mid_turn_steer: true,
+                    native_plan_stream: false,
+                    side_thread_strategy: "mock".into(),
+                    default_model: "gpt-5".into(),
+                    persist_external_sessions: None,
+                }
+            }
+            fn subscribe(&self) -> broadcast::Receiver<CanonicalThreadEvent> {
+                self.ev_tx.subscribe()
+            }
+            fn subscribe_raw(&self) -> broadcast::Receiver<RawHarnessEmit> {
+                self.raw_tx.subscribe()
+            }
+            async fn verify_workspace(&self, _path: &str) -> WorkerResult<WorkspaceCheckResult> {
+                Ok(WorkspaceCheckResult {
+                    exists: true,
+                    is_git_repo: true,
+                    default_branch: Some("master".into()),
+                    git_remote: None,
+                })
+            }
+            async fn inspect_workspace_diff(&self, path: &str) -> WorkerResult<WorkspaceEvidence> {
+                Ok(WorkspaceEvidence {
+                    workspace_path: path.into(),
+                    exists: true,
+                    is_git_repo: true,
+                    branch: Some("master".into()),
+                    head_commit: None,
+                    status_short: String::new(),
+                    diff_stat: String::new(),
+                    changed_files: Vec::new(),
+                    recent_commits: Vec::new(),
+                    worktrees: Vec::new(),
+                })
+            }
+            async fn init_git_workspace(&self, path: &str) -> WorkerResult<WorkspaceBinding> {
+                Ok(WorkspaceBinding {
+                    worker_id: WorkerId::local(),
+                    path: path.to_string(),
+                    verified_git: true,
+                    default_branch: Some("master".into()),
+                    git_remote: None,
+                })
+            }
+            async fn sync_stack_contract(&self, _: &ProjectId, _: &str) -> WorkerResult<()> {
+                Ok(())
+            }
+            async fn configure_launch_scope(
+                &self,
+                _: &ProjectId,
+                _: BuilderLaunchScope,
+            ) -> WorkerResult<()> {
+                Ok(())
+            }
+            async fn consult_side_thread(
+                &self,
+                _: &WorkspaceBinding,
+                _: &str,
+                _: &str,
+            ) -> WorkerResult<String> {
+                Ok(String::new())
+            }
+            async fn discover_external_sessions(
+                &self,
+                _: &ProjectId,
+                _: &WorkspaceBinding,
+                _: usize,
+            ) -> WorkerResult<Vec<ExternalSessionSummary>> {
+                Ok(vec![])
+            }
+            async fn ensure_managed_thread(
+                &self,
+                pid: &ProjectId,
+                _: &WorkspaceBinding,
+                model: &str,
+            ) -> WorkerResult<TrackedThread> {
+                Ok(TrackedThread::new_managed(
+                    "thr-2",
+                    pid.clone(),
+                    WorkerId::local(),
+                    HarnessKind::Codex,
+                    "sess-c8",
+                    model,
+                ))
+            }
+            async fn dispatch(
+                &self,
+                _: &ProjectId,
+                _: DispatchMode,
+                _: &str,
+            ) -> WorkerResult<String> {
+                Ok("turn-c8".into())
+            }
+            async fn respond_to_user_input(
+                &self,
+                _: &ProjectId,
+                _: &str,
+                _: BuilderUserInputResolution,
+            ) -> WorkerResult<()> {
+                Ok(())
+            }
+            async fn abort(&self, _: &ProjectId) -> WorkerResult<()> {
+                Ok(())
+            }
+            async fn clear_queue(&self, _: &ProjectId) -> WorkerResult<()> {
+                Ok(())
+            }
+            async fn thread_snapshot(&self, _: &ProjectId) -> WorkerResult<Option<ThreadSnapshot>> {
+                Ok(self.snaps.first().cloned())
+            }
+            async fn list_active_snapshots(&self) -> Vec<ThreadSnapshot> {
+                self.snaps.clone()
+            }
+            async fn take_delta_since_last_check(
+                &self,
+                _: &ProjectId,
+            ) -> WorkerResult<Option<(String, ThreadSnapshot)>> {
+                Ok(None)
+            }
+            async fn shutdown_project(&self, _: &ProjectId) -> WorkerResult<()> {
+                Ok(())
+            }
+        }
+
+        let runtime = AnvilRuntime::start(crate::AnvilRuntimeConfig {
+            enable_live_llm: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let pid = ProjectId::new("multi-builder-proj");
+        runtime
+            .registry()
+            .register_project(Project::new(pid.clone(), "Multi Builder Proj"))
+            .await
+            .unwrap();
+
+        // 1. Multi-builder `poll_builders_until_settled`: thr-1 settled (absent/idle), thr-2 on the
+        //    SAME `project_id` is still busy and signaled `DO NOT INTERRUPT:`.
+        let (ev_tx, _) = broadcast::channel(8);
+        let (raw_tx, _) = broadcast::channel(8);
+        runtime
+            .workers()
+            .register(Arc::new(MultiBuilderStubAdapter {
+                worker_id: WorkerId::local(),
+                snaps: vec![ThreadSnapshot {
+                    worker_id: WorkerId::local(),
+                    project_id: pid.clone(),
+                    harness_kind: HarnessKind::Codex,
+                    thread_id: "thr-2".into(),
+                    model: "gpt-5".into(),
+                    requested_model: None,
+                    effective_permissions: None,
+                    session_ref: "sess-c8".into(),
+                    is_busy: true,
+                    active_tool: Some("bash".into()),
+                    active_turn_id: None,
+                    pending_steering: 0,
+                    pending_follow_up: 0,
+                    tool_calls_since_start: 1,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cached_input_tokens: 0,
+                    rolling_summary: String::new(),
+                    last_reasoning_summary: None,
+                    last_assistant_text: Some(
+                        "DO NOT INTERRUPT: running database migration".into(),
+                    ),
+                    provider_backoff: None,
+                    paired_state: None,
+                    updated_at: Utc::now(),
+                }],
+                ev_tx,
+                raw_tx,
+            }))
+            .await;
+
+        let mut busy = vec![
+            BusyBuilderState {
+                project_id: pid.clone(),
+                worker_id: WorkerId::local(),
+                harness: HarnessKind::Codex,
+                thread_id: "thr-1".into(),
+                model: "gpt-5".into(),
+                active_tool: None,
+                baseline_assistant_text: None,
+                checkpoint_id: None,
+                notified: true,
+                do_not_interrupt_reason: None,
+            },
+            BusyBuilderState {
+                project_id: pid.clone(),
+                worker_id: WorkerId::local(),
+                harness: HarnessKind::Codex,
+                thread_id: "thr-2".into(),
+                model: "gpt-5".into(),
+                active_tool: Some("bash".into()),
+                baseline_assistant_text: Some("starting".into()),
+                checkpoint_id: None,
+                notified: true,
+                do_not_interrupt_reason: None,
+            },
+        ];
+
+        let (settled, remaining) = poll_builders_until_settled(&runtime, &mut busy, 1).await;
+        assert!(
+            settled.is_empty(),
+            "C8: project must not be reported settled while sibling thread is still busy"
+        );
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].thread_id, "thr-2");
+        assert!(
+            remaining[0]
+                .do_not_interrupt_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("database migration"),
+            "C8: sibling DO NOT INTERRUPT reason must be preserved"
+        );
+
+        // 2. Single-flight lock rejects concurrent self-update calls.
+        let lock1 = runtime.attached_tools().try_lock_self_update();
+        assert!(lock1.is_some());
+        assert!(runtime.attached_tools().try_lock_self_update().is_none());
+        drop(lock1);
+        assert!(runtime.attached_tools().try_lock_self_update().is_some());
+
+        // 3. Refcounted WorkerDrainGuard + watchdog release on failed detached refresh.
+        {
+            let g1 = runtime.workers().enter_draining_for_update();
+            let g2 = runtime.workers().enter_draining_for_update();
+            assert!(runtime.workers().is_draining_for_update());
+            drop(g1);
+            assert!(runtime.workers().is_draining_for_update());
+            drop(g2);
+            assert!(!runtime.workers().is_draining_for_update());
+        }
+
+        runtime
+            .attached_tools()
+            .save_pending_self_update(&PendingSelfUpdateReceipt {
+                update_id: "upd-watchdog".into(),
+                entity_id: "project_manager:anvil-agents".into(),
+                project_id: "anvil-agents".into(),
+                target_node_id: Some(runtime.identity().node_id.to_string()),
+                from_git_sha: Some("1111111".into()),
+                target_git_sha: "2222222".into(),
+                reason: "watchdog test".into(),
+                skip_ui: true,
+                is_rollback: false,
+                interrupted_checkpoints: vec![],
+                requested_at: Utc::now(),
+            });
+        let dg = DrainGuard::arm(runtime.clone());
+        assert!(runtime.workers().is_draining_for_update());
+        dg.disarm_with_watchdog(0, "upd-watchdog".into(), 1);
+        assert!(runtime.workers().is_draining_for_update());
+        tokio::time::sleep(Duration::from_millis(1250)).await;
+        assert!(
+            !runtime.workers().is_draining_for_update(),
+            "C8: watchdog must release wedged drain gate if detached refresh fails to stop daemon"
+        );
+        assert!(
+            runtime.attached_tools().peek_pending_self_update().is_none(),
+            "C8: watchdog must clear stale matching pending receipt"
+        );
+
+        // 4. `verify_pending_self_update_on_boot` skips receipts belonging to another node and
+        //    skips when not writable leader WITHOUT consuming the receipt.
+        runtime
+            .attached_tools()
+            .save_pending_self_update(&PendingSelfUpdateReceipt {
+                update_id: "upd-other-node".into(),
+                entity_id: "project_manager:anvil-agents".into(),
+                project_id: "anvil-agents".into(),
+                target_node_id: Some("node-some-other-leader".into()),
+                from_git_sha: Some("1111111".into()),
+                target_git_sha: "2222222".into(),
+                reason: "shared pg test".into(),
+                skip_ui: true,
+                is_rollback: false,
+                interrupted_checkpoints: vec![],
+                requested_at: Utc::now(),
+            });
+        let build = NodeBuildInfo {
+            version: "0.1.0".into(),
+            git_sha: "2222222".into(),
+            git_dirty: false,
+            built_at_epoch_secs: 100,
+            target_triple: "x86_64-unknown-linux-gnu".into(),
+            binary_sha256: "abc".into(),
+        };
+        verify_pending_self_update_on_boot(&runtime, &build).await;
+        assert!(
+            runtime.attached_tools().peek_pending_self_update().is_some(),
+            "C8: receipt targeted at another node must NOT be consumed"
+        );
+        let _ = runtime.attached_tools().take_pending_self_update();
+
+        // Takeover barrier makes `!is_writable_leader()` -> must NOT consume receipt!
+        runtime
+            .attached_tools()
+            .save_pending_self_update(&PendingSelfUpdateReceipt {
+                update_id: "upd-self-barrier".into(),
+                entity_id: "project_manager:anvil-agents".into(),
+                project_id: "anvil-agents".into(),
+                target_node_id: Some(runtime.identity().node_id.to_string()),
+                from_git_sha: Some("1111111".into()),
+                target_git_sha: "2222222".into(),
+                reason: "barrier test".into(),
+                skip_ui: true,
+                is_rollback: false,
+                interrupted_checkpoints: vec![],
+                requested_at: Utc::now(),
+            });
+        let barrier = runtime.leadership().enter_takeover_reconciliation();
+        verify_pending_self_update_on_boot(&runtime, &build).await;
+        assert!(
+            runtime.attached_tools().peek_pending_self_update().is_some(),
+            "C8: receipt must NOT be consumed while !is_writable_leader()"
+        );
+        drop(barrier);
+        verify_pending_self_update_on_boot(&runtime, &build).await;
+        assert!(runtime.attached_tools().peek_pending_self_update().is_none());
+        assert_eq!(
+            runtime
+                .attached_tools()
+                .last_self_update_outcome()
+                .unwrap()
+                .update_id,
+            "upd-self-barrier"
+        );
+
+        runtime.shutdown().await;
     }
 }

@@ -339,8 +339,53 @@ struct PeerRolloutAttempt {
 
 struct LeaderRolloutState {
     policy: ClusterUpdatePolicy,
-    active_rollout_peer: Option<(NodeId, Instant)>,
+    /// Multi-peer in-flight rollout tracking (`H14`): prevents overwriting sibling in-flight peers
+    /// when `max_concurrent_peers > 1` or when forced rollouts run.
+    active_rollout_peers: HashMap<NodeId, Instant>,
     attempts_by_peer: HashMap<NodeId, PeerRolloutAttempt>,
+}
+
+/// Hard upper bound for `PeerUpdateApplyRequest::drain_timeout_secs` (`M11`) so malformed or
+/// `u64::MAX` values never panic in `Instant + Duration` or wedge drain indefinitely.
+const MAX_PEER_DRAIN_TIMEOUT_SECS: u64 = 14_400;
+
+/// RAII guard holding both `PeerUpdateManager::draining` and a refcounted `WorkerDrainGuard`
+/// (`M11`). Clearing happens automatically on every early return, error, or panic unless disarmed
+/// for imminent `execve` restart.
+struct PeerDrainGuard {
+    draining: Arc<AtomicBool>,
+    worker_guard: Option<anvil_workers::WorkerDrainGuard>,
+    disarmed: bool,
+}
+
+impl PeerDrainGuard {
+    fn arm(draining: Arc<AtomicBool>, workers: &anvil_workers::WorkerRegistry) -> Self {
+        draining.store(true, Ordering::SeqCst);
+        let worker_guard = workers.enter_draining_for_update();
+        Self {
+            draining,
+            worker_guard: Some(worker_guard),
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+        // Intentionally forget the refcounted worker guard only because the process is about to
+        // replace itself via `execve`; keeping the count > 0 blocks new work until exec completes.
+        if let Some(g) = self.worker_guard.take() {
+            std::mem::forget(g);
+        }
+    }
+}
+
+impl Drop for PeerDrainGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.draining.store(false, Ordering::SeqCst);
+            let _ = self.worker_guard.take();
+        }
+    }
 }
 
 /// Optional constructor overrides used by deterministic multi-node unit/E2E tests.
@@ -365,6 +410,8 @@ pub struct PeerUpdateManager {
     http: reqwest::Client,
     draining: Arc<AtomicBool>,
     updating_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Serializes leader rollout passes (`auto_rollout_tick` vs manual `trigger_rollout`) (`H14`).
+    rollout_lock: Arc<tokio::sync::Mutex<()>>,
     local_status: Arc<RwLock<PeerUpdateNodeStatus>>,
     leader_state: Arc<Mutex<LeaderRolloutState>>,
     hash_cache: Arc<Mutex<HashMap<PathBuf, CachedFileHash>>>,
@@ -478,10 +525,11 @@ impl PeerUpdateManager {
             http,
             draining: Arc::new(AtomicBool::new(false)),
             updating_lock: Arc::new(tokio::sync::Mutex::new(())),
+            rollout_lock: Arc::new(tokio::sync::Mutex::new(())),
             local_status: Arc::new(RwLock::new(initial_status)),
             leader_state: Arc::new(Mutex::new(LeaderRolloutState {
                 policy,
-                active_rollout_peer: None,
+                active_rollout_peers: HashMap::new(),
                 attempts_by_peer: HashMap::new(),
             })),
             hash_cache: Arc::new(Mutex::new(HashMap::new())),
@@ -841,7 +889,11 @@ impl PeerUpdateManager {
             let guard = self.leader_state.lock().expect("leader rollout lock");
             (
                 guard.policy.clone(),
-                guard.active_rollout_peer.as_ref().map(|(id, _)| id.clone()),
+                guard
+                    .active_rollout_peers
+                    .iter()
+                    .min_by_key(|(_, started)| *started)
+                    .map(|(id, _)| id.clone()),
                 guard.attempts_by_peer.clone(),
             )
         };
@@ -943,6 +995,21 @@ impl PeerUpdateManager {
         req: ClusterUpdateRolloutRequest,
         is_auto_tick: bool,
     ) -> Result<ClusterUpdateRolloutResponse, String> {
+        // H14: Serialize concurrent auto/manual rollout passes and require writable leadership
+        // (not just `is_leader()`, avoiding rollouts while takeover reconciliation is in flight).
+        let _rollout_guard = self.rollout_lock.lock().await;
+        if !self.runtime.leadership().is_writable_leader() {
+            let reason = "node is not the writable cluster leader".to_string();
+            if is_auto_tick {
+                return Ok(ClusterUpdateRolloutResponse {
+                    ok: true,
+                    triggered_peers: Vec::new(),
+                    skipped: vec![reason.clone()],
+                    message: format!("no peers updated ({reason})"),
+                });
+            }
+            return Err(reason);
+        }
         let cluster = self.runtime.cluster_status().await;
         if is_auto_tick && !req.force && cluster.cluster_health.is_degraded() {
             let reason = format!(
@@ -972,11 +1039,18 @@ impl PeerUpdateManager {
             .map(|(d, _)| (d.target_triple.clone(), d))
             .collect();
 
-        // Clear stale active_rollout_peer lock if the peer already converged, finished, or timed out.
+        // Clear stale active_rollout_peers entries if a peer already converged, finished, or timed out.
+        let mut tracked_in_flight_ids: std::collections::HashSet<NodeId> =
+            std::collections::HashSet::new();
         {
             let mut guard = self.leader_state.lock().expect("leader rollout lock");
-            if let Some((ref active_id, started)) = guard.active_rollout_peer.clone() {
-                let peer_entry = cluster.peers.iter().find(|p| &p.node_id == active_id);
+            let active_snapshot: Vec<(NodeId, Instant)> = guard
+                .active_rollout_peers
+                .iter()
+                .map(|(id, ts)| (id.clone(), *ts))
+                .collect();
+            for (active_id, started) in active_snapshot {
+                let peer_entry = cluster.peers.iter().find(|p| p.node_id == active_id);
                 let timed_out = started.elapsed()
                     > Duration::from_secs(policy.drain_timeout_secs.saturating_add(120));
                 let settled = peer_entry.is_some_and(|p| {
@@ -1003,7 +1077,9 @@ impl PeerUpdateManager {
                             PeerUpdateStateKind::Failed | PeerUpdateStateKind::RolledBack
                         )
                     });
-                    matched_sha || terminal_err || (!in_prog && started.elapsed() > Duration::from_secs(20))
+                    matched_sha
+                        || terminal_err
+                        || (!in_prog && started.elapsed() > Duration::from_secs(20))
                 });
                 if timed_out || settled {
                     if let Some(p) = peer_entry
@@ -1015,7 +1091,7 @@ impl PeerUpdateManager {
                     {
                         let cooldown = Instant::now()
                             + Duration::from_secs(policy.cooldown_after_failure_secs);
-                        if let Some(att) = guard.attempts_by_peer.get_mut(active_id) {
+                        if let Some(att) = guard.attempts_by_peer.get_mut(&active_id) {
                             att.last_result = format!(
                                 "{}: {}",
                                 st.state.as_str(),
@@ -1027,31 +1103,26 @@ impl PeerUpdateManager {
                             att.cooldown_until = Some(cooldown);
                         }
                     }
-                    guard.active_rollout_peer = None;
+                    guard.active_rollout_peers.remove(&active_id);
+                } else {
+                    tracked_in_flight_ids.insert(active_id);
                 }
             }
         }
 
-        // Count currently rolling peers across the cluster.
-        let mut active_in_flight = cluster
-            .peers
-            .iter()
-            .filter(|p| {
-                p.node_id != cluster.self_node.node_id
-                    && p.update_status
-                        .as_ref()
-                        .is_some_and(|st| st.state.is_in_progress())
-            })
-            .count();
-        if self
-            .leader_state
-            .lock()
-            .expect("leader rollout lock")
-            .active_rollout_peer
-            .is_some()
-        {
-            active_in_flight = active_in_flight.max(1);
+        // Count currently rolling peers across the cluster (union of heartbeat-reported in-progress
+        // peers and leader-tracked in-flight peers).
+        let mut in_flight_peer_ids = tracked_in_flight_ids;
+        for p in &cluster.peers {
+            if p.node_id != cluster.self_node.node_id
+                && p.update_status
+                    .as_ref()
+                    .is_some_and(|st| st.state.is_in_progress())
+            {
+                in_flight_peer_ids.insert(p.node_id.clone());
+            }
         }
+        let mut active_in_flight = in_flight_peer_ids.len();
 
         let max_concurrent = if req.force {
             usize::MAX
@@ -1069,11 +1140,26 @@ impl PeerUpdateManager {
             });
         }
 
-        // Quorum safety check: in multi-node Quorum clusters (3+ voting nodes), never take a voting
-        // peer offline if doing so would drop online voting nodes below `quorum_size` unless forced.
-        let quorum_headroom_ok = req.force
-            || cluster.total_voting_nodes <= 2
-            || cluster.reachable_voting_nodes > cluster.quorum_size;
+        // H14: Track remaining voting-node quorum headroom across EVERY voting peer triggered in
+        // this pass (subtracting any already in-flight voting peers) so multi-peer rollouts can
+        // never drop online voting nodes below `quorum_size`.
+        let in_flight_voting_peers = cluster
+            .peers
+            .iter()
+            .filter(|p| {
+                p.node_id != cluster.self_node.node_id
+                    && !p.platform.is_non_voting()
+                    && in_flight_peer_ids.contains(&p.node_id)
+            })
+            .count();
+        let mut remaining_voting_headroom: usize = if req.force || cluster.total_voting_nodes <= 2 {
+            usize::MAX
+        } else {
+            cluster
+                .reachable_voting_nodes
+                .saturating_sub(cluster.quorum_size)
+                .saturating_sub(in_flight_voting_peers)
+        };
 
         let mut triggered_peers = Vec::new();
         let mut skipped = Vec::new();
@@ -1101,7 +1187,7 @@ impl PeerUpdateManager {
                 skipped.push(format!("{}: no advertise_addr", peer.label));
                 continue;
             }
-            if !peer.platform.is_non_voting() && !quorum_headroom_ok {
+            if !peer.platform.is_non_voting() && remaining_voting_headroom == 0 {
                 skipped.push(format!(
                     "{}: deferred for quorum protection ({}/{} online, quorum={})",
                     peer.label,
@@ -1109,6 +1195,10 @@ impl PeerUpdateManager {
                     cluster.total_voting_nodes,
                     cluster.quorum_size
                 ));
+                continue;
+            }
+            if in_flight_peer_ids.contains(&peer.node_id) {
+                skipped.push(format!("{}: already updating", peer.label));
                 continue;
             }
             if peer
@@ -1226,8 +1316,9 @@ impl PeerUpdateManager {
                                 "scheduled drain-safe self-update on peer"
                             );
                             let mut guard = self.leader_state.lock().expect("leader rollout lock");
-                            guard.active_rollout_peer =
-                                Some((peer.node_id.clone(), Instant::now()));
+                            guard
+                                .active_rollout_peers
+                                .insert(peer.node_id.clone(), Instant::now());
                             guard.attempts_by_peer.insert(
                                 peer.node_id.clone(),
                                 PeerRolloutAttempt {
@@ -1237,6 +1328,11 @@ impl PeerUpdateManager {
                                     cooldown_until: None,
                                 },
                             );
+                            in_flight_peer_ids.insert(peer.node_id.clone());
+                            if !peer.platform.is_non_voting() {
+                                remaining_voting_headroom =
+                                    remaining_voting_headroom.saturating_sub(1);
+                            }
                             triggered_peers.push(peer.label.clone());
                             active_in_flight += 1;
                             if active_in_flight >= max_concurrent {
@@ -1678,19 +1774,22 @@ impl PeerUpdateManager {
         }
 
         // 3. Drain-safe gate: refuse new worker dispatches and wait for active builders to settle.
-        if let Err(e) = self
+        // M11: Hold RAII `PeerDrainGuard` across swap/write/restart so every early return, error,
+        // or panic automatically clears both `self.draining` and the refcounted worker drain gate.
+        let mut drain_guard = match self
             .drain_active_builders(req.drain_timeout_secs, req.force)
             .await
         {
-            let _ = std::fs::remove_file(&staged_path);
-            self.draining.store(false, Ordering::SeqCst);
-            self.runtime.workers().set_draining_for_update(false);
-            let mut st = self.local_status();
-            st.state = PeerUpdateStateKind::Idle;
-            st.detail = Some(e);
-            self.set_local_status(st);
-            return;
-        }
+            Ok(guard) => guard,
+            Err(e) => {
+                let _ = std::fs::remove_file(&staged_path);
+                let mut st = self.local_status();
+                st.state = PeerUpdateStateKind::Idle;
+                st.detail = Some(e);
+                self.set_local_status(st);
+                return;
+            }
+        };
 
         // 4. Atomic binary swap + `.prev` backup + pending-verify marker.
         self.set_state(
@@ -1705,8 +1804,6 @@ impl PeerUpdateManager {
         } else if let Some(ref exe) = self.self_exe {
             exe.clone()
         } else {
-            self.draining.store(false, Ordering::SeqCst);
-            self.runtime.workers().set_draining_for_update(false);
             let _ = std::fs::remove_file(&staged_path);
             self.fail_update("cannot determine current executable for .prev backup");
             return;
@@ -1714,8 +1811,6 @@ impl PeerUpdateManager {
         if let Err(e) = atomic_backup_and_swap(&current_src, &staged_path, &target_bin, &backup_bin)
         {
             let _ = std::fs::remove_file(&staged_path);
-            self.draining.store(false, Ordering::SeqCst);
-            self.runtime.workers().set_draining_for_update(false);
             self.fail_update(&e);
             return;
         }
@@ -1746,8 +1841,6 @@ impl PeerUpdateManager {
             argv: std::env::args().collect(),
         };
         if let Err(e) = write_pending_verify(&pending_file, &pending_state) {
-            self.draining.store(false, Ordering::SeqCst);
-            self.runtime.workers().set_draining_for_update(false);
             self.fail_update(&format!("write pending-verify marker: {e}"));
             return;
         }
@@ -1776,14 +1869,16 @@ impl PeerUpdateManager {
                 );
             }
             let _ = std::fs::remove_file(&pending_file);
-            self.draining.store(false, Ordering::SeqCst);
-            self.runtime.workers().set_draining_for_update(false);
+            drop(drain_guard);
             self.set_state(
                 PeerUpdateStateKind::Succeeded,
                 Some("binary swapped and verified (test mode)".to_string()),
             );
             return;
         }
+
+        // Keep draining active across imminent `execve` restart.
+        drain_guard.disarm();
 
         // Brief pause so the leader/caller sees the `Restarting` status cleanly before socket close.
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -1813,26 +1908,25 @@ impl PeerUpdateManager {
             self.fail_update(&format!(".prev backup failed --version probe: {e}"));
             return;
         }
-        if let Err(e) = self
+        let mut drain_guard = match self
             .drain_active_builders(req.drain_timeout_secs, req.force)
             .await
         {
-            self.draining.store(false, Ordering::SeqCst);
-            self.runtime.workers().set_draining_for_update(false);
-            let mut st = self.local_status();
-            st.state = PeerUpdateStateKind::Idle;
-            st.detail = Some(e);
-            self.set_local_status(st);
-            return;
-        }
+            Ok(guard) => guard,
+            Err(e) => {
+                let mut st = self.local_status();
+                st.state = PeerUpdateStateKind::Idle;
+                st.detail = Some(e);
+                self.set_local_status(st);
+                return;
+            }
+        };
 
         self.set_state(
             PeerUpdateStateKind::Swapping,
             Some("restoring .prev binary".to_string()),
         );
         if let Err(e) = restore_backup_atomically(&backup_bin, &target_bin) {
-            self.draining.store(false, Ordering::SeqCst);
-            self.runtime.workers().set_draining_for_update(false);
             self.fail_update(&e);
             return;
         }
@@ -1868,14 +1962,15 @@ impl PeerUpdateManager {
             Some("restarting into rolled-back .prev binary".to_string()),
         );
         if self.disable_exec_restart {
-            self.draining.store(false, Ordering::SeqCst);
-            self.runtime.workers().set_draining_for_update(false);
+            drop(drain_guard);
             self.set_state(
                 PeerUpdateStateKind::RolledBack,
                 Some("restored .prev binary (test mode)".to_string()),
             );
             return;
         }
+
+        drain_guard.disarm();
 
         tokio::time::sleep(Duration::from_millis(250)).await;
         let pending_file = updates_dir.join("pending-verify.json");
@@ -1967,10 +2062,18 @@ impl PeerUpdateManager {
         Ok(())
     }
 
-    async fn drain_active_builders(&self, timeout_secs: u64, force: bool) -> Result<(), String> {
-        self.draining.store(true, Ordering::SeqCst);
-        self.runtime.workers().set_draining_for_update(true);
-        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    async fn drain_active_builders(
+        &self,
+        timeout_secs: u64,
+        force: bool,
+    ) -> Result<PeerDrainGuard, String> {
+        let drain_guard =
+            PeerDrainGuard::arm(Arc::clone(&self.draining), &self.runtime.workers());
+        // M11: Clamp timeout and use checked arithmetic so huge/u64::MAX values never panic.
+        let clamped_secs = timeout_secs.clamp(1, MAX_PEER_DRAIN_TIMEOUT_SECS);
+        let deadline = Instant::now()
+            .checked_add(Duration::from_secs(clamped_secs))
+            .unwrap_or_else(Instant::now);
         loop {
             let live_snaps = self.runtime.workers().list_local_active_snapshots().await;
             let active = live_snaps.iter().filter(|s| s.is_busy).count();
@@ -1985,19 +2088,18 @@ impl PeerUpdateManager {
             self.set_local_status(st);
 
             if active == 0 {
-                return Ok(());
+                return Ok(drain_guard);
             }
             if force {
                 warn!(
                     active_builders = active,
                     "force update requested while builders are active; proceeding immediately"
                 );
-                return Ok(());
+                return Ok(drain_guard);
             }
             if Instant::now() >= deadline {
-                self.runtime.workers().set_draining_for_update(false);
                 return Err(format!(
-                    "deferred: {active} active builder(s) still running after {timeout_secs}s drain timeout"
+                    "deferred: {active} active builder(s) still running after {clamped_secs}s drain timeout"
                 ));
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -2047,18 +2149,58 @@ impl PeerUpdateManager {
 // Startup Guard, Trampoline Re-exec, Post-Boot Verification, & Watchdog Helpers
 // -----------------------------------------------------------------------------
 
-/// Run at the very start of `anvil-agentd run` BEFORE binding ports or opening SQLite DBs:
-/// 1. If a `pending-verify.json` marker shows a crash loop (`attempts >= 2`), restore `.prev`
-///    and immediately re-exec the proven backup binary.
-/// 2. If running from a read-only base binary and a newer `<data_dir>/bin/anvil-agentd`
-///    trampoline binary is active, transparently `execve` into it.
-pub fn startup_update_guard(data_dir: Option<&Path>) {
-    let Some(dd) = data_dir else {
-        return;
-    };
-    let updates_dir = dd.join("updates");
-    let pending_file = updates_dir.join("pending-verify.json");
+/// Decision produced by [`evaluate_startup_update_guard`] (`H14`).
+#[derive(Debug)]
+pub enum StartupUpdateAction {
+    Continue,
+    ExecTrampoline {
+        target_bin: PathBuf,
+    },
+    RollbackAndReexec {
+        pending_file: PathBuf,
+        pending: PendingVerifyState,
+        reason: String,
+    },
+}
 
+/// Pure, testable decision logic for [`startup_update_guard`] (`H14`).
+///
+/// Order matters:
+/// 1. Check `active-trampoline.json` FIRST BEFORE incrementing `pending-verify.json` `attempts`.
+///    Otherwise, a read-only base binary handing off to `<data_dir>/bin/anvil-agentd` increments
+///    `attempts` to 1, then the trampoline binary immediately increments it to 2 and triggers a
+///    false crash-loop rollback on the very first boot!
+/// 2. Only once already running the target binary (or when no trampoline handoff applies),
+///    increment `pending.attempts` and trigger rollback if `attempts >= 2`.
+pub fn evaluate_startup_update_guard(
+    data_dir: &Path,
+    current_exe: Option<&Path>,
+) -> StartupUpdateAction {
+    let updates_dir = data_dir.join("updates");
+
+    // 1. Trampoline handoff FIRST (without incrementing `pending-verify.json` attempts).
+    let tramp_file = updates_dir.join("active-trampoline.json");
+    if tramp_file.is_file()
+        && let Ok(bytes) = std::fs::read(&tramp_file)
+        && let Ok(tramp) = serde_json::from_slice::<ActiveTrampolineRecord>(&bytes)
+        && tramp.target_bin.is_file()
+        && let Some(cur_exe) = current_exe
+    {
+        let cur_canon = std::fs::canonicalize(cur_exe).unwrap_or_else(|_| cur_exe.to_path_buf());
+        let target_canon =
+            std::fs::canonicalize(&tramp.target_bin).unwrap_or_else(|_| tramp.target_bin.clone());
+        if cur_canon != target_canon
+            && let Ok((actual_sha, _)) = hash_file_sha256(&tramp.target_bin)
+            && actual_sha.eq_ignore_ascii_case(&tramp.expected_sha256)
+        {
+            return StartupUpdateAction::ExecTrampoline {
+                target_bin: tramp.target_bin,
+            };
+        }
+    }
+
+    // 2. Crash-loop guard for the actual running target binary.
+    let pending_file = updates_dir.join("pending-verify.json");
     if pending_file.is_file()
         && let Ok(bytes) = std::fs::read(&pending_file)
         && let Ok(mut pending) = serde_json::from_slice::<PendingVerifyState>(&bytes)
@@ -2067,33 +2209,45 @@ pub fn startup_update_guard(data_dir: Option<&Path>) {
         let _ = write_pending_verify(&pending_file, &pending);
 
         if pending.attempts >= 2 {
+            return StartupUpdateAction::RollbackAndReexec {
+                pending_file,
+                pending,
+                reason: "crash loop during post-update startup".to_string(),
+            };
+        }
+    }
+
+    StartupUpdateAction::Continue
+}
+
+/// Run at the very start of `anvil-agentd run` BEFORE binding ports or opening SQLite DBs:
+/// 1. If running from a read-only base binary and a newer `<data_dir>/bin/anvil-agentd`
+///    trampoline binary is active, transparently `execve` into it BEFORE touching `attempts`.
+/// 2. Otherwise, if a `pending-verify.json` marker shows a crash loop (`attempts >= 2`), restore
+///    `.prev` and immediately re-exec the proven backup binary.
+pub fn startup_update_guard(data_dir: Option<&Path>) {
+    let Some(dd) = data_dir else {
+        return;
+    };
+    let cur_exe = std::env::current_exe().ok();
+    match evaluate_startup_update_guard(dd, cur_exe.as_deref()) {
+        StartupUpdateAction::Continue => {}
+        StartupUpdateAction::ExecTrampoline { target_bin } => {
+            let args: Vec<String> = std::env::args().skip(1).collect();
+            let _ = exec_replace_process(&target_bin, &args);
+        }
+        StartupUpdateAction::RollbackAndReexec {
+            pending_file,
+            pending,
+            reason,
+        } => {
             eprintln!(
                 "anvil-agentd: detected startup crash loop (attempt {}) during update to {}; rolling back to {}",
                 pending.attempts,
                 pending.to_sha256,
                 pending.backup_bin.display()
             );
-            rollback_and_reexec(dd, &pending_file, &pending, "crash loop during post-update startup");
-        }
-    }
-
-    // If booted from a read-only base binary (e.g. systemd restarted bwrap after an earlier
-    // trampoline update), hand off directly to `<data_dir>/bin/anvil-agentd`.
-    let tramp_file = updates_dir.join("active-trampoline.json");
-    if tramp_file.is_file()
-        && let Ok(bytes) = std::fs::read(&tramp_file)
-        && let Ok(tramp) = serde_json::from_slice::<ActiveTrampolineRecord>(&bytes)
-        && tramp.target_bin.is_file()
-        && let Ok(cur_exe) = std::env::current_exe()
-    {
-        let cur_canon = std::fs::canonicalize(&cur_exe).unwrap_or(cur_exe);
-        let target_canon = std::fs::canonicalize(&tramp.target_bin).unwrap_or_else(|_| tramp.target_bin.clone());
-        if cur_canon != target_canon
-            && let Ok((actual_sha, _)) = hash_file_sha256(&tramp.target_bin)
-            && actual_sha.eq_ignore_ascii_case(&tramp.expected_sha256)
-        {
-            let args: Vec<String> = std::env::args().skip(1).collect();
-            let _ = exec_replace_process(&tramp.target_bin, &args);
+            rollback_and_reexec(dd, &pending_file, &pending, &reason);
         }
     }
 }
@@ -2739,5 +2893,119 @@ mod tests {
         assert!(!is_valid_target_triple("../evil"));
         assert!(!is_valid_target_triple("x86_64/evil"));
         assert!(is_valid_target_triple("x86_64-unknown-linux-gnu"));
+    }
+
+    #[test]
+    fn h14_trampoline_startup_guard_does_not_double_increment_attempts() {
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-h14-tramp-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let updates_dir = dir.join("updates");
+        let bin_dir = dir.join("bin");
+        std::fs::create_dir_all(&updates_dir).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let ro_base = dir.join("base-anvil-agentd");
+        let tramp_bin = bin_dir.join("anvil-agentd");
+        let backup_bin = bin_dir.join("anvil-agentd.prev");
+        std::fs::write(&ro_base, b"base-v1").unwrap();
+        std::fs::write(&tramp_bin, b"new-v2-binary").unwrap();
+        std::fs::write(&backup_bin, b"prev-v1-binary").unwrap();
+        let (tramp_sha, _) = hash_file_sha256(&tramp_bin).unwrap();
+
+        write_active_trampoline(
+            &updates_dir,
+            &ActiveTrampolineRecord {
+                target_bin: tramp_bin.clone(),
+                expected_sha256: tramp_sha.clone(),
+                updated_at: Utc::now(),
+            },
+        )
+        .unwrap();
+
+        let pending_file = updates_dir.join("pending-verify.json");
+        write_pending_verify(
+            &pending_file,
+            &PendingVerifyState {
+                from_sha256: "1111".repeat(16),
+                to_sha256: tramp_sha.clone(),
+                target_bin: tramp_bin.clone(),
+                backup_bin: backup_bin.clone(),
+                install_mode: "data_dir_trampoline".into(),
+                health_url: None,
+                health_verify_timeout_secs: 30,
+                started_at: Utc::now(),
+                attempts: 0,
+                argv: vec!["anvil-agentd".into()],
+            },
+        )
+        .unwrap();
+
+        // Boot #1 from read-only base binary -> MUST hand off to trampoline WITHOUT incrementing attempts!
+        match evaluate_startup_update_guard(&dir, Some(&ro_base)) {
+            StartupUpdateAction::ExecTrampoline { target_bin } => {
+                assert_eq!(target_bin, tramp_bin);
+            }
+            other => panic!("expected ExecTrampoline on base boot, got {other:?}"),
+        }
+        let after_base: PendingVerifyState =
+            serde_json::from_slice(&std::fs::read(&pending_file).unwrap()).unwrap();
+        assert_eq!(
+            after_base.attempts, 0,
+            "H14: trampoline handoff must NOT increment pending.attempts"
+        );
+
+        // Boot #1 of trampoline target binary -> increments attempts 0 -> 1 and CONTINUES (no false rollback!).
+        match evaluate_startup_update_guard(&dir, Some(&tramp_bin)) {
+            StartupUpdateAction::Continue => {}
+            other => panic!("expected Continue on first target boot, got {other:?}"),
+        }
+        let after_first: PendingVerifyState =
+            serde_json::from_slice(&std::fs::read(&pending_file).unwrap()).unwrap();
+        assert_eq!(after_first.attempts, 1);
+
+        // Boot #2 of trampoline target binary without clearing pending-verify (real crash loop) -> rollback!
+        match evaluate_startup_update_guard(&dir, Some(&tramp_bin)) {
+            StartupUpdateAction::RollbackAndReexec { pending, .. } => {
+                assert_eq!(pending.attempts, 2);
+            }
+            other => panic!("expected RollbackAndReexec on second failed boot, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn m11_drain_timeout_u64_max_does_not_panic_and_drop_guard_clears_draining() {
+        let rt = AnvilRuntime::start(anvil_runtime::AnvilRuntimeConfig {
+            enable_live_llm: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let mgr = PeerUpdateManager::new_with_overrides(
+            rt.clone(),
+            None,
+            None,
+            None,
+            false,
+            PeerUpdateOverrides {
+                disable_exec_restart: true,
+                skip_version_probe: true,
+                ..Default::default()
+            },
+        );
+        // Previously `Instant::now() + Duration::from_secs(u64::MAX)` panicked.
+        let guard = mgr
+            .drain_active_builders(u64::MAX, false)
+            .await
+            .expect("idle drain with u64::MAX must clamp and succeed without panicking");
+        assert!(mgr.is_draining());
+        assert!(rt.workers().is_draining_for_update());
+        drop(guard);
+        assert!(!mgr.is_draining());
+        assert!(!rt.workers().is_draining_for_update());
+        rt.shutdown().await;
     }
 }

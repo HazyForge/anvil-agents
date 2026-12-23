@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use anvil_projects::{
     HarnessKind, LOCAL_WORKER_ID, ProjectId, TrackedThread, WorkerId, WorkspaceBinding,
@@ -111,7 +111,23 @@ pub struct WorkerRegistry {
     /// Transient local self-update drain gate: blocks new `Prompt`/`FollowUp` builder turns on
     /// local adapters without flipping persistent `builder_paused` flags, while still allowing
     /// cooperative `Steer` stopping-point notices and `abort()`.
+    ///
+    /// Uses both a refcounted guard counter (`C8`) so overlapping callers / RAII guards never
+    /// prematurely clear one another, and a legacy manual flag for `set_draining_for_update`.
     draining_for_update: Arc<AtomicBool>,
+    draining_for_update_count: Arc<AtomicUsize>,
+}
+
+/// Refcounted RAII guard keeping [`WorkerRegistry::is_draining_for_update`] active until dropped (`C8`).
+pub struct WorkerDrainGuard {
+    count: Arc<AtomicUsize>,
+}
+
+impl Drop for WorkerDrainGuard {
+    fn drop(&mut self) {
+        let prev = self.count.fetch_sub(1, Ordering::SeqCst);
+        debug_assert!(prev > 0, "WorkerDrainGuard refcount underflow");
+    }
 }
 
 impl WorkerRegistry {
@@ -134,6 +150,7 @@ impl WorkerRegistry {
             replicator: Arc::new(RwLock::new(None)),
             launch_scope_cache: Arc::new(RwLock::new(HashMap::new())),
             draining_for_update: Arc::new(AtomicBool::new(false)),
+            draining_for_update_count: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -142,9 +159,20 @@ impl WorkerRegistry {
         self.draining_for_update.store(draining, Ordering::SeqCst);
     }
 
+    /// Acquire a refcounted RAII drain guard (`C8`). While at least one guard is alive,
+    /// [`is_draining_for_update`] returns `true`.
+    pub fn enter_draining_for_update(&self) -> WorkerDrainGuard {
+        self.draining_for_update_count
+            .fetch_add(1, Ordering::SeqCst);
+        WorkerDrainGuard {
+            count: Arc::clone(&self.draining_for_update_count),
+        }
+    }
+
     /// True while this node is transiently draining local builders for a daemon self-update.
     pub fn is_draining_for_update(&self) -> bool {
         self.draining_for_update.load(Ordering::SeqCst)
+            || self.draining_for_update_count.load(Ordering::SeqCst) > 0
     }
 
     /// Build a default local registry pre-wired with [`PiLocalAdapter`] on `worker_id = "local"`.

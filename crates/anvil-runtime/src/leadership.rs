@@ -623,6 +623,14 @@ impl LeadershipController {
         self.state.read().expect("leadership lock").term
     }
 
+    /// Timestamp when this node was elected into its current `Leader` role (`C5`).
+    pub fn elected_at(&self) -> Option<DateTime<Utc>> {
+        match self.state.read().expect("leadership lock").role {
+            NodeRole::Leader { elected_at, .. } => Some(elected_at),
+            _ => None,
+        }
+    }
+
     pub fn leader_addr(&self) -> Option<String> {
         let guard = self.state.read().expect("leadership lock");
         match &guard.role {

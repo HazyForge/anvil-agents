@@ -213,6 +213,11 @@ pub struct ScheduledTask {
     pub last_tuned_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_fired_at: Option<DateTime<Utc>>,
+    /// Timestamp while a `OneShot` schedule is actively in flight (persisted & replicated on
+    /// `ScheduledTask` so live Follower-to-Leader failover and restarts recover interrupted
+    /// one-shot tasks without relying on node-local metadata) (`C5`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_flight_since: Option<DateTime<Utc>>,
     #[serde(default)]
     pub fire_count: u64,
     #[serde(default = "Utc::now")]
@@ -250,6 +255,7 @@ impl ScheduledTask {
             consecutive_noops: 0,
             last_tuned_reason: None,
             last_fired_at: None,
+            in_flight_since: None,
             fire_count: 0,
             created_at: now,
             updated_at: now,
@@ -289,6 +295,7 @@ impl ScheduledTask {
             consecutive_noops: 0,
             last_tuned_reason: None,
             last_fired_at: None,
+            in_flight_since: None,
             fire_count: 0,
             created_at: now,
             updated_at: now,

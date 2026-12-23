@@ -283,6 +283,9 @@ pub struct OpsCodeRunner {
     authorizer: Arc<std::sync::RwLock<Option<Arc<dyn OpsCodeAuthorizer>>>>,
     semaphore: Arc<Semaphore>,
     active_cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    /// M10: Tracks live spawned process PIDs so `shutdown_all()` can reap every running ops
+    /// process group cleanly even for externally-cancelled runs.
+    active_pids: Arc<Mutex<HashMap<String, u32>>>,
 }
 
 impl OpsCodeRunner {
@@ -295,6 +298,7 @@ impl OpsCodeRunner {
             authorizer: Arc::new(std::sync::RwLock::new(None)),
             semaphore: Arc::new(Semaphore::new(permits)),
             active_cancels: Arc::new(Mutex::new(HashMap::new())),
+            active_pids: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -363,6 +367,23 @@ impl OpsCodeRunner {
             return true;
         }
         false
+    }
+
+    /// Cancel and reap all active local ops-code process groups on daemon shutdown (`M10`).
+    pub async fn shutdown_all(&self) {
+        if let Ok(map) = self.active_cancels.lock() {
+            for tx in map.values() {
+                let _ = tx.send(true);
+            }
+        }
+        let pids: Vec<u32> = self
+            .active_pids
+            .lock()
+            .map(|mut map| map.drain().map(|(_, pid)| pid).collect())
+            .unwrap_or_default();
+        for pid in pids {
+            anvil_cli_runtime::kill_process_group(pid);
+        }
     }
 
     /// Validate node-local policy + any attached custom authorizer (`ZITADEL` / RBAC hook).
@@ -599,10 +620,7 @@ impl OpsCodeRunner {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        #[cfg(unix)]
-        {
-            cmd.process_group(0);
-        }
+        anvil_cli_runtime::configure_process_group(&mut cmd);
         apply_scrubbed_env(&mut cmd, &self.node_id, &self.node_label, &exec_id);
         if let Some(ref sb_root) = policy.sandbox_root {
             let canon_root = std::fs::canonicalize(sb_root).unwrap_or_else(|_| sb_root.clone());
@@ -631,6 +649,28 @@ impl OpsCodeRunner {
         };
 
         let pid = child.id();
+        // M10: Always reap the entire process group on future drop/cancellation/panic.
+        let mut process_group_guard = anvil_cli_runtime::ProcessGroupKillGuard::new(pid);
+        struct ActivePidUnregister {
+            active_pids: Arc<Mutex<HashMap<String, u32>>>,
+            exec_id: String,
+        }
+        impl Drop for ActivePidUnregister {
+            fn drop(&mut self) {
+                if let Ok(mut map) = self.active_pids.lock() {
+                    map.remove(&self.exec_id);
+                }
+            }
+        }
+        if let Some(p) = pid
+            && let Ok(mut map) = self.active_pids.lock()
+        {
+            map.insert(exec_id.clone(), p);
+        }
+        let _active_pid_guard = ActivePidUnregister {
+            active_pids: Arc::clone(&self.active_pids),
+            exec_id: exec_id.clone(),
+        };
         if let Some(ref tx) = frame_tx {
             let _ = tx.send(PeerOpsWsServerFrame::Started {
                 exec_id: exec_id.clone(),
@@ -739,7 +779,10 @@ impl OpsCodeRunner {
         tokio::select! {
             status = child.wait() => {
                 match status {
-                    Ok(st) => exit_code = st.code().unwrap_or(-1),
+                    Ok(st) => {
+                        exit_code = st.code().unwrap_or(-1);
+                        process_group_guard.disarm();
+                    }
                     Err(err) => wait_err = Some(format!("wait failed: {err}")),
                 }
             }
@@ -1525,5 +1568,60 @@ mod tests {
         let prefix = bounded.strip_suffix("\n… [truncated at 1 KiB]").unwrap();
         assert!(prefix.len() <= 1024);
         assert!(prefix.chars().all(|c| c == '🚀'));
+    }
+
+    #[tokio::test]
+    async fn m10_ops_runner_shutdown_all_reaps_active_process_group() {
+        let runner = OpsCodeRunner::new(
+            NodeId::new("ops-test"),
+            "ops-test".into(),
+            OpsCodePolicy {
+                mode: OpsCodeMode::Cluster,
+                require_cluster_token_for_remote: false,
+                ..OpsCodePolicy::default()
+            },
+        );
+        let runner_bg = runner.clone();
+        let handle = tokio::spawn(async move {
+            runner_bg
+                .execute_local_streaming(
+                    OpsCodeExecRequest {
+                        exec_id: "ops-m10-shutdown".into(),
+                        language: OpsCodeLanguage::Sh,
+                        code: "sleep 30 & wait".into(),
+                        args: vec![],
+                        cwd: None,
+                        timeout_secs: Some(30),
+                        target_node: None,
+                        principal: OpsCallerPrincipal::default(),
+                    },
+                    false,
+                    false,
+                    None,
+                    None,
+                )
+                .await
+        });
+
+        // Wait until the active child PID is registered.
+        for _ in 0..40 {
+            if !runner.active_pids.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            !runner.active_pids.lock().unwrap().is_empty(),
+            "expected spawned ops script PID to be tracked"
+        );
+
+        runner.shutdown_all().await;
+
+        let res = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("M10: shutdown_all must terminate running ops script promptly")
+            .unwrap();
+        assert!(!res.ok);
+        assert!(res.cancelled, "expected cancelled=true after shutdown_all");
     }
 }

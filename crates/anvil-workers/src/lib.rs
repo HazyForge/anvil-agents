@@ -81,7 +81,7 @@ pub use pi_sessions::{
     summarize_pi_session_file,
 };
 pub use ports::WorkerHarnessAdapter;
-pub use registry::{REMOTE_SCRATCH_PREFIX, WorkerHostEntry, WorkerRegistry};
+pub use registry::{REMOTE_SCRATCH_PREFIX, WorkerDrainGuard, WorkerHostEntry, WorkerRegistry};
 pub use runtime::{HarnessCapabilities, ManagedRuntimeState, parse_provider_backoff_stderr_line};
 pub use skills::{
     AvailableSkillInfo, BuilderLaunchScope, MAX_SKILL_VIEW_CHARS, ResolvedSkill, SkillContent,

@@ -199,14 +199,53 @@ fn load_or_create_thread(
 }
 
 fn save_thread(runtime: &AnvilRuntime, mut thread: ChatAsideThreadDto) -> ChatAsideThreadDto {
+    let _guard = ASIDE_STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = read_all_aside_threads(runtime);
+    // M11: Merge with any concurrent turns persisted on the same `thread_id` while our LLM call
+    // was in flight instead of clobbering sibling turns with a stale snapshot.
+    if let Some(pos) = all.iter().position(|t| t.thread_id == thread.thread_id) {
+        let existing = all.remove(pos);
+        if existing.created_at < thread.created_at {
+            thread.created_at = existing.created_at;
+        }
+        if thread.anchor.prompt_id.is_none() && existing.anchor.prompt_id.is_some() {
+            thread.anchor.prompt_id = existing.anchor.prompt_id;
+        }
+        if thread.anchor.entry_id.is_none() && existing.anchor.entry_id.is_some() {
+            thread.anchor.entry_id = existing.anchor.entry_id;
+        }
+        if thread.anchor.message_id.is_none() && existing.anchor.message_id.is_some() {
+            thread.anchor.message_id = existing.anchor.message_id;
+        }
+        if thread.anchor.project_id.is_none() && existing.anchor.project_id.is_some() {
+            thread.anchor.project_id = existing.anchor.project_id;
+        }
+        if thread.anchor.title.is_none() && existing.anchor.title.is_some() {
+            thread.anchor.title = existing.anchor.title;
+        }
+        if thread.anchor.excerpt.is_none() && existing.anchor.excerpt.is_some() {
+            thread.anchor.excerpt = existing.anchor.excerpt;
+        }
+
+        let mut merged_turns = existing.turns;
+        for incoming in thread.turns {
+            if let Some(slot) = merged_turns
+                .iter_mut()
+                .find(|t| t.turn_id == incoming.turn_id)
+            {
+                *slot = incoming;
+            } else {
+                merged_turns.push(incoming);
+            }
+        }
+        merged_turns.sort_by_key(|t| t.created_at);
+        thread.turns = merged_turns;
+    }
     if thread.turns.len() > MAX_TURNS_PER_ASIDE_THREAD {
         let excess = thread.turns.len() - MAX_TURNS_PER_ASIDE_THREAD;
         thread.turns.drain(0..excess);
     }
     thread.updated_at = Utc::now();
-    let _guard = ASIDE_STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut all = read_all_aside_threads(runtime);
-    all.retain(|t| t.thread_id != thread.thread_id);
     all.insert(0, thread.clone());
     write_all_aside_threads(runtime, all);
     thread
@@ -1814,5 +1853,57 @@ mod tests {
 
         rt.shutdown().await;
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn m11_save_thread_merges_concurrent_turns_without_clobbering() {
+        let rt = AnvilRuntime::start(crate::AnvilRuntimeConfig {
+            enable_live_llm: false,
+            ..Default::default()
+        })
+        .await
+        .expect("runtime");
+
+        let t0 = Utc::now();
+        let base = load_or_create_thread(&rt, "local_chat", None, None);
+        let saved_base = save_thread(&rt, base);
+
+        let mut copy_a = saved_base.clone();
+        copy_a.anchor.title = Some("Anchor A".into());
+        copy_a.turns.push(ChatAsideTurnDto {
+            turn_id: "turn-a".into(),
+            role: "user".into(),
+            content: "Question A".into(),
+            inspected_sources: vec![],
+            model: None,
+            duration_ms: None,
+            created_at: t0,
+        });
+
+        let mut copy_b = saved_base.clone();
+        copy_b.anchor.excerpt = Some("Excerpt B".into());
+        copy_b.turns.push(ChatAsideTurnDto {
+            turn_id: "turn-b".into(),
+            role: "user".into(),
+            content: "Question B".into(),
+            inspected_sources: vec![],
+            model: None,
+            duration_ms: None,
+            created_at: t0 + chrono::Duration::milliseconds(50),
+        });
+
+        let _ = save_thread(&rt, copy_a);
+        let merged = save_thread(&rt, copy_b);
+
+        let turn_ids: Vec<&str> = merged.turns.iter().map(|t| t.turn_id.as_str()).collect();
+        assert_eq!(
+            turn_ids,
+            vec!["turn-a", "turn-b"],
+            "M11: save_thread must merge concurrent turns rather than clobbering"
+        );
+        assert_eq!(merged.anchor.title.as_deref(), Some("Anchor A"));
+        assert_eq!(merged.anchor.excerpt.as_deref(), Some("Excerpt B"));
+
+        rt.shutdown().await;
     }
 }

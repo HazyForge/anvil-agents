@@ -2504,20 +2504,26 @@ async fn peer_worker_rpc(
     {
         return (code, Json(json!({ "ok": false, "error": msg })));
     }
-    if state.mesh.updater().is_draining()
-        && matches!(
-            req,
-            PeerWorkerRpcRequest::Dispatch { .. }
-                | PeerWorkerRpcRequest::RunEphemeralSpecialist { .. }
-                | PeerWorkerRpcRequest::EnsureManagedThread { .. }
-                | PeerWorkerRpcRequest::ConsultSideThread { .. }
-        )
-    {
+    // M11: Unify drain gating across PeerUpdateManager and local WorkerRegistry self-update drain,
+    // while exempting cooperative `DispatchMode::Steer` stopping-point notices so leaders can still
+    // ask active remote builders to pause cleanly during drain.
+    let is_draining = state.mesh.updater().is_draining()
+        || state.mesh.runtime().workers().is_draining_for_update();
+    let blocked_by_drain = match &req {
+        PeerWorkerRpcRequest::Dispatch { mode, .. } => {
+            !matches!(mode, anvil_workers::DispatchMode::Steer)
+        }
+        PeerWorkerRpcRequest::RunEphemeralSpecialist { .. }
+        | PeerWorkerRpcRequest::EnsureManagedThread { .. }
+        | PeerWorkerRpcRequest::ConsultSideThread { .. } => true,
+        _ => false,
+    };
+    if is_draining && blocked_by_drain {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({
                 "ok": false,
-                "error": "peer is draining for cluster auto-update; retry after restart"
+                "error": "peer is draining for update; retry after restart"
             })),
         );
     }

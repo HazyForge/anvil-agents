@@ -400,7 +400,7 @@ impl PeerMeshManager {
                     .await;
                 drop(takeover_guard);
                 mgr.runtime.refresh_workspace_host_statuses().await;
-                let _ = mgr.runtime.resume_failover_requeued_projects().await;
+                mgr.runtime.run_post_takeover_recovery().await;
             } else {
                 mgr.runtime.clear_deferred_startup_remote_owners().await;
             }
@@ -1414,8 +1414,7 @@ impl PeerMeshManager {
             drop(takeover_guard);
             self.runtime.emit_cluster_quorum_changed();
             self.broadcast_heartbeats(peers).await;
-            let _ = self.runtime.resume_failover_requeued_projects().await;
-            let _ = self.runtime.replay_pending_specialist_handoffs().await;
+            self.runtime.run_post_takeover_recovery().await;
         } else {
             drop(takeover_guard);
             if let Some((addr_used, vresp)) = discovered_active_leader

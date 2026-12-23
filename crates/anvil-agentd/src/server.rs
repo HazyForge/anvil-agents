@@ -221,6 +221,12 @@ impl DaemonServer {
         // Mark any in-flight self-update verified now that HTTP/UDS/runtime started cleanly!
         updater.mark_verified_on_boot();
 
+        // C8: Verify any pending self-update receipt strictly AFTER UDS/HTTP bind and once
+        // leadership is writable (single-node leader verifies immediately here; multi-node leaders
+        // also verify inside `run_post_takeover_recovery` / `notify_leadership_changed_with_options`
+        // once election completes).
+        runtime.maybe_verify_pending_self_update().await;
+
         Ok(RunningDaemon {
             runtime,
             mesh,

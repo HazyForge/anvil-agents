@@ -300,9 +300,12 @@ pub struct PersistedPeerEndpoint {
 
 /// Persistent `cluster_meta` key storing known peer endpoints across Leader restarts (`C8`).
 const META_KNOWN_PEER_ENDPOINTS: &str = "runtime:known_peer_endpoints_json";
-/// Persistent `cluster_meta` key tracking in-flight `OneShot` scheduled tasks so crashes mid-turn
-/// recover cleanly across restarts/failover (`M2`).
+/// Legacy `cluster_meta` key for in-flight `OneShot` scheduled tasks (migrated to replicated
+/// `ScheduledTask::in_flight_since` in `C5`; read for backward compatibility).
 const META_IN_FLIGHT_ONE_SHOT_TASKS: &str = "runtime:in_flight_one_shot_tasks_json";
+/// Persistent `cluster_meta` key storing `AgentTrigger::Timer` last-fired UTC timestamps across
+/// restarts so timers never reset their interval back to zero on daemon restart (`M5`).
+const META_AGENT_TIMER_LAST_FIRED: &str = "runtime:agent_timer_last_fired_json";
 
 /// Maximum allowed byte length of a client-supplied `idempotency_key` (`H3`).
 const MAX_IDEMPOTENCY_KEY_LEN: usize = 256;
@@ -341,11 +344,13 @@ impl Drop for InFlightIdemGuard {
 
 /// Ref-counted single-flight tracker for scheduled tasks with RAII `Drop` release so early
 /// `continue` branches (`!is_writable_leader`, `HostOffline`, `builder_paused`) or task panics
-/// never permanently leak an in-flight schedule key.
+/// never permanently leak an in-flight schedule key, while preserving durable `OneShot`
+/// `in_flight_since` markers unless the task actually executed or hit a terminal skip (`C5`/`M5`).
 #[derive(Clone, Default)]
 struct ScheduleInFlightTracker {
     counts: Arc<std::sync::Mutex<HashMap<String, usize>>>,
     daemon_store: Option<Arc<DaemonStore>>,
+    registry: Arc<std::sync::RwLock<Option<ProjectRegistry>>>,
 }
 
 impl ScheduleInFlightTracker {
@@ -353,7 +358,12 @@ impl ScheduleInFlightTracker {
         Self {
             counts: Arc::new(std::sync::Mutex::new(HashMap::new())),
             daemon_store: Some(store),
+            registry: Arc::new(std::sync::RwLock::new(None)),
         }
+    }
+
+    fn set_registry(&self, registry: ProjectRegistry) {
+        *self.registry.write().unwrap_or_else(|e| e.into_inner()) = Some(registry);
     }
 
     fn enter(&self, key: &str) {
@@ -361,7 +371,7 @@ impl ScheduleInFlightTracker {
         *guard.entry(key.to_string()).or_insert(0) += 1;
     }
 
-    fn leave(&self, key: &str) {
+    fn leave_with_durable_clear(&self, key: &str, clear_durable: bool) {
         let drained_task_id = {
             let mut guard = self.counts.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(count) = guard.get_mut(key) {
@@ -371,14 +381,31 @@ impl ScheduleInFlightTracker {
                     *count -= 1;
                 }
             }
-            key.split_once("::").and_then(|(task_id, _)| {
-                let prefix = format!("{task_id}::");
-                let still_running = guard.keys().any(|k| k.starts_with(&prefix));
-                (!still_running).then(|| task_id.to_string())
-            })
+            if clear_durable {
+                key.split_once("::").and_then(|(task_id, _)| {
+                    let prefix = format!("{task_id}::");
+                    let still_running = guard.keys().any(|k| k.starts_with(&prefix));
+                    (!still_running).then(|| task_id.to_string())
+                })
+            } else {
+                None
+            }
         };
-        if let (Some(task_id), Some(store)) = (drained_task_id, self.daemon_store.as_ref()) {
-            clear_in_flight_one_shot_marker(store, &task_id);
+        if let Some(task_id) = drained_task_id {
+            if let Some(store) = self.daemon_store.as_ref() {
+                clear_in_flight_one_shot_marker(store, &task_id);
+            }
+            if let Some(reg) = self
+                .registry
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                && let Ok(handle) = tokio::runtime::Handle::try_current()
+            {
+                handle.spawn(async move {
+                    clear_replicated_one_shot_in_flight(&reg, &task_id).await;
+                });
+            }
         }
     }
 
@@ -387,6 +414,15 @@ impl ScheduleInFlightTracker {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains_key(key)
+    }
+
+    fn has_task_in_flight(&self, task_id: &str) -> bool {
+        let prefix = format!("{task_id}::");
+        self.counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .any(|k| k.starts_with(&prefix))
     }
 
     fn clear(&self) {
@@ -401,13 +437,19 @@ impl ScheduleInFlightTracker {
         ScheduleInFlightGuard {
             tracker: self.clone(),
             key,
+            clear_durable_on_drop: true,
         }
     }
 
+    /// Adopt a previously pre-entered key. Defaults `clear_durable_on_drop = false` so early
+    /// `!is_writable_leader()` or `HostOffline` drops release in-memory single-flight state
+    /// WITHOUT erasing durable `OneShot` recovery state (`M5`). Call [`mark_executed`] once
+    /// execution actually starts or reaches a terminal skip.
     fn adopt(&self, key: String) -> ScheduleInFlightGuard {
         ScheduleInFlightGuard {
             tracker: self.clone(),
             key,
+            clear_durable_on_drop: false,
         }
     }
 }
@@ -415,11 +457,34 @@ impl ScheduleInFlightTracker {
 struct ScheduleInFlightGuard {
     tracker: ScheduleInFlightTracker,
     key: String,
+    clear_durable_on_drop: bool,
+}
+
+impl ScheduleInFlightGuard {
+    fn mark_executed(&mut self) {
+        self.clear_durable_on_drop = true;
+    }
 }
 
 impl Drop for ScheduleInFlightGuard {
     fn drop(&mut self) {
-        self.tracker.leave(&self.key);
+        self.tracker
+            .leave_with_durable_clear(&self.key, self.clear_durable_on_drop);
+    }
+}
+
+/// RAII tracker entry marking a `GoalDispatch` ID as actively executing in memory on THIS node (`C5`).
+struct LocalGoalDispatchInFlightGuard {
+    set: Arc<std::sync::Mutex<HashSet<String>>>,
+    dispatch_id: String,
+}
+
+impl Drop for LocalGoalDispatchInFlightGuard {
+    fn drop(&mut self) {
+        self.set
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.dispatch_id);
     }
 }
 
@@ -544,10 +609,12 @@ pub struct AnvilRuntime {
     control_plane_tasks: AgentHallTaskTracker,
     host_status_cache: Arc<Mutex<HashMap<ProjectId, WorkspaceHostStatus>>>,
     stack_drained_watermarks: Arc<Mutex<HashMap<(ProjectId, String), String>>>,
-    timer_last_fired: Arc<Mutex<HashMap<(ProjectId, String), std::time::Instant>>>,
+    timer_last_fired: Arc<Mutex<HashMap<(ProjectId, String), chrono::DateTime<Utc>>>>,
     /// Fast-path flag avoiding 1s SQLite scans across all projects when 0 Agent Hall profiles use legacy `AgentTrigger::Timer`.
     has_timer_profiles: Arc<std::sync::atomic::AtomicBool>,
     in_flight_schedules: ScheduleInFlightTracker,
+    /// Local in-memory set of `GoalDispatch` IDs currently executing on this node (`C5`).
+    in_flight_goal_dispatches: Arc<std::sync::Mutex<HashSet<String>>>,
     in_flight_specialist_deliveries:
         Arc<std::sync::Mutex<HashMap<String, SpecialistDeliveryStage>>>,
     chat_activity_cache: Arc<std::sync::RwLock<HashMap<String, PeerChatActivity>>>,
@@ -954,9 +1021,16 @@ impl AnvilRuntime {
             control_plane_tasks: AgentHallTaskTracker::default(),
             host_status_cache: Arc::new(Mutex::new(HashMap::new())),
             stack_drained_watermarks: Arc::new(Mutex::new(HashMap::new())),
-            timer_last_fired: Arc::new(Mutex::new(HashMap::new())),
+            timer_last_fired: Arc::new(Mutex::new(load_persisted_agent_timer_last_fired(
+                &daemon_store,
+            ))),
             has_timer_profiles: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            in_flight_schedules: ScheduleInFlightTracker::with_store(Arc::clone(&daemon_store)),
+            in_flight_schedules: {
+                let tracker = ScheduleInFlightTracker::with_store(Arc::clone(&daemon_store));
+                tracker.set_registry(registry.clone());
+                tracker
+            },
+            in_flight_goal_dispatches: Arc::new(std::sync::Mutex::new(HashSet::new())),
             in_flight_specialist_deliveries: Arc::new(std::sync::Mutex::new(HashMap::new())),
             chat_activity_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
             quota_cache: Arc::new(tokio::sync::RwLock::new(None)),
@@ -1068,8 +1142,10 @@ impl AnvilRuntime {
         drop(startup_takeover_guard);
 
         if config.static_peers.is_empty() && runtime.leadership.is_writable_leader() {
-            let _ = runtime.resume_failover_requeued_projects().await;
-            let _ = runtime.replay_pending_specialist_handoffs().await;
+            // C5: Run post-barrier recovery (interrupted GoalDispatches + failover-requeued
+            // projects + specialist handoffs) strictly AFTER `startup_takeover_guard` drops so
+            // `floor_rx` sees `is_writable_leader() == true` and never drops recovered briefs.
+            runtime.run_post_takeover_recovery().await;
         }
 
         Ok(runtime)
@@ -2179,6 +2255,10 @@ impl AnvilRuntime {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         self.deferred_startup_remote_owners.lock().await.clear();
+        self.in_flight_goal_dispatches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.host_status_cache.lock().await.clear();
         self.browser.clear_handoffs().await;
         if let Ok(mut cache) = self.chat_activity_cache.write() {
@@ -2281,19 +2361,25 @@ impl AnvilRuntime {
         {
             let mut g = self.core.write().expect("runtime core lock");
             g.history = history;
-            g.registry = registry;
+            g.registry = registry.clone();
             g.ingress = ingress;
             g.outbound_bus = outbound_bus;
             g.floor_tx = floor_tx;
             g.agent_wake_tx = agent_wake_tx;
         }
+        self.in_flight_schedules.set_registry(registry);
 
         {
             self.stack_drained_watermarks.lock().await.clear();
             self.timer_last_fired.lock().await.clear();
+            let _ = self.daemon_store.set_meta(META_AGENT_TIMER_LAST_FIRED, "{}");
             self.has_timer_profiles
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             self.in_flight_schedules.clear();
+            self.in_flight_goal_dispatches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
             self.in_flight_specialist_deliveries
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -2701,6 +2787,10 @@ impl AnvilRuntime {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         self.deferred_startup_remote_owners.lock().await.clear();
+        self.in_flight_goal_dispatches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.host_status_cache.lock().await.clear();
         self.browser.clear_handoffs().await;
         if let Ok(mut cache) = self.chat_activity_cache.write() {
@@ -3164,7 +3254,7 @@ impl AnvilRuntime {
         {
             let mut g = self.core.write().expect("runtime core lock");
             g.history = history;
-            g.registry = registry;
+            g.registry = registry.clone();
             g.ingress = ingress;
             g.outbound_bus = outbound_bus;
             g.floor_tx = floor_tx;
@@ -3172,12 +3262,18 @@ impl AnvilRuntime {
             g.burst_config = next_burst.clone();
             g.checkpoint_interval_secs = next_chk;
         }
+        self.in_flight_schedules.set_registry(registry);
 
         self.stack_drained_watermarks.lock().await.clear();
-        self.timer_last_fired.lock().await.clear();
+        *self.timer_last_fired.lock().await =
+            load_persisted_agent_timer_last_fired(&self.daemon_store);
         self.has_timer_profiles
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.in_flight_schedules.clear();
+        self.in_flight_goal_dispatches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.in_flight_specialist_deliveries
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -5347,13 +5443,20 @@ impl AnvilRuntime {
         self.self_build_info.read().ok().and_then(|g| g.clone())
     }
 
-    /// Register the running daemon's compile-time build identity and verify any pending
-    /// self-update receipt from a prior detached restart.
+    /// Register the running daemon's compile-time build identity (`C8`: post-boot self-update
+    /// verification is deferred until after HTTP/UDS bind and `is_writable_leader()`).
     pub async fn register_self_build_info(&self, build: anvil_protocol::NodeBuildInfo) {
         if let Ok(mut guard) = self.self_build_info.write() {
-            *guard = Some(build.clone());
+            *guard = Some(build);
         }
-        crate::attached_tools::verify_pending_self_update_on_boot(self, &build).await;
+    }
+
+    /// Run post-boot self-update receipt verification once HTTP/UDS are bound and this node holds
+    /// writable leadership (`C8`). No-op if no pending receipt exists or node is not yet leader.
+    pub async fn maybe_verify_pending_self_update(&self) {
+        if let Some(build) = self.self_build_info() {
+            crate::attached_tools::verify_pending_self_update_on_boot(self, &build).await;
+        }
     }
 
     pub fn project_attached_tools_bridge(&self) -> Arc<dyn ProjectAttachedToolsPort> {
@@ -7069,7 +7172,10 @@ impl AnvilRuntime {
                     launch_hint: None,
                     target_node: None,
                 };
-                let _ = self.agent_wake_tx().send(wake_req);
+                self.mark_local_goal_dispatch_in_flight(&dispatch.id);
+                if self.agent_wake_tx().send(wake_req).is_err() {
+                    self.clear_local_goal_dispatch_in_flight(&dispatch.id);
+                }
             }
             QuotaDispatchMode::PmReviewBrief => {
                 // Plain-English, quota-math-free goal brief sent to the Project Manager so the PM
@@ -7134,10 +7240,17 @@ impl AnvilRuntime {
                     completed_work_ids: Vec::new(),
                     proposed_work_titles: vec![dispatch.title.clone()],
                 });
-                let _ = self.floor_tx().send(ProjectFloorTrigger::InternalSignal {
-                    project_id: pid,
-                    signal: Box::new(packet),
-                });
+                self.mark_local_goal_dispatch_in_flight(&dispatch.id);
+                if self
+                    .floor_tx()
+                    .send(ProjectFloorTrigger::InternalSignal {
+                        project_id: pid,
+                        signal: Box::new(packet),
+                    })
+                    .is_err()
+                {
+                    self.clear_local_goal_dispatch_in_flight(&dispatch.id);
+                }
             }
         }
         let _ = self.emit_event(DaemonEvent::GoalDispatchUpdated {
@@ -10602,6 +10715,10 @@ impl AnvilRuntime {
             );
         }
         self.deferred_startup_remote_owners.lock().await.clear();
+        self.in_flight_goal_dispatches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
 
         let shared_postgres = self.database_url.is_some();
         let mut aborted: HashSet<(ProjectId, WorkerId, HarnessKind)> = HashSet::new();
@@ -11070,6 +11187,9 @@ impl AnvilRuntime {
             self.reconcile_stale_pending_replies_and_emit();
         }
         self.refresh_workspace_host_statuses().await;
+        if self.leadership.is_writable_leader() {
+            self.maybe_verify_pending_self_update().await;
+        }
     }
 
     /// Acquire the serialization mutex shared by takeover reconciliation and periodic limbo
@@ -11207,6 +11327,52 @@ impl AnvilRuntime {
             }
         }
         resumable
+    }
+
+    /// Run all post-takeover recovery actions that require `is_writable_leader() == true`
+    /// (`C5` & `C8`): interrupted GoalDispatch recovery (including `PmReviewBrief` re-delivery to
+    /// `floor_tx` strictly after the takeover barrier lifts), failover-requeued project resumption,
+    /// durable specialist handoff replay, and pending self-update receipt verification.
+    pub async fn run_post_takeover_recovery(&self) {
+        if !self.leadership.is_writable_leader() {
+            return;
+        }
+        let _ = self.reconcile_pre_boot_goal_dispatches().await;
+        let _ = self.resume_failover_requeued_projects().await;
+        let _ = self.replay_pending_specialist_handoffs().await;
+        self.maybe_verify_pending_self_update().await;
+    }
+
+    pub(crate) fn mark_local_goal_dispatch_in_flight(&self, dispatch_id: &str) {
+        self.in_flight_goal_dispatches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(dispatch_id.to_string());
+    }
+
+    pub(crate) fn clear_local_goal_dispatch_in_flight(&self, dispatch_id: &str) {
+        self.in_flight_goal_dispatches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(dispatch_id);
+    }
+
+    pub(crate) fn is_goal_dispatch_locally_in_flight(&self, dispatch_id: &str) -> bool {
+        self.in_flight_goal_dispatches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(dispatch_id)
+    }
+
+    fn adopt_local_goal_dispatch_in_flight(
+        &self,
+        dispatch_id: String,
+    ) -> LocalGoalDispatchInFlightGuard {
+        self.mark_local_goal_dispatch_in_flight(&dispatch_id);
+        LocalGoalDispatchInFlightGuard {
+            set: Arc::clone(&self.in_flight_goal_dispatches),
+            dispatch_id,
+        }
     }
 
     /// Wake project feeders on the writable Leader for any eligible projects whose work was
@@ -11593,6 +11759,10 @@ impl AnvilRuntime {
             *self.deferred_startup_remote_owners.lock().await = deferred_remote_owners;
         } else {
             self.deferred_startup_remote_owners.lock().await.clear();
+        self.in_flight_goal_dispatches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         }
 
         // Abort any orphaned live busy processes that have NO matching adopted open lease!
@@ -11620,13 +11790,11 @@ impl AnvilRuntime {
         if !still_valid_leader() {
             return;
         }
-        // M2: Recover interrupted in-flight `OneShot` schedules and pre-boot `Dispatched`
-        // `GoalDispatch`es so restart/failover never silently drops or permanently wedges them.
+        // M2 / C5: Recover interrupted in-flight `OneShot` schedules (persisted & replicated on
+        // `ScheduledTask::in_flight_since`). Note: `reconcile_pre_boot_goal_dispatches()` runs
+        // strictly POST-barrier via `run_post_takeover_recovery()` once `is_writable_leader()` is
+        // true so recovered `PmReviewBrief` packets are never dropped by `floor_rx`!
         let _ = self.reconcile_recovered_one_shot_schedules().await;
-        if !still_valid_leader() {
-            return;
-        }
-        let _ = self.reconcile_pre_boot_goal_dispatches().await;
 
         if !still_valid_leader() {
             return;
@@ -11725,48 +11893,80 @@ impl AnvilRuntime {
         }
     }
 
-    /// Re-enable any `OneShot` scheduled tasks that were durably marked in-flight before this
-    /// daemon booted (crash/restart/failover mid-dispatch) so they fire cleanly instead of being
-    /// lost (`M2`).
+    /// Re-enable any `OneShot` scheduled tasks that were durably marked in-flight (either via
+    /// replicated `ScheduledTask::in_flight_since` or legacy `META_IN_FLIGHT_ONE_SHOT_TASKS`)
+    /// before this node's latest boot or leadership takeover and are NOT currently running in
+    /// memory on this node (`M2` / `C5`).
     pub async fn reconcile_recovered_one_shot_schedules(&self) -> usize {
         if !self.leadership.is_leader_for_takeover_reconciliation() {
             return 0;
         }
-        let markers = load_in_flight_one_shot_markers(&self.daemon_store);
-        if markers.is_empty() {
-            return 0;
+        let takeover_cutoff = self
+            .leadership
+            .elected_at()
+            .unwrap_or(self.booted_at)
+            .max(self.booted_at);
+
+        let mut legacy_markers = load_in_flight_one_shot_markers(&self.daemon_store);
+        let mut candidate_tasks: HashMap<String, ScheduledTask> = HashMap::new();
+        if let Ok(all_tasks) = self.registry().list_scheduled_tasks(None).await {
+            for task in all_tasks {
+                if matches!(task.schedule, ScheduleKind::OneShot { .. })
+                    && !task.enabled
+                    && let Some(since) = task.in_flight_since
+                    && since <= takeover_cutoff
+                    && !self.in_flight_schedules.has_task_in_flight(&task.id)
+                {
+                    candidate_tasks.insert(task.id.clone(), task);
+                }
+            }
         }
-        let mut recovered = 0usize;
-        for (task_id, fired_at) in markers {
-            if fired_at >= self.booted_at {
+        for (task_id, fired_at) in legacy_markers.drain() {
+            if fired_at > takeover_cutoff || self.in_flight_schedules.has_task_in_flight(&task_id) {
                 continue;
             }
             clear_in_flight_one_shot_marker(&self.daemon_store, &task_id);
-            if let Ok(Some(mut task)) = self.registry().get_scheduled_task(&task_id).await
+            if !candidate_tasks.contains_key(&task_id)
+                && let Ok(Some(task)) = self.registry().get_scheduled_task(&task_id).await
                 && matches!(task.schedule, ScheduleKind::OneShot { .. })
                 && !task.enabled
             {
-                task.enabled = true;
-                task.updated_at = Utc::now();
-                if self
-                    .registry()
-                    .upsert_scheduled_task_with_action(task, "recovered_restart")
-                    .await
-                    .is_ok()
-                {
-                    recovered += 1;
-                }
+                candidate_tasks.insert(task.id.clone(), task);
+            }
+        }
+
+        let mut recovered = 0usize;
+        for (_, mut task) in candidate_tasks {
+            clear_in_flight_one_shot_marker(&self.daemon_store, &task.id);
+            task.enabled = true;
+            task.in_flight_since = None;
+            task.updated_at = Utc::now();
+            if self
+                .registry()
+                .upsert_scheduled_task_with_action(task, "recovered_restart")
+                .await
+                .is_ok()
+            {
+                recovered += 1;
             }
         }
         recovered
     }
 
-    /// Recover pre-boot `Dispatched` `GoalDispatch`es whose in-memory specialist task or PM signal
-    /// was interrupted by a daemon crash/restart or leadership failover (`M2`).
+    /// Recover interrupted `Dispatched` `GoalDispatch`es whose in-memory specialist task or PM
+    /// signal was lost across a daemon crash/restart OR live Follower-to-Leader failover (`M2`/`C5`).
+    ///
+    /// Strictly requires `is_writable_leader()` so re-delivered `PmReviewBrief` packets are never
+    /// dropped by `floor_rx` during the pre-writable takeover barrier.
     pub async fn reconcile_pre_boot_goal_dispatches(&self) -> usize {
-        if !self.leadership.is_leader_for_takeover_reconciliation() {
+        if !self.leadership.is_writable_leader() {
             return 0;
         }
+        let takeover_cutoff = self
+            .leadership
+            .elected_at()
+            .unwrap_or(self.booted_at)
+            .max(self.booted_at);
         let Ok(in_flight) = self.daemon_store.active_or_pending_goal_dispatches() else {
             return 0;
         };
@@ -11785,8 +11985,11 @@ impl AnvilRuntime {
             if dispatch.status != GoalDispatchStatus::Dispatched {
                 continue;
             }
+            if self.is_goal_dispatch_locally_in_flight(&dispatch.id) {
+                continue;
+            }
             let started_at = dispatch.dispatched_at.unwrap_or(dispatch.created_at);
-            if started_at >= self.booted_at {
+            if started_at > takeover_cutoff {
                 continue;
             }
             if pending_handoff_dispatch_ids.contains(&dispatch.id) {
@@ -11944,6 +12147,7 @@ impl AnvilRuntime {
                     })
                     .is_ok()
                 {
+                    self.mark_local_goal_dispatch_in_flight(&dispatch.id);
                     dispatch.signal_id = Some(signal_id);
                     dispatch.dispatched_at = Some(now);
                     dispatch.resolution_note =
@@ -19483,6 +19687,8 @@ impl AnvilRuntime {
             );
         }
         self.workers().shutdown_all_local_projects().await;
+        self.ops_runner.shutdown_all().await;
+        self.browser.shutdown_all().await;
         let _ = self.ingress().shutdown().await;
         let mut tasks = self.tasks.lock().await;
         for h in tasks.drain(..) {
@@ -19672,12 +19878,15 @@ impl AnvilRuntime {
             let ev_tx = floor_events_tx.clone();
             tasks.push(tokio::spawn(async move {
                 while let Some(wake_req) = agent_wake_rx.recv().await {
-                    let _sched_guard = (wake_req.source_kind == "scheduler").then(|| {
+                    let mut _sched_guard = (wake_req.source_kind == "scheduler").then(|| {
                         rt.in_flight_schedules.adopt(schedule_in_flight_key(
                             &wake_req.source_id,
                             &wake_req.project_id,
                         ))
                     });
+                    let _goal_dispatch_guard = (wake_req.source_kind
+                        == ProjectSignalSourceKind::QuotaStrategist.as_str())
+                    .then(|| rt.adopt_local_goal_dispatch_in_flight(wake_req.source_id.clone()));
                     if !rt.leadership.is_writable_leader() {
                         continue;
                     }
@@ -19685,8 +19894,10 @@ impl AnvilRuntime {
                     let rt_track = rt.clone();
                     let rt = rt.clone();
                     let ev_tx = ev_tx.clone();
+                    let wake_term = rt.leadership.current_term();
                     rt_track.spawn_tracked_agent_hall_task(async move {
-                        let _sched_guard = _sched_guard;
+                        let mut _sched_guard = _sched_guard;
+                        let _goal_dispatch_guard = _goal_dispatch_guard;
                         let pid = wake_req.project_id.clone();
                         let quota_dispatch_id = if wake_req.source_kind
                             == ProjectSignalSourceKind::QuotaStrategist.as_str()
@@ -20099,6 +20310,12 @@ impl AnvilRuntime {
                                 });
                             }
                         }
+                        if rt.leadership.is_writable_leader()
+                            && rt.leadership.current_term() == wake_term
+                            && let Some(guard) = _sched_guard.as_mut()
+                        {
+                            guard.mark_executed();
+                        }
                     });
                 }
             }));
@@ -20122,7 +20339,7 @@ impl AnvilRuntime {
                         _ = specialist_turns.join_next(), if !specialist_turns.is_empty() => continue,
                     };
                     let pid = trigger.project_id().clone();
-                    let _sched_guard = match &trigger {
+                    let mut _sched_guard = match &trigger {
                         ProjectFloorTrigger::InternalSignal { signal, .. }
                             if signal.source_kind == ProjectSignalSourceKind::Scheduler =>
                         {
@@ -20133,6 +20350,21 @@ impl AnvilRuntime {
                         }
                         _ => None,
                     };
+                    let quota_brief_dispatch_id = match &trigger {
+                        ProjectFloorTrigger::InternalSignal { signal, .. }
+                            if matches!(
+                                signal.source_kind,
+                                ProjectSignalSourceKind::QuotaStrategist
+                                    | ProjectSignalSourceKind::GoalDirector
+                            ) =>
+                        {
+                            extract_goal_dispatch_tag(&signal.summary)
+                        }
+                        _ => None,
+                    };
+                    let _goal_dispatch_guard = quota_brief_dispatch_id
+                        .as_deref()
+                        .map(|id| rt.adopt_local_goal_dispatch_in_flight(id.to_string()));
                     let specialist_handoff = match &trigger {
                         ProjectFloorTrigger::InternalSignal { signal, .. }
                             if !signal.signal_id.is_empty() =>
@@ -20280,6 +20512,9 @@ impl AnvilRuntime {
                                 && proj.properties.builder_paused
                                 && !signal.allows_delivery_while_builder_paused()
                             {
+                                if let Some(guard) = _sched_guard.as_mut() {
+                                    guard.mark_executed();
+                                }
                                 continue;
                             }
                             let stack_is_idle = rt
@@ -20319,18 +20554,6 @@ impl AnvilRuntime {
                     let reg_clone = rt.registry();
                     let ev_tx_clone = ev_tx.clone();
                     let rt_after = rt.clone();
-                    let quota_brief_dispatch_id = match &trigger {
-                        ProjectFloorTrigger::InternalSignal { signal, .. }
-                            if matches!(
-                                signal.source_kind,
-                                ProjectSignalSourceKind::QuotaStrategist
-                                    | ProjectSignalSourceKind::GoalDirector
-                            ) =>
-                        {
-                            extract_goal_dispatch_tag(&signal.summary)
-                        }
-                        _ => None,
-                    };
                     let builder_q_req_id = match &trigger {
                         ProjectFloorTrigger::BuilderQuestionRequested { request_id, .. } => {
                             Some(request_id.clone())
@@ -20342,11 +20565,18 @@ impl AnvilRuntime {
                     let turn_term = rt.leadership.current_term();
                     let turn_epoch = rt.state_epoch();
                     let turn = async move {
-                        let _sched_guard = _sched_guard;
+                        let mut _sched_guard = _sched_guard;
+                        let _goal_dispatch_guard = _goal_dispatch_guard;
                         let _specialist_guard = specialist_guard;
                         let outcome = org_clone
                             .handle_trigger(trigger, &reg_clone, &ev_tx_clone)
                             .await;
+                        if rt_after.leadership.is_writable_leader()
+                            && rt_after.leadership.current_term() == turn_term
+                            && let Some(guard) = _sched_guard.as_mut()
+                        {
+                            guard.mark_executed();
+                        }
                         if let Some(rec) = specialist_handoff
                             && rt_after.leadership.is_writable_leader()
                             && rt_after.leadership.current_term() == turn_term
@@ -21841,6 +22071,7 @@ impl AnvilRuntime {
                                 }
                                 let reason = match task.schedule {
                                     ScheduleKind::OneShot { .. } => {
+                                        task.in_flight_since = Some(now_utc);
                                         record_in_flight_one_shot_marker(
                                             &rt.daemon_store,
                                             &task.id,
@@ -21925,6 +22156,7 @@ impl AnvilRuntime {
                                 }
                             };
                             if is_one_shot_async {
+                                task.in_flight_since = Some(now_utc);
                                 record_in_flight_one_shot_marker(
                                     &rt.daemon_store,
                                     &task.id,
@@ -21933,12 +22165,26 @@ impl AnvilRuntime {
                             }
                             task.advance_after_fire(now_utc);
                             let _ = rt.registry().upsert_scheduled_task(task.clone()).await;
+                            // M5: Pre-enter ALL target keys before multi-project fanout so an
+                            // early project finishing cannot prematurely clear the shared
+                            // `OneShot` in-flight marker before sibling targets are enqueued.
+                            let pre_enter_keys = matches!(
+                                task.target,
+                                ScheduleTarget::RunAgent { .. } | ScheduleTarget::PingProject
+                            );
+                            if pre_enter_keys {
+                                for target_pid in &to_dispatch {
+                                    let key = schedule_in_flight_key(&task.id, target_pid);
+                                    rt.in_flight_schedules.enter(&key);
+                                }
+                            }
                             for target_pid in to_dispatch {
                                 let _ = rt
-                                    .dispatch_scheduled_task_for_project(
+                                    .dispatch_scheduled_task_for_project_inner(
                                         &task,
                                         &target_pid,
                                         &reason,
+                                        pre_enter_keys,
                                     )
                                     .await;
                             }
@@ -21957,7 +22203,7 @@ impl AnvilRuntime {
                         continue;
                     };
                     let mut saw_any_timer = false;
-                    let now = std::time::Instant::now();
+                    let mut timer_map_changed = false;
                     for proj in projects {
                         if proj.properties.builder_paused {
                             continue;
@@ -21975,14 +22221,16 @@ impl AnvilRuntime {
                                 let mut map = rt.timer_last_fired.lock().await;
                                 match map.get(&key) {
                                     None => {
-                                        map.insert(key.clone(), now);
+                                        map.insert(key.clone(), now_utc);
+                                        timer_map_changed = true;
                                         false
                                     }
                                     Some(prev)
-                                        if now.duration_since(*prev)
-                                            >= Duration::from_secs(interval_secs) =>
+                                        if now_utc.signed_duration_since(*prev).num_seconds()
+                                            >= interval_secs as i64 =>
                                     {
-                                        map.insert(key.clone(), now);
+                                        map.insert(key.clone(), now_utc);
+                                        timer_map_changed = true;
                                         true
                                     }
                                     Some(_) => false,
@@ -22027,6 +22275,10 @@ impl AnvilRuntime {
                                 target_node: None,
                             });
                         }
+                    }
+                    if timer_map_changed {
+                        let snapshot = rt.timer_last_fired.lock().await.clone();
+                        save_persisted_agent_timer_last_fired(&rt.daemon_store, &snapshot);
                     }
                     if !saw_any_timer {
                         rt.has_timer_profiles
@@ -22164,6 +22416,9 @@ impl AnvilRuntime {
                     let now_utc = Utc::now();
 
                     for proj in projects {
+                        // M11: Re-check leadership on every project iteration so a demoted node
+                        // stops performing leader-only question/cooldown writes immediately.
+                        let is_leader = rt.leadership.is_writable_leader();
                         let Some(binding) = proj.properties.git_repo.as_acquired() else {
                             continue;
                         };
@@ -22210,7 +22465,7 @@ impl AnvilRuntime {
                                     "worktree hygiene watcher safely cleaned stale worktrees"
                                 );
                             }
-                            if is_leader && report.leftover_for_triage.is_empty() {
+                            if rt.leadership.is_writable_leader() && report.leftover_for_triage.is_empty() {
                                 // All dirty/unmerged/over-limit linked worktrees are gone — auto-clear
                                 // any lingering `worktree_hygiene:<pid>` Inbox question automatically!
                                 let hygiene_topic = format!(
@@ -22225,7 +22480,7 @@ impl AnvilRuntime {
                                     )
                                     .await;
                             }
-                            if is_leader
+                            if rt.leadership.is_writable_leader()
                                 && rt.enable_live_llm
                                 && let Some(signal) = maybe_signal
                             {
@@ -23961,6 +24216,10 @@ impl AnvilRuntime {
         };
         if task.is_system_ops() {
             let now = Utc::now();
+            if matches!(task.schedule, ScheduleKind::OneShot { .. }) {
+                task.in_flight_since = Some(now);
+                record_in_flight_one_shot_marker(&self.daemon_store, &task.id, now);
+            }
             task.advance_after_fire(now);
             let saved = self
                 .registry()
@@ -23987,17 +24246,38 @@ impl AnvilRuntime {
             });
         }
         let now = Utc::now();
+        let is_one_shot_async = matches!(task.schedule, ScheduleKind::OneShot { .. })
+            && !matches!(task.target, ScheduleTarget::AskProjectQuestion { .. });
+        if is_one_shot_async {
+            task.in_flight_since = Some(now);
+            record_in_flight_one_shot_marker(&self.daemon_store, &task.id, now);
+        }
         task.advance_after_fire(now);
         let saved = self
             .registry()
             .upsert_scheduled_task(task.clone())
             .await
             .map_err(|e| e.to_string())?;
+        let pre_enter_keys = matches!(
+            saved.target,
+            ScheduleTarget::RunAgent { .. } | ScheduleTarget::PingProject
+        );
+        if pre_enter_keys {
+            for target_pid in &target_projects {
+                let key = schedule_in_flight_key(&saved.id, target_pid);
+                self.in_flight_schedules.enter(&key);
+            }
+        }
         let mut signal_ids = Vec::with_capacity(target_projects.len());
         let mut dispatched_projects = Vec::with_capacity(target_projects.len());
         for target_pid in target_projects {
             let sid = self
-                .dispatch_scheduled_task_for_project(&saved, &target_pid, trigger_reason)
+                .dispatch_scheduled_task_for_project_inner(
+                    &saved,
+                    &target_pid,
+                    trigger_reason,
+                    pre_enter_keys,
+                )
                 .await;
             signal_ids.push(sid);
             dispatched_projects.push(target_pid.to_string());
@@ -24010,11 +24290,12 @@ impl AnvilRuntime {
     ///   Agent Hall (`agent_wake_tx`) with the PM-configured context & references; the Agent runs
     ///   first and delivers its finished message to the Project Manager afterward.
     /// - [`ScheduleTarget::PingProject`]: pings the target Project Manager directly (`floor_tx`).
-    async fn dispatch_scheduled_task_for_project(
+    async fn dispatch_scheduled_task_for_project_inner(
         &self,
         task: &ScheduledTask,
         target_pid: &ProjectId,
         trigger_reason: &str,
+        already_entered: bool,
     ) -> String {
         let completed_ids: Vec<String> = self
             .registry()
@@ -24036,7 +24317,9 @@ impl AnvilRuntime {
                     "wake-sch-{}",
                     &uuid::Uuid::new_v4().simple().to_string()[..8]
                 );
-                self.in_flight_schedules.enter(&in_flight_key);
+                if !already_entered {
+                    self.in_flight_schedules.enter(&in_flight_key);
+                }
                 if self
                     .agent_wake_tx()
                     .send(AgentWakeRequest {
@@ -24058,7 +24341,8 @@ impl AnvilRuntime {
                     })
                     .is_err()
                 {
-                    self.in_flight_schedules.leave(&in_flight_key);
+                    self.in_flight_schedules
+                        .leave_with_durable_clear(&in_flight_key, false);
                 }
                 wake_id
             }
@@ -24100,7 +24384,9 @@ impl AnvilRuntime {
                     proposed_work_items,
                     created_at: Utc::now(),
                 };
-                self.in_flight_schedules.enter(&in_flight_key);
+                if !already_entered {
+                    self.in_flight_schedules.enter(&in_flight_key);
+                }
                 if self
                     .floor_tx()
                     .send(ProjectFloorTrigger::InternalSignal {
@@ -24109,7 +24395,8 @@ impl AnvilRuntime {
                     })
                     .is_err()
                 {
-                    self.in_flight_schedules.leave(&in_flight_key);
+                    self.in_flight_schedules
+                        .leave_with_durable_clear(&in_flight_key, false);
                 }
                 signal_id
             }
@@ -24251,9 +24538,11 @@ impl AnvilRuntime {
             let prompt = task.prompt.clone();
             let reason = trigger_reason.to_string();
             let rid = run_id.clone();
-            let _sched_guard = self.in_flight_schedules.acquire(ops_key);
+            let mut _sched_guard = self.in_flight_schedules.acquire(ops_key);
+            _sched_guard.clear_durable_on_drop = false;
+            let ops_term = self.leadership.current_term();
             self.spawn_tracked_control_plane_task(async move {
-                let _sched_guard = _sched_guard;
+                let mut _sched_guard = _sched_guard;
                 let (ev_tx, mut ev_rx) = broadcast::channel::<CategorizerEvent>(128);
                 let rt_fwd = rt.clone();
                 let fwd_task = AbortOnDropHandle::new(tokio::spawn(async move {
@@ -24402,7 +24691,17 @@ impl AnvilRuntime {
 
                 drop(ev_tx);
                 fwd_task.finish().await;
+                if rt.leadership.is_writable_leader()
+                    && rt.leadership.current_term() == ops_term
+                {
+                    _sched_guard.mark_executed();
+                }
             });
+        } else {
+            // M5: System Ops agent is absent (e.g. live LLM disabled); clear any persisted
+            // `OneShot` in-flight marker immediately so restart recovery never re-fires it in a loop.
+            clear_in_flight_one_shot_marker(&self.daemon_store, &task.id);
+            clear_replicated_one_shot_in_flight(&self.registry(), &task.id).await;
         }
         run_id
     }
@@ -27777,6 +28076,49 @@ fn clear_in_flight_one_shot_marker(store: &DaemonStore, task_id: &str) {
         && let Ok(raw) = serde_json::to_string(&map)
     {
         let _ = store.set_meta(META_IN_FLIGHT_ONE_SHOT_TASKS, &raw);
+    }
+}
+
+async fn clear_replicated_one_shot_in_flight(registry: &ProjectRegistry, task_id: &str) {
+    if let Ok(Some(mut task)) = registry.get_scheduled_task(task_id).await
+        && task.in_flight_since.is_some()
+    {
+        task.in_flight_since = None;
+        let _ = registry.upsert_scheduled_task(task).await;
+    }
+}
+
+fn load_persisted_agent_timer_last_fired(
+    store: &DaemonStore,
+) -> HashMap<(ProjectId, String), chrono::DateTime<Utc>> {
+    let Some(raw) = store
+        .get_meta(META_AGENT_TIMER_LAST_FIRED)
+        .ok()
+        .flatten()
+    else {
+        return HashMap::new();
+    };
+    let parsed: HashMap<String, chrono::DateTime<Utc>> =
+        serde_json::from_str(&raw).unwrap_or_default();
+    let mut out = HashMap::with_capacity(parsed.len());
+    for (k, ts) in parsed {
+        if let Some((pid, profile_id)) = k.split_once("::") {
+            out.insert((ProjectId::new(pid), profile_id.to_string()), ts);
+        }
+    }
+    out
+}
+
+fn save_persisted_agent_timer_last_fired(
+    store: &DaemonStore,
+    map: &HashMap<(ProjectId, String), chrono::DateTime<Utc>>,
+) {
+    let serialized: HashMap<String, chrono::DateTime<Utc>> = map
+        .iter()
+        .map(|((pid, profile_id), ts)| (format!("{}::{profile_id}", pid.as_str()), *ts))
+        .collect();
+    if let Ok(raw) = serde_json::to_string(&serialized) {
+        let _ = store.set_meta(META_AGENT_TIMER_LAST_FIRED, &raw);
     }
 }
 
@@ -32761,6 +33103,284 @@ mod builder_error_tests {
         assert_eq!(adopted.paired_state, Some(paired));
 
         rt.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn c5_live_failover_recovers_replicated_one_shot_and_post_barrier_goal_dispatch() {
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-c5-failover-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let rt = AnvilRuntime::start(AnvilRuntimeConfig {
+            data_dir: Some(dir.clone()),
+            enable_live_llm: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let pid = ProjectId::new("c5-proj");
+        rt.registry()
+            .register_project(Project::new(pid.clone(), "C5 Proj"))
+            .await
+            .unwrap();
+
+        // Simulate a live Follower that booted earlier, then received replicated state created
+        // AFTER `booted_at` before winning an election later.
+        let post_boot_ts = rt.booted_at + chrono::Duration::milliseconds(25);
+        tokio::time::sleep(Duration::from_millis(45)).await;
+
+        let mut task = ScheduledTask::new_one_shot(
+            pid.as_str(),
+            "Replicated OneShot",
+            "Check deployment",
+            5,
+            ScheduleTarget::PingProject,
+        );
+        task.advance_after_fire(post_boot_ts);
+        task.in_flight_since = Some(post_boot_ts);
+        let saved_task = rt.registry().upsert_scheduled_task(task).await.unwrap();
+        assert!(!saved_task.enabled);
+        assert!(saved_task.in_flight_since.is_some());
+
+        let goal = rt
+            .store()
+            .upsert_global_goal(GlobalGoalDto {
+                id: "goal-c5".into(),
+                title: "C5 Failover Goal".into(),
+                description: "Recover post-boot dispatch after live failover".into(),
+                kind: anvil_protocol::GlobalGoalKind::default(),
+                status: GlobalGoalStatus::Active,
+                priority: 1,
+                target_projects: vec![pid.to_string()],
+                excluded_projects: Vec::new(),
+                preferred_providers: Vec::new(),
+                preferred_harnesses: Vec::new(),
+                autonomy: anvil_protocol::GoalAutonomyMode::PreFlightVeto,
+                cooldown_secs: 1800,
+                progress_notes: Vec::new(),
+                dispatch_count: 1,
+                completed_count: 0,
+                vetoed_count: 0,
+                created_at: post_boot_ts,
+                updated_at: post_boot_ts,
+                last_dispatched_at: Some(post_boot_ts),
+            })
+            .unwrap();
+        let dispatch = GoalDispatchDto {
+            id: "gd-c5".into(),
+            goal_id: goal.id.clone(),
+            goal_title: goal.title.clone(),
+            project_id: pid.to_string(),
+            provider: "google".into(),
+            required_harness: "agy".into(),
+            required_model: None,
+            dispatch_mode: QuotaDispatchMode::PmReviewBrief,
+            target_agent_profile_id: None,
+            origin: Some(GoalDispatchOrigin::GoalDirector),
+            window_id: None,
+            title: "C5 Brief".into(),
+            prompt: "Run post-failover review".into(),
+            rationale: "failover test".into(),
+            status: GoalDispatchStatus::Dispatched,
+            remaining_percent_at_plan: None,
+            reset_after_secs_at_plan: None,
+            pacing_mode: None,
+            urgency_score: None,
+            entropy_posture: None,
+            execute_at: Some(post_boot_ts),
+            signal_id: Some("sig-old".into()),
+            work_item_id: None,
+            pm_outcome: None,
+            resolution_note: None,
+            created_at: post_boot_ts,
+            dispatched_at: Some(post_boot_ts),
+            resolved_at: None,
+        };
+        rt.store().upsert_goal_dispatch(&dispatch).unwrap();
+
+        // Transition via election (sets `elected_at` AFTER `post_boot_ts`) while holding the
+        // takeover barrier first.
+        let takeover_guard = rt.leadership().enter_takeover_reconciliation();
+        let vote_req = rt.leadership().begin_election(rt.head_cursor());
+        let election_term = vote_req.term;
+        let won = rt.leadership().complete_election_with_lease(
+            election_term,
+            1,
+            1,
+            election_term,
+            Duration::from_secs(30),
+        );
+        assert_eq!(won, Some(election_term));
+        assert!(
+            !rt.leadership().is_writable_leader(),
+            "takeover barrier must block writable leadership during reconciliation"
+        );
+
+        // During the takeover barrier, `reconcile_pre_boot_goal_dispatches` MUST NOT run (so
+        // recovered PmReviewBrief packets are never dropped by `floor_rx`).
+        assert_eq!(rt.reconcile_pre_boot_goal_dispatches().await, 0);
+
+        // OneShot recovery runs during takeover reconciliation and MUST recover the replicated
+        // `in_flight_since` task even though `post_boot_ts > booted_at`!
+        let recovered_oneshots = rt.reconcile_recovered_one_shot_schedules().await;
+        assert_eq!(recovered_oneshots, 1);
+        let reloaded_task = rt
+            .registry()
+            .get_scheduled_task(&saved_task.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(reloaded_task.enabled);
+        assert!(reloaded_task.in_flight_since.is_none());
+
+        // Release takeover barrier -> post-takeover recovery now runs while `is_writable_leader()`.
+        drop(takeover_guard);
+        assert!(rt.leadership().is_writable_leader());
+        rt.run_post_takeover_recovery().await;
+
+        let reloaded_gd = rt
+            .store()
+            .get_goal_dispatch(&dispatch.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reloaded_gd.status,
+            GoalDispatchStatus::Failed,
+            "post-boot GoalDispatch from prior leader must be recovered once writable leader"
+        );
+
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn m5_scheduler_early_drop_preserves_one_shot_absent_ops_clears_and_timer_persists() {
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-m5-sched-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let rt = AnvilRuntime::start(AnvilRuntimeConfig {
+            data_dir: Some(dir.clone()),
+            enable_live_llm: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let p1 = ProjectId::new("m5-p1");
+        let p2 = ProjectId::new("m5-p2");
+        rt.registry()
+            .register_project(Project::new(p1.clone(), "M5 P1"))
+            .await
+            .unwrap();
+        rt.registry()
+            .register_project(Project::new(p2.clone(), "M5 P2"))
+            .await
+            .unwrap();
+
+        let now = Utc::now();
+        let mut task = ScheduledTask::new_one_shot(
+            "*",
+            "Global OneShot",
+            "Ping both",
+            5,
+            ScheduleTarget::PingProject,
+        );
+        task.in_flight_since = Some(now);
+        task.advance_after_fire(now);
+        let saved = rt.registry().upsert_scheduled_task(task).await.unwrap();
+        record_in_flight_one_shot_marker(rt.store(), &saved.id, now);
+
+        // Pre-enter both sibling keys (M5 fanout protection).
+        let k1 = schedule_in_flight_key(&saved.id, &p1);
+        let k2 = schedule_in_flight_key(&saved.id, &p2);
+        rt.in_flight_schedules.enter(&k1);
+        rt.in_flight_schedules.enter(&k2);
+
+        // Sibling 1 completes with `mark_executed()`, but sibling 2 is still in flight -> marker stays!
+        {
+            let mut g1 = rt.in_flight_schedules.adopt(k1.clone());
+            g1.mark_executed();
+        }
+        assert!(load_in_flight_one_shot_markers(rt.store()).contains_key(&saved.id));
+
+        // Sibling 2 drops early (e.g. `!is_writable_leader()` / `HostOffline`) WITHOUT `mark_executed()`
+        // -> durable marker MUST be preserved so failover/restart recovers it!
+        {
+            let _g2 = rt.in_flight_schedules.adopt(k2.clone());
+        }
+        assert!(
+            load_in_flight_one_shot_markers(rt.store()).contains_key(&saved.id),
+            "M5: early drop without mark_executed() must NOT clear durable OneShot marker"
+        );
+        assert!(
+            rt.registry()
+                .get_scheduled_task(&saved.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .in_flight_since
+                .is_some()
+        );
+
+        // Now complete normally -> durable marker + replicated `in_flight_since` are both cleared!
+        rt.in_flight_schedules.enter(&k2);
+        {
+            let mut g2 = rt.in_flight_schedules.adopt(k2);
+            g2.mark_executed();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!load_in_flight_one_shot_markers(rt.store()).contains_key(&saved.id));
+        assert!(
+            rt.registry()
+                .get_scheduled_task(&saved.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .in_flight_since
+                .is_none()
+        );
+
+        // Absent System Ops agent (`enable_live_llm: false`) must clear `RunSystemOps` OneShot marker.
+        let mut ops_task = ScheduledTask::new_one_shot(
+            "*",
+            "Ops OneShot",
+            "Check disk",
+            5,
+            ScheduleTarget::RunSystemOps { target_node: None },
+        );
+        ops_task.in_flight_since = Some(now);
+        ops_task.advance_after_fire(now);
+        let saved_ops = rt.registry().upsert_scheduled_task(ops_task).await.unwrap();
+        record_in_flight_one_shot_marker(rt.store(), &saved_ops.id, now);
+        let _ = rt
+            .dispatch_scheduled_system_ops_task(&saved_ops, "scheduled_one_shot")
+            .await;
+        assert!(!load_in_flight_one_shot_markers(rt.store()).contains_key(&saved_ops.id));
+        assert!(
+            rt.registry()
+                .get_scheduled_task(&saved_ops.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .in_flight_since
+                .is_none()
+        );
+
+        // Persisted `AgentTrigger::Timer` timestamps survive restart.
+        let mut timer_map = HashMap::new();
+        timer_map.insert((p1.clone(), "trier".to_string()), now);
+        save_persisted_agent_timer_last_fired(rt.store(), &timer_map);
+        let reloaded_timers = load_persisted_agent_timer_last_fired(rt.store());
+        assert_eq!(reloaded_timers.get(&(p1, "trier".to_string())), Some(&now));
+
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

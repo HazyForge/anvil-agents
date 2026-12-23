@@ -104,6 +104,8 @@ pub struct InboxStewardCoordinator {
     last_fingerprint: Arc<RwLock<Option<String>>>,
     last_sweep_at: Arc<RwLock<Option<DateTime<Utc>>>>,
     trigger_tx: Arc<RwLock<Option<mpsc::UnboundedSender<InboxStewardTrigger>>>>,
+    /// Serializes `run_inbox_steward_pass` across loop triggers and manual/inline calls (`M11`).
+    pass_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl InboxStewardCoordinator {
@@ -120,7 +122,12 @@ impl InboxStewardCoordinator {
             last_fingerprint: Arc::new(RwLock::new(None)),
             last_sweep_at: Arc::new(RwLock::new(None)),
             trigger_tx: Arc::new(RwLock::new(None)),
+            pass_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
+    }
+
+    pub async fn lock_pass(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.pass_lock).lock_owned().await
     }
 
     pub fn config(&self) -> InboxStewardConfigDto {
@@ -203,8 +210,20 @@ impl InboxStewardCoordinator {
                 return res;
             }
         }
-        // Fallback inline execution (e.g. headless test harness without background loops).
-        run_inbox_steward_pass(runtime, "manual_curate", force, true, None).await
+        // M11: Run fallback inline execution inside a tracked control-plane task so daemon
+        // reset / leadership demotion aborts it cleanly instead of letting it mutate post-reset state.
+        let rt = runtime.clone();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime.spawn_tracked_control_plane_task(async move {
+            let res = run_inbox_steward_pass(&rt, "manual_curate", force, true, None).await;
+            let _ = reply_tx.send(res);
+        });
+        reply_rx.await.unwrap_or_else(|_| {
+            Err(RuntimeError::Internal(
+                "inbox steward manual curation aborted due to runtime reset or leadership change"
+                    .to_string(),
+            ))
+        })
     }
 
     fn check_and_record_skip(&self, fingerprint: &str) -> bool {
@@ -1372,6 +1391,10 @@ pub async fn run_inbox_steward_pass(
     model_override: Option<Arc<dyn Model>>,
 ) -> Result<InboxStewardStatusDto> {
     let coordinator = runtime.inbox_steward();
+    // M11: Serialize concurrent steward passes across loop ticks and manual invocations.
+    let _pass_guard = coordinator.lock_pass().await;
+    let start_epoch = runtime.state_epoch();
+    let start_term = runtime.leadership().current_term();
     let cfg = coordinator.config();
     let now = Utc::now();
 
@@ -1379,6 +1402,15 @@ pub async fn run_inbox_steward_pass(
         .as_ref()
         .map(|m| m.name().to_string())
         .or_else(|| runtime.effective_building_model_name(SLOT_INBOX_STEWARD));
+
+    if !runtime.leadership().is_writable_leader() {
+        let active_count = runtime
+            .store()
+            .list_active_inbox_curations(now)
+            .map(|v| v.len())
+            .unwrap_or(0);
+        return Ok(coordinator.status(active_count, resolved_model_name));
+    }
 
     if !cfg.enabled && !force {
         let active_count = runtime
@@ -1539,6 +1571,19 @@ pub async fn run_inbox_steward_pass(
 
     let finished_at = Utc::now();
     let duration_ms = (finished_at - started_at).num_milliseconds().max(0) as u64;
+
+    // M11: Abort post-turn status/event writes if runtime reset, profile switch, or leadership
+    // demotion occurred while the LLM pass was in flight.
+    if runtime.state_epoch() != start_epoch
+        || !runtime.leadership().is_writable_leader()
+        || runtime.leadership().current_term() != start_term
+    {
+        coordinator.mark_running(false, None);
+        return Err(RuntimeError::Internal(
+            "inbox steward pass discarded because runtime state epoch or leadership changed"
+                .to_string(),
+        ));
+    }
 
     match res {
         Ok((pass_out, recorded_tools, prompt_preview)) => {

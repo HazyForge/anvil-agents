@@ -509,7 +509,9 @@ struct ManagedBrowserProcess {
     viewport_width: u32,
     viewport_height: u32,
     browser_child: Child,
+    browser_pg_guard: anvil_cli_runtime::ProcessGroupKillGuard,
     xvfb_child: Option<Child>,
+    xvfb_pg_guard: Option<anvil_cli_runtime::ProcessGroupKillGuard>,
 }
 
 impl ManagedBrowserProcess {
@@ -518,11 +520,21 @@ impl ManagedBrowserProcess {
     }
 
     async fn stop(&mut self) {
+        if let Some(pid) = self.browser_child.id() {
+            anvil_cli_runtime::kill_process_group(pid);
+        }
         let _ = self.browser_child.kill().await;
         let _ = self.browser_child.wait().await;
+        self.browser_pg_guard.disarm();
         if let Some(ref mut xvfb) = self.xvfb_child {
+            if let Some(pid) = xvfb.id() {
+                anvil_cli_runtime::kill_process_group(pid);
+            }
             let _ = xvfb.kill().await;
             let _ = xvfb.wait().await;
+        }
+        if let Some(ref mut guard) = self.xvfb_pg_guard {
+            guard.disarm();
         }
     }
 }
@@ -556,6 +568,18 @@ impl BrowserRuntimeManager {
             cua_clients: Arc::new(Mutex::new(HashMap::new())),
             handoffs: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Stop and reap all managed Chromium + Xvfb process groups and clear CUA clients on shutdown (`M10`).
+    pub async fn shutdown_all(&self) {
+        let procs: Vec<ManagedBrowserProcess> = {
+            let mut guard = self.managed.lock().await;
+            guard.drain().map(|(_, p)| p).collect()
+        };
+        for mut proc in procs {
+            proc.stop().await;
+        }
+        self.cua_clients.lock().await.clear();
     }
 
     /// Record or update a Live Browser Handoff session on the Leader.
@@ -813,6 +837,7 @@ impl BrowserRuntimeManager {
 
         // Choose display on Linux: reuse existing DISPLAY if valid, otherwise start dedicated Xvfb.
         let mut xvfb_child: Option<Child> = None;
+        let mut xvfb_pg_guard: Option<anvil_cli_runtime::ProcessGroupKillGuard> = None;
         let mut display: Option<String> = std::env::var("DISPLAY")
             .ok()
             .map(|d| d.trim().to_string())
@@ -823,8 +848,10 @@ impl BrowserRuntimeManager {
             if let Some(xvfb_bin) = detect_local_xvfb_binary() {
                 match spawn_dedicated_xvfb(&xvfb_bin, width, height).await {
                     Ok((disp, child)) => {
+                        let pg = anvil_cli_runtime::ProcessGroupKillGuard::new(child.id());
                         display = Some(disp);
                         xvfb_child = Some(child);
+                        xvfb_pg_guard = Some(pg);
                     }
                     Err(err) => {
                         warn!(node = %self.node_label, "Xvfb launch failed ({err}); falling back to --headless=new");
@@ -855,6 +882,7 @@ impl BrowserRuntimeManager {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        anvil_cli_runtime::configure_process_group(&mut cmd);
         if let Some(ref disp) = display {
             cmd.env("DISPLAY", disp);
         }
@@ -863,8 +891,10 @@ impl BrowserRuntimeManager {
             if let Some(mut x) = xvfb_child.take() {
                 let _ = x.start_kill();
             }
+            drop(xvfb_pg_guard.take());
             format!("failed spawning browser `{browser_path}`: {e}")
         })?;
+        let browser_pg_guard = anvil_cli_runtime::ProcessGroupKillGuard::new(browser_child.id());
 
         // Wait up to 12s for CDP HTTP endpoint to expose a page target.
         let mut ready = false;
@@ -873,6 +903,7 @@ impl BrowserRuntimeManager {
                 if let Some(mut x) = xvfb_child.take() {
                     let _ = x.kill().await;
                 }
+                drop(xvfb_pg_guard.take());
                 return Err(format!(
                     "managed browser `{browser_path}` exited early with status {status}"
                 ));
@@ -885,11 +916,20 @@ impl BrowserRuntimeManager {
         }
 
         if !ready {
+            if let Some(pid) = browser_child.id() {
+                anvil_cli_runtime::kill_process_group(pid);
+            }
             let _ = browser_child.kill().await;
             let _ = browser_child.wait().await;
+            drop(browser_pg_guard);
             if let Some(mut x) = xvfb_child.take() {
+                if let Some(pid) = x.id() {
+                    anvil_cli_runtime::kill_process_group(pid);
+                }
                 let _ = x.kill().await;
+                let _ = x.wait().await;
             }
+            drop(xvfb_pg_guard.take());
             return Err(format!(
                 "managed browser `{browser_path}` did not expose CDP on 127.0.0.1:{cdp_port} within 12s"
             ));
@@ -922,7 +962,9 @@ impl BrowserRuntimeManager {
                     viewport_width: width,
                     viewport_height: height,
                     browser_child,
+                    browser_pg_guard,
                     xvfb_child,
+                    xvfb_pg_guard,
                 },
             );
         }
@@ -2224,21 +2266,26 @@ async fn spawn_dedicated_xvfb(
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    anvil_cli_runtime::configure_process_group(&mut cmd);
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed spawning `{xvfb_bin} {display_id}`: {e}"))?;
+    let mut pg_guard = anvil_cli_runtime::ProcessGroupKillGuard::new(child.id());
 
     let sock_path = PathBuf::from(format!("/tmp/.X11-unix/X{display_num}"));
     for _ in 0..24 {
         if let Ok(Some(st)) = child.try_wait() {
+            pg_guard.disarm();
             return Err(format!("Xvfb {display_id} exited immediately with {st}"));
         }
         if sock_path.exists() {
             debug!(xvfb_display = %display_id, "started dedicated Xvfb display for managed browser");
+            pg_guard.disarm();
             return Ok((display_id, child));
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    pg_guard.disarm();
     Ok((display_id, child))
 }
 

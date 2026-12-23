@@ -1522,3 +1522,76 @@ async fn phase_b_h2_same_node_dual_leader_term_bump_skips_destructive_reconcile(
     daemon_a.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir_a);
 }
+
+#[tokio::test]
+async fn m11_peer_worker_rpc_unifies_worker_drain_gate_and_exempts_cooperative_steer() {
+    let dir_a = temp_dir("m11-drain-worker");
+    let port_a = free_port();
+    let addr_a = format!("http://127.0.0.1:{port_a}");
+    let tok = "phase-c-m11-token";
+
+    let daemon_a = DaemonServer::start(cluster_cfg(
+        dir_a.clone(),
+        "node-m11-worker",
+        port_a,
+        Vec::new(),
+        tok,
+    ))
+    .await
+    .expect("start daemon");
+
+    let term = daemon_a.runtime.leadership().current_term();
+    let leader_id = daemon_a.runtime.identity().node_id.to_string();
+    let http = reqwest::Client::new();
+
+    // Arm the local WorkerRegistry self-update drain gate (`workers().enter_draining_for_update()`),
+    // WITHOUT setting `updater().draining` — unified M11 check MUST block new Prompt dispatches!
+    let drain_guard = daemon_a.runtime.workers().enter_draining_for_update();
+
+    let prompt_req = anvil_agentd::remote_worker::PeerWorkerRpcRequest::Dispatch {
+        project_id: ProjectId::new("m11-proj"),
+        harness: HarnessKind::Codex,
+        mode: anvil_workers::DispatchMode::Prompt,
+        message: "start new work".into(),
+    };
+    let resp_prompt = http
+        .post(format!("{addr_a}/v1/peer/worker/rpc"))
+        .header(CLUSTER_TOKEN_HEADER, tok)
+        .header(LEADER_TERM_HEADER, term.to_string())
+        .header(LEADER_ID_HEADER, &leader_id)
+        .json(&prompt_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp_prompt.status(),
+        reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        "M11: peer_worker_rpc must block Prompt dispatch when WorkerRegistry is draining"
+    );
+
+    // Cooperative `DispatchMode::Steer` stopping-point notices MUST be exempted (never 503!).
+    let steer_req = anvil_agentd::remote_worker::PeerWorkerRpcRequest::Dispatch {
+        project_id: ProjectId::new("m11-proj"),
+        harness: HarnessKind::Codex,
+        mode: anvil_workers::DispatchMode::Steer,
+        message: "Please reach a clean stopping point for update".into(),
+    };
+    let resp_steer = http
+        .post(format!("{addr_a}/v1/peer/worker/rpc"))
+        .header(CLUSTER_TOKEN_HEADER, tok)
+        .header(LEADER_TERM_HEADER, term.to_string())
+        .header(LEADER_ID_HEADER, &leader_id)
+        .json(&steer_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp_steer.status(),
+        reqwest::StatusCode::OK,
+        "M11: cooperative DispatchMode::Steer must NOT be blocked by drain gate"
+    );
+
+    drop(drain_guard);
+    daemon_a.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir_a);
+}
