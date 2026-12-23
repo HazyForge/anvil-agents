@@ -1,4 +1,8 @@
-import type { ArtifactGalleryDto, ArtifactGalleryItemDto } from "@anvil/ui";
+import type {
+  ArtifactGalleryDto,
+  ArtifactGalleryItemDto,
+  ProductSpecChangeCardDto,
+} from "@anvil/ui";
 
 export type { ArtifactGalleryDto, ArtifactGalleryItemDto };
 
@@ -219,6 +223,8 @@ export interface QuestionPromptDto {
   resolved_by?: string | null;
   created_at: string;
   resolved_at?: string | null;
+  /** Per-change / per-conflict `docs/PRODUCT_SPEC.md` proposal carried by this card. */
+  product_spec_change?: ProductSpecChangeCardDto | null;
 }
 
 export type ChatWidgetDto =

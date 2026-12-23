@@ -1,0 +1,422 @@
+/*
+ * Product Spec workspace & change cards, shared by Studio and Anvil Desktop.
+ * Colors resolve to the host app's tokens (Desktop light/dark) and fall back to Studio's palette.
+ */
+.ps-root {
+  --ps-text: var(--text-primary, #0f172a);
+  --ps-text-2: var(--text-secondary, #475569);
+  --ps-line: var(--border-subtle, #cbd5e1);
+  --ps-surface: var(--bg-surface, #ffffff);
+  --ps-inset: var(--bg-canvas, #f8fafc);
+  --ps-hover: var(--bg-surface-hover, #f1f5f9);
+  --ps-accent: var(--emerald, #1d4ed8);
+  --ps-accent-soft: var(--emerald-soft, #eff6ff);
+  --ps-accent-ink: var(--emerald-ink, #ffffff);
+  --ps-ok: var(--success, #15803d);
+  --ps-ok-soft: var(--success-soft, #f0fdf4);
+  --ps-warn: var(--amber, #92400e);
+  --ps-warn-soft: var(--amber-bg, #fffbeb);
+  --ps-warn-line: var(--amber-border, #f59e0b);
+  --ps-bad: var(--danger, #b91c1c);
+  --ps-bad-soft: var(--danger-bg, #fef2f2);
+  --ps-mono: var(--font-mono, "JetBrains Mono", ui-monospace, SFMono-Regular, monospace);
+  color: var(--ps-text);
+  font-size: 13px;
+  line-height: 1.5;
+  min-width: 0;
+}
+.ps-root h3,
+.ps-root h4,
+.ps-root p,
+.ps-root blockquote {
+  margin: 0;
+}
+
+.ps-mono {
+  font-family: var(--ps-mono);
+  font-size: 11.5px;
+  color: var(--ps-text-2);
+}
+.ps-path {
+  overflow-wrap: anywhere;
+}
+.ps-muted,
+.ps-hint {
+  color: var(--ps-text-2);
+  font-size: 12px;
+}
+.ps-hint.is-warn {
+  color: var(--ps-warn);
+}
+.ps-label {
+  display: block;
+  margin-bottom: 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ps-text-2);
+}
+.ps-subhead {
+  font-size: 14px;
+  font-weight: 650;
+}
+.ps-count {
+  margin-left: 4px;
+  color: var(--ps-text-2);
+  font-weight: 500;
+}
+
+/* Controls */
+.ps-btn {
+  padding: 6px 12px;
+  border: 1px solid var(--ps-line);
+  border-radius: 7px;
+  background: var(--ps-surface);
+  color: var(--ps-text);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.ps-btn:hover:not(:disabled) {
+  background: var(--ps-hover);
+}
+.ps-btn.is-primary {
+  border-color: transparent;
+  background: var(--ps-accent);
+  color: var(--ps-accent-ink);
+}
+.ps-btn.is-primary:hover:not(:disabled) {
+  filter: brightness(0.93);
+}
+.ps-btn.is-quiet {
+  border-color: transparent;
+  background: transparent;
+  color: var(--ps-text-2);
+}
+.ps-link {
+  align-self: flex-start;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ps-accent);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.ps-link:hover:not(:disabled) {
+  text-decoration: underline;
+}
+.ps-root button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.ps-root .ps-btn.is-primary:disabled {
+  background: var(--ps-accent);
+  color: var(--ps-accent-ink);
+}
+.ps-root button:focus-visible,
+.ps-input:focus-visible,
+.ps-textarea:focus-visible {
+  outline: 2px solid var(--ps-accent);
+  outline-offset: 1px;
+}
+.ps-input,
+.ps-textarea {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--ps-line);
+  border-radius: 7px;
+  background: var(--ps-inset);
+  color: var(--ps-text);
+  font: inherit;
+}
+.ps-textarea {
+  resize: vertical;
+  font-family: var(--ps-mono);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+.ps-textarea.is-note {
+  font-family: inherit;
+}
+.ps-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.ps-actions.is-top {
+  justify-content: flex-end;
+}
+
+/* Messages */
+.ps-alert {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 8px 12px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+.ps-alert.is-ok {
+  background: var(--ps-ok-soft);
+  color: var(--ps-ok);
+}
+.ps-alert.is-warn {
+  background: var(--ps-warn-soft);
+  color: var(--ps-warn);
+}
+.ps-alert.is-error {
+  background: var(--ps-bad-soft);
+  color: var(--ps-bad);
+}
+.ps-alert-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* Rendered Markdown */
+.ps-doc {
+  max-height: 320px;
+  padding: 10px 12px;
+  overflow: auto;
+  border: 1px solid var(--ps-line);
+  border-radius: 7px;
+  background: var(--ps-inset);
+  overflow-wrap: anywhere;
+}
+.ps-doc.is-tall {
+  max-height: 60vh;
+}
+.ps-doc.is-flat {
+  max-width: 76ch;
+  max-height: none;
+  padding: 0;
+  border: 0;
+  background: none;
+}
+
+/* Change card */
+.ps-change {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.ps-change-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+}
+.ps-change-meta .ps-link {
+  margin-left: auto;
+  align-self: center;
+}
+.ps-kind {
+  padding: 2px 8px;
+  border-radius: 5px;
+  background: var(--ps-accent-soft);
+  color: var(--ps-accent);
+  font-size: 11.5px;
+  font-weight: 650;
+}
+.ps-kind.kind-conflict {
+  background: var(--ps-warn-soft);
+  color: var(--ps-warn);
+}
+.ps-kind.kind-initial_spec {
+  background: var(--ps-ok-soft);
+  color: var(--ps-ok);
+}
+.ps-change-title {
+  font-size: 14.5px;
+  font-weight: 650;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.ps-effect {
+  margin-top: -6px !important;
+  color: var(--ps-text-2);
+}
+.ps-conflict {
+  padding: 10px 12px;
+  border: 1px solid var(--ps-warn-line);
+  border-radius: 7px;
+  background: var(--ps-warn-soft);
+  font-size: 13.5px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.ps-conflict .ps-label {
+  color: var(--ps-warn);
+}
+.ps-rationale {
+  max-width: 76ch;
+  overflow-wrap: anywhere;
+}
+.ps-compare {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));
+  gap: 10px;
+}
+.ps-pane {
+  min-width: 0;
+}
+.ps-pane.is-proposed .ps-doc {
+  border-color: var(--ps-accent);
+}
+.ps-diff {
+  max-height: 360px;
+  padding: 6px 0;
+  overflow: auto;
+  border: 1px solid var(--ps-line);
+  border-radius: 7px;
+  background: var(--ps-inset);
+  font-family: var(--ps-mono);
+  font-size: 12px;
+}
+.ps-diff-line {
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr);
+  padding: 0 10px 0 4px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.ps-diff-sign {
+  text-align: center;
+  user-select: none;
+}
+.ps-diff-line.is-add {
+  background: var(--ps-ok-soft);
+  color: var(--ps-ok);
+}
+.ps-diff-line.is-remove {
+  background: var(--ps-bad-soft);
+  color: var(--ps-bad);
+}
+
+/* Workspace */
+.ps-workspace {
+  max-width: 1080px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.ps-head,
+.ps-editor-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+}
+.ps-head-copy {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.ps-head-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.ps-pending {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.ps-pending .ps-change {
+  padding: 14px;
+  border: 1px solid var(--ps-line);
+  border-radius: 10px;
+  background: var(--ps-surface);
+}
+.ps-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.ps-editor-head .ps-link {
+  margin-left: auto;
+  align-self: center;
+}
+.ps-segment {
+  display: inline-flex;
+  overflow: hidden;
+  border: 1px solid var(--ps-line);
+  border-radius: 7px;
+}
+.ps-segment button {
+  padding: 4px 10px;
+  border: 0;
+  background: transparent;
+  color: var(--ps-text-2);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.ps-segment button[aria-pressed="true"] {
+  background: var(--ps-accent-soft);
+  color: var(--ps-accent);
+  opacity: 1;
+}
+.ps-empty {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 28px 0;
+}
+.ps-reader {
+  display: grid;
+  grid-template-columns: minmax(170px, 230px) minmax(0, 1fr);
+  gap: 24px;
+  align-items: start;
+}
+.ps-outline {
+  position: sticky;
+  top: 0;
+  display: flex;
+  flex-direction: column;
+  max-height: 70vh;
+  overflow: auto;
+}
+.ps-outline button {
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ps-text-2);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.ps-outline button:hover {
+  background: var(--ps-hover);
+}
+.ps-outline button[aria-current="true"] {
+  background: var(--ps-accent-soft);
+  color: var(--ps-accent);
+  font-weight: 600;
+}
+.ps-reading {
+  min-width: 0;
+}
+@media (max-width: 760px) {
+  .ps-reader {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 14px;
+  }
+  .ps-outline {
+    position: static;
+    max-height: 190px;
+    border-bottom: 1px solid var(--ps-line);
+  }
+}

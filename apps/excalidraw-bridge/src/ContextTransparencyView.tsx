@@ -11,7 +11,13 @@ interface ContextTransparencyViewProps {
   projects: ProjectSnapshot[];
   workbenchEpoch: number;
   contextsEditorNode?: React.ReactNode;
+  mode: ContextViewMode;
+  onModeChange: (mode: ContextViewMode) => void;
+  productSpecNode?: React.ReactNode;
+  pendingSpecChanges?: number;
 }
+
+export type ContextViewMode = "transparency" | "catalog" | "manage" | "product_spec";
 
 const ROLES = [
   { id: "project_manager", label: "Project Manager (Floor Agent)" },
@@ -47,8 +53,11 @@ export const ContextTransparencyView: React.FC<ContextTransparencyViewProps> = (
   projects,
   workbenchEpoch,
   contextsEditorNode,
+  mode,
+  onModeChange: setMode,
+  productSpecNode,
+  pendingSpecChanges = 0,
 }) => {
-  const [mode, setMode] = useState<"transparency" | "catalog" | "manage">("transparency");
   const [projectId, setProjectId] = useState<string>(projects[0]?.project.id ?? "");
   const [role, setRole] = useState<string>("project_manager");
   const [harness, setHarness] = useState<string>("pi");
@@ -160,10 +169,19 @@ export const ContextTransparencyView: React.FC<ContextTransparencyViewProps> = (
           >
             Composable Contexts &amp; Policies
           </button>
+          <button
+            type="button"
+            className={mode === "product_spec" ? "active" : ""}
+            onClick={() => setMode("product_spec")}
+          >
+            Product Spec{pendingSpecChanges > 0 ? ` (${pendingSpecChanges} to review)` : ""}
+          </button>
         </div>
       </header>
 
-      {mode === "transparency" ? (
+      {mode === "product_spec" ? (
+        <div className="wb-view-scroll">{productSpecNode}</div>
+      ) : mode === "transparency" ? (
         <div className="wb-view-scroll">
           <div className="wb-controls-card">
             <div className="wb-form-row">

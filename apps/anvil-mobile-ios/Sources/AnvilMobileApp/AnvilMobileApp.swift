@@ -20,6 +20,7 @@ private struct RootContainerView: View {
         Group {
             if store.isPaired {
                 PairedTabsContainerView(store: store)
+                    .environment(store.guidelines.productSpec)
                     .sheet(item: $store.discussContext) { ctx in
                         InboxDiscussSheetView(store: store, context: ctx)
                     }

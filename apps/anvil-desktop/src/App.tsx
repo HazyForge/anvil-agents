@@ -20,6 +20,11 @@ import { PromptsContextModal } from "./components/PromptsContextModal";
 import { SearchPalette } from "./components/SearchPalette";
 import { FileDiffModal } from "./components/FileDiffModal";
 import { ExecutionInboxPane } from "./components/ExecutionInboxPane";
+import {
+  OpenProductSpecContext,
+  ProductSpecModal,
+  pendingSpecEntryIds,
+} from "./components/ProductSpecModal";
 import { XIcon } from "./components/AnvilIcon";
 
 const EMPTY_SNAPSHOT: DesktopSnapshot = {
@@ -73,6 +78,13 @@ export const App: React.FC = () => {
   const [quotasOpen, setQuotasOpen] = useState(false);
   const [goalsOpen, setGoalsOpen] = useState(false);
   const [promptsOpen, setPromptsOpen] = useState(false);
+  // `null` = closed; an empty string opens on the first project.
+  const [productSpecProjectId, setProductSpecProjectId] = useState<string | null>(null);
+  const openProductSpec = useCallback(
+    (projectId?: string) => setProductSpecProjectId(projectId ?? ""),
+    []
+  );
+  const closeProductSpec = useCallback(() => setProductSpecProjectId(null), []);
   const [inboxModalOpen, setInboxModalOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [activeHandoff, setActiveHandoff] = useState<BrowserHandoffSessionDto | null>(null);
@@ -204,7 +216,7 @@ export const App: React.FC = () => {
   // Global keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && inboxModalOpen) {
+      if (e.key === "Escape" && inboxModalOpen && productSpecProjectId === null) {
         setInboxModalOpen(false);
         return;
       }
@@ -245,7 +257,7 @@ export const App: React.FC = () => {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleNewChat, handleOpenIsoStudio, inboxModalOpen, openConnections]);
+  }, [handleNewChat, handleOpenIsoStudio, inboxModalOpen, openConnections, productSpecProjectId]);
 
   const handleSelectProject = (projectId: string) => {
     setFocusedProjectId(projectId);
@@ -321,7 +333,10 @@ export const App: React.FC = () => {
     setReplyTarget(buildReplyContextFromPending(item));
   };
 
+  const pendingSpecIds = pendingSpecEntryIds(snapshot.execution_inbox);
+
   return (
+    <OpenProductSpecContext.Provider value={openProductSpec}>
     <div className="desktop-shell">
       <Sidebar
         snapshot={snapshot}
@@ -349,6 +364,8 @@ export const App: React.FC = () => {
           void desktopApi.refreshGoalsOverview(7).then(setSnapshot);
         }}
         onOpenPrompts={() => setPromptsOpen(true)}
+        onOpenProductSpec={() => openProductSpec(focusedProjectId ?? undefined)}
+        pendingSpecChanges={pendingSpecIds.length}
         onOpenIsoStudio={() => void handleOpenIsoStudio()}
         onSelectProject={handleSelectProject}
         onSwitchRuntimeProfile={(id) => void desktopApi.switchRuntimeProfile(id)}
@@ -635,6 +652,15 @@ export const App: React.FC = () => {
           </div>
         </div>
       )}
+
+      <ProductSpecModal
+        projectId={productSpecProjectId}
+        projects={snapshot.projects}
+        refreshKey={`${snapshot.active_profile_id}:${pendingSpecIds.join(",")}`}
+        onSelectProject={openProductSpec}
+        onClose={closeProductSpec}
+      />
     </div>
+    </OpenProductSpecContext.Provider>
   );
 };

@@ -142,6 +142,10 @@ final class ChatStore {
         }
         self.observerBridge = bridge
         core.setObserver(observer: bridge)
+        guidelines.productSpec.onCardResolved = { [weak self] message, _ in
+            self?.inboxAddressedCount += 1
+            self?.showInboxToast(message)
+        }
 
         if autoRestoreCredentials, let saved = KeychainStore.load() {
             self.isPaired = true

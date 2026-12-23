@@ -7509,6 +7509,7 @@ label.field-label {
 
 .wb-subtabs.inline {
   align-self: center;
+  flex-wrap: wrap;
 }
 
 .wb-subtabs button {

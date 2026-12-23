@@ -32,3 +32,24 @@ export {
   type ModelCatalogSnapshot,
   type ModelPresetOption,
 } from "./catalog";
+
+export {
+  ProductSpecChangeCard,
+  type ProductSpecChangeCardProps,
+} from "./ProductSpecChangeCard";
+export { ProductSpecWorkspace, type ProductSpecWorkspaceProps } from "./ProductSpecWorkspace";
+export {
+  describeSpecError,
+  parseProductSpecChangeCard,
+  type ProductSpecApi,
+  type ProductSpecApplyMode,
+  type ProductSpecChangeCardDto,
+  type ProductSpecChangeKind,
+  type ProductSpecSectionDto,
+  type ProjectProductSpecDto,
+  type ProjectProductSpecResponse,
+  type ResolveProductSpecChangeRequest,
+  type ResolveProductSpecChangeResponse,
+  type StageProductSpecChangeRequest,
+  type StageProductSpecChangesResponse,
+} from "./productSpec";

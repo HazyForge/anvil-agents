@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use anvil_protocol::{
     ApnsEnvironment, ClientRequest, ClientResponsePayload, ClientSurface, DaemonWireFrame,
-    InterAgentMessageDto, InterAgentRouteRequestDto, InterventionActionDto, PushPlatform,
-    QuestionAnswerDto, ReconciliationStrategy, WorkspaceSyncResolution,
+    InterAgentMessageDto, InterAgentRouteRequestDto, InterventionActionDto,
+    ProductSpecChangeResolutionAction, PushPlatform, QuestionAnswerDto, QuestionPromptDto,
+    ReconciliationStrategy, ResolveProductSpecChangeRequestDto, WorkspaceSyncResolution,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::watch;
@@ -20,6 +21,11 @@ use crate::guidelines::{
     decode_available_skills, decode_composed_contexts_preview, decode_contexts_catalog,
     map_context_composition_report, map_runtime_policies, map_skill_content,
     map_system_prompt_catalog,
+};
+use crate::product_spec::{
+    ComposedDocument, MobileProductSpec, MobileProductSpecDecision, MobileProductSpecEdit,
+    MobileProductSpecResolution, MobileProductSpecSaveOutcome, MobileProductSpecStageResult,
+    build_stage_request, compose_document, decode_product_spec, decode_stage_result,
 };
 use crate::state::{
     MobileChatStore, is_inbox_affecting_event, map_push_prefs_from_mobile, map_push_status,
@@ -492,6 +498,158 @@ impl AnvilMobileClient {
                 _ => {}
             }
         });
+    }
+
+    /// Read a project's live `docs/PRODUCT_SPEC.md`, parsed sections, and open review cards.
+    pub fn get_product_spec(
+        &self,
+        project_id: String,
+    ) -> Result<MobileProductSpec, MobileClientError> {
+        let (base_url, token, _) = self.require_target()?;
+        self.rt
+            .block_on(fetch_product_spec(&self.http, &base_url, &token, project_id))
+    }
+
+    /// Save an edit straight to the spec (admin scope).
+    ///
+    /// Always composes on top of the document as it is now; returns `Drifted` without writing when
+    /// the edited text changed underneath, unless `overwrite` is set.
+    pub fn save_product_spec_edit(
+        &self,
+        project_id: String,
+        edit: MobileProductSpecEdit,
+        overwrite: bool,
+    ) -> Result<MobileProductSpecSaveOutcome, MobileClientError> {
+        let (base_url, token, _) = self.require_target()?;
+        self.rt.block_on(async {
+            let latest =
+                fetch_product_spec(&self.http, &base_url, &token, project_id.clone()).await?;
+            let content = match compose_document(&edit, &latest, overwrite)? {
+                ComposedDocument::Ready(content) => content,
+                ComposedDocument::Drift {
+                    message,
+                    can_overwrite,
+                } => {
+                    return Ok(MobileProductSpecSaveOutcome::Drifted {
+                        message,
+                        can_overwrite,
+                        latest,
+                    });
+                }
+            };
+            let value = rpc_json(
+                &self.http,
+                &base_url,
+                &token,
+                ClientRequest::UpdateProjectProductSpec {
+                    project_id,
+                    content,
+                },
+            )
+            .await?;
+            Ok(MobileProductSpecSaveOutcome::Saved {
+                spec: decode_product_spec(value)?,
+            })
+        })
+    }
+
+    /// Send an edit to the Execution Inbox as one focused review card (execute scope).
+    pub fn stage_product_spec_edit(
+        &self,
+        project_id: String,
+        edit: MobileProductSpecEdit,
+        rationale: Option<String>,
+    ) -> Result<MobileProductSpecStageResult, MobileClientError> {
+        let (base_url, token, _) = self.require_target()?;
+        self.rt.block_on(async {
+            let latest =
+                fetch_product_spec(&self.http, &base_url, &token, project_id.clone()).await?;
+            let change = build_stage_request(&edit, rationale, &latest)?;
+            let value = rpc_json(
+                &self.http,
+                &base_url,
+                &token,
+                ClientRequest::StageProductSpecChange {
+                    project_id,
+                    changes: vec![change],
+                },
+            )
+            .await?;
+            let result = decode_stage_result(value, &latest.pending_changes)?;
+            refresh_inbox_snapshot(&self.http, &base_url, &token, &self.store, &self.observer)
+                .await;
+            Ok(result)
+        })
+    }
+
+    /// Approve, edit-and-apply, or reject exactly one Product Spec card (admin scope).
+    ///
+    /// Settles that card in chat and the Inbox; sibling cards are left untouched.
+    pub fn resolve_product_spec_change(
+        &self,
+        project_id: String,
+        prompt_id: String,
+        decision: MobileProductSpecDecision,
+    ) -> Result<MobileProductSpecResolution, MobileClientError> {
+        let (base_url, token, destination) = self.require_target()?;
+        let (action, edited_markdown, note) = match decision {
+            MobileProductSpecDecision::Approve => {
+                (ProductSpecChangeResolutionAction::Approve, None, None)
+            }
+            MobileProductSpecDecision::EditAndApprove { markdown } => (
+                ProductSpecChangeResolutionAction::EditAndApprove,
+                Some(markdown),
+                None,
+            ),
+            MobileProductSpecDecision::Reject { note } => (
+                ProductSpecChangeResolutionAction::Reject,
+                None,
+                note.filter(|n| !n.trim().is_empty()),
+            ),
+        };
+        self.rt.block_on(async {
+            let value = rpc_json(
+                &self.http,
+                &base_url,
+                &token,
+                ClientRequest::ResolveProductSpecChange {
+                    request: ResolveProductSpecChangeRequestDto {
+                        project_id,
+                        prompt_id: prompt_id.clone(),
+                        action,
+                        edited_markdown,
+                        edited_section_heading: None,
+                        edited_mode: None,
+                        note,
+                    },
+                },
+            )
+            .await?;
+            let applied = value
+                .get("applied")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let prompt = value
+                .get("prompt")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<QuestionPromptDto>(v).ok());
+            let snap = {
+                let mut st = self.store.lock().expect("mobile store lock");
+                if let Some(prompt) = prompt {
+                    let dest = prompt.destination.clone().unwrap_or(destination);
+                    st.apply_question_prompt_update(&dest, &prompt);
+                }
+                st.remove_inbox_entry_local(&format!("question:{prompt_id}"));
+                st.snapshot()
+            };
+            notify_observer(&self.observer, snap);
+            refresh_inbox_snapshot(&self.http, &base_url, &token, &self.store, &self.observer)
+                .await;
+            Ok(MobileProductSpecResolution {
+                applied,
+                spec: decode_product_spec(value)?,
+            })
+        })
     }
 
     /// Ask the omniscient read-only `aside_advisor` a question right inside mobile chat (blocking
@@ -1945,6 +2103,13 @@ impl AnvilMobileClient {
         }
     }
 
+    fn require_target(&self) -> Result<(String, String, String), MobileClientError> {
+        self.active_target()
+            .ok_or_else(|| MobileClientError::Network {
+                message: "not connected to a daemon".into(),
+            })
+    }
+
     fn active_target(&self) -> Option<(String, String, String)> {
         let sess = self.session.lock().expect("session lock");
         let active = sess.as_ref()?;
@@ -2393,6 +2558,63 @@ fn map_aside_thread_to_mobile(
             .collect(),
         created_at_ms: dto.created_at.timestamp_millis(),
         updated_at_ms: dto.updated_at.timestamp_millis(),
+    }
+}
+
+/// Issue an RPC whose success payload is free-form JSON.
+async fn rpc_json(
+    http: &reqwest::Client,
+    base_url: &str,
+    token: &str,
+    request: ClientRequest,
+) -> Result<serde_json::Value, MobileClientError> {
+    match rpc_call(http, base_url, token, request, None).await? {
+        DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(ClientResponsePayload::Json(value)),
+            ..
+        } => Ok(value),
+        DaemonWireFrame::Response {
+            error: Some(err), ..
+        } => Err(wire_error_to_mobile(err)),
+        other => Err(MobileClientError::Protocol {
+            message: format!("unexpected daemon reply: {other:?}"),
+        }),
+    }
+}
+
+async fn fetch_product_spec(
+    http: &reqwest::Client,
+    base_url: &str,
+    token: &str,
+    project_id: String,
+) -> Result<MobileProductSpec, MobileClientError> {
+    decode_product_spec(
+        rpc_json(
+            http,
+            base_url,
+            token,
+            ClientRequest::GetProjectProductSpec { project_id },
+        )
+        .await?,
+    )
+}
+
+/// Best-effort Inbox refresh after a mutation; the live event stream remains the fallback.
+async fn refresh_inbox_snapshot(
+    http: &reqwest::Client,
+    base_url: &str,
+    token: &str,
+    store: &Arc<Mutex<MobileChatStore>>,
+    observer: &Arc<RwLock<Option<Arc<dyn MobileChatObserver>>>>,
+) {
+    if let Ok(inbox) = fetch_execution_inbox(http, base_url, token).await {
+        let snap = {
+            let mut st = store.lock().expect("mobile store lock");
+            st.set_execution_inbox(inbox);
+            st.snapshot()
+        };
+        notify_observer(observer, snap);
     }
 }
 

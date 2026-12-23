@@ -8,7 +8,8 @@ use anvil_protocol::{
     ContextCompositionReportDto, DiscoveredMeshPeer, GlobalGoalDto, GoalDirectorConfigDto,
     GoalDispatchDto, InterAgentMessageDto, InterAgentRouteRequestDto, InterventionActionDto,
     PeerFsDiffResponse, PeerFsTreeResponse,
-    QuestionAnswerDto, ReconciliationStrategy, ReplyContextDto, SystemPromptCatalogDto,
+    QuestionAnswerDto, ReconciliationStrategy, ReplyContextDto,
+    ResolveProductSpecChangeRequestDto, StageProductSpecChangeRequestDto, SystemPromptCatalogDto,
     WorkspaceSyncResolution,
 };
 use tauri::{AppHandle, State};
@@ -479,6 +480,46 @@ pub async fn dismiss_question(
     reason: Option<String>,
 ) -> Result<DesktopSnapshot, String> {
     engine.dismiss_question(&app, prompt_id, reason).await
+}
+
+#[tauri::command]
+pub async fn get_project_product_spec(
+    engine: State<'_, Arc<DesktopEngine>>,
+    project_id: String,
+) -> Result<serde_json::Value, String> {
+    engine.get_project_product_spec(project_id).await
+}
+
+#[tauri::command]
+pub async fn update_project_product_spec(
+    engine: State<'_, Arc<DesktopEngine>>,
+    project_id: String,
+    content: String,
+) -> Result<serde_json::Value, String> {
+    engine.update_project_product_spec(project_id, content).await
+}
+
+#[tauri::command]
+pub async fn stage_project_product_spec_changes(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+    project_id: String,
+    changes: Vec<StageProductSpecChangeRequestDto>,
+) -> Result<serde_json::Value, String> {
+    engine
+        .stage_project_product_spec_changes(&app, project_id, changes)
+        .await
+}
+
+#[tauri::command]
+pub async fn resolve_project_product_spec_change(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+    request: ResolveProductSpecChangeRequestDto,
+) -> Result<serde_json::Value, String> {
+    engine
+        .resolve_project_product_spec_change(&app, request)
+        .await
 }
 
 #[tauri::command]

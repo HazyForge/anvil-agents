@@ -24,6 +24,8 @@ interface SidebarProps {
   onOpenQuotas: () => void;
   onOpenGoals: () => void;
   onOpenPrompts: () => void;
+  onOpenProductSpec: () => void;
+  pendingSpecChanges: number;
   onOpenIsoStudio: () => void;
   onSelectProject: (projectId: string) => void;
   onSwitchRuntimeProfile: (profileId: string) => void;
@@ -82,6 +84,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenQuotas,
   onOpenGoals,
   onOpenPrompts,
+  onOpenProductSpec,
+  pendingSpecChanges,
   onOpenIsoStudio,
   onSelectProject,
   onSwitchRuntimeProfile,
@@ -334,6 +338,21 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <div className="footer-profile-row" style={{ justifyContent: "space-between", width: "100%" }}>
             <span className="footer-profile-name">Prompts &amp; Context</span>
             <span className="footer-quota-line">All System Prompts</span>
+          </div>
+        </button>
+
+        <button
+          type="button"
+          className="footer-telemetry-btn"
+          style={{ flexBasis: "100%" }}
+          onClick={onOpenProductSpec}
+          title="Read, create, or amend a project's docs/PRODUCT_SPEC.md"
+        >
+          <div className="footer-profile-row" style={{ justifyContent: "space-between", width: "100%" }}>
+            <span className="footer-profile-name">Product Spec</span>
+            <span className="footer-quota-line">
+              {pendingSpecChanges > 0 ? `${pendingSpecChanges} to review` : "Read & amend"}
+            </span>
           </div>
         </button>
 

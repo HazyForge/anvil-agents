@@ -42,4 +42,5 @@ uuid.workspace = true
 
 [dev-dependencies]
 anvil-agentd = { path = "../anvil-agentd" }
+anvil-projects = { path = "../anvil-projects" }
 anvil-runtime = { path = "../anvil-runtime" }

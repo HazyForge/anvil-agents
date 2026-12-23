@@ -3,7 +3,7 @@ import SwiftUI
 /// Native SwiftUI Guidelines tab backed by `anvil-mobile-core` UniFFI `/v1/rpc` read bindings
 /// (Leader-forwarded cleanly even when connected to a Follower node).
 ///
-/// Covers five mobile-native sections:
+/// Covers the editable Product Spec plus five read-only sections:
 /// 1. Contexts (strictly read-only for paired `[View, Execute]` tokens)
 /// 2. System Prompts (including Active Override vs Canonical Baseline inspection)
 /// 3. Composition (interactive tap chips for Project, Role, Harness, and Token Breakdown)
@@ -26,6 +26,11 @@ struct GuidelinesView: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 12) {
                         switch guidelines.selectedSection {
+                        case .productSpec:
+                            GuidelineProductSpecSectionView(
+                                guidelines: guidelines,
+                                store: guidelines.productSpec
+                            )
                         case .contexts:
                             GuidelineContextsSectionView(guidelines: guidelines)
                         case .prompts:
@@ -50,8 +55,10 @@ struct GuidelinesView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    GuidelineBadgePill(label: "Read-Only", tone: .cyan)
-                        .accessibilityLabel("Read-only access; editing requires Admin scope")
+                    if guidelines.selectedSection != .productSpec {
+                        GuidelineBadgePill(label: "Read-Only", tone: .cyan)
+                            .accessibilityLabel("Read-only access; editing requires Admin scope")
+                    }
                 }
 
                 ToolbarItem(placement: .topBarTrailing) {

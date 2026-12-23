@@ -5,6 +5,7 @@ import Observation
 
 enum GuidelineSection: String, CaseIterable, Identifiable, Hashable, Sendable {
     case contexts
+    case productSpec = "product_spec"
     case prompts
     case composition
     case skills
@@ -14,6 +15,7 @@ enum GuidelineSection: String, CaseIterable, Identifiable, Hashable, Sendable {
 
     var title: String {
         switch self {
+        case .productSpec: return "Product Spec"
         case .contexts: return "Contexts"
         case .prompts: return "Prompts"
         case .composition: return "Composition"
@@ -24,6 +26,7 @@ enum GuidelineSection: String, CaseIterable, Identifiable, Hashable, Sendable {
 
     var systemImage: String {
         switch self {
+        case .productSpec: return "doc.badge.gearshape"
         case .contexts: return "shield.lefthalf.filled"
         case .prompts: return "text.quote"
         case .composition: return "square.stack.3d.up"
@@ -244,6 +247,8 @@ final class GuidelinesStore {
     /// `AuthScope::View` UniFFI guideline bindings; mutating edits require `AuthScope::Admin`.
     let isReadOnlyAccess: Bool = true
 
+    /// Editable Product Spec state; the only Guidelines section that can write (admin scope).
+    @ObservationIgnored let productSpec: ProductSpecStore
     @ObservationIgnored private let core: AnvilMobileClient
     @ObservationIgnored private var skillsProjectKey: String? = nil
     @ObservationIgnored private var policiesProjectKey: String? = nil
@@ -255,6 +260,7 @@ final class GuidelinesStore {
 
     init(core: AnvilMobileClient) {
         self.core = core
+        self.productSpec = ProductSpecStore(core: core)
     }
 
     func onTabOpened() {
@@ -309,6 +315,7 @@ final class GuidelinesStore {
         policiesError = nil
 
         activeDocument = nil
+        productSpec.reset()
 
         if isTabActive {
             onTabOpened()
@@ -317,6 +324,7 @@ final class GuidelinesStore {
 
     private var activeSectionHasError: Bool {
         switch selectedSection {
+        case .productSpec: return productSpec.loadError != nil
         case .contexts: return contextsError != nil
         case .prompts: return promptsError != nil
         case .composition: return compositionError != nil
@@ -327,6 +335,7 @@ final class GuidelinesStore {
 
     var isActiveSectionLoading: Bool {
         switch selectedSection {
+        case .productSpec: return productSpec.isLoading
         case .contexts: return isLoadingContexts
         case .prompts: return isLoadingPrompts
         case .composition: return isLoadingComposition
@@ -344,6 +353,8 @@ final class GuidelinesStore {
         guard selectedProjectId != projectId else { return }
         selectedProjectId = projectId
         switch selectedSection {
+        case .productSpec:
+            productSpec.load(projectId: projectId)
         case .composition:
             loadComposition(force: true)
         case .skills:
@@ -382,6 +393,9 @@ final class GuidelinesStore {
 
     func loadActiveSection(force: Bool) {
         switch selectedSection {
+        case .productSpec:
+            // Always re-read: cards resolved elsewhere may have changed the document.
+            productSpec.load(projectId: selectedProjectId)
         case .contexts:
             loadContexts(force: force)
         case .prompts:
@@ -839,6 +853,7 @@ final class GuidelinesStore {
         policiesError = nil
 
         activeDocument = nil
+        productSpec.reset()
     }
 
     private static func describe(_ error: Error) -> String {

@@ -21,6 +21,7 @@ This iOS app keeps **100% of chat business logic in Rust** ([`crates/anvil-mobil
   - `KeychainStore.swift` — stores `{ baseURL, bearerToken, deviceID, deviceLabel }` in Keychain
   - `PushNotificationManager.swift` — APNs device token bridge, live app badge counts, local notification fallback, and deep links into Inbox Reels
   - `InboxReelsView.swift` / `InboxDiscussSheetView.swift` / `PushSettingsSheetView.swift` — vertical swipe Reels Execution Inbox, Direct Discuss + Aside sheet, and push preference controls
+  - `ProductSpecStore.swift` / `ProductSpecViews.swift` — read, create, and amend `docs/PRODUCT_SPEC.md` (Guidelines → Product Spec) and resolve per-change/conflict cards in Chat and Inbox Reels. Saving and resolving need the `admin` device scope; default pairings can read and send changes for review
   - `PairingView.swift` — pairing code & server URL entry
   - `ChatView.swift` / `QueueReceiptCardView.swift` — message bubbles, Markdown, queue receipts, pending-reply chips, activity pill, and composer
 

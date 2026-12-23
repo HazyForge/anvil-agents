@@ -1,6 +1,11 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { normalizeQuestionMultiSelect } from "@anvil/ui";
+import {
+  ProductSpecChangeCard,
+  normalizeQuestionMultiSelect,
+  parseProductSpecChangeCard,
+} from "@anvil/ui";
 import { bridgeApi } from "./client";
+import { renderSpecMarkdown, studioProductSpecApi } from "./ProductSpecPanel";
 import { VoiceCallModal } from "./VoiceCallModal";
 import {
   collectReviewableTargets,
@@ -45,6 +50,9 @@ interface ExecutionInboxViewProps {
   onOpenSyncConflicts: () => void;
   onOpenClusterReconcile: (strategy?: ReconciliationStrategy) => void;
   onNotify: (msg: string, isError?: boolean) => void;
+  onOpenProductSpec: (projectId: string) => void;
+  /** Lets the chat timeline settle the same card without waiting for the event stream. */
+  onPromptResolved: (prompt: unknown) => void;
 }
 
 const CATEGORY_META: Array<{ id: "all" | InboxCategory; label: string }> = [
@@ -93,6 +101,8 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
   onOpenSyncConflicts,
   onOpenClusterReconcile,
   onNotify,
+  onOpenProductSpec,
+  onPromptResolved,
 }) => {
   const [filter, setFilter] = useState<"all" | InboxCategory>("all");
   const [viewMode, setViewMode] = useState<"triage" | "grid">("triage");
@@ -750,6 +760,12 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
     const parsedQuestions = isQuestion ? parseEntryQuestions(entry) : [];
     const entryDraft = questionDrafts[entry.id] ?? {};
     const answerAction = entry.actions.find((a) => a.kind === "answer_question");
+    const specChange = isQuestion
+      ? parseProductSpecChangeCard(entry.metadata?.product_spec_change, {
+          promptId: entry.id.replace(/^question:/, ""),
+          projectId: entry.project_id,
+        })
+      : null;
     const bundledIds = entry.bundled_entry_ids ?? [];
     const supersededIds = entry.superseded_entry_ids ?? [];
     const bundleMembers = Array.isArray(
@@ -801,8 +817,28 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
           <span className="wb-meta-xs">{fmtTime(entry.created_at)}</span>
         </div>
 
-        <h3 className="wb-inbox-title">{brief?.headline || entry.title}</h3>
-        {brief && !isQuestion ? (
+        {!specChange && <h3 className="wb-inbox-title">{brief?.headline || entry.title}</h3>}
+        {specChange ? (
+          <ProductSpecChangeCard
+            change={specChange}
+            api={studioProductSpecApi}
+            renderMarkdown={renderSpecMarkdown}
+            hideProject
+            onOpenSpec={onOpenProductSpec}
+            onResolved={(result) => {
+              // Settle only this entry; sibling spec cards keep their state and drafts.
+              setOptimisticallyResolvedIds((prev) => ({ ...prev, [entry.id]: true }));
+              setAddressedCount((c) => c + 1);
+              onPromptResolved(result.prompt);
+              onNotify(
+                result.applied
+                  ? `Applied to ${specChange.target_path}.`
+                  : "Kept the current Product Spec."
+              );
+              onRefresh();
+            }}
+          />
+        ) : brief && !isQuestion ? (
           <div className="wb-op-brief">
             {brief.what_was_done && (
               <div className="wb-op-brief-section">
@@ -912,7 +948,7 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
             )}
           </div>
         )}
-        {technicalText && (
+        {technicalText && !specChange && (
           <div className="wb-tech-disclosure">
             <button
               type="button"
@@ -939,7 +975,7 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
           </div>
         )}
 
-        {isQuestion && (
+        {isQuestion && !specChange && (
           <div className="wb-inline-reply-box">
             {parsedQuestions.map((q, qIdx) => {
               const qDraft = entryDraft[q.id] ?? { selected: [], other_text: "" };
@@ -1103,7 +1139,13 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
         )}
 
         <div className="wb-inbox-actions">
-          {entry.actions.map((act, idx) => (
+          {entry.actions
+            .filter(
+              (act) =>
+                // Spec cards settle through Approve / Edit & apply / Keep baseline only.
+                !specChange || (act.kind !== "answer_question" && act.kind !== "dismiss_question")
+            )
+            .map((act, idx) => (
             <button
               key={`${act.kind}-${idx}`}
               type="button"

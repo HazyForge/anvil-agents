@@ -1,3 +1,5 @@
+import type { ProductSpecChangeCardDto } from "@anvil/ui";
+
 export type IsoPalette =
   | "grey"
   | "dark"
@@ -1152,6 +1154,8 @@ export interface QuestionPromptWidget {
   resolved_by?: string | null;
   created_at: string;
   resolved_at?: string | null;
+  /** Per-change / per-conflict `docs/PRODUCT_SPEC.md` proposal carried by this card. */
+  product_spec_change?: ProductSpecChangeCardDto | null;
 }
 
 export type ArtifactMediaKind = "image" | "video" | "audio" | "document" | "other";
@@ -3414,25 +3418,6 @@ export interface AgentDirectoryDto {
   entities: AgentEntityDescriptorDto[];
   builtin_attachable_tools?: BuiltinAttachedToolCatalogEntryDto[];
   generated_at: string;
-}
-
-export interface ProjectProductSpecDto {
-  project_id: string;
-  exists: boolean;
-  source_kind: "repo_file" | "kb_fallback" | "missing" | string;
-  relative_path?: string | null;
-  absolute_path?: string | null;
-  content: string;
-  total_chars: number;
-  truncated_for_prompt: boolean;
-  updated_at?: string | null;
-}
-
-export interface ProjectProductSpecResponse {
-  ok: boolean;
-  canonical_rel_path: string;
-  spec: ProjectProductSpecDto;
-  starter_template?: string | null;
 }
 
 export interface InterAgentRouteRequestDto {

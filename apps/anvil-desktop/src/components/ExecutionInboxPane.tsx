@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { normalizeQuestionMultiSelect } from "@anvil/ui";
+import { normalizeQuestionMultiSelect, parseProductSpecChangeCard } from "@anvil/ui";
 import { desktopApi } from "../ipc";
 import type {
   BrowserHandoffSessionDto,
@@ -148,6 +148,10 @@ function synthesizeQuestionPrompt(
     questions,
     status: "pending",
     created_at: entry.created_at,
+    product_spec_change: parseProductSpecChangeCard(md.product_spec_change, {
+      promptId,
+      projectId: entry.project_id,
+    }),
   };
 }
 
@@ -741,6 +745,12 @@ export const ExecutionInboxPane: React.FC<ExecutionInboxPaneProps> = ({
               prompt={prompt}
               onAnswer={handleAnswerQuestion}
               onDismiss={handleDismissQuestion}
+              onSpecChangeResolved={(applied) => {
+                setAddressedCount((c) => c + 1);
+                setNotice({
+                  text: applied ? "Applied to the Product Spec." : "Kept the current Product Spec.",
+                });
+              }}
               onSelectProject={(pid) => {
                 onSelectProject(pid);
                 if (mode === "modal") onCloseModal?.();

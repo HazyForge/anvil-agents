@@ -70,6 +70,10 @@ struct QuestionPromptCardView: View {
         return map
     }
 
+    private var specDecisionText: String? {
+        prompt.answers.first?.selected.first
+    }
+
     private var canSubmit: Bool {
         guard isPending, !submitting, !prompt.questions.isEmpty else { return false }
         for q in prompt.questions {
@@ -106,48 +110,60 @@ struct QuestionPromptCardView: View {
                     .foregroundStyle(accentColor)
             }
 
-            Text(prompt.title)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.primary)
+            if let change = prompt.productSpecChange {
+                ProductSpecChangeCardView(change: change, isPending: isPending)
+                if !isPending, let decision = specDecisionText {
+                    Text(decision)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                Text(prompt.title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
 
-            if let summary = prompt.summary, !summary.isEmpty {
-                Text(summary)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
+                if let summary = prompt.summary, !summary.isEmpty {
+                    Text(summary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
 
-            VStack(alignment: .leading, spacing: 12) {
-                ForEach(prompt.questions, id: \.id) { q in
-                    questionSection(for: q)
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(prompt.questions, id: \.id) { q in
+                        questionSection(for: q)
+                    }
                 }
             }
 
             if isPending {
                 VStack(spacing: 6) {
-                    HStack(spacing: 8) {
-                        Button {
-                            submitAnswers()
-                        } label: {
-                            Text(
-                                submitting
-                                    ? "Submitting…"
-                                    : (isBuilderSource ? "Send to Builder" : "Submit Answer")
-                            )
-                            .font(.caption.weight(.semibold))
-                            .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(isBuilderSource ? Color.orange : Color.indigo)
-                        .controlSize(.small)
-                        .disabled(!canSubmit)
+                    // Product Spec cards carry their own Approve / Edit / Keep baseline actions.
+                    if prompt.productSpecChange == nil {
+                        HStack(spacing: 8) {
+                            Button {
+                                submitAnswers()
+                            } label: {
+                                Text(
+                                    submitting
+                                        ? "Submitting…"
+                                        : (isBuilderSource ? "Send to Builder" : "Submit Answer")
+                                )
+                                .font(.caption.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(isBuilderSource ? Color.orange : Color.indigo)
+                            .controlSize(.small)
+                            .disabled(!canSubmit)
 
-                        Button("Dismiss") {
-                            submitting = true
-                            onDismiss(prompt.promptId, "Dismissed from iOS")
+                            Button("Dismiss") {
+                                submitting = true
+                                onDismiss(prompt.promptId, "Dismissed from iOS")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(submitting)
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(submitting)
                     }
 
                     if onDiscussDirect != nil || onDiscussAside != nil {

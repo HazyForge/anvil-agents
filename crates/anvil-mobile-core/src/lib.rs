@@ -13,6 +13,7 @@ uniffi::setup_scaffolding!();
 #[cfg(feature = "native")]
 pub mod client;
 pub mod guidelines;
+pub mod product_spec;
 pub mod state;
 #[cfg(feature = "native")]
 pub mod transport;
@@ -29,6 +30,11 @@ pub use guidelines::{
     MobileProjectPolicySummary, MobileResolvedComposedContext, MobileRuntimePolicies,
     MobileSkillContent, MobileSkippedComposedContext, MobileSystemPromptCatalog,
     MobileSystemPromptEntry, MobileTelemetryWatchPolicySummary,
+};
+pub use product_spec::{
+    MobileProductSpec, MobileProductSpecChange, MobileProductSpecDecision, MobileProductSpecEdit,
+    MobileProductSpecResolution, MobileProductSpecSaveOutcome, MobileProductSpecSection,
+    MobileProductSpecStageResult,
 };
 pub use state::{DEFAULT_DESTINATION, MobileChatStore};
 #[cfg(feature = "native")]

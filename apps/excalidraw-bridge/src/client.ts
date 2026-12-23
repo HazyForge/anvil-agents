@@ -1,4 +1,11 @@
 import type {
+  ProjectProductSpecResponse,
+  ResolveProductSpecChangeRequest,
+  ResolveProductSpecChangeResponse,
+  StageProductSpecChangeRequest,
+  StageProductSpecChangesResponse,
+} from "@anvil/ui";
+import type {
   ActiveSessionDto,
   AgentDirectoryDto,
   AgentEntityDescriptorDto,
@@ -69,7 +76,6 @@ import type {
   ProfileCatalogDto,
   ProfileSeedMode,
   ProjectMetaSnapshot,
-  ProjectProductSpecResponse,
   ProjectAgentTuning,
   ProjectPropertiesSnapshot,
   QuestionAnswer,
@@ -1194,6 +1200,23 @@ export const bridgeApi = {
     postJson<ProjectProductSpecResponse>(
       `/api/projects/${encodeURIComponent(projectId)}/product-spec`,
       { content }
+    ),
+  stageProjectProductSpecChanges: (
+    projectId: string,
+    changes: StageProductSpecChangeRequest[]
+  ) =>
+    postJson<StageProductSpecChangesResponse>(
+      `/api/projects/${encodeURIComponent(projectId)}/product-spec/changes`,
+      { changes }
+    ),
+  resolveProjectProductSpecChange: (
+    projectId: string,
+    promptId: string,
+    request: ResolveProductSpecChangeRequest
+  ) =>
+    postJson<ResolveProductSpecChangeResponse>(
+      `/api/projects/${encodeURIComponent(projectId)}/product-spec/changes/${encodeURIComponent(promptId)}/resolve`,
+      request
     ),
   reset: () =>
     postJson<{ ok: boolean; recovery_snapshot_id?: string | null }>("/api/reset"),

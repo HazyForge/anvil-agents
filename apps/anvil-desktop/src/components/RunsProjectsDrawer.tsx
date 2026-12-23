@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useContext, useState } from "react";
 import type {
   BrowserHandoffSessionDto,
   ChatAsideAnchorDto,
@@ -7,6 +7,7 @@ import type {
 } from "../types";
 import { XIcon } from "./AnvilIcon";
 import { ExecutionInboxPane } from "./ExecutionInboxPane";
+import { OpenProductSpecContext } from "./ProductSpecModal";
 import { OpsInlineCard } from "./OpsInlineCard";
 
 export type DrawerTab = "runs" | "projects" | "inbox";
@@ -66,6 +67,7 @@ export const RunsProjectsDrawer: React.FC<RunsProjectsDrawerProps> = ({
   onOpenIsoStudio,
   onOpenAside,
 }) => {
+  const openProductSpec = useContext(OpenProductSpecContext);
   const [expandedProject, setExpandedProject] = useState<string | null>(focusedProjectId);
   const [steerDrafts, setSteerDrafts] = useState<Record<string, string>>({});
   const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -529,6 +531,13 @@ export const RunsProjectsDrawer: React.FC<RunsProjectsDrawerProps> = ({
                             onClick={() => onInspectDiff(p.project_id, p.name)}
                           >
                             Files &amp; Diff
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-ghost-xs"
+                            onClick={() => openProductSpec?.(p.project_id)}
+                          >
+                            Product Spec
                           </button>
                           <button
                             type="button"

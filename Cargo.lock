@@ -137,6 +137,7 @@ version = "0.1.0"
 dependencies = [
  "anvil-agentd",
  "anvil-client",
+ "anvil-projects",
  "anvil-protocol",
  "anvil-runtime",
  "chrono",

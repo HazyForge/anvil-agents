@@ -13,7 +13,8 @@ use anvil_protocol::{
     GoalDirectorOverviewDto, GoalDispatchDto, InterAgentMessageDto, InterAgentRouteRequestDto,
     InterventionActionDto, PeerFsDiffResponse,
     PeerFsTreeResponse, QuestionAnswerDto, QuestionPromptDto, ReconciliationStrategy,
-    SystemPromptCatalogDto, WorkspaceSyncResolution,
+    ResolveProductSpecChangeRequestDto, StageProductSpecChangeRequestDto, SystemPromptCatalogDto,
+    WorkspaceSyncResolution,
 };
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
@@ -1426,6 +1427,94 @@ impl DesktopEngine {
         let _ = self.refresh_execution_inbox_inner(&conn).await;
         self.emit_and_sync_tray(app);
         Ok(self.snapshot())
+    }
+
+    /// Issue a Product Spec RPC and unwrap its JSON payload for the WebView.
+    async fn product_spec_rpc(&self, request: ClientRequest) -> Result<serde_json::Value, String> {
+        let conn = self.active_connection()?;
+        match transport::call_rpc(
+            &self.http,
+            &conn.base_url,
+            conn.bearer_token.as_deref(),
+            request,
+            None,
+        )
+        .await
+        .map_err(|e| e.to_string())?
+        {
+            ClientResponsePayload::Json(v) => Ok(v),
+            other => Err(format!("unexpected Product Spec response: {other:?}")),
+        }
+    }
+
+    async fn refresh_inbox_and_emit(&self, app: &AppHandle) {
+        if let Ok(conn) = self.active_connection() {
+            let _ = self.refresh_execution_inbox_inner(&conn).await;
+        }
+        self.emit_and_sync_tray(app);
+    }
+
+    pub async fn get_project_product_spec(
+        &self,
+        project_id: String,
+    ) -> Result<serde_json::Value, String> {
+        self.product_spec_rpc(ClientRequest::GetProjectProductSpec { project_id })
+            .await
+    }
+
+    pub async fn update_project_product_spec(
+        &self,
+        project_id: String,
+        content: String,
+    ) -> Result<serde_json::Value, String> {
+        self.product_spec_rpc(ClientRequest::UpdateProjectProductSpec {
+            project_id,
+            content,
+        })
+        .await
+    }
+
+    pub async fn stage_project_product_spec_changes(
+        &self,
+        app: &AppHandle,
+        project_id: String,
+        changes: Vec<StageProductSpecChangeRequestDto>,
+    ) -> Result<serde_json::Value, String> {
+        let res = self
+            .product_spec_rpc(ClientRequest::StageProductSpecChange {
+                project_id,
+                changes,
+            })
+            .await?;
+        self.refresh_inbox_and_emit(app).await;
+        Ok(res)
+    }
+
+    /// Resolve exactly one Product Spec card, settling its chat widget, pending reply, and Inbox
+    /// entry while leaving sibling cards untouched.
+    pub async fn resolve_project_product_spec_change(
+        &self,
+        app: &AppHandle,
+        request: ResolveProductSpecChangeRequestDto,
+    ) -> Result<serde_json::Value, String> {
+        let res = self
+            .product_spec_rpc(ClientRequest::ResolveProductSpecChange { request })
+            .await?;
+        if let Some(prompt) = res
+            .get("prompt")
+            .cloned()
+            .and_then(|v| serde_json::from_value::<QuestionPromptDto>(v).ok())
+        {
+            let dest = prompt
+                .destination
+                .clone()
+                .unwrap_or_else(|| crate::state::DEFAULT_DESTINATION.to_string());
+            if let Ok(mut guard) = self.store.lock() {
+                guard.apply_question_prompt_update(&dest, prompt);
+            }
+        }
+        self.refresh_inbox_and_emit(app).await;
+        Ok(res)
     }
 
     pub async fn route_inter_agent_message(

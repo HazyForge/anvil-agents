@@ -12,7 +12,6 @@ import type {
   ContextScope,
   ContextTarget,
   ProjectAgentTuning,
-  ProjectProductSpecDto,
   ProjectSnapshot,
 } from "./types";
 
@@ -24,6 +23,7 @@ interface ContextsPanelProps {
   onFocusContextOnMap?: (contextId: string) => void;
   onToast: (message: string) => void;
   onProjectsUpdated?: () => void;
+  onOpenProductSpec?: (projectId: string) => void;
 }
 
 const TARGET_OPTIONS: { value: ContextTarget; label: string; hint: string }[] = [
@@ -111,6 +111,7 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
   onFocusContextOnMap,
   onToast,
   onProjectsUpdated,
+  onOpenProductSpec,
 }) => {
   const [contexts, setContexts] = useState<ComposableContext[]>([]);
   const [builtins, setBuiltins] = useState<BuiltinProcessContextSpec[]>([]);
@@ -142,13 +143,6 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
   const [hallProfiles, setHallProfiles] = useState<AgentProfileSnapshot[]>([]);
   const [savingProjCfg, setSavingProjCfg] = useState(false);
 
-  // Per-project filesystem-first Product Spec (`docs/PRODUCT_SPEC.md`) state
-  const [productSpec, setProductSpec] = useState<ProjectProductSpecDto | null>(null);
-  const [productSpecDraft, setProductSpecDraft] = useState<string>("");
-  const [productSpecStarter, setProductSpecStarter] = useState<string>("");
-  const [loadingProductSpec, setLoadingProductSpec] = useState(false);
-  const [savingProductSpec, setSavingProductSpec] = useState(false);
-
   // Effective prompt preview state
   const [previewProjectId, setPreviewProjectId] = useState<string>("");
   const [previewTarget, setPreviewTarget] = useState<string>("builders");
@@ -171,57 +165,6 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
     () => projects.find((p) => p.project.id === selectedProjectId) ?? null,
     [projects, selectedProjectId]
   );
-
-  const loadProductSpec = useCallback(
-    async (pid: string) => {
-      if (!connected || !pid) return;
-      setLoadingProductSpec(true);
-      try {
-        const res = await bridgeApi.getProjectProductSpec(pid);
-        setProductSpec(res.spec);
-        setProductSpecDraft(res.spec.exists ? res.spec.content : "");
-        setProductSpecStarter(res.starter_template ?? "");
-      } catch (err) {
-        onToast(
-          `Failed to load Product Spec: ${err instanceof Error ? err.message : String(err)}`
-        );
-      } finally {
-        setLoadingProductSpec(false);
-      }
-    },
-    [connected, onToast]
-  );
-
-  useEffect(() => {
-    if (selectedProjectId && connected) {
-      void loadProductSpec(selectedProjectId);
-    }
-  }, [selectedProjectId, connected, refreshVersion, loadProductSpec]);
-
-  const handleSaveProductSpec = async () => {
-    if (!selectedProjectId || !productSpecDraft.trim()) return;
-    setSavingProductSpec(true);
-    try {
-      const res = await bridgeApi.updateProjectProductSpec(
-        selectedProjectId,
-        productSpecDraft
-      );
-      setProductSpec(res.spec);
-      setProductSpecDraft(res.spec.content);
-      const loc =
-        res.spec.source_kind === "repo_file"
-          ? res.spec.relative_path ?? "docs/PRODUCT_SPEC.md"
-          : "KB:product-spec";
-      onToast(`Saved Product Spec for ${selectedProjectId} (${loc}) and synced active builders.`);
-      onProjectsUpdated?.();
-    } catch (err) {
-      onToast(
-        `Failed to save Product Spec: ${err instanceof Error ? err.message : String(err)}`
-      );
-    } finally {
-      setSavingProductSpec(false);
-    }
-  };
 
   // Hydrate per-project editor fields from selected project snapshot
   useEffect(() => {
@@ -1628,96 +1571,21 @@ export const ContextsPanel: React.FC<ContextsPanelProps> = ({
             </button>
           </div>
 
-          {/* 5b. Canonical Filesystem-First Product Spec (`docs/PRODUCT_SPEC.md`) */}
-          <div
-            style={{
-              marginTop: "14px",
-              paddingTop: "12px",
-              borderTop: "1px solid rgba(255,255,255,0.1)",
-              display: "flex",
-              flexDirection: "column",
-              gap: "8px",
-            }}
-          >
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: "8px",
-                flexWrap: "wrap",
-              }}
-            >
-              <div>
-                <strong style={{ fontSize: "13px" }}>
-                  Product Spec Anchor (<code>{productSpec?.relative_path ?? "docs/PRODUCT_SPEC.md"}</code>)
-                </strong>
-                <div className="ctx-subtle" style={{ margin: "2px 0 0" }}>
-                  {loadingProductSpec
-                    ? "Loading repo Product Spec…"
-                    : productSpec?.exists
-                      ? `Live source: ${
-                          productSpec.source_kind === "repo_file"
-                            ? `repo file (${productSpec.absolute_path ?? productSpec.relative_path})`
-                            : "KB fallback (will write to docs/PRODUCT_SPEC.md when saved on a local repo)"
-                        } · ${productSpec.total_chars.toLocaleString()} chars · auto-injected into PM, Builders, Human Trier & Specialists.`
-                      : "No docs/PRODUCT_SPEC.md found yet for this project. Load the starter template or paste your Product Spec to anchor autonomous decisions."}
-                </div>
-              </div>
-              <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
-                {!productSpecDraft.trim() && productSpecStarter && (
-                  <button
-                    type="button"
-                    className="mini-btn"
-                    onClick={() => setProductSpecDraft(productSpecStarter)}
-                  >
-                    Load Starter Template
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="mini-btn"
-                  disabled={!connected || loadingProductSpec}
-                  onClick={() => void loadProductSpec(selectedProjectId)}
-                >
-                  Reload from Disk
-                </button>
-              </div>
-            </div>
-
-            <textarea
-              rows={10}
-              value={productSpecDraft}
-              onChange={(e) => setProductSpecDraft(e.target.value)}
-              placeholder="# Product Spec — Vision, Core Workflows, Invariants, Non-Goals, Agent Autonomy Boundaries, Settled Decisions..."
-              style={{
-                width: "100%",
-                fontFamily: "var(--font-mono, monospace)",
-                fontSize: "12px",
-                lineHeight: 1.45,
-                padding: "10px",
-                borderRadius: "8px",
-                border: "1px solid rgba(255,255,255,0.14)",
-                background: "rgba(15,23,42,0.55)",
-                color: "inherit",
-              }}
-            />
-
+          {onOpenProductSpec && (
             <div className="ctx-form-footer">
               <span className="ctx-subtle" style={{ margin: 0 }}>
-                Writes straight to <code>docs/PRODUCT_SPEC.md</code> in the bound repo (plus KB
-                mirror) and immediately refreshes active builders.
+                The Product Spec (<code>docs/PRODUCT_SPEC.md</code>) has its own tab.
               </span>
               <button
                 type="button"
                 className="pill-btn"
-                disabled={!connected || savingProductSpec || !productSpecDraft.trim()}
-                onClick={() => void handleSaveProductSpec()}
+                disabled={!selectedProjectId}
+                onClick={() => onOpenProductSpec(selectedProjectId)}
               >
-                {savingProductSpec ? "Saving…" : "Save to docs/PRODUCT_SPEC.md"}
+                Open Product Spec
               </button>
             </div>
-          </div>
+          )}
         </div>
       )}
 

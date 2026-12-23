@@ -727,6 +727,11 @@ public protocol AnvilMobileClientProtocol: AnyObject, Sendable {
     func executeInboxAction(entryId: String, actionKind: String, payloadJson: String, note: String?) throws  -> String
     
     /**
+     * Read a project's live `docs/PRODUCT_SPEC.md`, parsed sections, and open review cards.
+     */
+    func getProductSpec(projectId: String) throws  -> MobileProductSpec
+    
+    /**
      * Fetch the read-only consolidated snapshot of active Leader ops, cluster, runtime, and
      * per-project policies via `/v1/rpc`.
      */
@@ -811,6 +816,13 @@ public protocol AnvilMobileClientProtocol: AnyObject, Sendable {
     func replyToPending(pendingMessageId: String, replyText: String) 
     
     /**
+     * Approve, edit-and-apply, or reject exactly one Product Spec card (admin scope).
+     *
+     * Settles that card in chat and the Inbox; sibling cards are left untouched.
+     */
+    func resolveProductSpecChange(projectId: String, promptId: String, decision: MobileProductSpecDecision) throws  -> MobileProductSpecResolution
+    
+    /**
      * Restore a Steward-curated inbox entry back into the active Reels feed.
      */
     func restoreInboxCuration(entryId: String) throws 
@@ -820,6 +832,14 @@ public protocol AnvilMobileClientProtocol: AnyObject, Sendable {
      * (without duplicating the message in daemon history).
      */
     func retryFailedMessage(localId: String) 
+    
+    /**
+     * Save an edit straight to the spec (admin scope).
+     *
+     * Always composes on top of the document as it is now; returns `Drifted` without writing when
+     * the edited text changed underneath, unless `overwrite` is set.
+     */
+    func saveProductSpecEdit(projectId: String, edit: MobileProductSpecEdit, overwrite: Bool) throws  -> MobileProductSpecSaveOutcome
     
     /**
      * Ask the omniscient read-only `aside_advisor` a question right inside mobile chat (blocking
@@ -853,6 +873,11 @@ public protocol AnvilMobileClientProtocol: AnyObject, Sendable {
      * new messages should target for workspace creation and builds.
      */
     func setTargetWorker(workerLabel: String?) 
+    
+    /**
+     * Send an edit to the Execution Inbox as one focused review card (execute scope).
+     */
+    func stageProductSpecEdit(projectId: String, edit: MobileProductSpecEdit, rationale: String?) throws  -> MobileProductSpecStageResult
     
     /**
      * Unregister the current device's APNs push token on the Leader daemon.
@@ -1089,6 +1114,19 @@ open func executeInboxAction(entryId: String, actionKind: String, payloadJson: S
 }
     
     /**
+     * Read a project's live `docs/PRODUCT_SPEC.md`, parsed sections, and open review cards.
+     */
+open func getProductSpec(projectId: String)throws  -> MobileProductSpec  {
+    return try  FfiConverterTypeMobileProductSpec_lift(try rustCallWithError(FfiConverterTypeMobileClientError_lift) {
+        uniffiCallStatus in
+    uniffi_anvil_mobile_core_fn_method_anvilmobileclient_get_product_spec(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(projectId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
      * Fetch the read-only consolidated snapshot of active Leader ops, cluster, runtime, and
      * per-project policies via `/v1/rpc`.
      */
@@ -1296,6 +1334,23 @@ open func replyToPending(pendingMessageId: String, replyText: String)  {try! rus
 }
     
     /**
+     * Approve, edit-and-apply, or reject exactly one Product Spec card (admin scope).
+     *
+     * Settles that card in chat and the Inbox; sibling cards are left untouched.
+     */
+open func resolveProductSpecChange(projectId: String, promptId: String, decision: MobileProductSpecDecision)throws  -> MobileProductSpecResolution  {
+    return try  FfiConverterTypeMobileProductSpecResolution_lift(try rustCallWithError(FfiConverterTypeMobileClientError_lift) {
+        uniffiCallStatus in
+    uniffi_anvil_mobile_core_fn_method_anvilmobileclient_resolve_product_spec_change(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(projectId),
+        FfiConverterString.lower(promptId),
+        FfiConverterTypeMobileProductSpecDecision_lower(decision),uniffiCallStatus
+    )
+})
+}
+    
+    /**
      * Restore a Steward-curated inbox entry back into the active Reels feed.
      */
 open func restoreInboxCuration(entryId: String)throws   {try rustCallWithError(FfiConverterTypeMobileClientError_lift) {
@@ -1318,6 +1373,24 @@ open func retryFailedMessage(localId: String)  {try! rustCall() {
         FfiConverterString.lower(localId),uniffiCallStatus
     )
 }
+}
+    
+    /**
+     * Save an edit straight to the spec (admin scope).
+     *
+     * Always composes on top of the document as it is now; returns `Drifted` without writing when
+     * the edited text changed underneath, unless `overwrite` is set.
+     */
+open func saveProductSpecEdit(projectId: String, edit: MobileProductSpecEdit, overwrite: Bool)throws  -> MobileProductSpecSaveOutcome  {
+    return try  FfiConverterTypeMobileProductSpecSaveOutcome_lift(try rustCallWithError(FfiConverterTypeMobileClientError_lift) {
+        uniffiCallStatus in
+    uniffi_anvil_mobile_core_fn_method_anvilmobileclient_save_product_spec_edit(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(projectId),
+        FfiConverterTypeMobileProductSpecEdit_lower(edit),
+        FfiConverterBool.lower(overwrite),uniffiCallStatus
+    )
+})
 }
     
     /**
@@ -1396,6 +1469,21 @@ open func setTargetWorker(workerLabel: String?)  {try! rustCall() {
         FfiConverterOptionString.lower(workerLabel),uniffiCallStatus
     )
 }
+}
+    
+    /**
+     * Send an edit to the Execution Inbox as one focused review card (execute scope).
+     */
+open func stageProductSpecEdit(projectId: String, edit: MobileProductSpecEdit, rationale: String?)throws  -> MobileProductSpecStageResult  {
+    return try  FfiConverterTypeMobileProductSpecStageResult_lift(try rustCallWithError(FfiConverterTypeMobileClientError_lift) {
+        uniffiCallStatus in
+    uniffi_anvil_mobile_core_fn_method_anvilmobileclient_stage_product_spec_edit(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(projectId),
+        FfiConverterTypeMobileProductSpecEdit_lower(edit),
+        FfiConverterOptionString.lower(rationale),uniffiCallStatus
+    )
+})
 }
     
     /**
@@ -4152,6 +4240,427 @@ public func FfiConverterTypeMobileProcessContextSpec_lift(_ buf: RustBuffer) thr
 
 
 /**
+ * Live Product Spec for one project.
+ */
+public struct MobileProductSpec: Equatable, Hashable {
+    public var projectId: String
+    public var exists: Bool
+    /**
+     * `"repo_file"`, `"kb_fallback"`, or `"missing"`.
+     */
+    public var sourceKind: String
+    public var path: String
+    public var content: String
+    public var totalChars: UInt64
+    public var sections: [MobileProductSpecSection]
+    public var pendingChanges: [MobileProductSpecChange]
+    public var starterTemplate: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(projectId: String, exists: Bool, 
+        /**
+         * `"repo_file"`, `"kb_fallback"`, or `"missing"`.
+         */sourceKind: String, path: String, content: String, totalChars: UInt64, sections: [MobileProductSpecSection], pendingChanges: [MobileProductSpecChange], starterTemplate: String?) {
+        self.projectId = projectId
+        self.exists = exists
+        self.sourceKind = sourceKind
+        self.path = path
+        self.content = content
+        self.totalChars = totalChars
+        self.sections = sections
+        self.pendingChanges = pendingChanges
+        self.starterTemplate = starterTemplate
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileProductSpec: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileProductSpec: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileProductSpec {
+        return
+            try MobileProductSpec(
+                projectId: FfiConverterString.read(from: &buf), 
+                exists: FfiConverterBool.read(from: &buf), 
+                sourceKind: FfiConverterString.read(from: &buf), 
+                path: FfiConverterString.read(from: &buf), 
+                content: FfiConverterString.read(from: &buf), 
+                totalChars: FfiConverterUInt64.read(from: &buf), 
+                sections: FfiConverterSequenceTypeMobileProductSpecSection.read(from: &buf), 
+                pendingChanges: FfiConverterSequenceTypeMobileProductSpecChange.read(from: &buf), 
+                starterTemplate: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileProductSpec, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.projectId, into: &buf)
+        FfiConverterBool.write(value.exists, into: &buf)
+        FfiConverterString.write(value.sourceKind, into: &buf)
+        FfiConverterString.write(value.path, into: &buf)
+        FfiConverterString.write(value.content, into: &buf)
+        FfiConverterUInt64.write(value.totalChars, into: &buf)
+        FfiConverterSequenceTypeMobileProductSpecSection.write(value.sections, into: &buf)
+        FfiConverterSequenceTypeMobileProductSpecChange.write(value.pendingChanges, into: &buf)
+        FfiConverterOptionString.write(value.starterTemplate, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileProductSpec_lift(_ buf: RustBuffer) throws -> MobileProductSpec {
+    return try FfiConverterTypeMobileProductSpec.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileProductSpec_lower(_ value: MobileProductSpec) -> RustBuffer {
+    return FfiConverterTypeMobileProductSpec.lower(value)
+}
+
+
+/**
+ * One pending (or resolved) per-change / per-conflict Product Spec proposal.
+ */
+public struct MobileProductSpecChange: Equatable, Hashable {
+    public var promptId: String
+    public var projectId: String
+    /**
+     * `"initial_spec"`, `"amendment"`, or `"conflict"`.
+     */
+    public var changeKind: String
+    /**
+     * `"append_section"`, `"replace_section"`, or `"replace_full"`.
+     */
+    public var mode: String
+    public var title: String
+    public var sectionHeading: String?
+    public var baselineExcerpt: String?
+    public var conflictingInstruction: String?
+    public var proposedMarkdown: String
+    public var rationale: String
+    public var targetPath: String
+    /**
+     * Plain-language description of what approving does to the document.
+     */
+    public var effectSummary: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(promptId: String, projectId: String, 
+        /**
+         * `"initial_spec"`, `"amendment"`, or `"conflict"`.
+         */changeKind: String, 
+        /**
+         * `"append_section"`, `"replace_section"`, or `"replace_full"`.
+         */mode: String, title: String, sectionHeading: String?, baselineExcerpt: String?, conflictingInstruction: String?, proposedMarkdown: String, rationale: String, targetPath: String, 
+        /**
+         * Plain-language description of what approving does to the document.
+         */effectSummary: String) {
+        self.promptId = promptId
+        self.projectId = projectId
+        self.changeKind = changeKind
+        self.mode = mode
+        self.title = title
+        self.sectionHeading = sectionHeading
+        self.baselineExcerpt = baselineExcerpt
+        self.conflictingInstruction = conflictingInstruction
+        self.proposedMarkdown = proposedMarkdown
+        self.rationale = rationale
+        self.targetPath = targetPath
+        self.effectSummary = effectSummary
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileProductSpecChange: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileProductSpecChange: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileProductSpecChange {
+        return
+            try MobileProductSpecChange(
+                promptId: FfiConverterString.read(from: &buf), 
+                projectId: FfiConverterString.read(from: &buf), 
+                changeKind: FfiConverterString.read(from: &buf), 
+                mode: FfiConverterString.read(from: &buf), 
+                title: FfiConverterString.read(from: &buf), 
+                sectionHeading: FfiConverterOptionString.read(from: &buf), 
+                baselineExcerpt: FfiConverterOptionString.read(from: &buf), 
+                conflictingInstruction: FfiConverterOptionString.read(from: &buf), 
+                proposedMarkdown: FfiConverterString.read(from: &buf), 
+                rationale: FfiConverterString.read(from: &buf), 
+                targetPath: FfiConverterString.read(from: &buf), 
+                effectSummary: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileProductSpecChange, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.promptId, into: &buf)
+        FfiConverterString.write(value.projectId, into: &buf)
+        FfiConverterString.write(value.changeKind, into: &buf)
+        FfiConverterString.write(value.mode, into: &buf)
+        FfiConverterString.write(value.title, into: &buf)
+        FfiConverterOptionString.write(value.sectionHeading, into: &buf)
+        FfiConverterOptionString.write(value.baselineExcerpt, into: &buf)
+        FfiConverterOptionString.write(value.conflictingInstruction, into: &buf)
+        FfiConverterString.write(value.proposedMarkdown, into: &buf)
+        FfiConverterString.write(value.rationale, into: &buf)
+        FfiConverterString.write(value.targetPath, into: &buf)
+        FfiConverterString.write(value.effectSummary, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileProductSpecChange_lift(_ buf: RustBuffer) throws -> MobileProductSpecChange {
+    return try FfiConverterTypeMobileProductSpecChange.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileProductSpecChange_lower(_ value: MobileProductSpecChange) -> RustBuffer {
+    return FfiConverterTypeMobileProductSpecChange.lower(value)
+}
+
+
+/**
+ * Result of resolving one card; siblings remain in `spec.pending_changes`.
+ */
+public struct MobileProductSpecResolution: Equatable, Hashable {
+    public var applied: Bool
+    public var spec: MobileProductSpec
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(applied: Bool, spec: MobileProductSpec) {
+        self.applied = applied
+        self.spec = spec
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileProductSpecResolution: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileProductSpecResolution: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileProductSpecResolution {
+        return
+            try MobileProductSpecResolution(
+                applied: FfiConverterBool.read(from: &buf), 
+                spec: FfiConverterTypeMobileProductSpec.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileProductSpecResolution, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.applied, into: &buf)
+        FfiConverterTypeMobileProductSpec.write(value.spec, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileProductSpecResolution_lift(_ buf: RustBuffer) throws -> MobileProductSpecResolution {
+    return try FfiConverterTypeMobileProductSpecResolution.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileProductSpecResolution_lower(_ value: MobileProductSpecResolution) -> RustBuffer {
+    return FfiConverterTypeMobileProductSpecResolution.lower(value)
+}
+
+
+/**
+ * One parsed heading section. `body` excludes the heading line and includes nested sub-sections.
+ */
+public struct MobileProductSpecSection: Equatable, Hashable {
+    public var heading: String
+    public var title: String
+    public var level: UInt8
+    public var body: String
+    /**
+     * 1-indexed line of the heading.
+     */
+    public var startLine: UInt64
+    /**
+     * 1-indexed inclusive last line of the section.
+     */
+    public var endLine: UInt64
+    /**
+     * Whether a staged review card can target this section by name without ambiguity.
+     */
+    public var canStage: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(heading: String, title: String, level: UInt8, body: String, 
+        /**
+         * 1-indexed line of the heading.
+         */startLine: UInt64, 
+        /**
+         * 1-indexed inclusive last line of the section.
+         */endLine: UInt64, 
+        /**
+         * Whether a staged review card can target this section by name without ambiguity.
+         */canStage: Bool) {
+        self.heading = heading
+        self.title = title
+        self.level = level
+        self.body = body
+        self.startLine = startLine
+        self.endLine = endLine
+        self.canStage = canStage
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileProductSpecSection: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileProductSpecSection: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileProductSpecSection {
+        return
+            try MobileProductSpecSection(
+                heading: FfiConverterString.read(from: &buf), 
+                title: FfiConverterString.read(from: &buf), 
+                level: FfiConverterUInt8.read(from: &buf), 
+                body: FfiConverterString.read(from: &buf), 
+                startLine: FfiConverterUInt64.read(from: &buf), 
+                endLine: FfiConverterUInt64.read(from: &buf), 
+                canStage: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileProductSpecSection, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.heading, into: &buf)
+        FfiConverterString.write(value.title, into: &buf)
+        FfiConverterUInt8.write(value.level, into: &buf)
+        FfiConverterString.write(value.body, into: &buf)
+        FfiConverterUInt64.write(value.startLine, into: &buf)
+        FfiConverterUInt64.write(value.endLine, into: &buf)
+        FfiConverterBool.write(value.canStage, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileProductSpecSection_lift(_ buf: RustBuffer) throws -> MobileProductSpecSection {
+    return try FfiConverterTypeMobileProductSpecSection.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileProductSpecSection_lower(_ value: MobileProductSpecSection) -> RustBuffer {
+    return FfiConverterTypeMobileProductSpecSection.lower(value)
+}
+
+
+/**
+ * Result of staging a review card.
+ */
+public struct MobileProductSpecStageResult: Equatable, Hashable {
+    public var pendingChanges: [MobileProductSpecChange]
+    /**
+     * The daemon folded this proposal into a matching card that was already open.
+     */
+    public var mergedIntoExisting: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(pendingChanges: [MobileProductSpecChange], 
+        /**
+         * The daemon folded this proposal into a matching card that was already open.
+         */mergedIntoExisting: Bool) {
+        self.pendingChanges = pendingChanges
+        self.mergedIntoExisting = mergedIntoExisting
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileProductSpecStageResult: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileProductSpecStageResult: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileProductSpecStageResult {
+        return
+            try MobileProductSpecStageResult(
+                pendingChanges: FfiConverterSequenceTypeMobileProductSpecChange.read(from: &buf), 
+                mergedIntoExisting: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileProductSpecStageResult, into buf: inout [UInt8]) {
+        FfiConverterSequenceTypeMobileProductSpecChange.write(value.pendingChanges, into: &buf)
+        FfiConverterBool.write(value.mergedIntoExisting, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileProductSpecStageResult_lift(_ buf: RustBuffer) throws -> MobileProductSpecStageResult {
+    return try FfiConverterTypeMobileProductSpecStageResult.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileProductSpecStageResult_lower(_ value: MobileProductSpecStageResult) -> RustBuffer {
+    return FfiConverterTypeMobileProductSpecStageResult.lower(value)
+}
+
+
+/**
  * Per-project isolation, model lock, machine lock, and worktree policy summary.
  */
 public struct MobileProjectPolicySummary: Equatable, Hashable {
@@ -4557,6 +5066,10 @@ public struct MobileQuestionPrompt: Equatable, Hashable {
     public var resolvedBy: String?
     public var createdAtEpochMs: Int64
     public var resolvedAtEpochMs: Int64?
+    /**
+     * Present when this card is a per-change / per-conflict `docs/PRODUCT_SPEC.md` proposal.
+     */
+    public var productSpecChange: MobileProductSpecChange?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -4566,7 +5079,10 @@ public struct MobileQuestionPrompt: Equatable, Hashable {
          */source: String, title: String, summary: String?, projectId: String?, harness: String?, workerId: String?, threadId: String?, destination: String?, questions: [MobileStructuredQuestion], 
         /**
          * `"pending"`, `"answered"`, `"answered_by_pm"`, `"dismissed"`, or `"expired"`.
-         */status: String, answers: [MobileQuestionAnswer], resolvedBy: String?, createdAtEpochMs: Int64, resolvedAtEpochMs: Int64?) {
+         */status: String, answers: [MobileQuestionAnswer], resolvedBy: String?, createdAtEpochMs: Int64, resolvedAtEpochMs: Int64?, 
+        /**
+         * Present when this card is a per-change / per-conflict `docs/PRODUCT_SPEC.md` proposal.
+         */productSpecChange: MobileProductSpecChange?) {
         self.promptId = promptId
         self.source = source
         self.title = title
@@ -4582,6 +5098,7 @@ public struct MobileQuestionPrompt: Equatable, Hashable {
         self.resolvedBy = resolvedBy
         self.createdAtEpochMs = createdAtEpochMs
         self.resolvedAtEpochMs = resolvedAtEpochMs
+        self.productSpecChange = productSpecChange
     }
 
     
@@ -4614,7 +5131,8 @@ public struct FfiConverterTypeMobileQuestionPrompt: FfiConverterRustBuffer {
                 answers: FfiConverterSequenceTypeMobileQuestionAnswer.read(from: &buf), 
                 resolvedBy: FfiConverterOptionString.read(from: &buf), 
                 createdAtEpochMs: FfiConverterInt64.read(from: &buf), 
-                resolvedAtEpochMs: FfiConverterOptionInt64.read(from: &buf)
+                resolvedAtEpochMs: FfiConverterOptionInt64.read(from: &buf), 
+                productSpecChange: FfiConverterOptionTypeMobileProductSpecChange.read(from: &buf)
         )
     }
 
@@ -4634,6 +5152,7 @@ public struct FfiConverterTypeMobileQuestionPrompt: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.resolvedBy, into: &buf)
         FfiConverterInt64.write(value.createdAtEpochMs, into: &buf)
         FfiConverterOptionInt64.write(value.resolvedAtEpochMs, into: &buf)
+        FfiConverterOptionTypeMobileProductSpecChange.write(value.productSpecChange, into: &buf)
     }
 }
 
@@ -6047,6 +6566,270 @@ public func FfiConverterTypeMobileDeliveryState_lift(_ buf: RustBuffer) throws -
 
 
 /**
+ * Operator decision on one card.
+ */
+
+public enum MobileProductSpecDecision: Equatable, Hashable {
+    
+    case approve
+    case editAndApprove(markdown: String
+    )
+    case reject(note: String?
+    )
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension MobileProductSpecDecision: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileProductSpecDecision: FfiConverterRustBuffer {
+    typealias SwiftType = MobileProductSpecDecision
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileProductSpecDecision {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .approve
+        
+        case 2: return .editAndApprove(markdown: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 3: return .reject(note: try FfiConverterOptionString.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: MobileProductSpecDecision, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .approve:
+            writeInt(&buf, Int32(1))
+        
+        
+        case let .editAndApprove(markdown):
+            writeInt(&buf, Int32(2))
+            FfiConverterString.write(markdown, into: &buf)
+            
+        
+        case let .reject(note):
+            writeInt(&buf, Int32(3))
+            FfiConverterOptionString.write(note, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileProductSpecDecision_lift(_ buf: RustBuffer) throws -> MobileProductSpecDecision {
+    return try FfiConverterTypeMobileProductSpecDecision.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileProductSpecDecision_lower(_ value: MobileProductSpecDecision) -> RustBuffer {
+    return FfiConverterTypeMobileProductSpecDecision.lower(value)
+}
+
+
+
+/**
+ * An operator edit, carrying the baseline it was started from so drift can be detected.
+ */
+
+public enum MobileProductSpecEdit: Equatable, Hashable {
+    
+    /**
+     * Create the spec (empty `baseline`) or rewrite the whole document.
+     */
+    case document(baseline: String, text: String
+    )
+    case replaceSection(section: MobileProductSpecSection, text: String
+    )
+    case appendToSection(section: MobileProductSpecSection, text: String
+    )
+    case newSection(heading: String, text: String
+    )
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension MobileProductSpecEdit: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileProductSpecEdit: FfiConverterRustBuffer {
+    typealias SwiftType = MobileProductSpecEdit
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileProductSpecEdit {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .document(baseline: try FfiConverterString.read(from: &buf), text: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 2: return .replaceSection(section: try FfiConverterTypeMobileProductSpecSection.read(from: &buf), text: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 3: return .appendToSection(section: try FfiConverterTypeMobileProductSpecSection.read(from: &buf), text: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 4: return .newSection(heading: try FfiConverterString.read(from: &buf), text: try FfiConverterString.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: MobileProductSpecEdit, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .document(baseline,text):
+            writeInt(&buf, Int32(1))
+            FfiConverterString.write(baseline, into: &buf)
+            FfiConverterString.write(text, into: &buf)
+            
+        
+        case let .replaceSection(section,text):
+            writeInt(&buf, Int32(2))
+            FfiConverterTypeMobileProductSpecSection.write(section, into: &buf)
+            FfiConverterString.write(text, into: &buf)
+            
+        
+        case let .appendToSection(section,text):
+            writeInt(&buf, Int32(3))
+            FfiConverterTypeMobileProductSpecSection.write(section, into: &buf)
+            FfiConverterString.write(text, into: &buf)
+            
+        
+        case let .newSection(heading,text):
+            writeInt(&buf, Int32(4))
+            FfiConverterString.write(heading, into: &buf)
+            FfiConverterString.write(text, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileProductSpecEdit_lift(_ buf: RustBuffer) throws -> MobileProductSpecEdit {
+    return try FfiConverterTypeMobileProductSpecEdit.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileProductSpecEdit_lower(_ value: MobileProductSpecEdit) -> RustBuffer {
+    return FfiConverterTypeMobileProductSpecEdit.lower(value)
+}
+
+
+
+/**
+ * Result of saving a [`MobileProductSpecEdit`] straight to the document.
+ */
+
+public enum MobileProductSpecSaveOutcome: Equatable, Hashable {
+    
+    case saved(spec: MobileProductSpec
+    )
+    /**
+     * Nothing was written: the document changed since the edit began.
+     */
+    case drifted(message: String, canOverwrite: Bool, latest: MobileProductSpec
+    )
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension MobileProductSpecSaveOutcome: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileProductSpecSaveOutcome: FfiConverterRustBuffer {
+    typealias SwiftType = MobileProductSpecSaveOutcome
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileProductSpecSaveOutcome {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .saved(spec: try FfiConverterTypeMobileProductSpec.read(from: &buf)
+        )
+        
+        case 2: return .drifted(message: try FfiConverterString.read(from: &buf), canOverwrite: try FfiConverterBool.read(from: &buf), latest: try FfiConverterTypeMobileProductSpec.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: MobileProductSpecSaveOutcome, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .saved(spec):
+            writeInt(&buf, Int32(1))
+            FfiConverterTypeMobileProductSpec.write(spec, into: &buf)
+            
+        
+        case let .drifted(message,canOverwrite,latest):
+            writeInt(&buf, Int32(2))
+            FfiConverterString.write(message, into: &buf)
+            FfiConverterBool.write(canOverwrite, into: &buf)
+            FfiConverterTypeMobileProductSpec.write(latest, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileProductSpecSaveOutcome_lift(_ buf: RustBuffer) throws -> MobileProductSpecSaveOutcome {
+    return try FfiConverterTypeMobileProductSpecSaveOutcome.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileProductSpecSaveOutcome_lower(_ value: MobileProductSpecSaveOutcome) -> RustBuffer {
+    return FfiConverterTypeMobileProductSpecSaveOutcome.lower(value)
+}
+
+
+
+/**
  * Sender role for message alignment and styling.
  */
 
@@ -6528,6 +7311,30 @@ fileprivate struct FfiConverterOptionTypeMobilePendingReply: FfiConverterRustBuf
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeMobileProductSpecChange: FfiConverterRustBuffer {
+    typealias SwiftType = MobileProductSpecChange?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeMobileProductSpecChange.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeMobileProductSpecChange.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeMobilePushPreferences: FfiConverterRustBuffer {
     typealias SwiftType = MobilePushPreferences?
 
@@ -6999,6 +7806,56 @@ fileprivate struct FfiConverterSequenceTypeMobileProcessContextSpec: FfiConverte
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeMobileProductSpecChange: FfiConverterRustBuffer {
+    typealias SwiftType = [MobileProductSpecChange]
+
+    public static func write(_ value: [MobileProductSpecChange], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMobileProductSpecChange.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MobileProductSpecChange] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MobileProductSpecChange]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMobileProductSpecChange.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeMobileProductSpecSection: FfiConverterRustBuffer {
+    typealias SwiftType = [MobileProductSpecSection]
+
+    public static func write(_ value: [MobileProductSpecSection], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMobileProductSpecSection.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MobileProductSpecSection] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MobileProductSpecSection]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMobileProductSpecSection.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeMobileProjectPolicySummary: FfiConverterRustBuffer {
     typealias SwiftType = [MobileProjectPolicySummary]
 
@@ -7319,6 +8176,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_execute_inbox_action() != 45204) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_get_product_spec() != 58477) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_get_runtime_policies() != 58379) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -7364,10 +8224,16 @@ private let initializationResult: InitializationResult = {
     if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_reply_to_pending() != 37053) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_resolve_product_spec_change() != 28510) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_restore_inbox_curation() != 17272) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_retry_failed_message() != 51763) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_save_product_spec_edit() != 41613) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_send_chat_aside() != 29430) {
@@ -7386,6 +8252,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_set_target_worker() != 56384) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_stage_product_spec_edit() != 13790) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_anvil_mobile_core_checksum_method_anvilmobileclient_unregister_push_token() != 26710) {

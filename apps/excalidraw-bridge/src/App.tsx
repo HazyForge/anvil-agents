@@ -71,11 +71,12 @@ import {
 import { ExecutionInboxView } from "./ExecutionInboxView";
 import { WorkItemsView } from "./WorkItemsView";
 import { ClusterCapacityView } from "./ClusterCapacityView";
-import { ContextTransparencyView } from "./ContextTransparencyView";
+import { ContextTransparencyView, type ContextViewMode } from "./ContextTransparencyView";
 import { AgentCockpitModal, type CockpitTab } from "./AgentCockpitModal";
 import { TimeTravelView } from "./TimeTravelView";
 import { EventArchivesModal } from "./EventArchivesModal";
 import { FloatingWindow } from "./FloatingWindow";
+import { ProductSpecPanel } from "./ProductSpecPanel";
 import {
   clampDockWidth,
   clampSplitFactoryWidth,
@@ -2306,6 +2307,20 @@ export default function App() {
     }
     return out;
   }, [timelineEvents, timelineCursor, localQuestionPromptOverrides]);
+
+  const settleQuestionPrompt = useCallback((prompt: unknown) => {
+    const parsed = parseQuestionPromptObject(prompt);
+    if (parsed) {
+      setLocalQuestionPromptOverrides((prev) => ({ ...prev, [parsed.prompt_id]: parsed }));
+    }
+  }, []);
+  const [contextViewMode, setContextViewMode] = useState<ContextViewMode>("transparency");
+  const [productSpecProjectId, setProductSpecProjectId] = useState("");
+  const openProductSpec = useCallback((projectId?: string) => {
+    if (projectId) setProductSpecProjectId(projectId);
+    setContextViewMode("product_spec");
+    setActiveView("context");
+  }, []);
 
   const applyGoalsOverviewState = useCallback((ov: GoalDirectorOverviewDto) => {
     setActiveGoalsCount(ov.goals.filter((g) => g.status === "active").length);
@@ -5660,7 +5675,18 @@ export default function App() {
         subtitle: "Manage composable contexts, guardrails, and laws",
         badge: composableContextsCount > 0 ? `${composableContextsCount}` : undefined,
         keywords: ["tab", "guardrails", "laws", "sop", "skills"],
-        onSelect: () => openStudioTab("contexts"),
+        onSelect: () => {
+          setContextViewMode("manage");
+          openStudioTab("contexts");
+        },
+      },
+      {
+        id: "nav:product-spec",
+        group: "Navigation",
+        label: "Product Spec",
+        subtitle: "Read, create, or amend docs/PRODUCT_SPEC.md",
+        keywords: ["spec", "amendment", "conflict", "requirements", "product"],
+        onSelect: () => openProductSpec(),
       },
       {
         id: "nav:schedules",
@@ -6006,6 +6032,7 @@ export default function App() {
     showToast,
     loadQuotasAndResources,
     openClusterDoctor,
+    openProductSpec,
     handleCreateNewChat,
     toggleGrid,
     toggleFsTree,
@@ -6580,6 +6607,11 @@ export default function App() {
     return () => ro.disconnect();
   }, [detachedChatVisible, showcaseMode]);
 
+  const pendingSpecPromptIds = (executionInbox?.entries ?? [])
+    .filter((e) => Boolean(e.metadata?.product_spec_change))
+    .map((e) => e.id)
+    .sort();
+
   const contextsPanelElement = (
     <ContextsPanel
       connected={connectedToRustServer}
@@ -6591,6 +6623,7 @@ export default function App() {
         focusIsoFromAnywhere("contexts_hub");
       }}
       onToast={showToast}
+      onOpenProductSpec={openProductSpec}
       onProjectsUpdated={() => {
         void bridgeApi
           .getMetadataSnapshot()
@@ -8015,6 +8048,8 @@ export default function App() {
                   void handleReconcileCluster(strategy ?? "backup_and_adopt_leader")
                 }
                 onNotify={(msg, isErr) => showToast(msg, isErr)}
+                onOpenProductSpec={openProductSpec}
+                onPromptResolved={settleQuestionPrompt}
               />
             )}
 
@@ -8047,6 +8082,19 @@ export default function App() {
                 projects={globalContext.projects}
                 workbenchEpoch={workbenchEpoch}
                 contextsEditorNode={contextsPanelElement}
+                mode={contextViewMode}
+                onModeChange={setContextViewMode}
+                pendingSpecChanges={pendingSpecPromptIds.length}
+                productSpecNode={
+                  <ProductSpecPanel
+                    projects={globalContext.projects}
+                    projectId={productSpecProjectId}
+                    onSelectProject={setProductSpecProjectId}
+                    refreshKey={pendingSpecPromptIds.join(",")}
+                    onInboxChanged={() => void refreshExecutionInbox()}
+                    onPromptResolved={settleQuestionPrompt}
+                  />
+                }
               />
             )}
 
@@ -8933,6 +8981,11 @@ export default function App() {
                                       }
                                       showToast("Question dismissed");
                                     }}
+                                    onSpecChangeResolved={(prompt) => {
+                                      settleQuestionPrompt(prompt);
+                                      void refreshExecutionInbox();
+                                    }}
+                                    onOpenProductSpec={openProductSpec}
                                     onOpenWorkItem={openWorkItemView}
                                   />
                                 )}
@@ -12222,6 +12275,11 @@ export default function App() {
                                 liveGoalDispatchStatuses={liveGoalDispatchStatuses}
                                 liveQuestionPrompts={liveQuestionPrompts}
                                 onOpenWorkItem={openWorkItemView}
+                                onSpecChangeResolved={(prompt) => {
+                                  settleQuestionPrompt(prompt);
+                                  void refreshExecutionInbox();
+                                }}
+                                onOpenProductSpec={openProductSpec}
                                 onVetoGoalDispatch={async (dispatchId) => {
                                   await bridgeApi.vetoGoalDispatch(dispatchId, "Stopped from chat");
                                   setGoalsRefreshNonce((n) => n + 1);

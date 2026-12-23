@@ -1,5 +1,7 @@
 import React, { useEffect, useState } from "react";
+import { ProductSpecChangeCard, parseProductSpecChangeCard } from "@anvil/ui";
 import { bridgeApi } from "./client";
+import { renderSpecMarkdown, studioProductSpecApi } from "./ProductSpecPanel";
 import type {
   ArtifactGalleryItemWidget,
   ArtifactGalleryWidget,
@@ -318,6 +320,10 @@ export function parseQuestionPromptObject(raw: unknown): QuestionPromptWidget | 
     resolved_by: isNonEmptyString(obj.resolved_by) ? obj.resolved_by.trim() : null,
     created_at: isNonEmptyString(obj.created_at) ? obj.created_at.trim() : "",
     resolved_at: isNonEmptyString(obj.resolved_at) ? obj.resolved_at.trim() : null,
+    product_spec_change: parseProductSpecChangeCard(obj.product_spec_change, {
+      promptId: obj.prompt_id.trim(),
+      projectId: isNonEmptyString(obj.project_id) ? obj.project_id : null,
+    }),
   };
 }
 
@@ -729,6 +735,8 @@ interface QuestionPromptCardProps {
   livePrompt?: QuestionPromptWidget;
   onAnswer?: (promptId: string, answers: QuestionAnswer[]) => Promise<void> | void;
   onDismiss?: (promptId: string, reason?: string) => Promise<void> | void;
+  onSpecChangeResolved?: (prompt: unknown) => void;
+  onOpenProductSpec?: (projectId: string) => void;
 }
 
 function questionStatusLabel(status: QuestionPromptStatus): string {
@@ -800,8 +808,9 @@ interface DiscussTurn {
 }
 
 const QuestionPromptCard: React.FC<QuestionPromptCardProps> = React.memo(
-  ({ prompt, livePrompt, onAnswer, onDismiss }) => {
+  ({ prompt, livePrompt, onAnswer, onDismiss, onSpecChangeResolved, onOpenProductSpec }) => {
     const active = livePrompt ?? prompt;
+    const specChange = active.product_spec_change ?? null;
     const isPending = active.status === "pending";
     const discussTarget = resolveQuestionDiscussTarget(active);
 
@@ -972,11 +981,25 @@ const QuestionPromptCard: React.FC<QuestionPromptCardProps> = React.memo(
           </span>
         </div>
 
-        <div className="question-prompt-title">{active.title}</div>
-        {active.summary && <div className="question-prompt-summary">{active.summary}</div>}
+        {specChange ? (
+          <ProductSpecChangeCard
+            change={specChange}
+            api={studioProductSpecApi}
+            renderMarkdown={renderSpecMarkdown}
+            pending={isPending}
+            hideProject
+            onResolved={(result) => onSpecChangeResolved?.(result.prompt)}
+            onOpenSpec={onOpenProductSpec}
+          />
+        ) : (
+          <>
+            <div className="question-prompt-title">{active.title}</div>
+            {active.summary && <div className="question-prompt-summary">{active.summary}</div>}
+          </>
+        )}
 
         <div className="question-prompt-list">
-          {active.questions.map((q, qIdx) => {
+          {(specChange && isPending ? [] : active.questions).map((q, qIdx) => {
             const chosen = selections[q.id] ?? [];
             const isOtherOn =
               q.options.length === 0 ||
@@ -993,8 +1016,12 @@ const QuestionPromptCard: React.FC<QuestionPromptCardProps> = React.memo(
             return (
               <div key={q.id || `q-${qIdx}`} className="question-prompt-item">
                 <div className="question-prompt-qhead">
-                  {q.header && <span className="question-prompt-qtag">{q.header}</span>}
-                  <span className="question-prompt-qtext">{q.question}</span>
+                  {q.header && !specChange && (
+                    <span className="question-prompt-qtag">{q.header}</span>
+                  )}
+                  <span className="question-prompt-qtext">
+                    {specChange ? "Decision" : q.question}
+                  </span>
                   {isPending && (
                     <span className="question-prompt-qhint">
                       {q.options.length === 0
@@ -1133,13 +1160,15 @@ const QuestionPromptCard: React.FC<QuestionPromptCardProps> = React.memo(
         {isPending ? (
           <>
             <div className="question-prompt-actions">
-              <button type="submit" className="question-submit-btn" disabled={!canSubmit}>
-                {busyAction === "submit"
-                  ? "Submitting…"
-                  : active.source === "builder_harness"
-                    ? "Send to builder"
-                    : "Submit answer"}
-              </button>
+              {!specChange && (
+                <button type="submit" className="question-submit-btn" disabled={!canSubmit}>
+                  {busyAction === "submit"
+                    ? "Submitting…"
+                    : active.source === "builder_harness"
+                      ? "Send to builder"
+                      : "Submit answer"}
+                </button>
+              )}
               <button
                 type="button"
                 className={`question-discuss-btn${discussOpen ? " active" : ""}`}
@@ -1152,7 +1181,7 @@ const QuestionPromptCard: React.FC<QuestionPromptCardProps> = React.memo(
                     ? `Discuss (${discussTurns.length})`
                     : "Discuss"}
               </button>
-              {onDismiss && (
+              {onDismiss && !specChange && (
                 <button
                   type="button"
                   className="question-dismiss-btn"
@@ -1897,6 +1926,8 @@ interface ChatWidgetListProps {
   onExecuteGoalDispatchNow?: (dispatchId: string) => Promise<void> | void;
   onAnswerQuestion?: (promptId: string, answers: QuestionAnswer[]) => Promise<void> | void;
   onDismissQuestion?: (promptId: string, reason?: string) => Promise<void> | void;
+  onSpecChangeResolved?: (prompt: unknown) => void;
+  onOpenProductSpec?: (projectId: string) => void;
   onOpenWorkItem?: (projectId: string, workItemId: string) => void;
 }
 
@@ -1909,6 +1940,8 @@ export const ChatWidgetList: React.FC<ChatWidgetListProps> = React.memo(
     onExecuteGoalDispatchNow,
     onAnswerQuestion,
     onDismissQuestion,
+    onSpecChangeResolved,
+    onOpenProductSpec,
     onOpenWorkItem,
   }) => {
     if (widgets.length === 0) return null;
@@ -1942,6 +1975,8 @@ export const ChatWidgetList: React.FC<ChatWidgetListProps> = React.memo(
                   livePrompt={liveQuestionPrompts?.[w.prompt_id]}
                   onAnswer={onAnswerQuestion}
                   onDismiss={onDismissQuestion}
+                  onSpecChangeResolved={onSpecChangeResolved}
+                  onOpenProductSpec={onOpenProductSpec}
                 />
               );
             case "artifact_gallery":

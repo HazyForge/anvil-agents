@@ -1,6 +1,13 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
+  ProjectProductSpecResponse,
+  ResolveProductSpecChangeRequest,
+  ResolveProductSpecChangeResponse,
+  StageProductSpecChangeRequest,
+  StageProductSpecChangesResponse,
+} from "@anvil/ui";
+import type {
   BrowserHandoffFrameDto,
   BrowserHandoffInput,
   ChatArchiveSearchHitDto,
@@ -250,6 +257,30 @@ export const desktopApi = {
     invoke<DesktopSnapshot>("dismiss_question", {
       promptId,
       reason: reason ?? null,
+    }),
+
+  getProjectProductSpec: (projectId: string) =>
+    invoke<ProjectProductSpecResponse>("get_project_product_spec", { projectId }),
+
+  updateProjectProductSpec: (projectId: string, content: string) =>
+    invoke<ProjectProductSpecResponse>("update_project_product_spec", { projectId, content }),
+
+  stageProjectProductSpecChanges: (
+    projectId: string,
+    changes: StageProductSpecChangeRequest[]
+  ) =>
+    invoke<StageProductSpecChangesResponse>("stage_project_product_spec_changes", {
+      projectId,
+      changes,
+    }),
+
+  resolveProjectProductSpecChange: (
+    projectId: string,
+    promptId: string,
+    request: ResolveProductSpecChangeRequest
+  ) =>
+    invoke<ResolveProductSpecChangeResponse>("resolve_project_product_spec_change", {
+      request: { project_id: projectId, prompt_id: promptId, ...request },
     }),
 
   routeInterAgentMessage: (request: InterAgentRouteRequestDto) =>

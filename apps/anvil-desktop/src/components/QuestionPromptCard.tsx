@@ -1,4 +1,5 @@
-import React, { useState } from "react";
+import React, { useContext, useState } from "react";
+import { ProductSpecChangeCard, parseProductSpecChangeCard } from "@anvil/ui";
 import { desktopApi } from "../ipc";
 import type {
   QuestionAnswerDto,
@@ -6,6 +7,11 @@ import type {
   QuestionPromptStatus,
   StructuredQuestionDto,
 } from "../types";
+import {
+  OpenProductSpecContext,
+  desktopProductSpecApi,
+  renderSpecMarkdown,
+} from "./ProductSpecModal";
 
 interface QuestionPromptCardProps {
   prompt: QuestionPromptDto;
@@ -16,6 +22,8 @@ interface QuestionPromptCardProps {
   ) => Promise<void>;
   onDismiss: (promptId: string, reason?: string | null) => Promise<void>;
   onSelectProject?: (projectId: string) => void;
+  /** Called after a Product Spec card is approved, edited, or rejected. */
+  onSpecChangeResolved?: (applied: boolean) => void;
 }
 
 function statusBadgeLabel(status: QuestionPromptStatus): string {
@@ -79,8 +87,14 @@ export const QuestionPromptCard: React.FC<QuestionPromptCardProps> = ({
   onAnswer,
   onDismiss,
   onSelectProject,
+  onSpecChangeResolved,
 }) => {
   const isPending = prompt.status === "pending";
+  const openProductSpec = useContext(OpenProductSpecContext);
+  const specChange = parseProductSpecChangeCard(prompt.product_spec_change, {
+    promptId: prompt.prompt_id,
+    projectId: prompt.project_id,
+  });
   const discussTarget = resolveDiscussTarget(prompt);
   const [selections, setSelections] = useState<Record<string, string[]>>({});
   const [otherInputs, setOtherInputs] = useState<Record<string, string>>({});
@@ -270,11 +284,25 @@ export const QuestionPromptCard: React.FC<QuestionPromptCardProps> = ({
         </span>
       </div>
 
-      <div className="qp-title">{prompt.title}</div>
-      {prompt.summary && <div className="qp-summary">{prompt.summary}</div>}
+      {specChange ? (
+        <ProductSpecChangeCard
+          change={specChange}
+          api={desktopProductSpecApi}
+          renderMarkdown={renderSpecMarkdown}
+          pending={isPending}
+          hideProject
+          onOpenSpec={openProductSpec ?? undefined}
+          onResolved={(result) => onSpecChangeResolved?.(result.applied)}
+        />
+      ) : (
+        <>
+          <div className="qp-title">{prompt.title}</div>
+          {prompt.summary && <div className="qp-summary">{prompt.summary}</div>}
+        </>
+      )}
 
       <div className="qp-questions">
-        {(prompt.questions ?? []).map((q, qIdx) => {
+        {(specChange && isPending ? [] : prompt.questions ?? []).map((q, qIdx) => {
           const options = q.options ?? [];
           const chosen = selections[q.id] ?? [];
           const isOtherOn =
@@ -292,8 +320,8 @@ export const QuestionPromptCard: React.FC<QuestionPromptCardProps> = ({
           return (
             <div key={q.id || `q-${qIdx}`} className="qp-question-block">
               <div className="qp-question-head">
-                {q.header && <span className="qp-q-tag">{q.header}</span>}
-                <span className="qp-q-text">{q.question}</span>
+                {q.header && !specChange && <span className="qp-q-tag">{q.header}</span>}
+                <span className="qp-q-text">{specChange ? "Decision" : q.question}</span>
                 {isPending && (
                   <span className="qp-q-hint">
                     {options.length === 0
@@ -432,13 +460,15 @@ export const QuestionPromptCard: React.FC<QuestionPromptCardProps> = ({
       {isPending ? (
         <>
           <div className="qp-actions">
-            <button type="submit" className="btn-primary-sm" disabled={!canSubmit}>
-              {busyAction === "submit"
-                ? "Submitting…"
-                : prompt.source === "builder_harness"
-                  ? "Send to Builder"
-                  : "Submit Answer"}
-            </button>
+            {!specChange && (
+              <button type="submit" className="btn-primary-sm" disabled={!canSubmit}>
+                {busyAction === "submit"
+                  ? "Submitting…"
+                  : prompt.source === "builder_harness"
+                    ? "Send to Builder"
+                    : "Submit Answer"}
+              </button>
+            )}
             <button
               type="button"
               className={`qp-discuss-btn${discussOpen ? " active" : ""}`}
@@ -451,14 +481,16 @@ export const QuestionPromptCard: React.FC<QuestionPromptCardProps> = ({
                   ? `Discuss (${discussTurns.length})`
                   : "Discuss"}
             </button>
-            <button
-              type="button"
-              className="btn-ghost-sm"
-              disabled={busyAction !== null}
-              onClick={() => void handleDismiss()}
-            >
-              {busyAction === "dismiss" ? "Dismissing…" : "Dismiss"}
-            </button>
+            {!specChange && (
+              <button
+                type="button"
+                className="btn-ghost-sm"
+                disabled={busyAction !== null}
+                onClick={() => void handleDismiss()}
+              >
+                {busyAction === "dismiss" ? "Dismissing…" : "Dismiss"}
+              </button>
+            )}
             {draftAnswers.some((a) => (a.selected ?? []).length > 0 || a.other_text) &&
               missingCount > 0 && (
                 <span className="qp-remaining">{missingCount} remaining</span>

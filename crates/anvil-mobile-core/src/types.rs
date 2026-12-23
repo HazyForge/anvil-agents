@@ -138,6 +138,9 @@ pub struct MobileQuestionPrompt {
     pub resolved_by: Option<String>,
     pub created_at_epoch_ms: i64,
     pub resolved_at_epoch_ms: Option<i64>,
+    /// Present when this card is a per-change / per-conflict `docs/PRODUCT_SPEC.md` proposal.
+    #[serde(default)]
+    pub product_spec_change: Option<crate::product_spec::MobileProductSpecChange>,
 }
 
 /// One unified item in the mobile chat timeline (durable daemon message or optimistic local send).

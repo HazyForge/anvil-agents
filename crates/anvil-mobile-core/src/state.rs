@@ -6,11 +6,13 @@ use anvil_protocol::{
     ApnsStatusDto, ChatActivityState, ChatTimelineEntry, ChatTimelinePage, ChatWidgetDto,
     ClusterStatus, DaemonEvent, DaemonEventEnvelope, DaemonHealthDto, DevicePushRegistrationDto,
     EventCursor, ExecutionInboxDto, InboxCategory, InboxEntryDto, NodeRole, PendingReplyItem,
-    PushPreferencesDto, QuestionPromptDto, QuestionPromptSource,
+    ProductSpecChangeCardDto, PushPreferencesDto, QuestionPromptDto, QuestionPromptSource,
 };
 use chrono::Utc;
+use serde::Deserialize;
 use uuid::Uuid;
 
+use crate::product_spec::map_product_spec_change;
 use crate::types::{
     MobileChatActivity, MobileChatMessage, MobileChatSnapshot, MobileClusterSummary,
     MobileConnectionPhase, MobileDeliveryState, MobileExecutionInbox, MobileInboxAction,
@@ -1091,6 +1093,7 @@ fn map_question_prompt(p: &QuestionPromptDto) -> MobileQuestionPrompt {
         resolved_by: p.resolved_by.clone(),
         created_at_epoch_ms: p.created_at.timestamp_millis(),
         resolved_at_epoch_ms: p.resolved_at.map(|t| t.timestamp_millis()),
+        product_spec_change: p.product_spec_change.as_ref().map(map_product_spec_change),
     }
 }
 
@@ -1506,6 +1509,12 @@ fn synthesize_inbox_question_prompt(
         resolved_by: None,
         created_at_epoch_ms: entry.created_at.timestamp_millis(),
         resolved_at_epoch_ms: None,
+        product_spec_change: entry
+            .metadata
+            .get("product_spec_change")
+            .and_then(|v| ProductSpecChangeCardDto::deserialize(v).ok())
+            .as_ref()
+            .map(map_product_spec_change),
     })
 }
 
