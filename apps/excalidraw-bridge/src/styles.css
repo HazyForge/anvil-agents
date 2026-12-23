@@ -1160,15 +1160,13 @@ body,
 
 .studio-tabs {
   display: flex;
-  flex-wrap: nowrap;
-  overflow-x: auto;
-  scrollbar-width: thin;
+  flex-wrap: wrap;
   border-bottom: 1px solid #e2e8f0;
   background: #f8fafc;
 }
 
 .studio-tabs button {
-  flex: 0 0 auto;
+  flex: 1 0 auto;
   white-space: nowrap;
   border: none;
   background: transparent;
@@ -2630,6 +2628,8 @@ label.field-label {
   z-index: 32;
   width: 340px;
   max-width: calc(100% - 28px);
+  /* Until SystemReplyPopover measures the controls around it. */
+  max-height: calc(100% - 106px);
   padding: 10px 11px;
   border-radius: 12px;
   background: rgba(255, 255, 255, 0.97);
@@ -2647,7 +2647,25 @@ label.field-label {
   background: rgba(255, 251, 235, 0.98);
 }
 
+.system-reply-toast > .route-dock-head,
+.system-reply-toast > form {
+  flex-shrink: 0;
+}
+
+.system-reply-toast .route-dock-title {
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.system-reply-actions {
+  flex-shrink: 0;
+}
+
 .system-reply-text {
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   font-size: 11.5px;
   line-height: 1.42;
   color: #0f172a;
@@ -7065,6 +7083,31 @@ label.field-label {
   overflow: visible;
 }
 
+/* Status on the left gives way first, so the workspace tabs keep their full width. */
+@media (min-width: 721px) {
+  .studio-nav-bar > .top-bar-group:first-child {
+    flex: 1 1 0;
+    min-width: 60px;
+    overflow: hidden;
+  }
+
+  .studio-nav-bar > .top-bar-group:first-child .brand-title {
+    flex-shrink: 0;
+  }
+
+  .studio-nav-bar > .top-bar-group:first-child .status-dot {
+    display: block;
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .studio-nav-bar > .top-bar-group:last-child {
+    flex: 0 0 auto;
+  }
+}
+
 .studio-view-nav {
   display: flex;
   align-items: center;
@@ -7075,10 +7118,36 @@ label.field-label {
   padding: 3px;
   min-width: 0;
   overflow-x: auto;
+  scrollbar-width: none;
+}
+
+@media (max-width: 1500px) {
+  .studio-nav-bar,
+  .studio-nav-bar .top-bar-group {
+    gap: 6px;
+  }
+
+  .studio-nav-bar .view-nav-btn {
+    gap: 4px;
+    padding: 4px 8px;
+  }
+
+  .studio-nav-bar .pill-btn {
+    padding: 4px 7px;
+  }
+
+  .studio-nav-bar .nav-label-extra {
+    display: none;
+  }
+
+  .studio-nav-bar .fd-topbar-deck-btn {
+    letter-spacing: 0.02em;
+  }
 }
 
 .view-nav-btn {
   display: inline-flex;
+  flex-shrink: 0;
   align-items: center;
   gap: 5px;
   padding: 4px 10px;
@@ -7286,21 +7355,6 @@ label.field-label {
   flex-direction: column;
   background: #f8fafc;
   overflow: hidden;
-}
-
-.factory-quick-pill {
-  position: fixed;
-  right: 18px;
-  bottom: 16px;
-  z-index: 35;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 8px;
-  border-radius: 12px;
-  background: rgba(255, 255, 255, 0.96);
-  border: 1px solid #cbd5e1;
-  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.14);
 }
 
 /* Floating Detachable Windows (ANV-17) */
@@ -8096,6 +8150,34 @@ label.field-label {
   font-size: 12.5px;
   color: #334155;
   line-height: 1.45;
+}
+
+.wb-question-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12.5px;
+  color: #1e293b;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.wb-question-doc {
+  max-height: 280px;
+  padding: 10px 12px;
+  overflow: auto;
+  border: 1px solid #cbd5e1;
+  border-radius: 7px;
+  background: #ffffff;
+}
+.wb-question-doc-note {
+  margin: 4px 0 0;
+  font-size: 11.5px;
+  color: #475569;
+}
+.wb-answer-error {
+  font-size: 12px;
+  font-weight: 600;
+  color: #b91c1c;
 }
 
 .wb-attn-badge {
@@ -9885,7 +9967,7 @@ textarea:focus-visible,
     top: 8px;
     left: 8px;
     right: 8px;
-    bottom: auto;
+    bottom: auto !important;
     width: auto;
     max-width: none;
   }

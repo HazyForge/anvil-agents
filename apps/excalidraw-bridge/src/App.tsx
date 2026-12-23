@@ -63,13 +63,18 @@ import {
 } from "./dockWindowing";
 import {
   buildNodeLabelMap,
-  parseAutomationSubTabParam,
   resolveNodeDisplay,
-  syncStudioUrlParams,
   type NodeLabelSource,
 } from "./studioFormatters";
 import { ExecutionInboxView } from "./ExecutionInboxView";
 import { WorkItemsView } from "./WorkItemsView";
+import { SystemReplyPopover } from "./SystemReplyPopover";
+import {
+  parseStudioUrl,
+  planHistoryWrite,
+  type InboxFilter,
+  type InboxLayout,
+} from "./studioNavigation";
 import { ClusterCapacityView } from "./ClusterCapacityView";
 import { ContextTransparencyView, type ContextViewMode } from "./ContextTransparencyView";
 import { AgentCockpitModal, type CockpitTab } from "./AgentCockpitModal";
@@ -1949,35 +1954,7 @@ export default function App() {
   // Showcase renders as if connected so the chat composer and status chips look live.
   const liveUi = connectedToRustServer || showcaseMode;
 
-  const initialUrlParams = useMemo(() => {
-    try {
-      const sp = new URLSearchParams(window.location.search);
-      const rawView = sp.get("view");
-      const validViews: StudioWorkspaceView[] = [
-        "factory",
-        "inbox",
-        "work",
-        "resources",
-        "context",
-        "automation",
-        "time_travel",
-      ];
-      const view =
-        rawView && validViews.includes(rawView as StudioWorkspaceView)
-          ? (rawView as StudioWorkspaceView)
-          : null;
-      const project = sp.get("project");
-      const work = sp.get("work");
-      const automationSubTab = parseAutomationSubTabParam(sp.get("tab") ?? sp.get("subtab"));
-      return {
-        view: view ?? (automationSubTab ? ("automation" as StudioWorkspaceView) : null),
-        workSelection: project && work ? { projectId: project, workItemId: work } : null,
-        automationSubTab,
-      };
-    } catch {
-      return { view: null, workSelection: null, automationSubTab: null };
-    }
-  }, []);
+  const initialUrlParams = useMemo(() => parseStudioUrl(window.location.search), []);
 
   const initialLayoutPrefs = useMemo<StudioLayoutPrefs>(
     () =>
@@ -2007,6 +1984,7 @@ export default function App() {
   const [floatingZOrder, setFloatingZOrder] = useState<DetachedPanelId[]>(
     initialLayoutPrefs.floatingZOrder
   );
+  const viewNavRef = useRef<HTMLElement | null>(null);
   const [adminMenuOpen, setAdminMenuOpen] = useState(false);
   const adminMenuRef = useRef<HTMLDivElement | null>(null);
   const adminButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -2064,6 +2042,8 @@ export default function App() {
   const [workbenchEpoch, setWorkbenchEpoch] = useState(0);
   const [executionInbox, setExecutionInbox] = useState<ExecutionInboxDto | null>(null);
   const [inboxLoading, setInboxLoading] = useState(false);
+  const [inboxFilter, setInboxFilter] = useState<InboxFilter>(initialUrlParams.inboxFilter);
+  const [inboxLayout, setInboxLayout] = useState<InboxLayout>(initialUrlParams.inboxLayout);
   const [chatReplyTarget, setChatReplyTarget] = useState<ReplyContextDto | null>(null);
   const [highlightedChatMsgId, setHighlightedChatMsgId] = useState<string | null>(null);
   const chatHighlightTimerRef = useRef<number | null>(null);
@@ -2316,7 +2296,9 @@ export default function App() {
       setLocalQuestionPromptOverrides((prev) => ({ ...prev, [parsed.prompt_id]: parsed }));
     }
   }, []);
-  const [contextViewMode, setContextViewMode] = useState<ContextViewMode>("transparency");
+  const [contextViewMode, setContextViewMode] = useState<ContextViewMode>(
+    initialUrlParams.contextMode
+  );
   const [productSpecProjectId, setProductSpecProjectId] = useState("");
   const openProductSpec = useCallback((projectId?: string) => {
     if (projectId) setProductSpecProjectId(projectId);
@@ -2709,6 +2691,7 @@ export default function App() {
   const [threadsByProject, setThreadsByProject] = useState<Record<string, TrackedThreadSnapshot[]>>({});
   const [openThreadsFor, setOpenThreadsFor] = useState<string | null>(null);
   const [piSelectedProject, setPiSelectedProject] = useState<string | null>(null);
+  const [revealBuilderProjectId, setRevealBuilderProjectId] = useState<string | null>(null);
   const [piViewMode, setPiViewMode] = useState<"milestones" | "verbatim">("milestones");
   const [piProtocolSnapshot, setPiProtocolSnapshot] = useState<BuilderProtocolSnapshot>(() =>
     emptyBuilderProtocolSnapshot(null)
@@ -2728,12 +2711,15 @@ export default function App() {
   }, [daemonHealth?.node?.node_id]);
 
   const hydratedLayoutScopeRef = useRef<string>("default");
+  /** A view Studio opened on its own (restored layout, recording link): not a Back/Forward step. */
+  const replaceHistoryForViewRef = useRef<StudioWorkspaceView | null>(null);
   useEffect(() => {
     if (showcaseMode || liveIsoMode) return;
     if (layoutUserScope === hydratedLayoutScopeRef.current) return;
     hydratedLayoutScopeRef.current = layoutUserScope;
     const loaded = loadStudioLayoutPrefs(layoutUserScope);
-    if (!initialUrlParams.view) {
+    if (!initialUrlParams.view && loaded.activeView !== activeViewRef.current) {
+      replaceHistoryForViewRef.current = loaded.activeView;
       setActiveView(loaded.activeView);
     }
     setStudioOpen(loaded.dockOpen);
@@ -2808,14 +2794,6 @@ export default function App() {
     if (layoutUserScope !== "default") {
       saveStudioLayoutPrefs(payload, "default");
     }
-    try {
-      const url = new URL(window.location.href);
-      if (syncStudioUrlParams(url, { activeView, automationSubTab })) {
-        window.history.replaceState({}, "", url.toString());
-      }
-    } catch {
-      // ignore history errors in restricted environments
-    }
   }, [
     showcaseMode,
     liveIsoMode,
@@ -2836,6 +2814,67 @@ export default function App() {
     stackBuilderEvents,
     showParallelTracks,
   ]);
+
+  // Each view and sub-tab is a Back/Forward step; refinements inside a view update it in place.
+  useEffect(() => {
+    if (showcaseMode || liveIsoMode) return;
+    try {
+      const write = planHistoryWrite(window.location.href, {
+        activeView,
+        automationSubTab,
+        contextMode: contextViewMode,
+        workSelection: selectedWorkItem,
+        inboxFilter,
+        inboxLayout,
+      });
+      const openedByStudio = replaceHistoryForViewRef.current === activeView;
+      if (openedByStudio) replaceHistoryForViewRef.current = null;
+      if (!write) return;
+      if (write.kind === "push" && !openedByStudio) {
+        window.history.pushState({}, "", write.url);
+      } else {
+        window.history.replaceState({}, "", write.url);
+      }
+    } catch {
+      // ignore history errors in restricted environments
+    }
+  }, [
+    showcaseMode,
+    liveIsoMode,
+    activeView,
+    automationSubTab,
+    contextViewMode,
+    selectedWorkItem,
+    inboxFilter,
+    inboxLayout,
+  ]);
+
+  useEffect(() => {
+    if (showcaseMode) return;
+    const onPopState = () => {
+      const live = /^\/live\/?$/.test(window.location.pathname);
+      setLiveIsoMode(live);
+      if (live) {
+        setStudioOpen(false);
+        return;
+      }
+      // Applied in one batch, so the sync effect above sees a URL that already matches.
+      const next = parseStudioUrl(window.location.search);
+      const view = next.view ?? "factory";
+      setActiveView(view);
+      if (next.automationSubTab) setAutomationSubTab(next.automationSubTab);
+      if (view === "context") setContextViewMode(next.contextMode);
+      if (view === "work") setSelectedWorkItem(next.workSelection);
+      if (view === "inbox") {
+        setInboxFilter(next.inboxFilter);
+        setInboxLayout(next.inboxLayout);
+        void refreshExecutionInbox();
+      }
+      if (view === "resources") void refreshCapacityReport(false);
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, [showcaseMode, refreshExecutionInbox, refreshCapacityReport]);
 
   const availableChatNodes = useMemo(() => {
     const isSandboxPlat = (
@@ -3263,10 +3302,10 @@ export default function App() {
       id: item.id,
       title: item.title,
       priority: item.priority,
-      agent_name: item.agent_name,
+      agent_name: item.agent_name ?? "default",
       status: item.status,
-      progress_note: item.progress_note,
-      result_summary: item.result_summary,
+      progress_note: item.progress_note ?? null,
+      result_summary: item.result_summary ?? null,
       steering_notes: (item.steering_notes ?? []).map((note) => note.directive),
     });
     const projects = globalContext.projects.map(({ project, stack }) => ({
@@ -4710,6 +4749,7 @@ export default function App() {
     if (!recId) return;
     urlRecordingLoadedRef.current = true;
     const startAtEnd = params.get("step") === "end";
+    if (activeViewRef.current !== "time_travel") replaceHistoryForViewRef.current = "time_travel";
     setActiveView("time_travel");
     void loadSavedRecordingById(recId, { autoPlay: !startAtEnd, startAtEnd });
   }, [showcaseMode, wasmReady, connectedToRustServer, loadSavedRecordingById]);
@@ -5779,7 +5819,9 @@ export default function App() {
         ],
         onSelect: () => {
           setPiSelectedProject(project.id);
+          setRevealBuilderProjectId(project.id);
           setActiveView("factory");
+          if (detachedPanels.builder.open) focusFloatingPanel("builder");
           setStudioOpen(true);
           setTab("builder");
           setBuilderRefreshNonce((n) => n + 1);
@@ -6214,6 +6256,18 @@ export default function App() {
       setShowAllEvidenceFiles(false);
     }
   }, [buildersTabVisible, activeRecording]);
+
+  // Command Palette "Inspect <Project>": bring that card into view once its list is on screen.
+  useEffect(() => {
+    if (!revealBuilderProjectId) return;
+    if (!buildersTabVisible && !detachedPanels.builder.open) return;
+    const card = document.querySelector(
+      `[data-builder-project="${CSS.escape(revealBuilderProjectId)}"]`
+    );
+    if (!card) return;
+    card.scrollIntoView({ block: "start" });
+    setRevealBuilderProjectId(null);
+  }, [revealBuilderProjectId, buildersTabVisible, detachedPanels.builder.open]);
 
   useEffect(() => {
     setBuilderVerbatimLimit(DEFAULT_BUILDER_VERBATIM_WINDOW);
@@ -6743,6 +6797,20 @@ export default function App() {
   const inboxCount = executionInbox?.total_count ?? 0;
   const inboxCritical = executionInbox?.critical_count ?? 0;
 
+  // Keep the current tab visible when the tab bar overflows, including as badges widen it.
+  useEffect(() => {
+    const nav = viewNavRef.current;
+    if (!nav) return;
+    const reveal = () =>
+      nav
+        .querySelector(".view-nav-btn.active")
+        ?.scrollIntoView({ inline: "nearest", block: "nearest" });
+    reveal();
+    const observer = new ResizeObserver(reveal);
+    observer.observe(nav);
+    return () => observer.disconnect();
+  }, [activeView, liveIsoMode, inboxCount, totalOpenTodos, pendingGoalVetosCount]);
+
   return (
     <div className={`app-shell ${showcaseMode ? "showcase-mode" : ""} ${liveIsoMode ? "live-iso-mode" : ""}`}>
       {liveIsoMode ? (
@@ -6953,9 +7021,10 @@ export default function App() {
         </div>
 
         {!showcaseMode && (
-          <nav className="studio-view-nav" aria-label="Workspace views">
+          <nav ref={viewNavRef} className="studio-view-nav" aria-label="Workspace views">
             <button
               type="button"
+              aria-current={activeView === "factory" ? "page" : undefined}
               className={`view-nav-btn ${activeView === "factory" ? "active" : ""}`}
               onClick={() => setActiveView("factory")}
             >
@@ -6963,6 +7032,7 @@ export default function App() {
             </button>
             <button
               type="button"
+              aria-current={activeView === "inbox" ? "page" : undefined}
               className={`view-nav-btn ${activeView === "inbox" ? "active" : ""} ${inboxCritical > 0 ? "has-critical" : ""}`}
               onClick={() => {
                 setActiveView("inbox");
@@ -6978,6 +7048,7 @@ export default function App() {
             </button>
             <button
               type="button"
+              aria-current={activeView === "work" ? "page" : undefined}
               className={`view-nav-btn ${activeView === "work" ? "active" : ""}`}
               onClick={() => setActiveView("work")}
             >
@@ -6986,6 +7057,7 @@ export default function App() {
             </button>
             <button
               type="button"
+              aria-current={activeView === "resources" ? "page" : undefined}
               className={`view-nav-btn ${activeView === "resources" ? "active" : ""}`}
               onClick={() => {
                 setActiveView("resources");
@@ -6996,6 +7068,7 @@ export default function App() {
             </button>
             <button
               type="button"
+              aria-current={activeView === "context" ? "page" : undefined}
               className={`view-nav-btn ${activeView === "context" ? "active" : ""}`}
               onClick={() => setActiveView("context")}
             >
@@ -7003,6 +7076,7 @@ export default function App() {
             </button>
             <button
               type="button"
+              aria-current={activeView === "automation" ? "page" : undefined}
               className={`view-nav-btn ${activeView === "automation" ? "active" : ""}`}
               onClick={() => setActiveView("automation")}
             >
@@ -7013,6 +7087,7 @@ export default function App() {
             </button>
             <button
               type="button"
+              aria-current={activeView === "time_travel" ? "page" : undefined}
               className={`view-nav-btn ${activeView === "time_travel" ? "active" : ""}`}
               onClick={() => setActiveView("time_travel")}
             >
@@ -7040,10 +7115,18 @@ export default function App() {
             <button
               type="button"
               className={`pill-btn ${factorySplitMode ? "active" : ""}`}
+              aria-label={factorySplitMode ? "Split ON" : "Split Factory"}
+              aria-pressed={factorySplitMode}
               onClick={() => setFactorySplitMode((v) => !v)}
               title="Keep the live 3D Factory canvas open side-by-side"
             >
-              {factorySplitMode ? "◧ Split ON" : "◧ Split Factory"}
+              {factorySplitMode ? (
+                "◧ Split ON"
+              ) : (
+                <>
+                  ◧ Split<span className="nav-label-extra"> Factory</span>
+                </>
+              )}
             </button>
           )}
           <button
@@ -7631,51 +7714,15 @@ export default function App() {
 
           {/* Floating System Reply Toast when assistant speaks while user isn't on Chat tab */}
           {floatingReply && (
-            <div
-              className={`system-reply-toast ${
-                floatingReply.lane === "unsure" || floatingReply.requires_reply ? "clarify" : ""
-              }`}
-            >
-              <div className="route-dock-head">
-                <div className="route-dock-title">
-                  <span className={`chat-lane-tag ${floatingReply.lane ?? ""}`}>
-                    {formatLaneTag(floatingReply)}
-                  </span>
-                  {floatingReply.item_kinds?.map((kind) => (
-                    <span key={kind} className={`chat-kind-tag ${kind}`}>
-                      {kind === "progress_report" ? "PROGRESS" : kind.toUpperCase()}
-                    </span>
-                  ))}
-                  <span>System Output</span>
-                </div>
-                <div className="row" style={{ gap: 4 }}>
-                  <button className="mini-btn" onClick={openChatWindow}>
-                    Open Chat
-                  </button>
-                  <button
-                    className="pin-close"
-                    onClick={() => setFloatingReply(null)}
-                    title="Dismiss"
-                  >
-                    ×
-                  </button>
-                </div>
-              </div>
-              <div className="system-reply-text">
-                <ChatMarkdown content={floatingReply.content} />
-              </div>
-              <form className="row" onSubmit={handleSendQuickReply}>
-                <input
-                  type="text"
-                  placeholder="Reply right here & hit Enter..."
-                  value={quickReplyInput}
-                  onChange={(e) => setQuickReplyInput(e.target.value)}
-                />
-                <button className="btn primary" type="submit">
-                  Reply
-                </button>
-              </form>
-            </div>
+            <SystemReplyPopover
+              reply={floatingReply}
+              laneLabel={formatLaneTag(floatingReply)}
+              draft={quickReplyInput}
+              onDraftChange={setQuickReplyInput}
+              onSubmit={handleSendQuickReply}
+              onOpenChat={openChatWindow}
+              onDismiss={() => setFloatingReply(null)}
+            />
           )}
 
           {/* Event-Sourced Timeline Scrubber & Slow-Mo Playback Dock (hidden in always-on Live Iso mode) */}
@@ -8074,12 +8121,17 @@ export default function App() {
                 onNotify={(msg, isErr) => showToast(msg, isErr)}
                 onOpenProductSpec={openProductSpec}
                 onPromptResolved={settleQuestionPrompt}
+                filter={inboxFilter}
+                onFilterChange={setInboxFilter}
+                viewMode={inboxLayout}
+                onViewModeChange={setInboxLayout}
               />
             )}
 
             {activeView === "work" && (
               <WorkItemsView
                 initialSelection={selectedWorkItem}
+                onSelectionChange={setSelectedWorkItem}
                 clusterMachines={capacityReport?.machines ?? []}
                 nodeLabelMap={nodeLabelMap}
                 workbenchEpoch={workbenchEpoch}
@@ -8457,25 +8509,6 @@ export default function App() {
                   </div>
                 }
               />
-            )}
-
-            {!factorySplitMode && (
-              <div className="factory-quick-pill">
-                <button
-                  type="button"
-                  className="btn-primary-sm"
-                  onClick={() => setActiveView("factory")}
-                >
-                  ⬡ Return to Factory
-                </button>
-                <button
-                  type="button"
-                  className="btn-secondary-sm"
-                  onClick={() => setFactorySplitMode(true)}
-                >
-                  ◧ Split View
-                </button>
-              </div>
             )}
           </main>
         )}
@@ -10346,6 +10379,7 @@ export default function App() {
                               <div
                                 className="stack-project-card"
                                 key={`pi-${project.id}`}
+                                data-builder-project={project.id}
                                 style={{
                                   borderColor: isSelected ? "#0e7490" : undefined,
                                   boxShadow: isSelected ? "0 0 0 1px rgba(14,116,144,0.22)" : undefined,
@@ -12579,7 +12613,11 @@ export default function App() {
               {globalContext.projects.map(({ project }) => {
                 const harness = project.properties?.preferred_harness ?? project.default_agent ?? "pi";
                 return (
-                  <div className="wb-section-box" key={`det-bld-${project.id}`}>
+                  <div
+                    className="wb-section-box"
+                    key={`det-bld-${project.id}`}
+                    data-builder-project={project.id}
+                  >
                     <div className="wb-iv-head">
                       <strong>
                         {project.name} ({harness})

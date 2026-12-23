@@ -4,8 +4,16 @@ import {
   normalizeQuestionMultiSelect,
   parseProductSpecChangeCard,
 } from "@anvil/ui";
+import { ChatMarkdown } from "./ChatMarkdown";
 import { bridgeApi } from "./client";
+import {
+  hasQuestionAnswer,
+  hiddenTechnicalDetails,
+  splitQuestionBody,
+  type QuestionDraftAnswer,
+} from "./inboxQuestions";
 import { renderSpecMarkdown, studioProductSpecApi } from "./ProductSpecPanel";
+import type { InboxFilter, InboxLayout } from "./studioNavigation";
 import { VoiceCallModal } from "./VoiceCallModal";
 import {
   collectReviewableTargets,
@@ -16,7 +24,6 @@ import type {
   ExecutionInboxDto,
   InboxActionDto,
   InboxAttentionLevel,
-  InboxCategory,
   InboxEntryDto,
   ReconciliationStrategy,
   ReplyContextDto,
@@ -30,11 +37,6 @@ interface StructuredInboxQuestion {
   options?: Array<{ id?: string; label?: string; description?: string; recommended?: boolean }>;
   allow_multiple?: boolean;
   is_secret?: boolean;
-}
-
-interface QuestionDraftAnswer {
-  selected: string[];
-  other_text: string;
 }
 
 interface ExecutionInboxViewProps {
@@ -53,9 +55,14 @@ interface ExecutionInboxViewProps {
   onOpenProductSpec: (projectId: string) => void;
   /** Lets the chat timeline settle the same card without waiting for the event stream. */
   onPromptResolved: (prompt: unknown) => void;
+  /** Category and layout live in the app so they can be kept in the URL. */
+  filter: InboxFilter;
+  onFilterChange: (filter: InboxFilter) => void;
+  viewMode: InboxLayout;
+  onViewModeChange: (mode: InboxLayout) => void;
 }
 
-const CATEGORY_META: Array<{ id: "all" | InboxCategory; label: string }> = [
+const CATEGORY_META: Array<{ id: InboxFilter; label: string }> = [
   { id: "all", label: "All Attention" },
   { id: "question_awaiting_answer", label: "Questions" },
   { id: "blocked_agent", label: "Blocked Agents" },
@@ -88,6 +95,29 @@ function attentionBadgeMeta(level: InboxAttentionLevel): { dot: string; label: s
   }
 }
 
+/** Question text as prose plus scrollable quoted documents, never raw fences. */
+const QuestionBody: React.FC<{ text: string }> = React.memo(({ text }) => (
+  <div className="wb-question-body">
+    {splitQuestionBody(text).map((block, idx) =>
+      block.kind === "doc" ? (
+        <div key={idx}>
+          <div className="wb-question-doc" tabIndex={0} role="group" aria-label="Quoted document">
+            <ChatMarkdown content={block.markdown} />
+          </div>
+          {block.truncated && (
+            <p className="wb-question-doc-note">
+              Preview only: the text was shortened before it reached this card.
+            </p>
+          )}
+        </div>
+      ) : (
+        <ChatMarkdown key={idx} content={block.markdown} />
+      )
+    )}
+  </div>
+));
+QuestionBody.displayName = "QuestionBody";
+
 export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
   inbox,
   loading,
@@ -103,9 +133,11 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
   onNotify,
   onOpenProductSpec,
   onPromptResolved,
+  filter,
+  onFilterChange: setFilter,
+  viewMode,
+  onViewModeChange: setViewMode,
 }) => {
-  const [filter, setFilter] = useState<"all" | InboxCategory>("all");
-  const [viewMode, setViewMode] = useState<"triage" | "grid">("triage");
   const [triageIndex, setTriageIndex] = useState(0);
   const [addressedCount, setAddressedCount] = useState(0);
   const [batchBusy, setBatchBusy] = useState(false);
@@ -117,6 +149,8 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
   const [questionDrafts, setQuestionDrafts] = useState<
     Record<string, Record<string, QuestionDraftAnswer>>
   >({});
+  /** Entry whose empty reply was just submitted; shows why nothing was sent. */
+  const [emptyAnswerId, setEmptyAnswerId] = useState<string | null>(null);
   const [reopenDrafts, setReopenDrafts] = useState<Record<string, string>>({});
   const [reopenOpenId, setReopenOpenId] = useState<string | null>(null);
   const [pendingReplyDrafts, setPendingReplyDrafts] = useState<Record<string, string>>({});
@@ -197,7 +231,10 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
   const submitPendingInlineReply = async (entry: InboxEntryDto, answerText: string) => {
     if (busyEntryId === entry.id) return;
     const trimmed = answerText.trim();
-    if (!trimmed) return;
+    if (!trimmed) {
+      setEmptyAnswerId(entry.id);
+      return;
+    }
     const md = (entry.metadata ?? {}) as Record<string, unknown>;
     const destination = md.destination ? String(md.destination) : undefined;
     const messageId = md.message_id ? String(md.message_id) : "";
@@ -277,6 +314,7 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
     qId: string,
     updater: (cur: QuestionDraftAnswer) => QuestionDraftAnswer
   ) => {
+    setEmptyAnswerId(null);
     setQuestionDrafts((prev) => {
       const entryMap = prev[entryId] ?? {};
       const cur = entryMap[qId] ?? { selected: [], other_text: "" };
@@ -343,6 +381,7 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
 
   useEffect(() => {
     setTriageIndex(0);
+    setEmptyAnswerId(null);
   }, [filter]);
 
   useEffect(() => {
@@ -420,6 +459,10 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
           const destination = p.destination ? String(p.destination) : undefined;
           const questions = parseEntryQuestions(entry);
           const entryDraft = questionDrafts[entry.id] ?? {};
+          if (!hasQuestionAnswer(questions.map((q) => q.id), entryDraft)) {
+            setEmptyAnswerId(entry.id);
+            return;
+          }
           const answers = questions.map((q) => {
             const d = entryDraft[q.id] ?? { selected: [], other_text: "" };
             const trimmed = d.other_text.trim();
@@ -429,13 +472,6 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
               other_text: trimmed ? trimmed : undefined,
             };
           });
-          const hasAnyAnswer = answers.some(
-            (a) => a.selected.length > 0 || (a.other_text && a.other_text.length > 0)
-          );
-          if (!hasAnyAnswer) {
-            onNotify("Type or pick an answer first.", true);
-            return;
-          }
           await bridgeApi.answerQuestion(promptId, answers, destination);
           setQuestionDrafts((prev) => {
             const next = { ...prev };
@@ -779,7 +815,16 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
     const techExpanded = Boolean(expandedTechDetails[entry.id]);
     const brief = entry.operator_brief ?? null;
     const attnMeta = brief ? attentionBadgeMeta(brief.attention_level) : null;
-    const technicalText = brief?.technical_details || entry.detail || null;
+    const answerMissing =
+      isQuestion && !hasQuestionAnswer(parsedQuestions.map((q) => q.id), entryDraft);
+    const questionTexts = parsedQuestions.map((q) => q.question?.trim()).filter(Boolean);
+    // The daemon repeats the first question as the summary; the answer box below already shows it.
+    const summaryRepeatsQuestion = isQuestion && questionTexts.includes(entry.summary.trim());
+    const technicalText = hiddenTechnicalDetails(brief?.technical_details || entry.detail, [
+      isQuestion || !brief ? entry.summary : brief.what_was_done,
+    ]);
+    const techBodyId = `inbox-tech-${entry.id}`;
+    const answerErrorId = `inbox-answer-error-${entry.id}`;
     const projectLabel =
       typeof entry.metadata?.project_name === "string" && entry.metadata.project_name.trim()
         ? entry.metadata.project_name.trim()
@@ -893,6 +938,8 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
               </div>
             )}
           </div>
+        ) : isQuestion ? (
+          !summaryRepeatsQuestion && <QuestionBody text={entry.summary} />
         ) : (
           <p className="wb-inbox-summary">{entry.summary}</p>
         )}
@@ -953,6 +1000,8 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
             <button
               type="button"
               className="wb-bundle-toggle"
+              aria-expanded={techExpanded}
+              aria-controls={techExpanded ? techBodyId : undefined}
               onClick={() =>
                 setExpandedTechDetails((prev) => ({ ...prev, [entry.id]: !prev[entry.id] }))
               }
@@ -960,7 +1009,7 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
               {techExpanded ? "▾ Hide technical details" : "▸ Technical details"}
             </button>
             {techExpanded && (
-              <div className="wb-tech-disclosure-body" style={{ overflowWrap: "anywhere" }}>
+              <div id={techBodyId} className="wb-tech-disclosure-body" style={{ overflowWrap: "anywhere" }}>
                 {technicalText.replace(/https?:\/\/\S+/g, (raw) => {
                   try {
                     const u = new URL(raw);
@@ -991,12 +1040,14 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
                   }}
                 >
                   {(parsedQuestions.length > 1 || q.header || q.question) && (
-                    <div className="wb-meta-xs" style={{ fontWeight: 600, color: "#0f172a" }}>
-                      {q.header ? `${q.header}: ` : ""}
-                      {q.question || `Question ${qIdx + 1}`}
-                      {q.allow_multiple ? " (select multiple)" : ""}
-                      {q.is_secret ? " (secret)" : ""}
-                    </div>
+                    <>
+                      <div className="wb-meta-xs" style={{ fontWeight: 600, color: "#0f172a" }}>
+                        {q.header || `Question ${qIdx + 1}`}
+                        {q.allow_multiple ? " (select multiple)" : ""}
+                        {q.is_secret ? " (secret)" : ""}
+                      </div>
+                      {q.question && <QuestionBody text={q.question} />}
+                    </>
                   )}
                   {opts.length > 0 && (
                     <div className="wb-chip-wrap">
@@ -1037,6 +1088,9 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
                     type={q.is_secret ? "password" : "text"}
                     className="wb-input"
                     disabled={busy}
+                    aria-label={q.header ? `Answer: ${q.header}` : "Your answer"}
+                    aria-invalid={emptyAnswerId === entry.id || undefined}
+                    aria-describedby={emptyAnswerId === entry.id ? answerErrorId : undefined}
                     autoComplete={q.is_secret ? "off" : undefined}
                     value={qDraft.other_text}
                     onChange={(e) =>
@@ -1062,6 +1116,13 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
                 </div>
               );
             })}
+            {emptyAnswerId === entry.id && (
+              <div id={answerErrorId} className="wb-answer-error" role="alert">
+                {parsedQuestions.some((q) => (q.options ?? []).length > 0)
+                  ? "Pick an option or type an answer first."
+                  : "Type an answer first."}
+              </div>
+            )}
           </div>
         )}
 
@@ -1089,12 +1150,14 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
                 style={{ flex: 1 }}
                 disabled={busy}
                 value={pendingReplyDrafts[entry.id] ?? ""}
-                onChange={(e) =>
-                  setPendingReplyDrafts((prev) => ({
-                    ...prev,
-                    [entry.id]: e.target.value,
-                  }))
-                }
+                aria-label="Your reply"
+                aria-invalid={emptyAnswerId === entry.id || undefined}
+                aria-describedby={emptyAnswerId === entry.id ? answerErrorId : undefined}
+                onChange={(e) => {
+                  const text = e.target.value;
+                  setEmptyAnswerId(null);
+                  setPendingReplyDrafts((prev) => ({ ...prev, [entry.id]: text }));
+                }}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && !busy) {
                     e.preventDefault();
@@ -1118,6 +1181,11 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
                 {busy && busyActionKind === "inline_pending_reply" ? "Sending…" : "Send"}
               </button>
             </div>
+            {emptyAnswerId === entry.id && (
+              <div id={answerErrorId} className="wb-answer-error" role="alert">
+                Type a reply first.
+              </div>
+            )}
           </div>
         )}
 
@@ -1149,7 +1217,12 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
             <button
               key={`${act.kind}-${idx}`}
               type="button"
-              disabled={busy}
+              disabled={busy || (act.kind === "answer_question" && answerMissing)}
+              title={
+                act.kind === "answer_question" && answerMissing
+                  ? "Pick an option or type an answer first"
+                  : undefined
+              }
               className={
                 act.style === "primary"
                   ? "btn-primary-sm"

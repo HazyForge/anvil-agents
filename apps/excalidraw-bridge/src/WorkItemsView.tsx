@@ -13,6 +13,8 @@ import type {
 
 interface WorkItemsViewProps {
   initialSelection?: { projectId: string; workItemId: string } | null;
+  /** Reports the open item so the app can keep the URL deep-linkable (ANV-18). */
+  onSelectionChange: (selection: { projectId: string; workItemId: string }) => void;
   clusterMachines: MachineCapacityDto[];
   nodeLabelMap?: Readonly<Record<string, string>>;
   workbenchEpoch: number;
@@ -56,6 +58,7 @@ interface CheckpointResumeDraft {
 
 export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
   initialSelection,
+  onSelectionChange,
   clusterMachines,
   nodeLabelMap,
   workbenchEpoch,
@@ -150,19 +153,9 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
     }
   }, [initialSelection]);
 
-  // ANV-18: Reflect selected permanent work item identity in URL query params for deep-linking
   useEffect(() => {
-    if (!selected) return;
-    try {
-      const url = new URL(window.location.href);
-      url.searchParams.set("view", "work");
-      url.searchParams.set("project", selected.projectId);
-      url.searchParams.set("work", selected.workItemId);
-      window.history.replaceState(null, "", url.toString());
-    } catch {
-      // Ignore history errors in restricted origins
-    }
-  }, [selected]);
+    if (selected) onSelectionChange(selected);
+  }, [selected, onSelectionChange]);
 
   const loadList = useCallback(async () => {
     setLoading(true);
@@ -171,12 +164,14 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
         bridgeApi.listAllWorkItems(),
         bridgeApi.listExecutionCheckpoints(),
       ]);
-      setItems(wiRes.items);
-      setCheckpoints(cpRes.checkpoints);
-      if (!selected && wiRes.items.length > 0) {
+      const nextItems = Array.isArray(wiRes?.items) ? wiRes.items : [];
+      const nextCheckpoints = Array.isArray(cpRes?.checkpoints) ? cpRes.checkpoints : [];
+      setItems(nextItems);
+      setCheckpoints(nextCheckpoints);
+      if (!selected && nextItems.length > 0) {
         setSelected({
-          projectId: wiRes.items[0].project_id,
-          workItemId: wiRes.items[0].work_item_id,
+          projectId: nextItems[0].project_id,
+          workItemId: nextItems[0].work_item_id,
         });
       }
     } catch (err) {
