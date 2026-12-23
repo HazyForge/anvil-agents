@@ -120,7 +120,9 @@ pub fn request_http_timeout(req: &ClientRequest) -> Option<Duration> {
         | ClientRequest::RouteInterAgentMessage { .. }
         | ClientRequest::TriggerInboxCuration { .. }
         | ClientRequest::TriggerClusterUpdateRollout { .. }
-        | ClientRequest::RollbackPeerUpdate { .. } => Some(Duration::from_secs(90)),
+        | ClientRequest::RollbackPeerUpdate { .. }
+        | ClientRequest::PauseAll { .. }
+        | ClientRequest::ResumeAll => Some(Duration::from_secs(90)),
         ClientRequest::InvokeEfficiencyArchitect { .. }
         | ClientRequest::SendChatAside { .. } => Some(Duration::from_secs(180)),
         _ => None,
@@ -3088,6 +3090,63 @@ impl DaemonClient {
             true,
             |p| match p {
                 ClientResponsePayload::PushTestResult(res) => Ok(res),
+                other => Err(other),
+            },
+        )
+        .await
+    }
+
+    pub async fn get_global_pause(&self) -> Result<anvil_protocol::GlobalPauseStateDto, String> {
+        self.call_expect(
+            ClientRequest::GetGlobalPause,
+            None,
+            "get_global_pause",
+            true,
+            |p| match p {
+                ClientResponsePayload::Json(val) => {
+                    Ok(serde_json::from_value(val).unwrap_or_default())
+                }
+                other => Err(other),
+            },
+        )
+        .await
+    }
+
+    pub async fn pause_all(
+        &self,
+        reason: Option<String>,
+        abort_active: bool,
+    ) -> Result<anvil_protocol::GlobalPauseActionResultDto, String> {
+        self.call_expect(
+            ClientRequest::PauseAll {
+                reason,
+                abort_active,
+            },
+            None,
+            "pause_all",
+            false,
+            |p| match p {
+                ClientResponsePayload::Json(val) => serde_json::from_value(val)
+                    .map_err(|_| ClientResponsePayload::Ack {
+                        message: "invalid pause_all response".to_string(),
+                    }),
+                other => Err(other),
+            },
+        )
+        .await
+    }
+
+    pub async fn resume_all(&self) -> Result<anvil_protocol::GlobalPauseActionResultDto, String> {
+        self.call_expect(
+            ClientRequest::ResumeAll,
+            None,
+            "resume_all",
+            false,
+            |p| match p {
+                ClientResponsePayload::Json(val) => serde_json::from_value(val)
+                    .map_err(|_| ClientResponsePayload::Ack {
+                        message: "invalid resume_all response".to_string(),
+                    }),
                 other => Err(other),
             },
         )

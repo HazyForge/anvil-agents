@@ -382,6 +382,8 @@ pub enum ServerWireMsg {
         baseline_event_count: usize,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         archive_state: Option<crate::archives::ProfileArchiveStateDto>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        global_pause: Option<anvil_protocol::GlobalPauseStateDto>,
     },
     Event {
         event: VizEvent,
@@ -421,6 +423,9 @@ pub enum ServerWireMsg {
     BuildingModelsUpdated {
         models: BTreeMap<String, String>,
         default_model: String,
+    },
+    GlobalPauseUpdated {
+        state: anvil_protocol::GlobalPauseStateDto,
     },
     Reset {
         burst_config: BurstConfigDto,
@@ -850,6 +855,7 @@ pub struct LiveBridge {
     project_discoverer: Option<Arc<dyn ProjectDiscoverer>>,
     building_models: Option<BuildingModelRegistry>,
     building_models_cache: Arc<RwLock<BTreeMap<String, String>>>,
+    global_pause_cache: Arc<RwLock<anvil_protocol::GlobalPauseStateDto>>,
     llm_status: LlmProviderStatus,
     runtime_mode: Arc<RwLock<StudioRuntimeModeDto>>,
     sim_status: Arc<RwLock<SimulationStatusDto>>,
@@ -998,6 +1004,7 @@ impl LiveBridge {
             project_discoverer,
             building_models,
             building_models_cache: Arc::new(RwLock::new(BTreeMap::new())),
+            global_pause_cache: Arc::new(RwLock::new(anvil_protocol::GlobalPauseStateDto::default())),
             llm_status,
             runtime_mode: Arc::new(RwLock::new(StudioRuntimeModeDto::Live)),
             sim_status: Arc::new(RwLock::new(SimulationStatusDto::default())),
@@ -1146,6 +1153,9 @@ impl LiveBridge {
         let runtime_mode_bg = Arc::clone(&runtime_mode);
         let building_models_cache = Arc::new(RwLock::new(BTreeMap::new()));
         let building_models_bg = Arc::clone(&building_models_cache);
+        let initial_global_pause = client.get_global_pause().await.unwrap_or_default();
+        let global_pause_cache = Arc::new(RwLock::new(initial_global_pause));
+        let global_pause_bg = Arc::clone(&global_pause_cache);
         let tx_bg = wire_tx.clone();
         let client_bg = client.clone();
         let llm_status_bg = llm_status.clone();
@@ -1176,6 +1186,7 @@ impl LiveBridge {
             let chat_failures_live = Arc::clone(&chat_failures_bg);
             let runtime_mode_live = Arc::clone(&runtime_mode_bg);
             let building_models_live = Arc::clone(&building_models_bg);
+            let global_pause_live = Arc::clone(&global_pause_bg);
             let tx = tx_bg.clone();
             let cli = client_bg.clone();
             let llm_st = llm_status_bg.clone();
@@ -1710,6 +1721,8 @@ impl LiveBridge {
                             .unwrap_or_default();
                         *sync_conflicts_live.write().await = fresh_conflicts.clone();
                         chat_failures_live.write().await.clear();
+                        let fresh_global_pause = cli.get_global_pause().await.unwrap_or_default();
+                        *global_pause_live.write().await = fresh_global_pause.clone();
                         let current_mode = runtime_mode_live.read().await.clone();
                         let cfg = inner.read().await.burst_config;
                         let _ = tx.send(ServerWireMsg::Snapshot {
@@ -1730,6 +1743,7 @@ impl LiveBridge {
                             chat_processing_failures: Vec::new(),
                             baseline_event_count,
                             archive_state: reloaded_archive_state,
+                            global_pause: Some(fresh_global_pause),
                         });
                         let _ = is_initial;
                         state_loaded_tx.send_modify(|seq| *seq = seq.saturating_add(1));
@@ -1904,6 +1918,10 @@ impl LiveBridge {
                             default_model: llm_st.model.clone(),
                         });
                     }
+                    crate::daemon_attach::DaemonPumpUpdate::GlobalPauseChanged { state } => {
+                        *global_pause_live.write().await = state.clone();
+                        let _ = tx.send(ServerWireMsg::GlobalPauseUpdated { state });
+                    }
                 }
             })
         });
@@ -1930,6 +1948,7 @@ impl LiveBridge {
             project_discoverer: None,
             building_models: None,
             building_models_cache,
+            global_pause_cache,
             llm_status,
             runtime_mode,
             sim_status: Arc::new(RwLock::new(SimulationStatusDto::default())),
@@ -2187,6 +2206,16 @@ impl LiveBridge {
         };
         let chat_processing_failures = self.chat_processing_failures.read().await.clone();
         let archive_state = self.archive_state.read().await.clone();
+        let global_pause = if let Some(ref cli) = self.daemon_client {
+            let st = cli
+                .get_global_pause()
+                .await
+                .unwrap_or_else(|_| anvil_protocol::GlobalPauseStateDto::default());
+            *self.global_pause_cache.write().await = st.clone();
+            Some(st)
+        } else {
+            Some(self.global_pause_cache.read().await.clone())
+        };
         ServerWireMsg::Snapshot {
             events,
             burst_config,
@@ -2205,6 +2234,7 @@ impl LiveBridge {
             chat_processing_failures,
             baseline_event_count,
             archive_state,
+            global_pause,
         }
     }
 
@@ -7300,6 +7330,143 @@ impl LiveBridge {
             });
         }
         Ok(())
+    }
+
+    /// Return current daemon-wide global pause state (`wi-56`).
+    pub async fn get_global_pause(&self) -> Result<anvil_protocol::GlobalPauseStateDto, String> {
+        if let Some(ref cli) = self.daemon_client {
+            let st = cli.get_global_pause().await?;
+            *self.global_pause_cache.write().await = st.clone();
+            return Ok(st);
+        }
+        Ok(self.global_pause_cache.read().await.clone())
+    }
+
+    /// Activate daemon-wide Pause All (`wi-56`).
+    pub async fn pause_all(
+        &self,
+        reason: Option<String>,
+        abort_active: bool,
+    ) -> Result<anvil_protocol::GlobalPauseActionResultDto, String> {
+        if let Some(ref cli) = self.daemon_client {
+            let res = cli.pause_all(reason, abort_active).await?;
+            *self.global_pause_cache.write().await = res.state.clone();
+            let _ = self.wire_tx.send(ServerWireMsg::GlobalPauseUpdated {
+                state: res.state.clone(),
+            });
+            return Ok(res);
+        }
+        // Standalone non-attached fallback: pause all projects in the embedded registry.
+        let reg = self.inner.read().await.registry.clone();
+        let projects = reg.list_projects().await.map_err(|e| e.to_string())?;
+        let mut gp = self.global_pause_cache.read().await.clone();
+        let mut projects_affected = 0usize;
+        let changed = !gp.global_paused;
+        if !gp.global_paused {
+            gp.global_paused = true;
+            gp.paused_at = Some(chrono::Utc::now());
+            gp.reason = reason.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            gp.prior_project_paused = projects
+                .iter()
+                .map(|p| (p.id.to_string(), p.properties.builder_paused))
+                .collect();
+        }
+        for p in &projects {
+            if !p.properties.builder_paused {
+                let _ = reg.set_builder_paused(&p.id, true).await;
+                projects_affected += 1;
+            }
+        }
+        *self.global_pause_cache.write().await = gp.clone();
+        let _ = self.wire_tx.send(ServerWireMsg::GlobalPauseUpdated {
+            state: gp.clone(),
+        });
+        Ok(anvil_protocol::GlobalPauseActionResultDto {
+            state: gp,
+            changed,
+            projects_affected,
+            active_builders_aborted: 0,
+            agent_hall_tasks_aborted: 0,
+            leases_released: 0,
+            work_items_requeued: 0,
+            projects_resumed: 0,
+            projects_kept_paused: 0,
+            projects_woken: 0,
+        })
+    }
+
+    /// Lift daemon-wide Global Pause All (`wi-56`).
+    pub async fn resume_all(&self) -> Result<anvil_protocol::GlobalPauseActionResultDto, String> {
+        if let Some(ref cli) = self.daemon_client {
+            let res = cli.resume_all().await?;
+            *self.global_pause_cache.write().await = res.state.clone();
+            let _ = self.wire_tx.send(ServerWireMsg::GlobalPauseUpdated {
+                state: res.state.clone(),
+            });
+            return Ok(res);
+        }
+        let (reg, floor_tx) = {
+            let g = self.inner.read().await;
+            (g.registry.clone(), g.floor_tx.clone())
+        };
+        let prev = self.global_pause_cache.read().await.clone();
+        if !prev.global_paused {
+            return Ok(anvil_protocol::GlobalPauseActionResultDto {
+                state: prev,
+                changed: false,
+                projects_affected: 0,
+                active_builders_aborted: 0,
+                agent_hall_tasks_aborted: 0,
+                leases_released: 0,
+                work_items_requeued: 0,
+                projects_resumed: 0,
+                projects_kept_paused: 0,
+                projects_woken: 0,
+            });
+        }
+        let cleared = anvil_protocol::GlobalPauseStateDto::default();
+        *self.global_pause_cache.write().await = cleared.clone();
+        let projects = reg.list_projects().await.map_err(|e| e.to_string())?;
+        let mut projects_affected = 0usize;
+        let mut projects_resumed = 0usize;
+        let mut projects_kept_paused = 0usize;
+        let mut projects_woken = 0usize;
+        for p in projects {
+            let was_paused = prev
+                .prior_project_paused
+                .get(p.id.as_str())
+                .copied()
+                .unwrap_or(false);
+            if was_paused {
+                projects_kept_paused += 1;
+            } else {
+                if p.properties.builder_paused {
+                    let _ = reg.set_builder_paused(&p.id, false).await;
+                    projects_affected += 1;
+                }
+                projects_resumed += 1;
+                let _ = floor_tx.send(ProjectFloorTrigger::OutsideStackChanged {
+                    project_id: p.id.clone(),
+                    reason: "global_resume_all".to_string(),
+                });
+                projects_woken += 1;
+            }
+        }
+        let _ = self.wire_tx.send(ServerWireMsg::GlobalPauseUpdated {
+            state: cleared.clone(),
+        });
+        Ok(anvil_protocol::GlobalPauseActionResultDto {
+            state: cleared,
+            changed: true,
+            projects_affected,
+            active_builders_aborted: 0,
+            agent_hall_tasks_aborted: 0,
+            leases_released: 0,
+            work_items_requeued: 0,
+            projects_resumed,
+            projects_kept_paused,
+            projects_woken,
+        })
     }
 
     /// Lock or unlock a project to its bound primary machine (`machine_locked = true` by default).

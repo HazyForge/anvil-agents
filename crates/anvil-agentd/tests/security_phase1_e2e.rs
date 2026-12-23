@@ -2061,3 +2061,187 @@ async fn wi54_product_spec_http_and_rpc_api_authz_validation_and_e2e_flow() {
     daemon.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn wi56_global_pause_http_rpc_scopes_and_health_contract() {
+    let dir = std::env::temp_dir().join(format!(
+        "anvil-wi56-http-{}",
+        Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let port = free_port();
+    let cfg = DaemonConfig {
+        data_dir: Some(dir.clone()),
+        socket_path: None,
+        http_bind: Some(format!("127.0.0.1:{port}").parse().unwrap()),
+        advertise_addr: Some(format!("http://127.0.0.1:{port}")),
+        node_id: Some("wi56-http-node".into()),
+        node_label: Some("wi56-http".into()),
+        auth_mode: DaemonAuthMode::Strict,
+        admin_token: Some("wi56-admin-tok".into()),
+        mesh_provider: MeshProviderKind::Static,
+        peers: Vec::new(),
+        failover_policy: FailoverPolicy::Auto,
+        checkpoint_interval_secs: 0,
+        enable_live_llm: false,
+        ..DaemonConfig::default()
+    };
+    let daemon = DaemonServer::start(cfg).await.expect("start wi56 http daemon");
+    let base = format!("http://127.0.0.1:{port}");
+    let http = reqwest::Client::new();
+
+    // Seed two projects: one active, one already paused.
+    daemon
+        .runtime
+        .registry()
+        .register_project(anvil_projects::Project::new("alpha", "Alpha"))
+        .await
+        .unwrap();
+    daemon
+        .runtime
+        .registry()
+        .register_project(anvil_projects::Project::new("beta", "Beta"))
+        .await
+        .unwrap();
+    daemon
+        .runtime
+        .registry()
+        .set_builder_paused(&ProjectId::new("beta"), true)
+        .await
+        .unwrap();
+
+    // Pair View-only and Execute-scoped devices.
+    let view_code = daemon
+        .runtime
+        .store()
+        .create_pairing_code_with_scopes(
+            "wi56-viewer".into(),
+            ClientSurface::Mobile,
+            300,
+            vec![AuthScope::View],
+            None,
+        )
+        .unwrap();
+    let view_tok = daemon
+        .runtime
+        .store()
+        .claim_pairing_code(&view_code.code, None, None)
+        .unwrap()
+        .token;
+
+    let exec_code = daemon
+        .runtime
+        .store()
+        .create_pairing_code_with_scopes(
+            "wi56-exec".into(),
+            ClientSurface::Mobile,
+            300,
+            vec![AuthScope::View, AuthScope::Execute],
+            None,
+        )
+        .unwrap();
+    let exec_tok = daemon
+        .runtime
+        .store()
+        .claim_pairing_code(&exec_code.code, None, None)
+        .unwrap()
+        .token;
+
+    // 1. View scope can read GET /v1/runtime/pause & /v1/health, but CANNOT pause/resume (403).
+    let r_get = http
+        .get(format!("{base}/v1/runtime/pause"))
+        .bearer_auth(&view_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_get.status(), reqwest::StatusCode::OK);
+    let j_get: serde_json::Value = r_get.json().await.unwrap();
+    assert_eq!(j_get["global_paused"], false);
+
+    let r_view_pause = http
+        .post(format!("{base}/v1/runtime/pause"))
+        .bearer_auth(&view_tok)
+        .json(&serde_json::json!({ "reason": "unauthorized" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_view_pause.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let r_view_resume = http
+        .post(format!("{base}/v1/runtime/resume"))
+        .bearer_auth(&view_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_view_resume.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 2. Execute scope activates Pause All via HTTP POST /v1/runtime/pause.
+    let r_pause = http
+        .post(format!("{base}/v1/runtime/pause"))
+        .bearer_auth(&exec_tok)
+        .json(&serde_json::json!({ "reason": "gaming session", "abort_active": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_pause.status(), reqwest::StatusCode::OK);
+    let j_pause: serde_json::Value = r_pause.json().await.unwrap();
+    assert_eq!(j_pause["changed"], true);
+    assert_eq!(j_pause["state"]["global_paused"], true);
+    assert_eq!(j_pause["state"]["reason"], "gaming session");
+    assert_eq!(j_pause["state"]["prior_project_paused"]["alpha"], false);
+    assert_eq!(j_pause["state"]["prior_project_paused"]["beta"], true);
+
+    // 3. GET /v1/health surfaces `global_paused: true` and full `global_pause` metadata.
+    let j_health: serde_json::Value = http
+        .get(format!("{base}/v1/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(j_health["global_paused"], true);
+    assert_eq!(j_health["global_pause"]["reason"], "gaming session");
+
+    // 4. DaemonClient RPC round-trip (`get_global_pause`, idempotent `pause_all`, `resume_all`).
+    let cli = anvil_agentd::DaemonClient::remote(base.clone(), Some(exec_tok.clone()));
+    let st_rpc = cli.get_global_pause().await.unwrap();
+    assert!(st_rpc.global_paused);
+    let idem_rpc = cli.pause_all(None, true).await.unwrap();
+    assert!(!idem_rpc.changed);
+    assert_eq!(idem_rpc.state.prior_project_paused.get("alpha"), Some(&false));
+    assert_eq!(idem_rpc.state.prior_project_paused.get("beta"), Some(&true));
+
+    let res_rpc = cli.resume_all().await.unwrap();
+    assert!(res_rpc.changed);
+    assert!(!res_rpc.state.global_paused);
+    assert_eq!(res_rpc.projects_resumed, 1);
+    assert_eq!(res_rpc.projects_kept_paused, 1);
+
+    // Alpha is resumed (`false`), Beta stayed individually paused (`true`).
+    assert!(
+        !daemon
+            .runtime
+            .registry()
+            .get_project(&ProjectId::new("alpha"))
+            .await
+            .unwrap()
+            .unwrap()
+            .properties
+            .builder_paused
+    );
+    assert!(
+        daemon
+            .runtime
+            .registry()
+            .get_project(&ProjectId::new("beta"))
+            .await
+            .unwrap()
+            .unwrap()
+            .properties
+            .builder_paused
+    );
+
+    daemon.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

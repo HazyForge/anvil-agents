@@ -393,6 +393,8 @@ pub fn build_router_with_static_dir(bridge: LiveBridge, static_dir: Option<PathB
         .route("/api/projects/workspace/sync", post(sync_workspace))
         .route("/api/projects/workspace/dismiss", post(dismiss_git_repo))
         .route("/api/projects/builder/pause", post(set_builder_paused))
+        .route("/api/runtime/pause", get(get_global_pause).post(pause_all_runtime))
+        .route("/api/runtime/resume", post(resume_all_runtime))
         .route("/api/projects/machine-lock", post(set_project_machine_lock))
         .route("/api/projects/focus-order", post(set_project_focus_order))
         .route("/api/projects/builder/harness", post(set_builder_harness))
@@ -1833,6 +1835,46 @@ async fn set_builder_paused(
     match bridge.set_builder_paused(req.project_id, req.paused).await {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
         Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct PauseAllRuntimeReq {
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default = "default_pause_all_abort_active")]
+    abort_active: bool,
+}
+
+fn default_pause_all_abort_active() -> bool {
+    true
+}
+
+async fn get_global_pause(State(bridge): State<LiveBridge>) -> impl IntoResponse {
+    match bridge.get_global_pause().await {
+        Ok(state) => (StatusCode::OK, Json(serde_json::to_value(state).unwrap_or_else(|_| json!({})))),
+        Err(err) => daemon_err_resp(err),
+    }
+}
+
+async fn pause_all_runtime(
+    State(bridge): State<LiveBridge>,
+    body: Option<Json<PauseAllRuntimeReq>>,
+) -> impl IntoResponse {
+    let req = body.map(|Json(b)| b).unwrap_or(PauseAllRuntimeReq {
+        reason: None,
+        abort_active: true,
+    });
+    match bridge.pause_all(req.reason, req.abort_active).await {
+        Ok(res) => (StatusCode::OK, Json(serde_json::to_value(res).unwrap_or_else(|_| json!({})))),
+        Err(err) => daemon_err_resp(err),
+    }
+}
+
+async fn resume_all_runtime(State(bridge): State<LiveBridge>) -> impl IntoResponse {
+    match bridge.resume_all().await {
+        Ok(res) => (StatusCode::OK, Json(serde_json::to_value(res).unwrap_or_else(|_| json!({})))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 

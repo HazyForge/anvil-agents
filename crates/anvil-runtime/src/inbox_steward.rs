@@ -3426,6 +3426,11 @@ pub fn spawn_inbox_steward_loop(runtime: AnvilRuntime) -> tokio::task::JoinHandl
                 }
                 continue;
             }
+            // wi-56: Skip automatic background Inbox Steward passes while globally paused
+            // (explicit manual curations still work when requested by the operator).
+            if manual_waiters.is_empty() && runtime.is_globally_paused() {
+                continue;
+            }
 
             let res =
                 run_inbox_steward_pass(&runtime, &reason, force, urgent_answer, None).await;

@@ -145,6 +145,11 @@ pub fn build_http_router(state: HttpState) -> Router {
         .merge(mobile_web_routes())
         // Public health & rate-limited one-time pairing claim
         .route("/v1/health", get(health))
+        .route(
+            "/v1/runtime/pause",
+            get(get_global_pause_http).post(pause_all_http),
+        )
+        .route("/v1/runtime/resume", post(resume_all_http))
         .route("/v1/pair/claim", post(claim_pairing_code))
         // Admin connected-device & active remote session management (ANV-04)
         .route("/v1/devices", get(list_devices_http))
@@ -769,6 +774,83 @@ async fn discover_mesh_peers(
     }
     let peers = state.mesh.runtime().discover_mesh_peers().await;
     (StatusCode::OK, Json(json!({ "peers": peers })))
+}
+
+#[derive(Deserialize, Default)]
+struct PauseAllHttpRequest {
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default = "default_pause_abort_active")]
+    abort_active: bool,
+}
+
+fn default_pause_abort_active() -> bool {
+    true
+}
+
+async fn get_global_pause_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        "http-runtime-pause-get",
+        ClientRequest::GetGlobalPause,
+        |p| match p {
+            ClientResponsePayload::Json(val) => Some(val),
+            _ => None,
+        },
+    )
+    .await
+}
+
+async fn pause_all_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Option<Json<PauseAllHttpRequest>>,
+) -> impl IntoResponse {
+    let req = body.map(|Json(b)| b).unwrap_or(PauseAllHttpRequest {
+        reason: None,
+        abort_active: true,
+    });
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        "http-runtime-pause",
+        ClientRequest::PauseAll {
+            reason: req.reason,
+            abort_active: req.abort_active,
+        },
+        |p| match p {
+            ClientResponsePayload::Json(val) => Some(val),
+            _ => None,
+        },
+    )
+    .await
+}
+
+async fn resume_all_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        "http-runtime-resume",
+        ClientRequest::ResumeAll,
+        |p| match p {
+            ClientResponsePayload::Json(val) => Some(val),
+            _ => None,
+        },
+    )
+    .await
 }
 
 async fn rpc_handler(

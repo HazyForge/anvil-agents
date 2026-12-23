@@ -754,6 +754,10 @@ pub enum DaemonEvent {
         device_id: String,
         scopes: Vec<AuthScope>,
     },
+    /// Durable daemon-wide global Pause All / Resume All state transition (`wi-56`).
+    GlobalPauseChanged {
+        state: crate::wire::GlobalPauseStateDto,
+    },
 }
 
 impl DaemonEvent {
@@ -826,7 +830,8 @@ impl DaemonEvent {
             | Self::PlacementDecisionRecorded { .. }
             | Self::IdempotencyRecorded { .. }
             | Self::DeviceRevoked { .. }
-            | Self::DeviceScopesUpdated { .. } => SubscriptionTopic::Cluster,
+            | Self::DeviceScopesUpdated { .. }
+            | Self::GlobalPauseChanged { .. } => SubscriptionTopic::Cluster,
 
             Self::VizTelemetry { .. }
             | Self::ExecutionSpanRecorded { .. }
@@ -890,7 +895,8 @@ impl DaemonEvent {
             | Self::BuildingModelsUpdated { .. }
             | Self::IdempotencyRecorded { .. }
             | Self::DeviceRevoked { .. }
-            | Self::DeviceScopesUpdated { .. } => true,
+            | Self::DeviceScopesUpdated { .. }
+            | Self::GlobalPauseChanged { .. } => true,
 
             Self::BurstFlushed { .. }
             | Self::ChatActivityChanged { .. }

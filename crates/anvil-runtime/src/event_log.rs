@@ -7762,6 +7762,7 @@ fn event_kind_name(event: &DaemonEvent) -> &'static str {
         DaemonEvent::IdempotencyRecorded { .. } => "idempotency_recorded",
         DaemonEvent::DeviceRevoked { .. } => "device_revoked",
         DaemonEvent::DeviceScopesUpdated { .. } => "device_scopes_updated",
+        DaemonEvent::GlobalPauseChanged { .. } => "global_pause_changed",
     }
 }
 

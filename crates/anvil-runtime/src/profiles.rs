@@ -150,6 +150,8 @@ pub struct IncrementalSnapshotDelta {
     pub watcher_cooldowns_json: Vec<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inbox_curation_decisions_json: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_pause: Option<anvil_protocol::GlobalPauseStateDto>,
 }
 
 /// On-disk record for an immutable snapshot (full or incremental delta, backward-compatible with legacy full files).
@@ -1261,6 +1263,7 @@ pub fn build_empty_snapshot(
         inbox_dismissals_json: Vec::new(),
         watcher_cooldowns_json: Vec::new(),
         inbox_curation_decisions_json: Vec::new(),
+        global_pause: None,
     }
 }
 
@@ -1378,6 +1381,7 @@ fn build_incremental_delta(
         inbox_dismissals_json: next.inbox_dismissals_json.clone(),
         watcher_cooldowns_json: next.watcher_cooldowns_json.clone(),
         inbox_curation_decisions_json: next.inbox_curation_decisions_json.clone(),
+        global_pause: next.global_pause.clone(),
     })
 }
 
@@ -1444,6 +1448,7 @@ fn apply_incremental_delta(
         inbox_dismissals_json: delta.inbox_dismissals_json,
         watcher_cooldowns_json: delta.watcher_cooldowns_json,
         inbox_curation_decisions_json: delta.inbox_curation_decisions_json,
+        global_pause: delta.global_pause,
     })
 }
 

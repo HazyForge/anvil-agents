@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -94,6 +96,52 @@ impl WireError {
     }
 }
 
+/// Durable daemon-level global Pause All / Resume All state (`wi-56`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlobalPauseStateDto {
+    /// True when Pause All is currently active across the daemon/cluster.
+    #[serde(default)]
+    pub global_paused: bool,
+    /// UTC timestamp when Pause All was activated (`None` when running/unpaused).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_at: Option<DateTime<Utc>>,
+    /// Optional operator-supplied reason for pausing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Actor or surface that activated global pause (e.g. `"operator"`, `"cli"`, device label).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_by: Option<String>,
+    /// Snapshot of each project's `builder_paused` state captured when Pause All was first
+    /// activated (`project_id -> was_builder_paused`). Preserved idempotently on repeated Pause
+    /// All calls and restored cleanly on Resume All.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub prior_project_paused: BTreeMap<String, bool>,
+}
+
+/// Summary returned by `PauseAll` and `ResumeAll` RPC/HTTP actions (`wi-56`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlobalPauseActionResultDto {
+    pub state: GlobalPauseStateDto,
+    /// True when the daemon actually transitioned global pause state; false on an idempotent call.
+    pub changed: bool,
+    #[serde(default)]
+    pub projects_affected: usize,
+    #[serde(default)]
+    pub active_builders_aborted: usize,
+    #[serde(default)]
+    pub agent_hall_tasks_aborted: usize,
+    #[serde(default)]
+    pub leases_released: usize,
+    #[serde(default)]
+    pub work_items_requeued: usize,
+    #[serde(default)]
+    pub projects_resumed: usize,
+    #[serde(default)]
+    pub projects_kept_paused: usize,
+    #[serde(default)]
+    pub projects_woken: usize,
+}
+
 /// Daemon health & LLM/mesh summary returned by `GetHealth` and `GET /v1/health`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonHealthDto {
@@ -130,6 +178,12 @@ pub struct DaemonHealthDto {
     pub auth_scopes: Vec<AuthScope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<NodeBuildInfo>,
+    /// True when global Pause All is currently active (`wi-56`).
+    #[serde(default)]
+    pub global_paused: bool,
+    /// Full global pause metadata when available (`wi-56`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_pause: Option<GlobalPauseStateDto>,
 }
 
 /// Summary of one per-node workspace replica of a project.
@@ -720,6 +774,20 @@ pub enum ClientRequest {
         project_id: String,
         paused: bool,
     },
+    /// Inspect durable global Pause All / Resume All daemon state (`wi-56`).
+    GetGlobalPause,
+    /// Pause all autonomous builders, schedulers, Goal Director, Quota Strategist, and Agent Hall
+    /// background work across the daemon/cluster while preserving each project's prior pause state
+    /// and never cancelling work items (`wi-56`).
+    PauseAll {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default = "default_true")]
+        abort_active: bool,
+    },
+    /// Clear global Pause All, restore every project's exact prior `builder_paused` state, and
+    /// resume unpaused projects with queued work cleanly (`wi-56`).
+    ResumeAll,
     /// Lock or unlock a project to its bound primary machine (`locked = true` by default).
     SetProjectMachineLock {
         project_id: String,

@@ -1886,3 +1886,127 @@ async fn wi50_viz_server_h8_h10_m12_l5_boundaries_and_status_mapping() {
     daemon.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn wi56_studio_bridge_global_pause_http_and_ws_sync() {
+    let dir = std::env::temp_dir().join(format!(
+        "anvil-viz-wi56-{}",
+        Uuid::new_v4().simple()
+    ));
+    let daemon_dir = dir.join("daemon");
+    std::fs::create_dir_all(&daemon_dir).unwrap();
+    let sock = dir.join("daemon.sock");
+
+    let daemon = DaemonServer::start(DaemonConfig {
+        data_dir: Some(daemon_dir),
+        socket_path: Some(sock.clone()),
+        http_bind: None,
+        advertise_addr: None,
+        node_id: Some("viz-wi56-node".into()),
+        node_label: Some("viz-wi56".into()),
+        mesh_provider: MeshProviderKind::Static,
+        failover_policy: FailoverPolicy::Auto,
+        checkpoint_interval_secs: 0,
+        enable_live_llm: false,
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap();
+    daemon
+        .runtime
+        .registry()
+        .register_project(anvil_projects::Project::new("studio-a", "Studio A"))
+        .await
+        .unwrap();
+
+    let client = DaemonClient::unix(&sock);
+    let bridge = LiveBridge::start_attached(client, BurstConfigDto::default())
+        .await
+        .unwrap();
+    let mut wire_rx = bridge.subscribe();
+
+    let router = anvil_viz_server::routes::build_router(bridge.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await;
+    });
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // 1. Initial GET /api/runtime/pause -> false.
+    let j0: serde_json::Value = http
+        .get(format!("{base}/api/runtime/pause"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(j0["global_paused"], false);
+
+    // 2. POST /api/runtime/pause activates global pause and emits `GlobalPauseUpdated` on WS.
+    let r1 = http
+        .post(format!("{base}/api/runtime/pause"))
+        .json(&serde_json::json!({ "reason": "studio button" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), reqwest::StatusCode::OK);
+    let j1: serde_json::Value = r1.json().await.unwrap();
+    assert_eq!(j1["changed"], true);
+    assert_eq!(j1["state"]["global_paused"], true);
+
+    let mut saw_paused_ws = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(anvil_viz_server::bridge::ServerWireMsg::GlobalPauseUpdated { state })) =
+            tokio::time::timeout(Duration::from_millis(200), wire_rx.recv()).await
+            && state.global_paused
+        {
+            saw_paused_ws = true;
+            break;
+        }
+    }
+    assert!(saw_paused_ws, "WS stream must emit GlobalPauseUpdated(true)");
+
+    // Snapshot also reflects live global_pause state.
+    match bridge.snapshot().await {
+        anvil_viz_server::bridge::ServerWireMsg::Snapshot { global_pause, .. } => {
+            assert!(global_pause.as_ref().is_some_and(|g| g.global_paused));
+        }
+        other => panic!("expected Snapshot, got {other:?}"),
+    }
+
+    // 3. POST /api/runtime/resume lifts global pause and emits `GlobalPauseUpdated(false)`.
+    let r2 = http
+        .post(format!("{base}/api/runtime/resume"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), reqwest::StatusCode::OK);
+    let j2: serde_json::Value = r2.json().await.unwrap();
+    assert_eq!(j2["changed"], true);
+    assert_eq!(j2["state"]["global_paused"], false);
+
+    let mut saw_resumed_ws = false;
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline2 {
+        if let Ok(Ok(anvil_viz_server::bridge::ServerWireMsg::GlobalPauseUpdated { state })) =
+            tokio::time::timeout(Duration::from_millis(200), wire_rx.recv()).await
+            && !state.global_paused
+        {
+            saw_resumed_ws = true;
+            break;
+        }
+    }
+    assert!(saw_resumed_ws, "WS stream must emit GlobalPauseUpdated(false)");
+
+    server_task.abort();
+    daemon.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

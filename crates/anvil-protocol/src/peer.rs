@@ -283,6 +283,9 @@ pub struct PeerRuntimeSnapshot {
     /// Persisted inbox curation decisions (`C7`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inbox_curation_decisions_json: Vec<Value>,
+    /// Persisted global Pause All / Resume All daemon state (`wi-56`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_pause: Option<crate::wire::GlobalPauseStateDto>,
 }
 
 /// Request sent to `POST /v1/peer/repo/state` to inspect a peer's local git state and

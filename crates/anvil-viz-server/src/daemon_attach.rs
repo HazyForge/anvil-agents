@@ -1286,6 +1286,9 @@ pub enum DaemonPumpUpdate {
     BuildingModelsChanged {
         models: std::collections::BTreeMap<String, String>,
     },
+    GlobalPauseChanged {
+        state: anvil_protocol::GlobalPauseStateDto,
+    },
     BurstConfigUpdated {
         quiet_window_ms: u64,
         max_window_ms: u64,
@@ -1774,6 +1777,19 @@ where
                                 DaemonEvent::BuildingModelsUpdated { models } => {
                                     on_update(DaemonPumpUpdate::BuildingModelsChanged {
                                         models: models.clone(),
+                                    })
+                                    .await;
+                                }
+                                DaemonEvent::GlobalPauseChanged { state } => {
+                                    if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
+                                        cursor = envelope.cursor;
+                                        latest_pump_seq.fetch_max(
+                                            envelope.cursor.seq,
+                                            std::sync::atomic::Ordering::SeqCst,
+                                        );
+                                    }
+                                    on_update(DaemonPumpUpdate::GlobalPauseChanged {
+                                        state: state.clone(),
                                     })
                                     .await;
                                 }

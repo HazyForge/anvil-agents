@@ -141,8 +141,9 @@ pub use voice::{
 };
 pub use wire::{
     ClientRequest, ClientRequestFrame, ClientResponsePayload, DaemonHealthDto, DaemonWireFrame,
-    ProjectOverviewDto, ReplicaRecoveryAssessmentDto, ReplicaRecoveryCandidateDto, WireError,
-    WireErrorCode, WorkspaceReplicaDto,
+    GlobalPauseActionResultDto, GlobalPauseStateDto, ProjectOverviewDto,
+    ReplicaRecoveryAssessmentDto, ReplicaRecoveryCandidateDto, WireError, WireErrorCode,
+    WorkspaceReplicaDto,
 };
 pub use workbench::{
     BuildingDebugSnapshotDto, CheckpointRecoveryAssessmentDto, CheckpointResumeResultDto,

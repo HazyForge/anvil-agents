@@ -46,6 +46,10 @@ pub async fn run_cli(args: Vec<String>) -> Result<(), String> {
         "start" => cmd_start(rest).await,
         "stop" => cmd_stop(rest).await,
         "status" => cmd_status(rest).await,
+        "pause-all" => cmd_pause_all(rest, true).await,
+        "resume-all" => cmd_resume_all(rest, true).await,
+        "pause" => cmd_pause_all(rest, false).await,
+        "resume" => cmd_resume_all(rest, false).await,
         "send" => cmd_send(rest).await,
         "chat" => cmd_chat(rest).await,
         "watch" => cmd_watch(rest).await,
@@ -96,6 +100,12 @@ fn print_subcommand_help(cmd: &str, sub: Option<&str>) {
             "Usage:\n  anvil-agentd watch [--topics chat,projects,builder,cluster,viz] [--since-seq N] [conn-opts]"
         ),
         ("projects", _) => println!("Usage:\n  anvil-agentd projects [conn-opts]"),
+        ("pause-all" | "pause", _) => println!(
+            "Usage:\n  anvil-agentd pause-all [--reason TEXT] [--no-abort] [--json] [conn-opts]\n  anvil-agentd pause --all [--reason TEXT] [--no-abort] [--json] [conn-opts]\n  anvil-agentd pause --status [--json] [conn-opts]\n\nGlobally pause all autonomous builders, schedulers, Goal Director, Quota Strategist, and Agent Hall loops\nwhile preserving each project's prior pause state and returning active work items cleanly to `queued`."
+        ),
+        ("resume-all" | "resume", _) => println!(
+            "Usage:\n  anvil-agentd resume-all [--json] [conn-opts]\n  anvil-agentd resume --all [--json] [conn-opts]\n\nLift daemon-wide global pause, restore each project's prior pause state, and wake unpaused queued work."
+        ),
         ("doctor", _) => println!(
             "Usage:\n  anvil-agentd doctor [--json] [conn-opts]\n\nExits non-zero when one or more critical checks fail."
         ),
@@ -166,6 +176,10 @@ DAEMON COMMANDS:
   start [options]           Spawn anvil-agentd in the background and wait until ready
   stop [--data-dir PATH]    Gracefully stop the background daemon via its PID file
   status [conn-opts]        Show daemon health, active leader, mesh status, and head cursor
+  pause-all [--reason TEXT] [--no-abort] [--json] [conn-opts]
+                            Globally pause all heavy autonomous work (alias: `pause --all`; inspect: `pause --status`)
+  resume-all [--json] [conn-opts]
+                            Lift global pause and restore each project's exact prior pause state (alias: `resume --all`)
   doctor [--json] [conn-opts]
                             Diagnose cluster health and see remediation hints
   quotas [--refresh]        Show live remaining quota percentages across all AI subscriptions
@@ -658,6 +672,183 @@ async fn cmd_status(args: Vec<String>) -> Result<(), String> {
         "llm:      {} / {} (configured={})",
         h.llm_provider, h.llm_model, h.llm_configured
     );
+    if h.global_paused {
+        let gp = h.global_pause.as_ref();
+        let since = gp
+            .and_then(|s| s.paused_at)
+            .map(|t| t.to_rfc3339())
+            .unwrap_or_else(|| "-".to_string());
+        let reason = gp
+            .and_then(|s| s.reason.as_deref())
+            .unwrap_or("-");
+        let snap_count = gp.map(|s| s.prior_project_paused.len()).unwrap_or(0);
+        println!(
+            "paused:   GLOBAL PAUSE ACTIVE (since={since}, reason={reason}, saved_projects={snap_count})"
+        );
+    } else {
+        println!("paused:   no");
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PauseCliArgs {
+    status_only: bool,
+    reason: Option<String>,
+    abort_active: bool,
+    json: bool,
+}
+
+fn parse_pause_cli_args(rest: &[String], implied_all: bool) -> Result<PauseCliArgs, String> {
+    let mut all = implied_all;
+    let mut status_only = false;
+    let mut reason: Option<String> = None;
+    let mut abort_active = true;
+    let mut json = false;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--all" | "-a" => all = true,
+            "--status" => status_only = true,
+            "--no-abort" => abort_active = false,
+            "--json" => json = true,
+            "--reason" | "-r" => {
+                i += 1;
+                let v = rest.get(i).ok_or("--reason requires a value")?;
+                reason = Some(v.clone());
+            }
+            "status" if !implied_all => status_only = true,
+            other => {
+                return Err(format!(
+                    "unrecognized pause option '{other}'. Run `anvil-agentd pause-all --help`."
+                ));
+            }
+        }
+        i += 1;
+    }
+    if !status_only && !all {
+        return Err(
+            "specify `--all` (or use `anvil-agentd pause-all`) to pause globally, or `--status` to inspect global pause state"
+                .to_string(),
+        );
+    }
+    Ok(PauseCliArgs {
+        status_only,
+        reason,
+        abort_active,
+        json,
+    })
+}
+
+fn parse_resume_cli_args(rest: &[String], implied_all: bool) -> Result<bool, String> {
+    let mut all = implied_all;
+    let mut json = false;
+    for arg in rest {
+        match arg.as_str() {
+            "--all" | "-a" => all = true,
+            "--json" => json = true,
+            other => {
+                return Err(format!(
+                    "unrecognized resume option '{other}'. Run `anvil-agentd resume-all --help`."
+                ));
+            }
+        }
+    }
+    if !all {
+        return Err(
+            "specify `--all` (or use `anvil-agentd resume-all`) to lift global pause".to_string(),
+        );
+    }
+    Ok(json)
+}
+
+async fn cmd_pause_all(args: Vec<String>, implied_all: bool) -> Result<(), String> {
+    let (client, rest) = build_client_from_args(&args)?;
+    let parsed = parse_pause_cli_args(&rest, implied_all)?;
+    if parsed.status_only {
+        let st = client.get_global_pause().await?;
+        if parsed.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&st).unwrap_or_else(|_| "{}".to_string())
+            );
+            return Ok(());
+        }
+        if st.global_paused {
+            println!(
+                "global_paused: true (since={} reason={} saved_projects={})",
+                st.paused_at
+                    .map(|t| t.to_rfc3339())
+                    .unwrap_or_else(|| "-".to_string()),
+                st.reason.as_deref().unwrap_or("-"),
+                st.prior_project_paused.len()
+            );
+            for (pid, was_paused) in &st.prior_project_paused {
+                println!(
+                    "  - {pid}: prior_paused={}",
+                    if *was_paused { "true" } else { "false" }
+                );
+            }
+        } else {
+            println!("global_paused: false");
+        }
+        return Ok(());
+    }
+
+    let res = client
+        .pause_all(parsed.reason, parsed.abort_active)
+        .await?;
+    if parsed.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".to_string())
+        );
+        return Ok(());
+    }
+    if res.changed {
+        println!(
+            "Global Pause All activated (projects_paused={}, builders_aborted={}, leases_released={}, work_items_requeued={}, tasks_aborted={})",
+            res.projects_affected,
+            res.active_builders_aborted,
+            res.leases_released,
+            res.work_items_requeued,
+            res.agent_hall_tasks_aborted
+        );
+    } else {
+        println!(
+            "Global Pause All already active (saved_projects={}, builders_aborted={}, leases_released={}, work_items_requeued={}, tasks_aborted={})",
+            res.state.prior_project_paused.len(),
+            res.active_builders_aborted,
+            res.leases_released,
+            res.work_items_requeued,
+            res.agent_hall_tasks_aborted
+        );
+    }
+    if let Some(ref reason) = res.state.reason {
+        println!("  reason: {reason}");
+    }
+    Ok(())
+}
+
+async fn cmd_resume_all(args: Vec<String>, implied_all: bool) -> Result<(), String> {
+    let (client, rest) = build_client_from_args(&args)?;
+    let json = parse_resume_cli_args(&rest, implied_all)?;
+    let res = client.resume_all().await?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".to_string())
+        );
+        return Ok(());
+    }
+    if res.changed {
+        println!(
+            "Global Resume All complete (restored_active={}, kept_paused={}, projects_woken={})",
+            res.projects_resumed, res.projects_kept_paused, res.projects_woken
+        );
+    } else {
+        println!("Daemon is not globally paused.");
+    }
     Ok(())
 }
 
@@ -4902,5 +5093,56 @@ async fn wait_for_shutdown_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_pause_and_resume_cli_flags() {
+        let p1 = parse_pause_cli_args(
+            &[
+                "--reason".to_string(),
+                "cooling laptop".to_string(),
+                "--no-abort".to_string(),
+                "--json".to_string(),
+            ],
+            true,
+        )
+        .expect("pause-all args should parse");
+        assert_eq!(
+            p1,
+            PauseCliArgs {
+                status_only: false,
+                reason: Some("cooling laptop".to_string()),
+                abort_active: false,
+                json: true,
+            }
+        );
+
+        let p2 = parse_pause_cli_args(&["--status".to_string()], false)
+            .expect("pause --status should parse");
+        assert!(p2.status_only);
+
+        let p3 = parse_pause_cli_args(&["--all".to_string()], false)
+            .expect("pause --all should parse");
+        assert!(!p3.status_only);
+        assert!(p3.abort_active);
+
+        assert!(
+            parse_pause_cli_args(&[], false).is_err(),
+            "bare `pause` without --all or --status must error"
+        );
+        assert!(
+            parse_resume_cli_args(&[], false).is_err(),
+            "bare `resume` without --all must error"
+        );
+        assert_eq!(
+            parse_resume_cli_args(&["--all".to_string(), "--json".to_string()], false).unwrap(),
+            true
+        );
+        assert_eq!(parse_resume_cli_args(&[], true).unwrap(), false);
     }
 }

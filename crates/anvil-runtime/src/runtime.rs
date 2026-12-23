@@ -67,8 +67,9 @@ use anvil_protocol::{
     ChatReceiptItemDto, ChatStackSummaryDto, ChatWidgetDto, ClientRequest, ClientRequestFrame,
     ClientResponsePayload, ClusterResourcesSnapshot, ClusterStatus,
     DEFAULT_PROFILE_ID, DaemonEvent, DaemonEventEnvelope, DaemonHealthDto, DaemonWireFrame,
-    DailyUsageAnalyticsDto, DiscoveredMeshPeer, EventCursor, ExecutionSpanDto, FailoverPolicy, GlobalGoalDto,
-    GlobalGoalStatus, GoalAutonomyMode, GoalDirectorConfigDto, GoalDirectorOverviewDto,
+    DailyUsageAnalyticsDto, DiscoveredMeshPeer, EventCursor, ExecutionSpanDto, FailoverPolicy,
+    GlobalGoalDto, GlobalGoalStatus, GlobalPauseActionResultDto, GlobalPauseStateDto,
+    GoalAutonomyMode, GoalDirectorConfigDto, GoalDirectorOverviewDto,
     GoalDispatchDto, GoalDispatchNoticeDto, GoalDispatchOrigin, GoalDispatchStatus, GoalProgressNoteDto,
     InboxStewardConfigDto, MeshProviderKind, ModelExpertiseChangeRecordDto, ModelExpertiseKbDto,
     ModelProofKind, ModelProofRecordDto, NodeActiveBuilderDto, NodeId, NodeIdentity, NodePlatform,
@@ -306,6 +307,8 @@ const META_IN_FLIGHT_ONE_SHOT_TASKS: &str = "runtime:in_flight_one_shot_tasks_js
 /// Persistent `cluster_meta` key storing `AgentTrigger::Timer` last-fired UTC timestamps across
 /// restarts so timers never reset their interval back to zero on daemon restart (`M5`).
 const META_AGENT_TIMER_LAST_FIRED: &str = "runtime:agent_timer_last_fired_json";
+/// Persistent `cluster_meta` key storing daemon-wide global Pause All / Resume All state (`wi-56`).
+const META_GLOBAL_PAUSE_STATE: &str = "runtime:global_pause_state_json";
 
 /// Maximum allowed byte length of a client-supplied `idempotency_key` (`H3`).
 const MAX_IDEMPOTENCY_KEY_LEN: usize = 256;
@@ -636,6 +639,10 @@ pub struct AnvilRuntime {
     resource_refresh_lock: Arc<Mutex<()>>,
     telemetry_watch_config: Arc<std::sync::RwLock<TelemetryWatchConfig>>,
     goal_director_config: Arc<std::sync::RwLock<GoalDirectorConfigDto>>,
+    /// Durable daemon-wide global Pause All / Resume All state + prior per-project pause snapshot (`wi-56`).
+    global_pause_state: Arc<std::sync::RwLock<GlobalPauseStateDto>>,
+    /// Serializes `pause_all`, `resume_all`, and concurrent `SetBuilderPaused` transitions (`wi-56`).
+    global_pause_lock: Arc<Mutex<()>>,
     inbox_steward: crate::inbox_steward::InboxStewardCoordinator,
     inbox_push: crate::push::InboxPushCoordinator,
     last_user_activity_at: Arc<std::sync::RwLock<chrono::DateTime<Utc>>>,
@@ -895,6 +902,12 @@ impl AnvilRuntime {
             .and_then(|raw| serde_json::from_str::<InboxStewardConfigDto>(&raw).ok())
             .map(InboxStewardConfigDto::clamped)
             .unwrap_or_default();
+        let persisted_global_pause = daemon_store
+            .get_meta(META_GLOBAL_PAUSE_STATE)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<GlobalPauseStateDto>(&raw).ok())
+            .unwrap_or_default();
 
         let live_prompt_registry = anvil_categorizer::LivePromptRegistry::new();
         let prompt_overrides = crate::prompt_overrides::PromptOverrideManager::new(
@@ -1053,6 +1066,8 @@ impl AnvilRuntime {
             resource_refresh_lock: Arc::new(Mutex::new(())),
             telemetry_watch_config: Arc::new(std::sync::RwLock::new(persisted_telemetry_watch)),
             goal_director_config: Arc::new(std::sync::RwLock::new(persisted_goal_director)),
+            global_pause_state: Arc::new(std::sync::RwLock::new(persisted_global_pause)),
+            global_pause_lock: Arc::new(Mutex::new(())),
             inbox_steward: crate::inbox_steward::InboxStewardCoordinator::new(
                 persisted_inbox_steward,
                 if config.enable_live_llm {
@@ -1377,6 +1392,429 @@ impl AnvilRuntime {
             kb.recent_changes.truncate(40);
         }
         self.update_model_expertise_kb(kb)
+    }
+
+    // --- Global Pause All / Resume All (`wi-56`) ---
+
+    /// Return the current durable daemon-wide global pause state.
+    pub fn global_pause_state(&self) -> GlobalPauseStateDto {
+        self.global_pause_state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Fast lock-free-friendly check used to gate autonomous background loops & dispatches.
+    pub fn is_globally_paused(&self) -> bool {
+        self.global_pause_state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .global_paused
+    }
+
+    fn persist_global_pause_local(&self, state: &GlobalPauseStateDto) -> Result<()> {
+        let raw = serde_json::to_string(state)
+            .map_err(|e| RuntimeError::Storage(format!("serialize global pause state: {e}")))?;
+        self.daemon_store.set_meta(META_GLOBAL_PAUSE_STATE, &raw)?;
+        *self
+            .global_pause_state
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = state.clone();
+        Ok(())
+    }
+
+    /// Cleanly abort active builder & Agent Hall child process groups (local + remote), release
+    /// active leases, capture recovery checkpoints, and return all interrupted `Active` work items
+    /// back to `WorkItemStatus::Queued` (NEVER canceling or failing them).
+    async fn suspend_active_work_for_global_pause(
+        &self,
+        projects: &[Project],
+        reason: &str,
+    ) -> (usize, usize, usize, usize) {
+        let aborted_hall = self.agent_hall_tasks.abort_all();
+        let aborted_cp = self.control_plane_tasks.abort_all();
+        let tasks_aborted = aborted_hall + aborted_cp;
+        self.in_flight_goal_dispatches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+
+        let mut leases_released = 0usize;
+        let mut work_items_requeued = 0usize;
+        let mut builders_aborted = 0usize;
+        let mut aborted_keys: HashSet<(ProjectId, WorkerId, HarnessKind)> = HashSet::new();
+
+        for proj in projects {
+            // Proactively dispatch abort signals to every active local or remote lease/thread so
+            // connected cluster nodes terminate child process groups immediately for CPU/RAM relief.
+            if let Ok(active_leases) = self.registry().list_active_leases(&proj.id).await {
+                for lease in &active_leases {
+                    let key = (proj.id.clone(), lease.worker_id.clone(), lease.harness_kind);
+                    if aborted_keys.insert(key) {
+                        let _ = self
+                            .workers()
+                            .abort(&proj.id, &lease.worker_id, lease.harness_kind)
+                            .await;
+                        builders_aborted += 1;
+                    }
+                }
+            }
+            if let Ok(threads) = self.registry().list_threads(&proj.id).await {
+                for thread in &threads {
+                    if thread.status.is_active_turn() {
+                        let key = (proj.id.clone(), thread.worker_id.clone(), thread.harness_kind);
+                        if aborted_keys.insert(key) {
+                            let _ = self
+                                .workers()
+                                .abort(&proj.id, &thread.worker_id, thread.harness_kind)
+                                .await;
+                            builders_aborted += 1;
+                        }
+                    }
+                }
+            }
+
+            // Shut down all adapters for the project, release active leases, capture checkpoints,
+            // clear stale Busy threads, and return interrupted Active work items cleanly to Queued
+            // with `wake_pm = false` (NEVER canceling work items or waking PMs while globally paused).
+            let (released, requeued) = self
+                .handoff_interrupted_project_builders(
+                    &proj.id,
+                    reason,
+                    "global_pause_all",
+                    false,
+                    false,
+                )
+                .await;
+            leases_released += released;
+            work_items_requeued += requeued.len();
+        }
+
+        // Catch any remaining busy local worker process groups not yet tied to a project lease.
+        for snap in self.workers().list_local_active_snapshots().await {
+            if snap.is_busy {
+                let _ = self
+                    .workers()
+                    .abort(&snap.project_id, &WorkerId::local(), snap.harness_kind)
+                    .await;
+                builders_aborted += 1;
+            }
+        }
+
+        (
+            builders_aborted,
+            tasks_aborted,
+            leases_released,
+            work_items_requeued,
+        )
+    }
+
+    /// Activate daemon-wide Pause All (`wi-56`).
+    ///
+    /// Idempotent: calling `pause_all` when already globally paused preserves the originally
+    /// captured `prior_project_paused` snapshot and `paused_at` timestamp (optionally updating
+    /// `reason` if a new non-empty reason is supplied). Never cancels or fails work items.
+    pub async fn pause_all(
+        &self,
+        reason: Option<String>,
+        paused_by: Option<String>,
+        abort_active: bool,
+    ) -> Result<GlobalPauseActionResultDto> {
+        let _guard = self.global_pause_lock.lock().await;
+        self.leadership.enforce_leader_lease();
+        if !self.leadership.is_writable_leader() {
+            return Err(RuntimeError::NotLeader(
+                "only the writable cluster leader may activate Pause All".to_string(),
+            ));
+        }
+
+        let clean_reason = reason
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let clean_paused_by = paused_by
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let projects = self
+            .registry()
+            .list_projects()
+            .await
+            .map_err(|e| RuntimeError::Storage(e.to_string()))?;
+
+        let mut current = self.global_pause_state();
+        if current.global_paused {
+            let mut state_dirty = false;
+            if let Some(new_reason) = clean_reason.clone()
+                && current.reason.as_deref() != Some(new_reason.as_str())
+            {
+                current.reason = Some(new_reason);
+                state_dirty = true;
+            }
+            let mut projects_affected = 0usize;
+            for proj in &projects {
+                if !current.prior_project_paused.contains_key(proj.id.as_str()) {
+                    current
+                        .prior_project_paused
+                        .insert(proj.id.to_string(), proj.properties.builder_paused);
+                    state_dirty = true;
+                }
+                if !proj.properties.builder_paused {
+                    let _ = self.registry().set_builder_paused(&proj.id, true).await;
+                    projects_affected += 1;
+                }
+            }
+            if state_dirty {
+                self.persist_global_pause_local(&current)?;
+                let _ = self.emit_event(DaemonEvent::GlobalPauseChanged {
+                    state: current.clone(),
+                });
+            }
+            let pause_note = current
+                .reason
+                .as_deref()
+                .map(|r| format!("Global Pause All active ({r})"))
+                .unwrap_or_else(|| "Global Pause All active".to_string());
+            let (
+                active_builders_aborted,
+                agent_hall_tasks_aborted,
+                leases_released,
+                work_items_requeued,
+            ) = if abort_active {
+                self.suspend_active_work_for_global_pause(&projects, &pause_note)
+                    .await
+            } else {
+                (0, 0, 0, 0)
+            };
+            return Ok(GlobalPauseActionResultDto {
+                state: current,
+                changed: false,
+                projects_affected,
+                active_builders_aborted,
+                agent_hall_tasks_aborted,
+                leases_released,
+                work_items_requeued,
+                projects_resumed: 0,
+                projects_kept_paused: 0,
+                projects_woken: 0,
+            });
+        }
+
+        let mut prior_project_paused = BTreeMap::new();
+        for proj in &projects {
+            prior_project_paused.insert(proj.id.to_string(), proj.properties.builder_paused);
+        }
+
+        let next_state = GlobalPauseStateDto {
+            global_paused: true,
+            paused_at: Some(Utc::now()),
+            reason: clean_reason,
+            paused_by: clean_paused_by,
+            prior_project_paused,
+        };
+        self.persist_global_pause_local(&next_state)?;
+        let _ = self.emit_event(DaemonEvent::GlobalPauseChanged {
+            state: next_state.clone(),
+        });
+
+        let mut projects_affected = 0usize;
+        for proj in &projects {
+            if !proj.properties.builder_paused {
+                self.registry()
+                    .set_builder_paused(&proj.id, true)
+                    .await
+                    .map_err(|e| RuntimeError::Storage(e.to_string()))?;
+                projects_affected += 1;
+            }
+        }
+
+        let pause_note = next_state
+            .reason
+            .as_deref()
+            .map(|r| format!("Global Pause All activated ({r})"))
+            .unwrap_or_else(|| "Global Pause All activated".to_string());
+        let (
+            active_builders_aborted,
+            agent_hall_tasks_aborted,
+            leases_released,
+            work_items_requeued,
+        ) = if abort_active {
+            self.suspend_active_work_for_global_pause(&projects, &pause_note)
+                .await
+        } else {
+            (0, 0, 0, 0)
+        };
+
+        tracing::info!(
+            projects_affected,
+            active_builders_aborted,
+            agent_hall_tasks_aborted,
+            leases_released,
+            work_items_requeued,
+            reason = ?next_state.reason,
+            "daemon Global Pause All activated"
+        );
+
+        Ok(GlobalPauseActionResultDto {
+            state: next_state,
+            changed: true,
+            projects_affected,
+            active_builders_aborted,
+            agent_hall_tasks_aborted,
+            leases_released,
+            work_items_requeued,
+            projects_resumed: 0,
+            projects_kept_paused: 0,
+            projects_woken: 0,
+        })
+    }
+
+    /// Lift daemon-wide Global Pause All (`wi-56`), restoring each project's exact prior
+    /// `builder_paused` state and waking newly-unpaused projects that have queued work.
+    pub async fn resume_all(&self) -> Result<GlobalPauseActionResultDto> {
+        let _guard = self.global_pause_lock.lock().await;
+        self.leadership.enforce_leader_lease();
+        if !self.leadership.is_writable_leader() {
+            return Err(RuntimeError::NotLeader(
+                "only the writable cluster leader may lift Global Pause All".to_string(),
+            ));
+        }
+
+        let prev = self.global_pause_state();
+        if !prev.global_paused {
+            return Ok(GlobalPauseActionResultDto {
+                state: prev,
+                changed: false,
+                projects_affected: 0,
+                active_builders_aborted: 0,
+                agent_hall_tasks_aborted: 0,
+                leases_released: 0,
+                work_items_requeued: 0,
+                projects_resumed: 0,
+                projects_kept_paused: 0,
+                projects_woken: 0,
+            });
+        }
+
+        let cleared = GlobalPauseStateDto::default();
+        self.persist_global_pause_local(&cleared)?;
+        let _ = self.emit_event(DaemonEvent::GlobalPauseChanged {
+            state: cleared.clone(),
+        });
+
+        let projects = self
+            .registry()
+            .list_projects()
+            .await
+            .map_err(|e| RuntimeError::Storage(e.to_string()))?;
+
+        let mut projects_affected = 0usize;
+        let mut projects_resumed = 0usize;
+        let mut projects_kept_paused = 0usize;
+        let mut projects_woken = 0usize;
+
+        for proj in projects {
+            let was_paused = prev
+                .prior_project_paused
+                .get(proj.id.as_str())
+                .copied()
+                .unwrap_or(false);
+            if was_paused {
+                if !proj.properties.builder_paused {
+                    let _ = self.registry().set_builder_paused(&proj.id, true).await;
+                }
+                projects_kept_paused += 1;
+                continue;
+            }
+
+            if proj.properties.builder_paused {
+                self.registry()
+                    .set_builder_paused(&proj.id, false)
+                    .await
+                    .map_err(|e| RuntimeError::Storage(e.to_string()))?;
+                projects_affected += 1;
+            }
+            projects_resumed += 1;
+
+            let has_queued = self
+                .registry()
+                .store()
+                .list_work_items(&proj.id)
+                .await
+                .ok()
+                .is_some_and(|items| items.iter().any(|w| w.status == WorkItemStatus::Queued));
+            if has_queued {
+                let _ = self.floor_tx().send(ProjectFloorTrigger::OutsideStackChanged {
+                    project_id: proj.id.clone(),
+                    reason: "global_resume_all".to_string(),
+                });
+                projects_woken += 1;
+            }
+        }
+
+        tracing::info!(
+            projects_affected,
+            projects_resumed,
+            projects_kept_paused,
+            projects_woken,
+            "daemon Global Resume All completed"
+        );
+
+        Ok(GlobalPauseActionResultDto {
+            state: cleared,
+            changed: true,
+            projects_affected,
+            active_builders_aborted: 0,
+            agent_hall_tasks_aborted: 0,
+            leases_released: 0,
+            work_items_requeued: 0,
+            projects_resumed,
+            projects_kept_paused,
+            projects_woken,
+        })
+    }
+
+    /// Update a project's `builder_paused` flag cleanly, respecting active Global Pause All:
+    /// when globally paused, records the operator's explicit preference into
+    /// `prior_project_paused[project_id]` (preserving untouched projects) while keeping
+    /// `builder_paused = true` enforced until `resume_all()` runs.
+    pub async fn set_project_builder_paused(
+        &self,
+        pid: &ProjectId,
+        paused: bool,
+    ) -> Result<Project> {
+        let _guard = self.global_pause_lock.lock().await;
+        self.leadership.enforce_leader_lease();
+        if !self.leadership.is_writable_leader() {
+            return Err(RuntimeError::NotLeader(
+                "only the writable cluster leader may change project pause state".to_string(),
+            ));
+        }
+
+        let mut gp = self.global_pause_state();
+        if gp.global_paused {
+            let existing = self
+                .registry()
+                .get_project(pid)
+                .await
+                .map_err(|e| RuntimeError::Storage(e.to_string()))?
+                .ok_or_else(|| RuntimeError::NotFound(format!("project '{pid}' not found")))?;
+            gp.prior_project_paused.insert(pid.to_string(), paused);
+            self.persist_global_pause_local(&gp)?;
+            let _ = self.emit_event(DaemonEvent::GlobalPauseChanged { state: gp });
+            if !existing.properties.builder_paused {
+                return self
+                    .registry()
+                    .set_builder_paused(pid, true)
+                    .await
+                    .map_err(|e| RuntimeError::Storage(e.to_string()));
+            }
+            return Ok(existing);
+        }
+
+        self.registry()
+            .set_builder_paused(pid, paused)
+            .await
+            .map_err(|e| RuntimeError::Storage(e.to_string()))
     }
 
     /// Persist a durable empirical [`ModelProofRecordDto`] into Quota Strategist's Model Expertise
@@ -2494,6 +2932,7 @@ impl AnvilRuntime {
             self.stack_drained_watermarks.lock().await.clear();
             self.timer_last_fired.lock().await.clear();
             let _ = self.daemon_store.set_meta(META_AGENT_TIMER_LAST_FIRED, "{}");
+            let _ = self.persist_global_pause_local(&GlobalPauseStateDto::default());
             self.has_timer_profiles
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             self.in_flight_schedules.clear();
@@ -2913,6 +3352,7 @@ impl AnvilRuntime {
         let prev_conflicts = self.daemon_store.list_workspace_sync_conflicts(None)?;
         let prev_gd_cfg = self.goal_director_config();
         let prev_model_kb = self.model_expertise_kb();
+        let prev_global_pause = self.global_pause_state();
 
         let (old_ingress, old_outbound, old_registry, old_workers, default_burst, default_chk) = {
             let g = self.core.read().unwrap_or_else(|e| e.into_inner());
@@ -3257,6 +3697,8 @@ impl AnvilRuntime {
             if let Some(kb) = snapshot.model_expertise_kb {
                 self.persist_model_expertise_kb_local(&kb);
             }
+            let next_global_pause = snapshot.global_pause.unwrap_or_default();
+            let _ = self.persist_global_pause_local(&next_global_pause);
 
             // 5. Restore building models, burst config, and build new ingress/pipeline stack BEFORE
             //    committing the swap to `self.core` so even a respawn error rolls back cleanly (`H1`).
@@ -3352,6 +3794,7 @@ impl AnvilRuntime {
                 }
                 let _ = self.update_goal_director_config(prev_gd_cfg);
                 self.persist_model_expertise_kb_local(&prev_model_kb);
+                let _ = self.persist_global_pause_local(&prev_global_pause);
                 if let Ok(mut map) = self.workspace_sync_conflicts.write() {
                     map.clear();
                     for conflict in &prev_conflicts {
@@ -7186,6 +7629,12 @@ impl AnvilRuntime {
 
     /// Execute a staged pre-flight, awaiting-approval, or failed Goal Director dispatch immediately.
     pub async fn execute_goal_dispatch_now(&self, dispatch_id: &str) -> Result<GoalDispatchDto> {
+        if self.is_globally_paused() {
+            return Err(RuntimeError::InvalidArgument(
+                "Daemon is globally paused; resume all before executing Goal Director dispatches"
+                    .to_string(),
+            ));
+        }
         let dispatch = self
             .daemon_store
             .get_goal_dispatch(dispatch_id)?
@@ -8280,6 +8729,12 @@ impl AnvilRuntime {
         force: bool,
         events: Option<&broadcast::Sender<CategorizerEvent>>,
     ) -> Result<serde_json::Value> {
+        if self.is_globally_paused() {
+            return Ok(json!({
+                "ran": false,
+                "reason": "Daemon is globally paused; resume all before running Goal Director / Quota Strategist sweeps",
+            }));
+        }
         let Ok(_guard) = self.goal_sweep_lock.try_lock() else {
             return Ok(json!({
                 "ran": false,
@@ -10594,6 +11049,7 @@ impl AnvilRuntime {
         let mesh = self.mesh.inspect_self().await;
         let (active_profile_id, active_profile_name) = self.profiles.active_profile_info();
         let cluster_st = self.leadership.cluster_status(self.head_cursor(), mesh.clone());
+        let global_pause = self.global_pause_state();
         DaemonHealthDto {
             ok: true,
             service: "anvil-agentd".to_string(),
@@ -10617,6 +11073,8 @@ impl AnvilRuntime {
             cluster_health: cluster_st.cluster_health,
             auth_scopes: Vec::new(),
             build: self.leadership.self_build(),
+            global_paused: global_pause.global_paused,
+            global_pause: Some(global_pause),
         }
     }
 
@@ -11619,9 +12077,11 @@ impl AnvilRuntime {
         if !self.leadership.is_writable_leader() {
             return;
         }
-        let _ = self.reconcile_pre_boot_goal_dispatches().await;
-        let _ = self.resume_failover_requeued_projects().await;
-        let _ = self.replay_pending_specialist_handoffs().await;
+        if !self.is_globally_paused() {
+            let _ = self.reconcile_pre_boot_goal_dispatches().await;
+            let _ = self.resume_failover_requeued_projects().await;
+            let _ = self.replay_pending_specialist_handoffs().await;
+        }
         self.maybe_verify_pending_self_update().await;
     }
 
@@ -11662,7 +12122,7 @@ impl AnvilRuntime {
     /// Must be invoked *after* `set_takeover_reconciliation(false)` so the floor sees writable
     /// leadership.
     pub async fn resume_failover_requeued_projects(&self) -> usize {
-        if !self.enable_live_llm || !self.leadership.is_writable_leader() {
+        if !self.enable_live_llm || !self.leadership.is_writable_leader() || self.is_globally_paused() {
             return 0;
         }
         let projects = self.collect_failover_resumable_projects().await;
@@ -13056,6 +13516,9 @@ impl AnvilRuntime {
             req @ (ClientRequest::Hello { .. }
             | ClientRequest::Ping
             | ClientRequest::GetHealth
+            | ClientRequest::GetGlobalPause
+            | ClientRequest::PauseAll { .. }
+            | ClientRequest::ResumeAll
             | ClientRequest::GetClusterDoctor
             | ClientRequest::GetClusterStatus
             | ClientRequest::GetReconciliationStatus
@@ -13303,6 +13766,38 @@ impl AnvilRuntime {
             ClientRequest::GetHealth => {
                 DaemonWireFrame::ok(req_id, ClientResponsePayload::Health(self.health().await))
             }
+            ClientRequest::GetGlobalPause => DaemonWireFrame::ok(
+                req_id,
+                ClientResponsePayload::Json(
+                    serde_json::to_value(self.global_pause_state()).unwrap_or_else(|_| json!({})),
+                ),
+            ),
+            ClientRequest::PauseAll {
+                reason,
+                abort_active,
+            } => {
+                let paused_by = caller_device_id
+                    .map(ToString::to_string)
+                    .or_else(|| trusted_local.then(|| "local".to_string()));
+                match self.pause_all(reason, paused_by, abort_active).await {
+                    Ok(res) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::Json(
+                            serde_json::to_value(res).unwrap_or_else(|_| json!({})),
+                        ),
+                    ),
+                    Err(err) => DaemonWireFrame::err(req_id, runtime_err_to_wire(err)),
+                }
+            }
+            ClientRequest::ResumeAll => match self.resume_all().await {
+                Ok(res) => DaemonWireFrame::ok(
+                    req_id,
+                    ClientResponsePayload::Json(
+                        serde_json::to_value(res).unwrap_or_else(|_| json!({})),
+                    ),
+                ),
+                Err(err) => DaemonWireFrame::err(req_id, runtime_err_to_wire(err)),
+            },
             ClientRequest::GetClusterDoctor => DaemonWireFrame::ok(
                 req_id,
                 ClientResponsePayload::ClusterDoctor(self.build_cluster_doctor_report().await),
@@ -15224,15 +15719,12 @@ impl AnvilRuntime {
             }
             ClientRequest::SetBuilderPaused { project_id, paused } => {
                 let pid = ProjectId::new(project_id);
-                match self.registry().set_builder_paused(&pid, paused).await {
+                match self.set_project_builder_paused(&pid, paused).await {
                     Ok(saved) => DaemonWireFrame::ok(
                         req_id,
                         ClientResponsePayload::Project(self.project_overview(&saved).await),
                     ),
-                    Err(err) => DaemonWireFrame::err(
-                        req_id,
-                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
-                    ),
+                    Err(err) => DaemonWireFrame::err(req_id, runtime_err_to_wire(err)),
                 }
             }
             ClientRequest::SetProjectMachineLock { project_id, locked } => {
@@ -15507,6 +15999,15 @@ impl AnvilRuntime {
                 }
             }
             ClientRequest::TriggerFeeder { project_id } => {
+                if self.is_globally_paused() {
+                    return DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(
+                            WireErrorCode::InvalidRequest,
+                            "daemon is globally paused; resume all before triggering project feeder",
+                        ),
+                    );
+                }
                 let pid = ProjectId::new(project_id);
                 let mut promoted_note = String::new();
                 if let Ok(Some(proj)) = self.registry().get_project(&pid).await {
@@ -18820,6 +19321,7 @@ impl AnvilRuntime {
             goal_dispatches_json,
             goal_director_config: Some(self.goal_director_config()),
             model_expertise_kb: Some(self.model_expertise_kb()),
+            global_pause: Some(self.global_pause_state()),
             question_prompts_json,
             idempotency_keys_json,
             expected_message_count: Some(expected_msg_count),
@@ -19076,6 +19578,9 @@ impl AnvilRuntime {
         }
         if let Some(kb) = snapshot.model_expertise_kb {
             self.persist_model_expertise_kb_local(&kb);
+        }
+        if let Some(gp) = snapshot.global_pause {
+            let _ = self.persist_global_pause_local(&gp);
         }
         if !snapshot.building_models.is_empty() {
             let restored = self.apply_building_models_state(snapshot.building_models);
@@ -19998,6 +20503,9 @@ impl AnvilRuntime {
             DaemonEvent::ModelExpertiseKbUpdated { kb } => {
                 self.persist_model_expertise_kb_local(kb);
             }
+            DaemonEvent::GlobalPauseChanged { state } => {
+                let _ = self.persist_global_pause_local(state);
+            }
             DaemonEvent::AgentProfileChanged {
                 project_id,
                 profile_id,
@@ -20407,7 +20915,7 @@ impl AnvilRuntime {
                     let _goal_dispatch_guard = (wake_req.source_kind
                         == ProjectSignalSourceKind::QuotaStrategist.as_str())
                     .then(|| rt.adopt_local_goal_dispatch_in_flight(wake_req.source_id.clone()));
-                    if !rt.leadership.is_writable_leader() {
+                    if !rt.leadership.is_writable_leader() || rt.is_globally_paused() {
                         continue;
                     }
                     let org = org.clone();
@@ -20912,7 +21420,7 @@ impl AnvilRuntime {
                     } else {
                         None
                     };
-                    if !rt.leadership.is_writable_leader() {
+                    if !rt.leadership.is_writable_leader() || rt.is_globally_paused() {
                         continue;
                     }
                     // Check host availability before dispatching to any builder (AA-008: attempt safe
@@ -21916,7 +22424,7 @@ impl AnvilRuntime {
                             rt.prune_pending_builder_questions(&project_id, Some(harness))
                                 .await;
                             let mut span_finished = false;
-                            if !aborted && is_leader {
+                            if !aborted && is_leader && !rt.is_globally_paused() {
                                 let is_paused = rt
                                     .registry()
                                     .get_project(&project_id)
@@ -22381,6 +22889,7 @@ impl AnvilRuntime {
                             });
 
                             if rt.leadership.is_writable_leader()
+                                && !rt.is_globally_paused()
                                 && error_deduper.should_wake(&project_id, &thread_id, &message)
                             {
                                 let is_paused = rt
@@ -22431,7 +22940,7 @@ impl AnvilRuntime {
                 interval.tick().await;
                 loop {
                     interval.tick().await;
-                    if !rt.leadership.is_writable_leader() {
+                    if !rt.leadership.is_writable_leader() || rt.is_globally_paused() {
                         continue;
                     }
                     let Ok(projects) = rt.registry().list_projects().await else {
@@ -22561,7 +23070,7 @@ impl AnvilRuntime {
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     ticker.tick().await;
-                    if !rt.leadership.is_writable_leader() {
+                    if !rt.leadership.is_writable_leader() || rt.is_globally_paused() {
                         continue;
                     }
                     let now_utc = Utc::now();
@@ -22827,7 +23336,7 @@ impl AnvilRuntime {
 
                 loop {
                     ticker.tick().await;
-                    if !rt.leadership.is_writable_leader() {
+                    if !rt.leadership.is_writable_leader() || rt.is_globally_paused() {
                         continue;
                     }
                     let cfg = rt.telemetry_watch_config();
@@ -22890,7 +23399,7 @@ impl AnvilRuntime {
                 let mut stale_sweep_ticks: u32 = 0;
                 loop {
                     ticker.tick().await;
-                    if !rt.leadership.is_writable_leader() {
+                    if !rt.leadership.is_writable_leader() || rt.is_globally_paused() {
                         continue;
                     }
                     let _ = rt.process_due_pending_veto_dispatches(Utc::now()).await;
@@ -22924,6 +23433,10 @@ impl AnvilRuntime {
                 let mut ticker = tokio::time::interval(interval_dur);
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
+                    if rt.is_globally_paused() {
+                        ticker.tick().await;
+                        continue;
+                    }
                     let is_leader = rt.leadership.is_writable_leader();
                     if is_leader {
                         let _ = rt.prune_invalid_workspace_sync_conflicts().await;
@@ -23069,7 +23582,7 @@ impl AnvilRuntime {
                 ticker.tick().await;
                 loop {
                     ticker.tick().await;
-                    if !rt.leadership.is_writable_leader() {
+                    if !rt.leadership.is_writable_leader() || rt.is_globally_paused() {
                         continue;
                     }
                     let report = crate::diagnostics::reconcile_limbo_projects_once(
@@ -23109,7 +23622,7 @@ impl AnvilRuntime {
                 ticker.tick().await;
                 loop {
                     ticker.tick().await;
-                    if !rt.leadership.is_writable_leader() {
+                    if !rt.leadership.is_writable_leader() || rt.is_globally_paused() {
                         continue;
                     }
                     let woken = crate::diagnostics::run_hourly_pm_settlement_sweep(
@@ -23140,7 +23653,7 @@ impl AnvilRuntime {
                 ticker.tick().await;
                 loop {
                     ticker.tick().await;
-                    if !rt.leadership.is_writable_leader() {
+                    if !rt.leadership.is_writable_leader() || rt.is_globally_paused() {
                         continue;
                     }
                     // Continuous zero-LLM Quota Strategist emergency fleet rescue: even when
@@ -24702,6 +25215,9 @@ impl AnvilRuntime {
         &self,
         task: &ScheduledTask,
     ) -> Vec<ProjectId> {
+        if self.is_globally_paused() {
+            return Vec::new();
+        }
         if task.is_global() {
             return self
                 .registry()
@@ -24726,6 +25242,11 @@ impl AnvilRuntime {
         task_id: &str,
         trigger_reason: &str,
     ) -> std::result::Result<(ScheduledTask, Vec<String>, Vec<String>), String> {
+        if self.is_globally_paused() {
+            return Err(
+                "daemon is globally paused; resume all before firing scheduled tasks".to_string(),
+            );
+        }
         let Some(mut task) = self
             .registry()
             .get_scheduled_task(task_id)
@@ -25230,7 +25751,7 @@ impl AnvilRuntime {
     /// Fire any configured `AgentTrigger::OnStackDrained` Event Listeners when a project's
     /// active + queued work stack is completely drained AND all open leases are settled/released.
     async fn check_stack_drained_listeners(&self, project_id: &ProjectId) {
-        if !self.leadership.is_writable_leader() {
+        if !self.leadership.is_writable_leader() || self.is_globally_paused() {
             return;
         }
         let Ok(Some(proj)) = self.registry().get_project(project_id).await else {
@@ -26082,7 +26603,8 @@ pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
         | ClientRequest::GetVoiceConfig
         | ClientRequest::GetVoiceAgenda
         | ClientRequest::ListVoiceCalls { .. }
-        | ClientRequest::GetPushStatus => AuthScope::View,
+        | ClientRequest::GetPushStatus
+        | ClientRequest::GetGlobalPause => AuthScope::View,
 
         // Interactive execution operations
         ClientRequest::SendMessage { .. }
@@ -26108,6 +26630,8 @@ pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
         | ClientRequest::RerouteWork { .. }
         | ClientRequest::WriteKbDoc { .. }
         | ClientRequest::SetBuilderPaused { .. }
+        | ClientRequest::PauseAll { .. }
+        | ClientRequest::ResumeAll
         | ClientRequest::SetProjectMachineLock { .. }
         | ClientRequest::SetProjectFocusOrder { .. }
         | ClientRequest::SetBuilderHarness { .. }
@@ -26278,6 +26802,8 @@ pub fn request_requires_leader(req: &ClientRequest) -> bool {
             | ClientRequest::DismissGitRepo { .. }
             | ClientRequest::WriteKbDoc { .. }
             | ClientRequest::SetBuilderPaused { .. }
+            | ClientRequest::PauseAll { .. }
+            | ClientRequest::ResumeAll
             | ClientRequest::SetProjectMachineLock { .. }
             | ClientRequest::SetProjectFocusOrder { .. }
             | ClientRequest::SetBuilderHarness { .. }
@@ -33923,6 +34449,317 @@ mod builder_error_tests {
         assert_eq!(reloaded_timers.get(&(p1, "trier".to_string())), Some(&now));
 
         rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wi56_global_pause_idempotency_persistence_gating_and_requeue_without_cancel() {
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-wi56-global-pause-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make_cfg = |node_id: &str, data_dir: PathBuf| AnvilRuntimeConfig {
+            data_dir: Some(data_dir),
+            database_url: None,
+            node_id: Some(node_id.to_string()),
+            node_label: Some(node_id.to_string()),
+            advertise_addr: None,
+            default_peer_port: 4180,
+            mesh_provider: MeshProviderKind::Static,
+            mesh_tag_or_group: None,
+            static_peers: Vec::new(),
+            failover_policy: FailoverPolicy::Auto,
+            burst_config: BurstConfig::default(),
+            outbound_batch_config: OutboundBatchConfig::default(),
+            checkpoint_interval_secs: 0,
+            enable_live_llm: false,
+            extra_capabilities: Vec::new(),
+            ops_code_policy: crate::ops_code::OpsCodePolicy::default(),
+            sandbox: false,
+            sandbox_root: None,
+            worker_only: false,
+        };
+
+        let rt = AnvilRuntime::start(make_cfg("wi56-leader", dir.clone()))
+            .await
+            .unwrap();
+
+        // Register 3 projects with mixed initial `builder_paused` states.
+        let p_active = ProjectId::new("p-active");
+        let p_paused = ProjectId::new("p-paused");
+        let p_busy = ProjectId::new("p-busy");
+        rt.registry()
+            .register_project(Project::new("p-active", "Active Project"))
+            .await
+            .unwrap();
+        rt.registry()
+            .register_project(Project::new("p-paused", "Individually Paused Project"))
+            .await
+            .unwrap();
+        rt.registry()
+            .register_project(Project::new("p-busy", "Busy Builder Project"))
+            .await
+            .unwrap();
+        rt.registry().set_builder_paused(&p_paused, true).await.unwrap();
+
+        // Enqueue work on `p-active` (stays queued) and active leased work on `p-busy`.
+        let wi_active_proj = rt
+            .registry()
+            .enqueue(
+                &p_active,
+                NewWorkItem::new("Queued task on active", "Run queued task"),
+            )
+            .await
+            .unwrap();
+        let wi_busy = rt
+            .registry()
+            .enqueue(
+                &p_busy,
+                NewWorkItem::new("In-flight builder task", "Run active task"),
+            )
+            .await
+            .unwrap();
+        rt.registry()
+            .store()
+            .activate_next_work(&p_busy)
+            .await
+            .unwrap();
+        let mut active_lease = StackLease::new(
+            "lease-wi56-busy",
+            p_busy.clone(),
+            "thread-wi56",
+            WorkerId::local(),
+            HarnessKind::Agy,
+            1,
+            vec![wi_busy.id.clone()],
+        );
+        active_lease.state = LeaseState::Active;
+        rt.registry().upsert_lease(active_lease.clone()).await.unwrap();
+
+        // Register a scheduled task on `p-active` + an active Global Goal & PendingVeto dispatch.
+        let sched = rt
+            .registry()
+            .upsert_scheduled_task(ScheduledTask::new_interval(
+                "p-active",
+                "Periodic check",
+                "Check repo",
+                300,
+                ScheduleTarget::PingProject,
+            ))
+            .await
+            .unwrap();
+        let goal = weekly_review_goal(&rt);
+        let dispatch = GoalDispatchDto {
+            id: "disp-wi56".to_string(),
+            goal_id: goal.id.clone(),
+            goal_title: goal.title.clone(),
+            project_id: "p-active".to_string(),
+            title: "Goal dispatch".to_string(),
+            prompt: "Run verification".to_string(),
+            provider: "google-ai-ultra".to_string(),
+            window_id: None,
+            required_harness: "agy".to_string(),
+            required_model: Some("gemini-4-neon-xhigh".to_string()),
+            rationale: "Idle headroom".to_string(),
+            status: GoalDispatchStatus::PendingVeto,
+            created_at: Utc::now(),
+            execute_at: Some(Utc::now() + chrono::Duration::seconds(60)),
+            dispatched_at: None,
+            resolved_at: None,
+            resolution_note: None,
+            signal_id: None,
+            work_item_id: None,
+            remaining_percent_at_plan: None,
+            reset_after_secs_at_plan: None,
+            pacing_mode: None,
+            urgency_score: None,
+            entropy_posture: None,
+            pm_outcome: None,
+            dispatch_mode: QuotaDispatchMode::default(),
+            target_agent_profile_id: None,
+            origin: Some(GoalDispatchOrigin::GoalDirector),
+        };
+        rt.store().upsert_goal_dispatch(&dispatch).unwrap();
+
+        // 1. Activate Global Pause All.
+        let pause_res = rt
+            .pause_all(Some("cooling laptop".to_string()), Some("operator".to_string()), true)
+            .await
+            .unwrap();
+        assert!(pause_res.changed);
+        assert!(pause_res.state.global_paused);
+        assert!(pause_res.state.paused_at.is_some());
+        assert_eq!(pause_res.state.reason.as_deref(), Some("cooling laptop"));
+        assert_eq!(pause_res.state.prior_project_paused.get("p-active"), Some(&false));
+        assert_eq!(pause_res.state.prior_project_paused.get("p-paused"), Some(&true));
+        assert_eq!(pause_res.state.prior_project_paused.get("p-busy"), Some(&false));
+        assert_eq!(pause_res.projects_affected, 2);
+        assert_eq!(pause_res.leases_released, 1);
+        assert_eq!(pause_res.work_items_requeued, 1);
+        let first_paused_at = pause_res.state.paused_at;
+
+        // All projects must be paused while globally paused.
+        for pid in [&p_active, &p_paused, &p_busy] {
+            assert!(
+                rt.registry()
+                    .get_project(pid)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .properties
+                    .builder_paused,
+                "{pid} must be paused while global pause is active"
+            );
+        }
+
+        // Active work item on `p-busy` MUST be returned cleanly to `Queued` (NEVER canceled/failed),
+        // lease released, and checkpoint captured.
+        let wi_busy_after = rt
+            .registry()
+            .store()
+            .get_work_item(&p_busy, &wi_busy.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(wi_busy_after.status, WorkItemStatus::Queued);
+        assert!(rt.registry().list_active_leases(&p_busy).await.unwrap().is_empty());
+        let checkpoints = rt.store().list_all_execution_checkpoints().unwrap();
+        assert!(
+            checkpoints.iter().any(|c| c.project_id == "p-busy"),
+            "pause_all must capture a recovery checkpoint before releasing active lease"
+        );
+
+        // 2. Verify autonomous & manual dispatch gating while globally paused.
+        assert!(rt.resolve_schedule_target_projects(&sched).await.is_empty());
+        assert!(
+            rt.fire_scheduled_task_now(&sched.id, "test")
+                .await
+                .unwrap_err()
+                .contains("globally paused")
+        );
+        let sweep_val = rt.trigger_goal_director_sweep("test", true, None).await.unwrap();
+        assert_eq!(sweep_val["ran"], false);
+        assert!(
+            rt.execute_goal_dispatch_now(&dispatch.id)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("globally paused")
+        );
+        let feed_frame = rt
+            .execute_request(
+                ClientRequestFrame {
+                    request_id: "req-feed-paused".to_string(),
+                    idempotency_key: None,
+                    request: ClientRequest::TriggerFeeder {
+                        project_id: "p-active".to_string(),
+                    },
+                },
+                true,
+            )
+            .await;
+        assert!(matches!(
+            feed_frame,
+            DaemonWireFrame::Response {
+                ok: false,
+                error: Some(WireError {
+                    code: WireErrorCode::InvalidRequest,
+                    ..
+                }),
+                ..
+            }
+        ));
+
+        // 3. Idempotent second `pause_all` MUST NOT clobber `prior_project_paused` or `paused_at`.
+        let pause_res2 = rt
+            .pause_all(Some("updated reason".to_string()), Some("cli".to_string()), true)
+            .await
+            .unwrap();
+        assert!(!pause_res2.changed);
+        assert_eq!(pause_res2.state.paused_at, first_paused_at);
+        assert_eq!(pause_res2.state.reason.as_deref(), Some("updated reason"));
+        assert_eq!(pause_res2.state.prior_project_paused.get("p-active"), Some(&false));
+        assert_eq!(pause_res2.state.prior_project_paused.get("p-paused"), Some(&true));
+        assert_eq!(pause_res2.state.prior_project_paused.get("p-busy"), Some(&false));
+
+        // 4. Explicit per-project pause changes while globally paused update `prior_project_paused`
+        //    without leaking unpaused execution while global pause remains active.
+        let p_paused_upd = rt.set_project_builder_paused(&p_paused, false).await.unwrap();
+        assert!(
+            p_paused_upd.properties.builder_paused,
+            "project must remain paused until Resume All even after explicit prior-state override"
+        );
+        rt.set_project_builder_paused(&p_busy, true).await.unwrap();
+        let gp_mid = rt.global_pause_state();
+        assert_eq!(gp_mid.prior_project_paused.get("p-active"), Some(&false));
+        assert_eq!(gp_mid.prior_project_paused.get("p-paused"), Some(&false));
+        assert_eq!(gp_mid.prior_project_paused.get("p-busy"), Some(&true));
+
+        // 5. Snapshot export & Follower event replication preserve global pause state.
+        let snap = rt.export_snapshot_inner().await.unwrap();
+        assert!(snap.global_pause.as_ref().is_some_and(|s| s.global_paused));
+
+        // 6. Restart runtime from the same SQLite `data_dir` and verify durable survival.
+        rt.shutdown().await;
+        let rt2 = AnvilRuntime::start(make_cfg("wi56-leader", dir.clone()))
+            .await
+            .unwrap();
+        assert!(rt2.is_globally_paused());
+        let h2 = rt2.health().await;
+        assert!(h2.global_paused);
+        assert_eq!(
+            h2.global_pause.as_ref().and_then(|s| s.reason.as_deref()),
+            Some("updated reason")
+        );
+        assert_eq!(
+            rt2.global_pause_state().prior_project_paused.get("p-busy"),
+            Some(&true)
+        );
+
+        // 7. Resume All restores each project's exact prior `builder_paused` state and preserves all work.
+        let resume_res = rt2.resume_all().await.unwrap();
+        assert!(resume_res.changed);
+        assert!(!resume_res.state.global_paused);
+        assert!(!rt2.is_globally_paused());
+        assert_eq!(resume_res.projects_resumed, 2);
+        assert_eq!(resume_res.projects_kept_paused, 1);
+        assert_eq!(resume_res.projects_woken, 1); // p-active has queued work; p-paused has none; p-busy stayed paused
+
+        assert!(!rt2.registry().get_project(&p_active).await.unwrap().unwrap().properties.builder_paused);
+        assert!(!rt2.registry().get_project(&p_paused).await.unwrap().unwrap().properties.builder_paused);
+        assert!(rt2.registry().get_project(&p_busy).await.unwrap().unwrap().properties.builder_paused);
+
+        // Zero work items canceled or lost!
+        assert_eq!(
+            rt2.registry()
+                .store()
+                .get_work_item(&p_active, &wi_active_proj.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            WorkItemStatus::Queued
+        );
+        assert_eq!(
+            rt2.registry()
+                .store()
+                .get_work_item(&p_busy, &wi_busy.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            WorkItemStatus::Queued
+        );
+        // Scheduler once again resolves unpaused target project.
+        assert_eq!(rt2.resolve_schedule_target_projects(&sched).await, vec![p_active]);
+
+        // Idempotent second `resume_all` is a clean no-op.
+        let resume_res2 = rt2.resume_all().await.unwrap();
+        assert!(!resume_res2.changed);
+
+        rt2.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
