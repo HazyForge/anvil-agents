@@ -140,6 +140,16 @@ pub struct IncrementalSnapshotDelta {
     pub revoked_device_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub device_scopes: BTreeMap<String, Vec<AuthScope>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub project_artifacts_json: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub burst_traces_json: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inbox_dismissals_json: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub watcher_cooldowns_json: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inbox_curation_decisions_json: Vec<serde_json::Value>,
 }
 
 /// On-disk record for an immutable snapshot (full or incremental delta, backward-compatible with legacy full files).
@@ -219,6 +229,16 @@ impl ProfileCatalogStore {
 
         if let Some(ref pdir) = profiles_dir {
             fs::create_dir_all(pdir)?;
+            let corrupt_lock = pdir.join("index.json.corrupt-lock");
+            if corrupt_lock.is_file() {
+                let note = fs::read_to_string(&corrupt_lock).unwrap_or_default();
+                return Err(RuntimeError::Storage(format!(
+                    "profile catalog index is locked due to prior corruption ({}): {} — repair index.json and remove {} before restarting",
+                    corrupt_lock.display(),
+                    note.trim(),
+                    corrupt_lock.display()
+                )));
+            }
             let index_path = pdir.join("index.json");
             if index_path.is_file() {
                 let raw = fs::read_to_string(&index_path).map_err(|e| {
@@ -233,16 +253,26 @@ impl ProfileCatalogStore {
                         profiles = parsed.profiles;
                     }
                     Err(parse_err) => {
-                        // H13: Never silently wipe the profile catalog with an empty `[main]`
-                        // index on corruption! Quarantine the corrupt file and fail closed.
+                        // H1 / H13: Quarantine by COPY (leaving corrupt `index.json` in place!)
+                        // AND write a persistent `.corrupt-lock` sentinel so systemd `Restart=always`
+                        // can NEVER silently bootstrap an empty `[main]` catalog and wipe profiles.
                         let ts = Utc::now().timestamp();
                         let quarantine = pdir.join(format!("index.json.corrupt.{ts}"));
-                        let _ = fs::rename(&index_path, &quarantine);
+                        let _ = fs::copy(&index_path, &quarantine);
                         let _ = anvil_protocol::sync_parent_dir(&quarantine);
+                        let _ = anvil_protocol::atomic_write_file(
+                            &corrupt_lock,
+                            format!(
+                                "quarantined={} parse_error={parse_err}\n",
+                                quarantine.display()
+                            )
+                            .as_bytes(),
+                        );
                         return Err(RuntimeError::Storage(format!(
-                            "corrupt profile catalog index {} quarantined to {}: {parse_err}",
+                            "corrupt profile catalog index {} quarantined by copy to {} (original preserved; {} written): {parse_err}",
                             index_path.display(),
-                            quarantine.display()
+                            quarantine.display(),
+                            corrupt_lock.display()
                         )));
                     }
                 }
@@ -1226,6 +1256,11 @@ pub fn build_empty_snapshot(
         completion_notifications_json: Vec::new(),
         revoked_device_ids: Vec::new(),
         device_scopes: BTreeMap::new(),
+        project_artifacts_json: Vec::new(),
+        burst_traces_json: Vec::new(),
+        inbox_dismissals_json: Vec::new(),
+        watcher_cooldowns_json: Vec::new(),
+        inbox_curation_decisions_json: Vec::new(),
     }
 }
 
@@ -1338,6 +1373,11 @@ fn build_incremental_delta(
         completion_notifications_json: next.completion_notifications_json.clone(),
         revoked_device_ids: next.revoked_device_ids.clone(),
         device_scopes: next.device_scopes.clone(),
+        project_artifacts_json: next.project_artifacts_json.clone(),
+        burst_traces_json: next.burst_traces_json.clone(),
+        inbox_dismissals_json: next.inbox_dismissals_json.clone(),
+        watcher_cooldowns_json: next.watcher_cooldowns_json.clone(),
+        inbox_curation_decisions_json: next.inbox_curation_decisions_json.clone(),
     })
 }
 
@@ -1399,6 +1439,11 @@ fn apply_incremental_delta(
         completion_notifications_json: delta.completion_notifications_json,
         revoked_device_ids: delta.revoked_device_ids,
         device_scopes: delta.device_scopes,
+        project_artifacts_json: delta.project_artifacts_json,
+        burst_traces_json: delta.burst_traces_json,
+        inbox_dismissals_json: delta.inbox_dismissals_json,
+        watcher_cooldowns_json: delta.watcher_cooldowns_json,
+        inbox_curation_decisions_json: delta.inbox_curation_decisions_json,
     })
 }
 
@@ -1835,14 +1880,20 @@ mod tests {
 
         let err = ProfileCatalogStore::open(Some(&dir))
             .err()
-            .expect("H13: corrupt profiles/index.json must fail closed");
+            .expect("H1/H13: corrupt profiles/index.json must fail closed");
         assert!(
             err.to_string().contains("quarantined"),
             "expected quarantine error message, got: {err}"
         );
+        // Phase D H1: corrupt file MUST remain in place (quarantine by copy) AND drop a persistent
+        // `.corrupt-lock` sentinel so systemd `Restart=always` never initializes an empty catalog!
         assert!(
-            !index_path.exists(),
-            "H13: corrupt index.json must be moved to quarantine, not overwritten with [main]"
+            index_path.exists(),
+            "H1: corrupt index.json must remain in place after quarantine copy"
+        );
+        assert!(
+            pdir.join("index.json.corrupt-lock").exists(),
+            "H1: index.json.corrupt-lock sentinel must be created"
         );
         let quarantined: Vec<String> = fs::read_dir(&pdir)
             .unwrap()
@@ -1853,11 +1904,27 @@ mod tests {
         assert_eq!(
             quarantined.len(),
             1,
-            "H13: exactly one index.json.corrupt.<ts> quarantine file must exist"
+            "H1: exactly one index.json.corrupt.<ts> quarantine copy must exist"
         );
         assert_eq!(
             fs::read_to_string(pdir.join(&quarantined[0])).unwrap(),
             "{definitely-not-valid-json"
+        );
+
+        // Second open (simulating systemd Restart=always) MUST STILL fail closed!
+        let second_err = ProfileCatalogStore::open(Some(&dir))
+            .err()
+            .expect("H1: second open after corrupt quarantine MUST still fail closed");
+        assert!(
+            second_err.to_string().contains("corrupt-lock"),
+            "H1: second open must cite corrupt-lock sentinel, got: {second_err}"
+        );
+
+        // Even if someone deletes index.json without removing `.corrupt-lock`, it still fails closed.
+        let _ = fs::remove_file(&index_path);
+        assert!(
+            ProfileCatalogStore::open(Some(&dir)).is_err(),
+            "H1: open must fail closed while corrupt-lock exists"
         );
         let _ = fs::remove_dir_all(&dir);
     }

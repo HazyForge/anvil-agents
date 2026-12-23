@@ -160,11 +160,17 @@ CREATE TABLE IF NOT EXISTS project_artifacts (
     artifact_json TEXT NOT NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
+    purged_at TEXT,
     PRIMARY KEY (project_id, artifact_id)
 );
+ALTER TABLE project_artifacts ADD COLUMN IF NOT EXISTS purged_at TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_project_artifacts_created
     ON project_artifacts (project_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_project_artifacts_purged
+    ON project_artifacts (project_id, purged_at, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_project_leases_closed_updated
+    ON project_leases (project_id, state, updated_at DESC);
 
 CREATE INDEX IF NOT EXISTS idx_work_items_stack
     ON work_items (project_id, status, priority DESC, seq ASC);
@@ -242,6 +248,7 @@ impl PostgresProjectStore {
         schedules: &[ScheduledTask],
         contexts: &[ComposableContext],
         watermarks: &[(String, String)],
+        artifacts: &[ProjectArtifact],
     ) -> Result<()> {
         for table in [
             "projects",
@@ -612,6 +619,33 @@ impl PostgresProjectStore {
             .map_err(pg_err)?;
         }
 
+        // C7: Restore `project_artifacts` inside the same ACID transaction so profile switches
+        // and snapshot restores never wipe artifact metadata.
+        for artifact in artifacts {
+            let json = serde_json::to_string(artifact)?;
+            let created_str = format_ts(&artifact.created_at);
+            let updated_str = format_ts(&artifact.updated_at);
+            let purged_str = artifact.purged_at.as_ref().map(format_ts);
+            tx.execute(
+                "INSERT INTO project_artifacts (project_id, artifact_id, artifact_json, created_at, updated_at, purged_at)
+                 VALUES ($1, $2, $3, $4, $5, $6)
+                 ON CONFLICT (project_id, artifact_id) DO UPDATE SET
+                   artifact_json = EXCLUDED.artifact_json,
+                   updated_at = EXCLUDED.updated_at,
+                   purged_at = EXCLUDED.purged_at",
+                &[
+                    &artifact.project_id.as_str(),
+                    &artifact.id.as_str(),
+                    &json,
+                    &created_str,
+                    &updated_str,
+                    &purged_str,
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+        }
+
         Ok(())
     }
 }
@@ -861,9 +895,17 @@ impl ProjectStore for PostgresProjectStore {
             return Err(ProjectError::ProjectNotFound(lease.project_id.to_string()));
         };
         let props_json: String = props_row.get(0);
-        let default_ws_path: Option<String> = serde_json::from_str::<ProjectProperties>(&props_json)
-            .ok()
-            .and_then(|p| p.git_repo.as_acquired().map(|b| b.path.clone()));
+        // M8: Fail closed on corrupt `properties_json` inside lease conflict validation.
+        let parsed_props: ProjectProperties = serde_json::from_str(&props_json).map_err(|e| {
+            ProjectError::Store(format!(
+                "corrupt projects.properties_json for '{}': {e}",
+                lease.project_id
+            ))
+        })?;
+        let default_ws_path: Option<String> = parsed_props
+            .git_repo
+            .as_acquired()
+            .map(|b| b.path.clone());
 
         let mut displaced: Vec<StackLease> = Vec::new();
         if lease.state.is_open() {
@@ -2505,19 +2547,22 @@ impl ProjectStore for PostgresProjectStore {
         let json = serde_json::to_string(artifact)?;
         let created_str = format_ts(&artifact.created_at);
         let updated_str = format_ts(&artifact.updated_at);
+        let purged_str = artifact.purged_at.as_ref().map(format_ts);
         client
             .execute(
-                "INSERT INTO project_artifacts (project_id, artifact_id, artifact_json, created_at, updated_at)
-                 VALUES ($1, $2, $3, $4, $5)
+                "INSERT INTO project_artifacts (project_id, artifact_id, artifact_json, created_at, updated_at, purged_at)
+                 VALUES ($1, $2, $3, $4, $5, $6)
                  ON CONFLICT (project_id, artifact_id) DO UPDATE SET
                    artifact_json = EXCLUDED.artifact_json,
-                   updated_at = EXCLUDED.updated_at",
+                   updated_at = EXCLUDED.updated_at,
+                   purged_at = EXCLUDED.purged_at",
                 &[
                     &artifact.project_id.as_str(),
                     &artifact.id.as_str(),
                     &json,
                     &created_str,
                     &updated_str,
+                    &purged_str,
                 ],
             )
             .await
@@ -2552,22 +2597,33 @@ impl ProjectStore for PostgresProjectStore {
         limit: usize,
     ) -> Result<Vec<ProjectArtifact>> {
         let client = self.pool.get().await.map_err(pool_err)?;
+        let purged_clause = if include_purged {
+            "TRUE"
+        } else {
+            "purged_at IS NULL"
+        };
+        let limit_clause = if limit > 0 {
+            format!(" LIMIT {}", limit as i64)
+        } else {
+            String::new()
+        };
         let rows = if let Some(pid) = project_id {
+            let sql = format!(
+                "SELECT artifact_json FROM project_artifacts
+                 WHERE project_id = $1 AND {purged_clause}
+                 ORDER BY created_at DESC, artifact_id ASC{limit_clause}"
+            );
             client
-                .query(
-                    "SELECT artifact_json FROM project_artifacts WHERE project_id = $1 ORDER BY created_at DESC, artifact_id ASC",
-                    &[&pid.as_str()],
-                )
+                .query(&sql, &[&pid.as_str()])
                 .await
                 .map_err(pg_err)?
         } else {
-            client
-                .query(
-                    "SELECT artifact_json FROM project_artifacts ORDER BY created_at DESC, artifact_id ASC",
-                    &[],
-                )
-                .await
-                .map_err(pg_err)?
+            let sql = format!(
+                "SELECT artifact_json FROM project_artifacts
+                 WHERE {purged_clause}
+                 ORDER BY created_at DESC, artifact_id ASC{limit_clause}"
+            );
+            client.query(&sql, &[]).await.map_err(pg_err)?
         };
         let mut out = Vec::new();
         for row in rows {
@@ -2578,10 +2634,73 @@ impl ProjectStore for PostgresProjectStore {
                 out.push(art);
             }
         }
-        if limit > 0 && out.len() > limit {
-            out.truncate(limit);
-        }
         Ok(out)
+    }
+
+    async fn prune_closed_leases(
+        &self,
+        older_than: chrono::DateTime<chrono::Utc>,
+        max_keep_per_project: usize,
+    ) -> Result<usize> {
+        let cutoff = format_ts(&older_than);
+        let keep = max_keep_per_project.max(1) as i64;
+        let mut client = self.pool.get().await.map_err(pool_err)?;
+        let tx = client.transaction().await.map_err(pg_err)?;
+        let mut deleted = tx
+            .execute(
+                "DELETE FROM project_leases
+                 WHERE state NOT IN ('active', 'negotiating', 'waiting_for_user')
+                   AND updated_at < $1",
+                &[&cutoff],
+            )
+            .await
+            .map_err(pg_err)? as usize;
+        let pid_rows = tx
+            .query(
+                "SELECT DISTINCT project_id FROM project_leases
+                 WHERE state NOT IN ('active', 'negotiating', 'waiting_for_user')",
+                &[],
+            )
+            .await
+            .map_err(pg_err)?;
+        for row in pid_rows {
+            let pid: String = row.get(0);
+            deleted += tx
+                .execute(
+                    "DELETE FROM project_leases
+                     WHERE project_id = $1
+                       AND state NOT IN ('active', 'negotiating', 'waiting_for_user')
+                       AND lease_id NOT IN (
+                           SELECT lease_id FROM project_leases
+                           WHERE project_id = $1
+                             AND state NOT IN ('active', 'negotiating', 'waiting_for_user')
+                           ORDER BY updated_at DESC
+                           LIMIT $2
+                       )",
+                    &[&pid, &keep],
+                )
+                .await
+                .map_err(pg_err)? as usize;
+        }
+        tx.commit().await.map_err(pg_err)?;
+        Ok(deleted)
+    }
+
+    async fn prune_purged_artifacts(
+        &self,
+        older_than: chrono::DateTime<chrono::Utc>,
+    ) -> Result<usize> {
+        let cutoff = format_ts(&older_than);
+        let client = self.pool.get().await.map_err(pool_err)?;
+        let deleted = client
+            .execute(
+                "DELETE FROM project_artifacts
+                 WHERE purged_at IS NOT NULL AND purged_at < $1",
+                &[&cutoff],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(deleted as usize)
     }
 
     async fn delete_artifact(
@@ -2601,16 +2720,27 @@ impl ProjectStore for PostgresProjectStore {
     }
 
     async fn clear_all(&self) -> Result<()> {
-        let client = self.pool.get().await.map_err(pool_err)?;
-        client
-            .execute(
-                "TRUNCATE TABLE projects, project_leases, project_agent_profiles, harness_events,
-                 project_threads, work_item_counters, work_items, scheduled_tasks,
-                 composable_contexts, project_watermarks, project_artifacts",
-                &[],
-            )
-            .await
-            .map_err(pg_err)?;
+        let mut client = self.pool.get().await.map_err(pool_err)?;
+        // L2: Use transactional `DELETE FROM` instead of `TRUNCATE TABLE` to avoid ACCESS EXCLUSIVE locks.
+        let tx = client.transaction().await.map_err(pg_err)?;
+        for table in [
+            "project_artifacts",
+            "project_watermarks",
+            "composable_contexts",
+            "scheduled_tasks",
+            "work_items",
+            "work_item_counters",
+            "project_threads",
+            "harness_events",
+            "project_agent_profiles",
+            "project_leases",
+            "projects",
+        ] {
+            tx.execute(&format!("DELETE FROM {table}"), &[])
+                .await
+                .map_err(pg_err)?;
+        }
+        tx.commit().await.map_err(pg_err)?;
         Ok(())
     }
 }

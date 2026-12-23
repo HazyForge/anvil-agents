@@ -168,6 +168,26 @@ pub trait ProjectStore: Send + Sync {
         Ok(0)
     }
 
+    /// Prune closed (`released`/`aborted`/`superseded`/`expired`) `project_leases` rows older than
+    /// `older_than` while keeping at most `max_keep_per_project` recent closed leases per project (`H4`).
+    async fn prune_closed_leases(
+        &self,
+        older_than: chrono::DateTime<chrono::Utc>,
+        max_keep_per_project: usize,
+    ) -> Result<usize> {
+        let _ = (older_than, max_keep_per_project);
+        Ok(0)
+    }
+
+    /// Delete aged purged `project_artifacts` tombstones whose `purged_at < older_than` (`H4`).
+    async fn prune_purged_artifacts(
+        &self,
+        older_than: chrono::DateTime<chrono::Utc>,
+    ) -> Result<usize> {
+        let _ = older_than;
+        Ok(0)
+    }
+
     /// Run a SQLite WAL checkpoint (`PASSIVE` or `TRUNCATE`) to prevent unbounded `-wal` file growth.
     async fn checkpoint_wal(&self, truncate: bool) -> Result<()> {
         let _ = truncate;

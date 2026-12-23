@@ -595,7 +595,7 @@ impl PeerUpdateManager {
         let mut st = self
             .local_status
             .read()
-            .expect("update status lock")
+            .unwrap_or_else(|e| e.into_inner())
             .clone();
         let (can_rb, rb_sha) = inspect_rollback_backup(&self.install_target);
         st.can_rollback = can_rb;
@@ -610,7 +610,7 @@ impl PeerUpdateManager {
         let (can_rb, rb_sha) = inspect_rollback_backup(&self.install_target);
         status.can_rollback = can_rb;
         status.rollback_sha256 = rb_sha;
-        *self.local_status.write().expect("update status lock") = status.clone();
+        *self.local_status.write().unwrap_or_else(|e| e.into_inner()) = status.clone();
         self.runtime.leadership().set_self_update_status(status);
     }
 
@@ -620,7 +620,7 @@ impl PeerUpdateManager {
             if let Some(action) = self
                 .pending_restart
                 .lock()
-                .expect("pending restart lock")
+                .unwrap_or_else(|e| e.into_inner())
                 .clone()
             {
                 return action;
@@ -633,21 +633,21 @@ impl PeerUpdateManager {
     pub fn take_pending_restart(&self) -> Option<PendingRestartAction> {
         self.pending_restart
             .lock()
-            .expect("pending restart lock")
+            .unwrap_or_else(|e| e.into_inner())
             .take()
     }
 
     pub fn policy(&self) -> ClusterUpdatePolicy {
         self.leader_state
             .lock()
-            .expect("leader rollout lock")
+            .unwrap_or_else(|e| e.into_inner())
             .policy
             .clone()
     }
 
     pub fn update_policy(&self, patch: ClusterUpdatePolicyPatch) -> Result<ClusterUpdatePolicy, String> {
         let updated = {
-            let mut guard = self.leader_state.lock().expect("leader rollout lock");
+            let mut guard = self.leader_state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(v) = patch.auto_update_enabled {
                 guard.policy.auto_update_enabled = v;
             }
@@ -886,7 +886,7 @@ impl PeerUpdateManager {
             .map(|(d, _)| (d.target_triple.clone(), d.clone()))
             .collect();
         let (policy, active_rollout_peer_id, attempts_snapshot) = {
-            let guard = self.leader_state.lock().expect("leader rollout lock");
+            let guard = self.leader_state.lock().unwrap_or_else(|e| e.into_inner());
             (
                 guard.policy.clone(),
                 guard
@@ -1043,7 +1043,7 @@ impl PeerUpdateManager {
         let mut tracked_in_flight_ids: std::collections::HashSet<NodeId> =
             std::collections::HashSet::new();
         {
-            let mut guard = self.leader_state.lock().expect("leader rollout lock");
+            let mut guard = self.leader_state.lock().unwrap_or_else(|e| e.into_inner());
             let active_snapshot: Vec<(NodeId, Instant)> = guard
                 .active_rollout_peers
                 .iter()
@@ -1254,7 +1254,7 @@ impl PeerUpdateManager {
                 let in_cooldown = self
                     .leader_state
                     .lock()
-                    .expect("leader rollout lock")
+                    .unwrap_or_else(|e| e.into_inner())
                     .attempts_by_peer
                     .get(&peer.node_id)
                     .is_some_and(|att| {
@@ -1315,7 +1315,7 @@ impl PeerUpdateManager {
                                 git_sha = %staged.git_sha,
                                 "scheduled drain-safe self-update on peer"
                             );
-                            let mut guard = self.leader_state.lock().expect("leader rollout lock");
+                            let mut guard = self.leader_state.lock().unwrap_or_else(|e| e.into_inner());
                             guard
                                 .active_rollout_peers
                                 .insert(peer.node_id.clone(), Instant::now());
@@ -1350,7 +1350,7 @@ impl PeerUpdateManager {
                             };
                             self.leader_state
                                 .lock()
-                                .expect("leader rollout lock")
+                                .unwrap_or_else(|e| e.into_inner())
                                 .attempts_by_peer
                                 .insert(
                                     peer.node_id.clone(),
@@ -1372,7 +1372,7 @@ impl PeerUpdateManager {
                     let msg = "peer binary predates cluster self-update (HTTP 404); upgrade once manually or via refresh-prod.sh";
                     self.leader_state
                         .lock()
-                        .expect("leader rollout lock")
+                        .unwrap_or_else(|e| e.into_inner())
                         .attempts_by_peer
                         .insert(
                             peer.node_id.clone(),
@@ -1395,7 +1395,7 @@ impl PeerUpdateManager {
                     warn!(peer = %peer.label, "{msg}");
                     self.leader_state
                         .lock()
-                        .expect("leader rollout lock")
+                        .unwrap_or_else(|e| e.into_inner())
                         .attempts_by_peer
                         .insert(
                             peer.node_id.clone(),
@@ -1415,7 +1415,7 @@ impl PeerUpdateManager {
                     let msg = format!("peer apply RPC unreachable: {e}");
                     self.leader_state
                         .lock()
-                        .expect("leader rollout lock")
+                        .unwrap_or_else(|e| e.into_inner())
                         .attempts_by_peer
                         .insert(
                             peer.node_id.clone(),
@@ -1513,7 +1513,7 @@ impl PeerUpdateManager {
             .map_err(|e| format!("decode rollback response: {e}"))?;
         // Disable auto-update cooldown for the rolled-back target so Leader doesn't immediately re-push it!
         if parsed.accepted {
-            let mut guard = self.leader_state.lock().expect("leader rollout lock");
+            let mut guard = self.leader_state.lock().unwrap_or_else(|e| e.into_inner());
             let cur_sha = peer
                 .build
                 .as_ref()
@@ -1882,7 +1882,7 @@ impl PeerUpdateManager {
 
         // Brief pause so the leader/caller sees the `Restarting` status cleanly before socket close.
         tokio::time::sleep(Duration::from_millis(250)).await;
-        *self.pending_restart.lock().expect("pending restart lock") = Some(PendingRestartAction {
+        *self.pending_restart.lock().unwrap_or_else(|e| e.into_inner()) = Some(PendingRestartAction {
             target_bin,
             backup_bin,
             pending_state_file: pending_file,
@@ -1975,7 +1975,7 @@ impl PeerUpdateManager {
         tokio::time::sleep(Duration::from_millis(250)).await;
         let pending_file = updates_dir.join("pending-verify.json");
         let _ = std::fs::remove_file(&pending_file);
-        *self.pending_restart.lock().expect("pending restart lock") = Some(PendingRestartAction {
+        *self.pending_restart.lock().unwrap_or_else(|e| e.into_inner()) = Some(PendingRestartAction {
             target_bin,
             backup_bin,
             pending_state_file: pending_file,
@@ -2740,47 +2740,32 @@ fn load_policy(data_dir: &Path) -> Result<ClusterUpdatePolicy, String> {
 }
 
 fn save_policy(data_dir: &Path, policy: &ClusterUpdatePolicy) -> Result<(), String> {
-    std::fs::create_dir_all(data_dir).map_err(|e| format!("create data_dir: {e}"))?;
     let path = data_dir.join("update-policy.json");
-    let tmp = data_dir.join(format!("update-policy.json.tmp.{}", std::process::id()));
     let bytes = serde_json::to_vec_pretty(policy).map_err(|e| format!("serialize policy: {e}"))?;
-    std::fs::write(&tmp, bytes).map_err(|e| format!("write policy tmp: {e}"))?;
-    std::fs::rename(&tmp, &path).map_err(|e| format!("rename policy: {e}"))?;
-    Ok(())
+    anvil_protocol::atomic_write_file(&path, &bytes)
+        .map_err(|e| format!("atomic write policy {}: {e}", path.display()))
 }
 
 fn write_pending_verify(path: &Path, state: &PendingVerifyState) -> Result<(), String> {
-    if let Some(p) = path.parent() {
-        std::fs::create_dir_all(p).map_err(|e| format!("create updates dir: {e}"))?;
-    }
-    let tmp = path.with_extension("json.tmp");
     let bytes =
         serde_json::to_vec_pretty(state).map_err(|e| format!("serialize pending-verify: {e}"))?;
-    std::fs::write(&tmp, bytes).map_err(|e| format!("write pending-verify tmp: {e}"))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("rename pending-verify: {e}"))?;
-    Ok(())
+    anvil_protocol::atomic_write_file(path, &bytes)
+        .map_err(|e| format!("atomic write pending-verify {}: {e}", path.display()))
 }
 
 fn write_active_trampoline(updates_dir: &Path, rec: &ActiveTrampolineRecord) -> Result<(), String> {
-    std::fs::create_dir_all(updates_dir).map_err(|e| format!("create updates dir: {e}"))?;
     let path = updates_dir.join("active-trampoline.json");
-    let tmp = updates_dir.join("active-trampoline.json.tmp");
     let bytes = serde_json::to_vec_pretty(rec).map_err(|e| format!("serialize trampoline: {e}"))?;
-    std::fs::write(&tmp, bytes).map_err(|e| format!("write trampoline tmp: {e}"))?;
-    std::fs::rename(&tmp, &path).map_err(|e| format!("rename trampoline: {e}"))?;
-    Ok(())
+    anvil_protocol::atomic_write_file(&path, &bytes)
+        .map_err(|e| format!("atomic write trampoline {}: {e}", path.display()))
 }
 
 fn save_last_outcome(data_dir: &Path, outcome: &LastUpdateOutcome) -> Result<(), String> {
-    let dir = data_dir.join("updates");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("create updates dir: {e}"))?;
-    let path = dir.join("last-update-result.json");
-    let tmp = dir.join("last-update-result.json.tmp");
+    let path = data_dir.join("updates").join("last-update-result.json");
     let bytes =
         serde_json::to_vec_pretty(outcome).map_err(|e| format!("serialize last outcome: {e}"))?;
-    std::fs::write(&tmp, bytes).map_err(|e| format!("write last outcome tmp: {e}"))?;
-    std::fs::rename(&tmp, &path).map_err(|e| format!("rename last outcome: {e}"))?;
-    Ok(())
+    anvil_protocol::atomic_write_file(&path, &bytes)
+        .map_err(|e| format!("atomic write last outcome {}: {e}", path.display()))
 }
 
 fn load_last_outcome(data_dir: &Path) -> Option<LastUpdateOutcome> {

@@ -307,3 +307,328 @@ async fn phase3_h11_ws_slow_consumer_bounded_disconnect_and_transport_error_brea
     daemon.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn phase_d_c7_snapshot_preserves_extra_tables_lossless_rollback_and_swap_journal_recovery() {
+    let _env_guard = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = temp_dir("c7-extra-tables-and-journal");
+    let port = free_port();
+    let token = format!("tok-pd-c7-{}", Uuid::new_v4().simple());
+
+    let daemon = DaemonServer::start(standalone_cfg(dir.clone(), "node-pd-c7", port, &token))
+        .await
+        .expect("start standalone daemon");
+    let client = DaemonClient::remote(format!("http://127.0.0.1:{port}"), Some(token.clone()));
+
+    // 1. Seed a project + rows in the 5 previously unexported tables (project_artifacts,
+    //    burst_traces, inbox_dismissals, watcher_cooldowns, inbox_curation_decisions).
+    let resp = client
+        .call(
+            ClientRequest::RegisterProject {
+                id: "proj-c7".into(),
+                name: Some("Project C7".into()),
+                summary: Some("Extra tables test".into()),
+                aliases: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(resp, DaemonWireFrame::Response { ok: true, .. }));
+
+    let now = chrono::Utc::now();
+    let art = anvil_projects::ProjectArtifact {
+        id: "art-c7-1".into(),
+        project_id: anvil_projects::ProjectId::new("proj-c7"),
+        title: "Design Doc".into(),
+        caption: Some("preserved across snapshot".into()),
+        kind: anvil_projects::ArtifactKind::Document,
+        mime_type: "text/markdown".into(),
+        storage_rel_path: "artifacts/design.md".into(),
+        size_bytes: 100,
+        sha256: Some("deadbeef".into()),
+        width: None,
+        height: None,
+        duration_ms: None,
+        source_kind: anvil_projects::ArtifactSourceKind::Operator,
+        source_id: None,
+        backing_project_id: None,
+        work_item_id: None,
+        requested_by_user: false,
+        retention: anvil_projects::ArtifactRetentionPolicy::default(),
+        expires_at: None,
+        purged_at: None,
+        created_at: now,
+        updated_at: now,
+    };
+    daemon.runtime.registry().upsert_artifact(art).await.unwrap();
+    daemon
+        .runtime
+        .store()
+        .upsert_burst_clauses("burst-c7", &[serde_json::json!({"clause": "a"})])
+        .unwrap();
+    daemon
+        .runtime
+        .store()
+        .dismiss_inbox_entry("entry-c7", Some("fp-1"), None, now)
+        .unwrap();
+    daemon
+        .runtime
+        .store()
+        .record_watcher_cooldown("watcher-c7", "scope-c7", "fp-w", 7200, now)
+        .unwrap();
+    let curation = anvil_protocol::InboxCurationRecordDto {
+        entry_id: "cur-c7".into(),
+        fingerprint: "fp-c".into(),
+        decision_kind: anvil_protocol::InboxCurationDecisionKind::Supersede,
+        canonical_entry_id: None,
+        group_key: None,
+        override_title: None,
+        override_summary: None,
+        override_severity: None,
+        operator_brief: None,
+        original_title: Some("Noise".into()),
+        original_category: None,
+        project_id: Some("proj-c7".into()),
+        reason: "deduped".into(),
+        law_id: None,
+        curated_by: "steward".into(),
+        expires_at: None,
+        user_restored: false,
+        created_at: now,
+        updated_at: now,
+    };
+    daemon
+        .runtime
+        .store()
+        .upsert_inbox_curation(&curation)
+        .unwrap();
+
+    // Capture snapshot v1 containing all 5 tables.
+    let snap = daemon
+        .runtime
+        .capture_snapshot(Some("snap-c7-full".into()), None, vec![])
+        .await
+        .expect("capture snap-c7-full");
+
+    // 2. Now add post-snapshot state (including `completion_notifications` & `goal_director_config`)
+    //    and test lossless rollback first!
+    daemon
+        .runtime
+        .store()
+        .record_completion_notification("proj-c7", "wi-1", None, now)
+        .unwrap();
+    let mut custom_gd = daemon.runtime.goal_director_config();
+    custom_gd.veto_window_secs = 77;
+    daemon
+        .runtime
+        .store()
+        .set_meta(
+            "goal_director_config_json",
+            &serde_json::to_string(&custom_gd).unwrap(),
+        )
+        .unwrap();
+
+    // Test lossless rollback: inject fault mid-restore and verify post-snapshot
+    // completion_notifications & goal_director_config survive rollback!
+    unsafe {
+        std::env::set_var("ANVIL_TEST_FAIL_REPLACE_AT_STAGE", "after_daemon_clear");
+    }
+    let fail_res = daemon.runtime.restore_snapshot(&snap.id, false).await;
+    unsafe {
+        std::env::remove_var("ANVIL_TEST_FAIL_REPLACE_AT_STAGE");
+    }
+    assert!(fail_res.is_err(), "C7: injected failure must trigger rollback");
+    assert!(
+        daemon
+            .runtime
+            .store()
+            .has_completion_notification("proj-c7", "wi-1")
+            .unwrap(),
+        "C7: lossless rollback must preserve completion_notifications"
+    );
+    let gd_after_rollback = daemon
+        .runtime
+        .store()
+        .get_meta("goal_director_config_json")
+        .unwrap()
+        .unwrap();
+    assert!(
+        gd_after_rollback.contains("77"),
+        "C7: lossless rollback must preserve goal_director_config_json"
+    );
+
+    // 3. Now perform a clean restore of `snap-c7-full` after wiping runtime via `reset_runtime`,
+    //    verifying all 5 previously unexported tables come back intact!
+    daemon
+        .runtime
+        .reset_runtime()
+        .await
+        .expect("reset runtime fresh");
+    assert!(
+        daemon
+            .runtime
+            .registry()
+            .list_artifacts(None, true, 50)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    daemon
+        .runtime
+        .restore_snapshot(&snap.id, false)
+        .await
+        .expect("restore snap-c7-full");
+
+    let arts_after = daemon
+        .runtime
+        .registry()
+        .list_artifacts(Some(&anvil_projects::ProjectId::new("proj-c7")), true, 50)
+        .await
+        .unwrap();
+    assert_eq!(arts_after.len(), 1, "C7: project_artifacts must survive snapshot restore");
+    assert_eq!(arts_after[0].id, "art-c7-1");
+    assert!(
+        daemon
+            .runtime
+            .store()
+            .list_active_inbox_dismissals(now)
+            .unwrap()
+            .contains_key("entry-c7"),
+        "C7: inbox_dismissals must survive snapshot restore"
+    );
+    assert!(
+        daemon
+            .runtime
+            .store()
+            .list_all_inbox_curations()
+            .unwrap()
+            .iter()
+            .any(|c| c.entry_id == "cur-c7"),
+        "C7: inbox_curation_decisions must survive snapshot restore"
+    );
+    let extra = daemon.runtime.store().export_extra_runtime_rows().unwrap();
+    assert!(
+        extra
+            .burst_traces
+            .iter()
+            .any(|r| r.get("burst_id").and_then(|v| v.as_str()) == Some("burst-c7")),
+        "C7: burst_traces must survive snapshot restore"
+    );
+    assert!(
+        extra
+            .watcher_cooldowns
+            .iter()
+            .any(|r| r.get("watcher_id").and_then(|v| v.as_str()) == Some("watcher-c7")),
+        "C7: watcher_cooldowns must survive snapshot restore"
+    );
+
+    // 4. Verify startup recovery of an interrupted `.restore-swap.json` journal!
+    daemon.shutdown().await;
+    let rollback_dir = dir.join(".restore-rollback-9999");
+    std::fs::create_dir_all(&rollback_dir).unwrap();
+    for rel in [
+        "projects.db",
+        "projects.db-wal",
+        "projects.db-shm",
+        "messages.db",
+        "messages.db-wal",
+        "messages.db-shm",
+    ] {
+        let src = dir.join(rel);
+        if src.exists() {
+            std::fs::copy(&src, rollback_dir.join(rel)).unwrap();
+        }
+    }
+    // Corrupt live projects.db to simulate a mid-swap crash before journal commit.
+    std::fs::write(dir.join("projects.db"), b"corrupt-partial-swap").unwrap();
+    let journal = serde_json::json!({
+        "rollback_dir": ".restore-rollback-9999",
+        "stage": "swapping",
+        "updated_at": chrono::Utc::now().to_rfc3339()
+    });
+    std::fs::write(
+        dir.join(".restore-swap.json"),
+        serde_json::to_vec_pretty(&journal).unwrap(),
+    )
+    .unwrap();
+
+    // Starting a new DaemonServer on `dir` MUST recover from `.restore-swap.json`, restoring
+    // the clean backup `projects.db` and removing the journal!
+    let port2 = free_port();
+    let recovered = DaemonServer::start(standalone_cfg(dir.clone(), "node-pd-c7", port2, &token))
+        .await
+        .expect("C7: daemon startup must recover interrupted .restore-swap.json");
+    assert!(
+        !dir.join(".restore-swap.json").exists(),
+        "C7: .restore-swap.json must be removed after startup recovery"
+    );
+    let client2 = DaemonClient::remote(format!("http://127.0.0.1:{port2}"), Some(token));
+    let projects_recovered = client2.list_projects().await.unwrap();
+    assert!(
+        projects_recovered.iter().any(|p| p.project_id == "proj-c7"),
+        "C7: startup swap-journal recovery must restore projects.db with proj-c7"
+    );
+
+    recovered.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn phase_d_l1_peer_events_consistent_snapshot_and_l4_nonblocking_refresh() {
+    let dir = temp_dir("l1-l4-peer-events");
+    let port = free_port();
+    let token = format!("tok-pd-l1-{}", Uuid::new_v4().simple());
+
+    let daemon = DaemonServer::start(standalone_cfg(dir.clone(), "node-pd-l1", port, &token))
+        .await
+        .expect("start standalone daemon");
+    let client = DaemonClient::remote(format!("http://127.0.0.1:{port}"), Some(token.clone()));
+
+    let resp = client
+        .call(
+            ClientRequest::RegisterProject {
+                id: "proj-l1".into(),
+                name: Some("Project L1".into()),
+                summary: Some("Peer events test".into()),
+                aliases: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(resp, DaemonWireFrame::Response { ok: true, .. }));
+
+    // L1: Call `/v1/peer/events` and verify `head_cursor`, `events`, and `state_epoch` match cleanly.
+    let http = reqwest::Client::new();
+    let peer_resp = http
+        .get(format!("http://127.0.0.1:{port}/v1/peer/events?after_seq=0&limit=50"))
+        .header("x-anvil-cluster-token", &token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(peer_resp.status(), reqwest::StatusCode::OK);
+    let body: anvil_protocol::PeerEventsResponse = peer_resp.json().await.unwrap();
+    assert!(body.head_cursor.seq >= 1);
+    assert!(!body.events.is_empty());
+    assert_eq!(
+        body.events.last().unwrap().cursor.seq,
+        body.head_cursor.seq,
+        "L1: head_cursor and events queried together must agree"
+    );
+
+    // L4: Concurrent stale non-blocking quota/resource refresh calls must not deadlock or panic.
+    let (r1, r2, r3, r4) = tokio::join!(
+        daemon.runtime.inspect_subscription_quotas_nonblocking(),
+        daemon.runtime.inspect_subscription_quotas_nonblocking(),
+        daemon.runtime.inspect_node_resources_cached(Duration::from_secs(0)),
+        daemon.runtime.inspect_node_resources_cached(Duration::from_secs(0)),
+    );
+    assert!(r1.cached);
+    assert!(r2.cached);
+    assert!(!r3.nodes.is_empty());
+    assert!(!r4.nodes.is_empty());
+
+    daemon.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

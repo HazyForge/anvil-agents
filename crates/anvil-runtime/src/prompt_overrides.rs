@@ -384,16 +384,6 @@ impl PromptOverrideManager {
         let persist_res: Result<(), String> = (|| {
             let _g = store_lock().lock().unwrap_or_else(|e| e.into_inner());
             let dto_clone = dto.clone();
-            self.store
-                .update_meta_json_tx::<BTreeMap<String, PromptOverrideDto>, _, _>(
-                    META_PROMPT_OVERRIDES_JSON,
-                    |active| {
-                        active.insert(pid.to_string(), dto_clone);
-                        Ok((true, ()))
-                    },
-                )
-                .map_err(|e| format!("failed persisting prompt overrides: {e}"))?;
-
             let rev = PromptOverrideRevisionDto {
                 revision_id: format!(
                     "prv-{}",
@@ -408,16 +398,24 @@ impl PromptOverrideManager {
                 evidence: evidence.clone(),
                 created_at: now,
             };
+            // H5: Persist both active overrides and revision history inside ONE Immediate tx.
             self.store
-                .update_meta_json_tx::<Vec<PromptOverrideRevisionDto>, _, _>(
+                .update_meta_json_pair_tx::<
+                    BTreeMap<String, PromptOverrideDto>,
+                    Vec<PromptOverrideRevisionDto>,
+                    _,
+                    _,
+                >(
+                    META_PROMPT_OVERRIDES_JSON,
                     META_PROMPT_REVISIONS_JSON,
-                    |revisions| {
+                    |active, revisions| {
+                        active.insert(pid.to_string(), dto_clone);
                         revisions.insert(0, rev);
                         revisions.truncate(MAX_PROMPT_REVISIONS);
-                        Ok((true, ()))
+                        Ok((true, true, ()))
                     },
                 )
-                .map_err(|e| format!("failed persisting prompt revisions: {e}"))?;
+                .map_err(|e| format!("failed persisting prompt overrides + revisions: {e}"))?;
             Ok(())
         })();
         if let Err(err) = persist_res {
@@ -544,16 +542,6 @@ impl PromptOverrideManager {
         let next_version = existing.as_ref().map(|e| e.version + 1).unwrap_or(1);
         let persist_res: Result<(), String> = (|| {
             let _g = store_lock().lock().unwrap_or_else(|e| e.into_inner());
-            self.store
-                .update_meta_json_tx::<BTreeMap<String, PromptOverrideDto>, _, _>(
-                    META_PROMPT_OVERRIDES_JSON,
-                    |active| {
-                        let existed = active.remove(pid).is_some();
-                        Ok((existed, ()))
-                    },
-                )
-                .map_err(|e| format!("failed persisting prompt override revert: {e}"))?;
-
             let rev = PromptOverrideRevisionDto {
                 revision_id: format!(
                     "prv-{}",
@@ -568,16 +556,24 @@ impl PromptOverrideManager {
                 evidence: None,
                 created_at: now,
             };
+            // H5: Persist both override removal and revision record inside ONE Immediate tx.
             self.store
-                .update_meta_json_tx::<Vec<PromptOverrideRevisionDto>, _, _>(
+                .update_meta_json_pair_tx::<
+                    BTreeMap<String, PromptOverrideDto>,
+                    Vec<PromptOverrideRevisionDto>,
+                    _,
+                    _,
+                >(
+                    META_PROMPT_OVERRIDES_JSON,
                     META_PROMPT_REVISIONS_JSON,
-                    |revisions| {
+                    |active, revisions| {
+                        let existed = active.remove(pid).is_some();
                         revisions.insert(0, rev);
                         revisions.truncate(MAX_PROMPT_REVISIONS);
-                        Ok((true, ()))
+                        Ok((existed, true, ()))
                     },
                 )
-                .map_err(|e| format!("failed persisting prompt revision revert: {e}"))?;
+                .map_err(|e| format!("failed persisting prompt override revert: {e}"))?;
             Ok(())
         })();
         if let Err(err) = persist_res {

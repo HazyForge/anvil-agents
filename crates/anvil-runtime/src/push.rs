@@ -543,13 +543,16 @@ impl InboxPushCoordinator {
                 .iter()
                 .map(|e| (e.id.clone(), effective_entry_fingerprint(e)))
                 .collect();
-            if let Err(err) = runtime.store().record_push_receipts(device_id, &pairs) {
-                warn!(device_id = %device_id, "failed seeding initial inbox push receipts: {err}");
-            }
             let badge = inbox.total_count as u32;
-            let _ = runtime
-                .store()
-                .record_push_delivery_result(device_id, None, None, false, Some(badge));
+            let store = Arc::clone(runtime.store());
+            let did = device_id.to_string();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Err(err) = store.record_push_receipts(&did, &pairs) {
+                    warn!(device_id = %did, "failed seeding initial inbox push receipts: {err}");
+                }
+                let _ = store.record_push_delivery_result(&did, None, None, false, Some(badge));
+            })
+            .await;
         }
     }
 
@@ -562,8 +565,13 @@ impl InboxPushCoordinator {
         if !self.is_apns_configured() {
             return;
         }
-        let devices = match runtime.store().list_push_devices(false) {
-            Ok(d) if !d.is_empty() => d,
+        let store = Arc::clone(runtime.store());
+        let devices = match tokio::task::spawn_blocking(move || store.list_push_devices(false))
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+        {
+            Some(d) if !d.is_empty() => d,
             _ => return,
         };
         let inbox = match runtime.get_execution_inbox().await {
@@ -581,23 +589,39 @@ impl InboxPushCoordinator {
                 continue;
             }
 
-            let mut fresh_entries: Vec<&InboxEntryDto> = Vec::new();
-            for entry in &inbox.entries {
-                if !device
-                    .preferences
-                    .matches_inbox_item(entry.category, entry.severity)
-                {
-                    continue;
+            let candidates: Vec<(usize, String, String)> = inbox
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| {
+                    device
+                        .preferences
+                        .matches_inbox_item(entry.category, entry.severity)
+                })
+                .map(|(idx, entry)| (idx, entry.id.clone(), effective_entry_fingerprint(entry)))
+                .collect();
+
+            let store = Arc::clone(runtime.store());
+            let did = device.device_id.clone();
+            let fresh_indices = tokio::task::spawn_blocking(move || {
+                let mut out = Vec::new();
+                for (idx, entry_id, fp) in candidates {
+                    let already_sent = store
+                        .has_push_receipt(&did, &entry_id, &fp)
+                        .unwrap_or(false);
+                    if !already_sent {
+                        out.push(idx);
+                    }
                 }
-                let fp = effective_entry_fingerprint(entry);
-                let already_sent = runtime
-                    .store()
-                    .has_push_receipt(&device.device_id, &entry.id, &fp)
-                    .unwrap_or(false);
-                if !already_sent {
-                    fresh_entries.push(entry);
-                }
-            }
+                out
+            })
+            .await
+            .unwrap_or_default();
+
+            let fresh_entries: Vec<&InboxEntryDto> = fresh_indices
+                .into_iter()
+                .filter_map(|idx| inbox.entries.get(idx))
+                .collect();
 
             if !fresh_entries.is_empty() {
                 let (payload, priority, collapse_id) =
@@ -610,16 +634,19 @@ impl InboxPushCoordinator {
                         .iter()
                         .map(|e| (e.id.clone(), effective_entry_fingerprint(e)))
                         .collect();
-                    let _ = runtime
-                        .store()
-                        .record_push_receipts(&device.device_id, &pairs);
-                    let _ = runtime.store().record_push_delivery_result(
-                        &device.device_id,
-                        Some(Utc::now()),
-                        None,
-                        false,
-                        Some(open_count),
-                    );
+                    let store = Arc::clone(runtime.store());
+                    let did = device.device_id.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = store.record_push_receipts(&did, &pairs);
+                        let _ = store.record_push_delivery_result(
+                            &did,
+                            Some(Utc::now()),
+                            None,
+                            false,
+                            Some(open_count),
+                        );
+                    })
+                    .await;
                     info!(
                         device_id = %device.device_id,
                         count = fresh_entries.len(),
@@ -635,13 +662,20 @@ impl InboxPushCoordinator {
                         invalidate = outcome.invalidate_token,
                         "APNs inbox push failed"
                     );
-                    let _ = runtime.store().record_push_delivery_result(
-                        &device.device_id,
-                        None,
-                        outcome.error_message.as_deref(),
-                        outcome.invalidate_token,
-                        None,
-                    );
+                    let store = Arc::clone(runtime.store());
+                    let did = device.device_id.clone();
+                    let err_msg = outcome.error_message.clone();
+                    let invalidate = outcome.invalidate_token;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = store.record_push_delivery_result(
+                            &did,
+                            None,
+                            err_msg.as_deref(),
+                            invalidate,
+                            None,
+                        );
+                    })
+                    .await;
                 }
             } else if device
                 .last_badge_count
@@ -669,21 +703,32 @@ impl InboxPushCoordinator {
                     )
                     .await;
                 if outcome.delivered {
-                    let _ = runtime.store().record_push_delivery_result(
-                        &device.device_id,
-                        None,
-                        None,
-                        false,
-                        Some(open_count),
-                    );
+                    let store = Arc::clone(runtime.store());
+                    let did = device.device_id.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = store.record_push_delivery_result(
+                            &did,
+                            None,
+                            None,
+                            false,
+                            Some(open_count),
+                        );
+                    })
+                    .await;
                 } else if outcome.invalidate_token {
-                    let _ = runtime.store().record_push_delivery_result(
-                        &device.device_id,
-                        None,
-                        outcome.error_message.as_deref(),
-                        true,
-                        None,
-                    );
+                    let store = Arc::clone(runtime.store());
+                    let did = device.device_id.clone();
+                    let err_msg = outcome.error_message.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = store.record_push_delivery_result(
+                            &did,
+                            None,
+                            err_msg.as_deref(),
+                            true,
+                            None,
+                        );
+                    })
+                    .await;
                 }
             }
         }
@@ -701,9 +746,14 @@ impl InboxPushCoordinator {
         if !runtime.leadership().is_writable_leader() || !self.is_apns_configured() {
             return;
         }
-        let devices = match runtime.store().list_push_devices(false) {
-            Ok(d) => d,
-            Err(_) => return,
+        let store = Arc::clone(runtime.store());
+        let devices = match tokio::task::spawn_blocking(move || store.list_push_devices(false))
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+        {
+            Some(d) => d,
+            None => return,
         };
         let opted_in: Vec<StoredPushDevice> = devices
             .into_iter()
@@ -736,13 +786,25 @@ impl InboxPushCoordinator {
             let outcome = self
                 .send_raw_to_device(&device, &payload, "alert", 10, Some(message_id))
                 .await;
-            let _ = runtime.store().record_push_delivery_result(
-                &device.device_id,
-                if outcome.delivered { Some(Utc::now()) } else { None },
-                outcome.error_message.as_deref(),
-                outcome.invalidate_token,
-                None,
-            );
+            let store = Arc::clone(runtime.store());
+            let did = device.device_id.clone();
+            let delivered_at = if outcome.delivered {
+                Some(Utc::now())
+            } else {
+                None
+            };
+            let err_msg = outcome.error_message.clone();
+            let invalidate = outcome.invalidate_token;
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = store.record_push_delivery_result(
+                    &did,
+                    delivered_at,
+                    err_msg.as_deref(),
+                    invalidate,
+                    None,
+                );
+            })
+            .await;
         }
     }
 
@@ -759,18 +821,24 @@ impl InboxPushCoordinator {
                 "APNs is not configured on the Leader daemon yet. Run `anvil-agentd push configure-apns --key-id <KEY_ID> --team-id <TEAM_ID> --key-file <AuthKey.p8>` first.".to_string(),
             ));
         }
-        let targets: Vec<StoredPushDevice> = if let Some(did) = device_id.filter(|s| !s.trim().is_empty()) {
-            match runtime.store().get_push_device(did)? {
-                Some(d) => vec![d],
-                None => {
-                    return Err(RuntimeError::NotFound(format!(
+        let store = Arc::clone(runtime.store());
+        let requested_did = device_id
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string);
+        let targets: Vec<StoredPushDevice> = tokio::task::spawn_blocking(move || {
+            if let Some(did) = requested_did {
+                match store.get_push_device(&did)? {
+                    Some(d) => Ok(vec![d]),
+                    None => Err(RuntimeError::NotFound(format!(
                         "no registered push token found for device '{did}'"
-                    )));
+                    ))),
                 }
+            } else {
+                store.list_push_devices(false)
             }
-        } else {
-            runtime.store().list_push_devices(false)?
-        };
+        })
+        .await
+        .map_err(|e| RuntimeError::Internal(format!("push device query worker aborted: {e}")))??;
 
         if targets.is_empty() {
             return Err(RuntimeError::InvalidArgument(
@@ -829,28 +897,37 @@ impl InboxPushCoordinator {
             let outcome = self
                 .send_raw_to_device(device, &payload, "alert", 10, Some("anvil-test-push"))
                 .await;
+            let store = Arc::clone(runtime.store());
+            let did = device.device_id.clone();
             if outcome.delivered {
                 delivered += 1;
-                let _ = runtime.store().record_push_delivery_result(
-                    &device.device_id,
-                    Some(Utc::now()),
-                    None,
-                    false,
-                    Some(open_count),
-                );
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = store.record_push_delivery_result(
+                        &did,
+                        Some(Utc::now()),
+                        None,
+                        false,
+                        Some(open_count),
+                    );
+                })
+                .await;
             } else {
                 let err_txt = outcome
                     .error_message
                     .clone()
                     .unwrap_or_else(|| "unknown APNs error".to_string());
                 errors.push(format!("{} ({}): {err_txt}", device.device_label, device.device_id));
-                let _ = runtime.store().record_push_delivery_result(
-                    &device.device_id,
-                    None,
-                    Some(&err_txt),
-                    outcome.invalidate_token,
-                    None,
-                );
+                let invalidate = outcome.invalidate_token;
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = store.record_push_delivery_result(
+                        &did,
+                        None,
+                        Some(&err_txt),
+                        invalidate,
+                        None,
+                    );
+                })
+                .await;
             }
         }
 

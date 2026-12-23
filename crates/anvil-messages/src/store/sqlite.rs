@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::error::{MessageError, Result};
 use crate::store::{
@@ -61,18 +61,33 @@ impl SqliteHistoryStore {
         Self::init(conn)
     }
 
-    fn init(conn: Connection) -> Result<Self> {
+    fn init(mut conn: Connection) -> Result<Self> {
+        // M7: Set busy_timeout BEFORE journal_mode = WAL so concurrent openers don't fail immediately.
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;",
+            "PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;",
         )
         .map_err(sqlite_err)?;
         conn.execute_batch(SCHEMA_SQL).map_err(sqlite_err)?;
 
         // Non-destructive migration for pre-existing `messages.db` files created before `destination`.
-        let _ = conn.execute(
-            "ALTER TABLE history_messages ADD COLUMN destination TEXT NOT NULL DEFAULT 'local_chat'",
-            [],
-        );
+        let has_dest_col: bool = {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(history_messages)")
+                .map_err(sqlite_err)?;
+            let names: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(sqlite_err)?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(sqlite_err)?;
+            names.iter().any(|n| n.eq_ignore_ascii_case("destination"))
+        };
+        if !has_dest_col {
+            conn.execute(
+                "ALTER TABLE history_messages ADD COLUMN destination TEXT NOT NULL DEFAULT 'local_chat'",
+                [],
+            )
+            .map_err(sqlite_err)?;
+        }
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_history_messages_dest_seq
                  ON history_messages (destination, seq DESC);",
@@ -80,7 +95,7 @@ impl SqliteHistoryStore {
         .map_err(sqlite_err)?;
 
         // Backfill `destination` from `metadata_json` for any legacy rows whose destination differs.
-        backfill_destinations(&conn)?;
+        backfill_destinations(&mut conn)?;
 
         // Enable SQLite FTS5 full-text search index over `history_messages.content` if compiled in.
         let fts_enabled = init_fts5_index(&conn);
@@ -108,36 +123,43 @@ impl SqliteHistoryStore {
     }
 }
 
-fn backfill_destinations(conn: &Connection) -> Result<()> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT seq, metadata_json FROM history_messages
-             WHERE destination = 'local_chat' AND metadata_json LIKE '%destination%'",
-        )
+fn backfill_destinations(conn: &mut Connection) -> Result<()> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sqlite_err)?;
-    let rows = stmt
-        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
-        .map_err(sqlite_err)?;
-    let mut updates: Vec<(i64, String)> = Vec::new();
-    for row in rows {
-        let (seq, meta_raw) = row.map_err(sqlite_err)?;
-        if let Ok(meta) = serde_json::from_str::<serde_json::Value>(&meta_raw)
-            && let Some(dest) = meta
-                .get("destination")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && *s != DEFAULT_CHAT_DESTINATION)
-        {
-            updates.push((seq, dest.to_string()));
+    let updates: Vec<(i64, String)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT seq, metadata_json FROM history_messages
+                 WHERE destination = 'local_chat' AND metadata_json LIKE '%destination%'",
+            )
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+            .map_err(sqlite_err)?;
+        let mut out: Vec<(i64, String)> = Vec::new();
+        for row in rows {
+            let (seq, meta_raw) = row.map_err(sqlite_err)?;
+            if let Ok(meta) = serde_json::from_str::<serde_json::Value>(&meta_raw)
+                && let Some(dest) = meta
+                    .get("destination")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != DEFAULT_CHAT_DESTINATION)
+            {
+                out.push((seq, dest.to_string()));
+            }
         }
-    }
-    drop(stmt);
+        out
+    };
     for (seq, dest) in updates {
-        let _ = conn.execute(
+        tx.execute(
             "UPDATE history_messages SET destination = ?1 WHERE seq = ?2",
             params![dest, seq],
-        );
+        )
+        .map_err(sqlite_err)?;
     }
+    tx.commit().map_err(sqlite_err)?;
     Ok(())
 }
 
@@ -149,14 +171,19 @@ fn init_fts5_index(conn: &Connection) -> bool {
     if created.is_err() {
         return false;
     }
-    // Rebuild FTS index cleanly if row count lags behind `history_messages` (e.g. first upgrade).
+    // M7: For external-content FTS5 (`content='history_messages'`), `COUNT(*) FROM history_messages_fts`
+    // reads the backing table instead of the FTS index; check `history_messages_fts_docsize` instead!
     let msg_count: i64 = conn
         .query_row("SELECT COUNT(*) FROM history_messages", [], |r| r.get(0))
         .unwrap_or(0);
     let fts_count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM history_messages_fts", [], |r| r.get(0))
+        .query_row(
+            "SELECT COUNT(*) FROM history_messages_fts_docsize",
+            [],
+            |r| r.get(0),
+        )
         .unwrap_or(0);
-    if msg_count > 0 && fts_count < msg_count {
+    if msg_count > 0 && fts_count != msg_count {
         let _ = conn.execute(
             "INSERT INTO history_messages_fts(history_messages_fts) VALUES('rebuild')",
             [],
@@ -361,7 +388,9 @@ impl HistoryStore for SqliteHistoryStore {
         messages.sort_by_key(|m| m.seq);
         let fts_enabled = self.fts_enabled;
         self.with_conn(move |conn| {
-            let tx = conn.transaction().map_err(sqlite_err)?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
             {
                 let mut insert_msg = tx
                     .prepare(
@@ -415,7 +444,9 @@ impl HistoryStore for SqliteHistoryStore {
     async fn clear_all(&self) -> Result<()> {
         let fts_enabled = self.fts_enabled;
         self.with_conn(move |conn| {
-            let tx = conn.transaction().map_err(sqlite_err)?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
             tx.execute("DELETE FROM history_messages", [])
                 .map_err(sqlite_err)?;
             tx.execute("DELETE FROM chat_stacks", [])
@@ -585,7 +616,12 @@ impl HistoryStore for SqliteHistoryStore {
             // 2. Substring LIKE fallback (catches paths, IDs, punctuation, or non-FTS builds)
             if hits.len() < limit {
                 let remaining = (limit - hits.len()) as i64;
-                let like_pattern = format!("%{}%", q.replace('%', "\\%").replace('_', "\\_"));
+                let like_pattern = format!(
+                    "%{}%",
+                    q.replace('\\', "\\\\")
+                        .replace('%', "\\%")
+                        .replace('_', "\\_")
+                );
                 let mut stmt = conn
                     .prepare(
                         "SELECT seq, id, sender, content, created_at, destination
@@ -834,5 +870,68 @@ mod tests {
         assert_eq!(stacks.len(), 2);
         assert!(stacks.iter().any(|s| s.destination == "local_chat" && s.message_count == 2));
         assert!(stacks.iter().any(|s| s.destination == "chat-alpha" && s.message_count == 1));
+    }
+
+    #[tokio::test]
+    async fn phase_d_m7_fts5_external_content_rebuild_and_like_escape() {
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-messages-m7-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("history.db");
+
+        // 1. Seed a file-backed DB and drop its FTS5 index contents to simulate a pre-FTS5 legacy DB.
+        {
+            let store = SqliteHistoryStore::open(&db_path).unwrap();
+            store
+                .append(
+                    InboundMessage::user(r"Search path C:\temp\100%_report and unique_token_m7")
+                        .with_metadata("destination", json!("local_chat")),
+                )
+                .await
+                .unwrap();
+            // Wipe external-content FTS5 shadow tables while leaving `history_messages` intact.
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch("INSERT INTO history_messages_fts(history_messages_fts) VALUES('delete-all');")
+                .unwrap();
+            let docsize: i64 = conn
+                .query_row("SELECT COUNT(*) FROM history_messages_fts_docsize", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(docsize, 0, "precondition: FTS5 docsize should be empty before reopen");
+        }
+
+        // 2. Reopening MUST detect empty `history_messages_fts_docsize` and rebuild FTS5!
+        let reopened = SqliteHistoryStore::open(&db_path).unwrap();
+        let hits = reopened
+            .search_archive("unique_token_m7", None, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            hits.len(),
+            1,
+            "M7: reopening must rebuild external-content FTS5 when docsize is 0"
+        );
+
+        // 3. Test LIKE fallback escaping `\` before `%`/`_` by querying punctuation-heavy literal.
+        let store_no_fts = SqliteHistoryStore {
+            conn: reopened.conn.clone(),
+            fts_enabled: false,
+        };
+        let escaped_hits = store_no_fts
+            .search_archive(r"C:\temp\100%_report", None, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(escaped_hits.len(), 1, "M7: literal backslash + % + _ must match");
+        let non_match = store_no_fts
+            .search_archive(r"C:\temp\100X_report", None, None, 10)
+            .await
+            .unwrap();
+        assert!(
+            non_match.is_empty(),
+            "M7: unescaped % must NOT wildcard-match arbitrary characters"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

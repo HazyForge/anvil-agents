@@ -174,6 +174,32 @@ fn raw_sqlite_err(err: rusqlite::Error) -> RuntimeError {
     RuntimeError::Storage(err.to_string())
 }
 
+/// M8: Check `PRAGMA table_info(<table>)` before running SQLite `ALTER TABLE ... ADD COLUMN`
+/// so real I/O/corruption errors are propagated instead of swallowed via `let _ =`.
+fn sqlite_ensure_column(
+    conn: &rusqlite::Connection,
+    table: &str,
+    column: &str,
+    alter_sql: &str,
+) -> Result<()> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(raw_sqlite_err)?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(raw_sqlite_err)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(raw_sqlite_err)?;
+    if cols.iter().any(|c| c.eq_ignore_ascii_case(column)) {
+        return Ok(());
+    }
+    match conn.execute(alter_sql, []) {
+        Ok(_) => Ok(()),
+        Err(err) if err.to_string().to_ascii_lowercase().contains("duplicate column name") => Ok(()),
+        Err(err) => Err(raw_sqlite_err(err)),
+    }
+}
+
 fn hash_token(raw: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(raw.as_bytes());
@@ -276,6 +302,8 @@ CREATE TABLE IF NOT EXISTS question_prompts (
     topic_key TEXT,
     fingerprint TEXT
 );
+ALTER TABLE question_prompts ADD COLUMN IF NOT EXISTS topic_key TEXT;
+ALTER TABLE question_prompts ADD COLUMN IF NOT EXISTS fingerprint TEXT;
 CREATE INDEX IF NOT EXISTS idx_question_prompts_dest_status
     ON question_prompts(destination, status, created_at);
 CREATE INDEX IF NOT EXISTS idx_question_prompts_msg
@@ -294,6 +322,8 @@ CREATE TABLE IF NOT EXISTS paired_devices (
     expires_at TEXT,
     revoked_at TEXT
 );
+ALTER TABLE paired_devices ADD COLUMN IF NOT EXISTS scopes_json TEXT NOT NULL DEFAULT '["view","execute"]';
+ALTER TABLE paired_devices ADD COLUMN IF NOT EXISTS expires_at TEXT;
 
 CREATE TABLE IF NOT EXISTS pairing_codes (
     code TEXT PRIMARY KEY,
@@ -303,6 +333,7 @@ CREATE TABLE IF NOT EXISTS pairing_codes (
     expires_at TEXT NOT NULL,
     claimed_at TEXT
 );
+ALTER TABLE pairing_codes ADD COLUMN IF NOT EXISTS scopes_json TEXT NOT NULL DEFAULT '["view","execute"]';
 
 CREATE TABLE IF NOT EXISTS notification_hooks (
     hook_id TEXT PRIMARY KEY,
@@ -506,12 +537,21 @@ CREATE TABLE IF NOT EXISTS inbox_curation_decisions (
 );
 CREATE INDEX IF NOT EXISTS idx_inbox_curation_kind
     ON inbox_curation_decisions(decision_kind, user_restored);
-ALTER TABLE paired_devices ADD COLUMN IF NOT EXISTS scopes_json TEXT NOT NULL DEFAULT '["view","execute"]';
-ALTER TABLE paired_devices ADD COLUMN IF NOT EXISTS expires_at TEXT;
-ALTER TABLE pairing_codes ADD COLUMN IF NOT EXISTS scopes_json TEXT NOT NULL DEFAULT '["view","execute"]';
-ALTER TABLE question_prompts ADD COLUMN IF NOT EXISTS topic_key TEXT;
-ALTER TABLE question_prompts ADD COLUMN IF NOT EXISTS fingerprint TEXT;
 ALTER TABLE inbox_curation_decisions ADD COLUMN IF NOT EXISTS operator_brief_json TEXT;
+CREATE INDEX IF NOT EXISTS idx_inbox_curation_expires
+    ON inbox_curation_decisions(expires_at);
+CREATE INDEX IF NOT EXISTS idx_execution_spans_started
+    ON execution_spans(started_at);
+CREATE INDEX IF NOT EXISTS idx_idempotency_keys_created
+    ON idempotency_keys(created_at);
+CREATE INDEX IF NOT EXISTS idx_goal_dispatches_status_updated
+    ON goal_dispatches(status, updated_at);
+CREATE INDEX IF NOT EXISTS idx_burst_traces_updated
+    ON burst_traces(updated_at);
+CREATE INDEX IF NOT EXISTS idx_completion_notifications_delivered
+    ON completion_notifications(delivered_at);
+CREATE INDEX IF NOT EXISTS idx_quota_samples_sampled_at
+    ON quota_usage_samples(sampled_at);
 
 CREATE TABLE IF NOT EXISTS specialist_report_handoffs (
     delivery_id TEXT PRIMARY KEY,
@@ -543,6 +583,8 @@ CREATE TABLE IF NOT EXISTS device_push_tokens (
 );
 CREATE INDEX IF NOT EXISTS idx_device_push_tokens_token
     ON device_push_tokens(platform, push_token);
+CREATE INDEX IF NOT EXISTS idx_device_push_tokens_invalidated
+    ON device_push_tokens(invalidated_at);
 
 CREATE TABLE IF NOT EXISTS inbox_push_receipts (
     receipt_key TEXT PRIMARY KEY,
@@ -555,7 +597,16 @@ CREATE INDEX IF NOT EXISTS idx_inbox_push_receipts_pushed_at
     ON inbox_push_receipts(pushed_at);
 "#;
 
-/// Summary of expired/capped rows removed during a [`DaemonStore::prune_operational_tables`] pass (`M7`).
+/// Additional runtime tables exported/restored atomically across snapshots & rollbacks (`C7`).
+#[derive(Debug, Clone, Default)]
+pub struct ExtraDaemonRuntimeRows {
+    pub burst_traces: Vec<serde_json::Value>,
+    pub inbox_dismissals: Vec<serde_json::Value>,
+    pub watcher_cooldowns: Vec<serde_json::Value>,
+    pub inbox_curation_decisions: Vec<serde_json::Value>,
+}
+
+/// Summary of expired/capped rows removed during a [`DaemonStore::prune_operational_tables`] pass (`M7`/`H4`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OperationalPruneSummary {
     pub execution_spans: usize,
@@ -567,6 +618,14 @@ pub struct OperationalPruneSummary {
     pub specialist_report_handoffs: usize,
     pub inbox_dismissals: usize,
     pub watcher_cooldowns: usize,
+    pub burst_traces: usize,
+    pub placement_decisions: usize,
+    pub execution_checkpoints: usize,
+    pub interventions: usize,
+    pub completion_notifications: usize,
+    pub inbox_curation_decisions: usize,
+    pub device_push_tokens: usize,
+    pub quota_usage_samples: usize,
 }
 
 impl OperationalPruneSummary {
@@ -580,8 +639,19 @@ impl OperationalPruneSummary {
             + self.specialist_report_handoffs
             + self.inbox_dismissals
             + self.watcher_cooldowns
+            + self.burst_traces
+            + self.placement_decisions
+            + self.execution_checkpoints
+            + self.interventions
+            + self.completion_notifications
+            + self.inbox_curation_decisions
+            + self.device_push_tokens
+            + self.quota_usage_samples
     }
 }
+
+/// Minimum interval between `paired_devices.last_used_at` DB updates per device (`H16`).
+const DEVICE_LAST_USED_DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Thread-safe durable ledger backing `AnvilRuntime` (SQLite by default, or PostgreSQL when
 /// configured via `--database-url` / `ANVIL_DATABASE_URL`).
@@ -589,6 +659,7 @@ impl OperationalPruneSummary {
 pub struct DaemonStore {
     backend: DbBackend,
     pair_claim_failures: Arc<Mutex<HashMap<String, VecDeque<Instant>>>>,
+    device_last_used_throttle: Arc<Mutex<HashMap<String, Instant>>>,
 }
 
 impl DaemonStore {
@@ -612,6 +683,7 @@ impl DaemonStore {
         let store = Self {
             backend: DbBackend::Postgres(Arc::new(pool)),
             pair_claim_failures: Arc::new(Mutex::new(HashMap::new())),
+            device_last_used_throttle: Arc::new(Mutex::new(HashMap::new())),
         };
         store.with_conn(|conn| {
             conn.execute_batch(POSTGRES_SCHEMA_SQL).map_err(sqlite_err)?;
@@ -987,31 +1059,70 @@ impl DaemonStore {
         )
         .map_err(raw_sqlite_err)?;
 
-        // Non-destructive column backfills for existing `daemon.db` files.
-        let _ = conn.execute(
+        // Non-destructive column backfills for existing `daemon.db` files (M8: check PRAGMA table_info
+        // and propagate genuine SQLite errors rather than swallowing with `let _ =`).
+        sqlite_ensure_column(
+            &conn,
+            "paired_devices",
+            "scopes_json",
             "ALTER TABLE paired_devices ADD COLUMN scopes_json TEXT NOT NULL DEFAULT '[\"view\",\"execute\"]'",
-            [],
-        );
-        let _ = conn.execute("ALTER TABLE paired_devices ADD COLUMN expires_at TEXT", []);
-        let _ = conn.execute(
+        )?;
+        sqlite_ensure_column(
+            &conn,
+            "paired_devices",
+            "expires_at",
+            "ALTER TABLE paired_devices ADD COLUMN expires_at TEXT",
+        )?;
+        sqlite_ensure_column(
+            &conn,
+            "pairing_codes",
+            "scopes_json",
             "ALTER TABLE pairing_codes ADD COLUMN scopes_json TEXT NOT NULL DEFAULT '[\"view\",\"execute\"]'",
-            [],
-        );
-        let _ = conn.execute("ALTER TABLE question_prompts ADD COLUMN topic_key TEXT", []);
-        let _ = conn.execute("ALTER TABLE question_prompts ADD COLUMN fingerprint TEXT", []);
-        let _ = conn.execute(
+        )?;
+        sqlite_ensure_column(
+            &conn,
+            "question_prompts",
+            "topic_key",
+            "ALTER TABLE question_prompts ADD COLUMN topic_key TEXT",
+        )?;
+        sqlite_ensure_column(
+            &conn,
+            "question_prompts",
+            "fingerprint",
+            "ALTER TABLE question_prompts ADD COLUMN fingerprint TEXT",
+        )?;
+        sqlite_ensure_column(
+            &conn,
+            "inbox_curation_decisions",
+            "operator_brief_json",
             "ALTER TABLE inbox_curation_decisions ADD COLUMN operator_brief_json TEXT",
-            [],
-        );
-        let _ = conn.execute(
+        )?;
+        conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_question_prompts_topic
-             ON question_prompts(project_id, topic_key, status)",
-            [],
-        );
+                ON question_prompts(project_id, topic_key, status);
+             CREATE INDEX IF NOT EXISTS idx_execution_spans_started
+                ON execution_spans(started_at);
+             CREATE INDEX IF NOT EXISTS idx_idempotency_keys_created
+                ON idempotency_keys(created_at);
+             CREATE INDEX IF NOT EXISTS idx_goal_dispatches_status_updated
+                ON goal_dispatches(status, updated_at);
+             CREATE INDEX IF NOT EXISTS idx_burst_traces_updated
+                ON burst_traces(updated_at);
+             CREATE INDEX IF NOT EXISTS idx_completion_notifications_delivered
+                ON completion_notifications(delivered_at);
+             CREATE INDEX IF NOT EXISTS idx_inbox_curation_expires
+                ON inbox_curation_decisions(expires_at);
+             CREATE INDEX IF NOT EXISTS idx_quota_samples_sampled_at
+                ON quota_usage_samples(sampled_at);
+             CREATE INDEX IF NOT EXISTS idx_device_push_tokens_invalidated
+                ON device_push_tokens(invalidated_at);",
+        )
+        .map_err(raw_sqlite_err)?;
 
         Ok(Self {
             backend: DbBackend::Sqlite(Arc::new(Mutex::new(conn))),
             pair_claim_failures: Arc::new(Mutex::new(HashMap::new())),
+            device_last_used_throttle: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -1074,7 +1185,10 @@ impl DaemonStore {
         let keep = max_keep.max(1) as i64;
         let offset = keep.saturating_sub(1);
         self.with_conn(|conn| {
-            let cutoff: Option<i64> = conn
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
+            let cutoff: Option<i64> = tx
                 .query_row(
                     "SELECT seq FROM daemon_events ORDER BY seq DESC LIMIT 1 OFFSET ?1",
                     params![offset],
@@ -1083,9 +1197,18 @@ impl DaemonStore {
                 .optional()
                 .map_err(sqlite_err)?;
             let Some(cutoff_seq) = cutoff else {
+                tx.commit().map_err(sqlite_err)?;
                 return Ok(0);
             };
-            let head_seq = Self::head_cursor_on_conn(conn)?.seq as i64;
+            let head_seq: i64 = tx
+                .query_row(
+                    "SELECT seq FROM daemon_events ORDER BY seq DESC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?
+                .unwrap_or(0);
             let mut effective = cutoff_seq.min(head_seq);
             if let Some(prot) = min_protected_seq
                 && prot > 0
@@ -1093,14 +1216,16 @@ impl DaemonStore {
                 effective = effective.min(prot as i64);
             }
             if effective <= 1 {
+                tx.commit().map_err(sqlite_err)?;
                 return Ok(0);
             }
-            let deleted = conn
+            let deleted = tx
                 .execute(
                     "DELETE FROM daemon_events WHERE seq < ?1",
                     params![effective],
                 )
                 .map_err(sqlite_err)?;
+            tx.commit().map_err(sqlite_err)?;
             Ok(deleted)
         })
     }
@@ -1131,6 +1256,12 @@ impl DaemonStore {
         const MAX_EXECUTION_SPANS: i64 = 2_000;
         const MAX_IDEMPOTENCY_KEYS: i64 = 10_000;
         const MAX_TERMINAL_GOAL_DISPATCHES: i64 = 1_000;
+        const MAX_BURST_TRACES: i64 = 5_000;
+        const MAX_PLACEMENT_DECISIONS: i64 = 5_000;
+        const MAX_EXECUTION_CHECKPOINTS: i64 = 2_000;
+        const MAX_INTERVENTIONS: i64 = 5_000;
+        const MAX_COMPLETION_NOTIFICATIONS: i64 = 5_000;
+        const MAX_QUOTA_USAGE_SAMPLES: i64 = 50_000;
 
         let now_str = format_ts(&now);
         let cutoff_24h = format_ts(&(now - Duration::hours(24)));
@@ -1144,7 +1275,8 @@ impl DaemonStore {
                 .map_err(sqlite_err)?;
             let mut summary = OperationalPruneSummary::default();
 
-            // 1. execution_spans: delete terminal spans >14d old + enforce 2,000-row cap.
+            // 1. execution_spans (H4): delete terminal spans >14d old + cap terminal spans at 2,000
+            //    (never prune running/active in-flight spans!).
             summary.execution_spans += tx
                 .execute(
                     "DELETE FROM execution_spans
@@ -1156,11 +1288,13 @@ impl DaemonStore {
             summary.execution_spans += tx
                 .execute(
                     "DELETE FROM execution_spans
-                     WHERE span_id NOT IN (
-                         SELECT span_id FROM execution_spans
-                         ORDER BY started_at DESC
-                         LIMIT ?1
-                     )",
+                     WHERE status IN ('completed', 'failed', 'cancelled', 'error')
+                       AND span_id NOT IN (
+                           SELECT span_id FROM execution_spans
+                           WHERE status IN ('completed', 'failed', 'cancelled', 'error')
+                           ORDER BY started_at DESC
+                           LIMIT ?1
+                       )",
                     params![MAX_EXECUTION_SPANS],
                 )
                 .map_err(sqlite_err)?;
@@ -1210,11 +1344,12 @@ impl DaemonStore {
                 )
                 .map_err(sqlite_err)?;
 
-            // 6. goal_dispatches: delete terminal >30d old + cap terminal rows at 1,000.
+            // 6. goal_dispatches (H4): delete terminal ('completed', 'failed', 'vetoed', 'skipped')
+            //    >30d old + cap terminal rows at 1,000.
             summary.goal_dispatches += tx
                 .execute(
                     "DELETE FROM goal_dispatches
-                     WHERE status IN ('completed', 'failed', 'cancelled', 'skipped')
+                     WHERE status IN ('completed', 'failed', 'vetoed', 'skipped')
                        AND updated_at < ?1",
                     params![&cutoff_30d],
                 )
@@ -1222,10 +1357,10 @@ impl DaemonStore {
             summary.goal_dispatches += tx
                 .execute(
                     "DELETE FROM goal_dispatches
-                     WHERE status IN ('completed', 'failed', 'cancelled', 'skipped')
+                     WHERE status IN ('completed', 'failed', 'vetoed', 'skipped')
                        AND id NOT IN (
                            SELECT id FROM goal_dispatches
-                           WHERE status IN ('completed', 'failed', 'cancelled', 'skipped')
+                           WHERE status IN ('completed', 'failed', 'vetoed', 'skipped')
                            ORDER BY updated_at DESC
                            LIMIT ?1
                        )",
@@ -1257,6 +1392,145 @@ impl DaemonStore {
                 .execute(
                     "DELETE FROM watcher_cooldowns WHERE cooldown_until < ?1",
                     params![&cutoff_7d],
+                )
+                .map_err(sqlite_err)?;
+
+            // 10. burst_traces (H4): delete >14d old + cap at 5,000 newest.
+            summary.burst_traces += tx
+                .execute(
+                    "DELETE FROM burst_traces WHERE updated_at < ?1",
+                    params![&cutoff_14d],
+                )
+                .map_err(sqlite_err)?;
+            summary.burst_traces += tx
+                .execute(
+                    "DELETE FROM burst_traces
+                     WHERE burst_id NOT IN (
+                         SELECT burst_id FROM burst_traces
+                         ORDER BY updated_at DESC
+                         LIMIT ?1
+                     )",
+                    params![MAX_BURST_TRACES],
+                )
+                .map_err(sqlite_err)?;
+
+            // 11. placement_decisions (H4): delete >30d old + cap at 5,000 newest.
+            summary.placement_decisions += tx
+                .execute(
+                    "DELETE FROM placement_decisions WHERE created_at < ?1",
+                    params![&cutoff_30d],
+                )
+                .map_err(sqlite_err)?;
+            summary.placement_decisions += tx
+                .execute(
+                    "DELETE FROM placement_decisions
+                     WHERE decision_id NOT IN (
+                         SELECT decision_id FROM placement_decisions
+                         ORDER BY created_at DESC
+                         LIMIT ?1
+                     )",
+                    params![MAX_PLACEMENT_DECISIONS],
+                )
+                .map_err(sqlite_err)?;
+
+            // 12. execution_checkpoints (H4): delete terminal checkpoints >30d old + cap terminal rows at 2,000 newest.
+            summary.execution_checkpoints += tx
+                .execute(
+                    "DELETE FROM execution_checkpoints
+                     WHERE status NOT IN ('active', 'paused', 'running', 'pending', 'resumable')
+                       AND created_at < ?1",
+                    params![&cutoff_30d],
+                )
+                .map_err(sqlite_err)?;
+            summary.execution_checkpoints += tx
+                .execute(
+                    "DELETE FROM execution_checkpoints
+                     WHERE status NOT IN ('active', 'paused', 'running', 'pending', 'resumable')
+                       AND checkpoint_id NOT IN (
+                           SELECT checkpoint_id FROM execution_checkpoints
+                           WHERE status NOT IN ('active', 'paused', 'running', 'pending', 'resumable')
+                           ORDER BY created_at DESC
+                           LIMIT ?1
+                       )",
+                    params![MAX_EXECUTION_CHECKPOINTS],
+                )
+                .map_err(sqlite_err)?;
+
+            // 13. interventions (H4): delete >30d old + cap at 5,000 newest.
+            summary.interventions += tx
+                .execute(
+                    "DELETE FROM interventions WHERE created_at < ?1",
+                    params![&cutoff_30d],
+                )
+                .map_err(sqlite_err)?;
+            summary.interventions += tx
+                .execute(
+                    "DELETE FROM interventions
+                     WHERE intervention_id NOT IN (
+                         SELECT intervention_id FROM interventions
+                         ORDER BY created_at DESC
+                         LIMIT ?1
+                     )",
+                    params![MAX_INTERVENTIONS],
+                )
+                .map_err(sqlite_err)?;
+
+            // 14. completion_notifications (H4): delete >30d old + cap at 5,000 newest.
+            summary.completion_notifications += tx
+                .execute(
+                    "DELETE FROM completion_notifications WHERE delivered_at < ?1",
+                    params![&cutoff_30d],
+                )
+                .map_err(sqlite_err)?;
+            summary.completion_notifications += tx
+                .execute(
+                    "DELETE FROM completion_notifications
+                     WHERE dedup_key NOT IN (
+                         SELECT dedup_key FROM completion_notifications
+                         ORDER BY delivered_at DESC
+                         LIMIT ?1
+                     )",
+                    params![MAX_COMPLETION_NOTIFICATIONS],
+                )
+                .map_err(sqlite_err)?;
+
+            // 15. inbox_curation_decisions (H4): prune non-user-restored rows expired >7d ago.
+            summary.inbox_curation_decisions += tx
+                .execute(
+                    "DELETE FROM inbox_curation_decisions
+                     WHERE user_restored = 0
+                       AND expires_at IS NOT NULL
+                       AND expires_at < ?1",
+                    params![&cutoff_7d],
+                )
+                .map_err(sqlite_err)?;
+
+            // 16. device_push_tokens (H4): prune tokens invalidated >30d ago.
+            summary.device_push_tokens += tx
+                .execute(
+                    "DELETE FROM device_push_tokens
+                     WHERE invalidated_at IS NOT NULL
+                       AND invalidated_at < ?1",
+                    params![&cutoff_30d],
+                )
+                .map_err(sqlite_err)?;
+
+            // 17. quota_usage_samples (H4): delete >30d old + cap at 50,000 newest.
+            summary.quota_usage_samples += tx
+                .execute(
+                    "DELETE FROM quota_usage_samples WHERE sampled_at < ?1",
+                    params![&cutoff_30d],
+                )
+                .map_err(sqlite_err)?;
+            summary.quota_usage_samples += tx
+                .execute(
+                    "DELETE FROM quota_usage_samples
+                     WHERE id NOT IN (
+                         SELECT id FROM quota_usage_samples
+                         ORDER BY sampled_at DESC, id DESC
+                         LIMIT ?1
+                     )",
+                    params![MAX_QUOTA_USAGE_SAMPLES],
                 )
                 .map_err(sqlite_err)?;
 
@@ -1340,6 +1614,113 @@ impl DaemonStore {
     }
 
     /// Atomically replace all runtime tables inside ONE `Immediate` SQLite/Postgres transaction (`H1`).
+    pub fn export_extra_runtime_rows(&self) -> Result<ExtraDaemonRuntimeRows> {
+        self.with_conn(|conn| {
+            let mut out = ExtraDaemonRuntimeRows::default();
+
+            {
+                let mut stmt = conn
+                    .prepare("SELECT burst_id, clauses_json, routes_json, updated_at FROM burst_traces")
+                    .map_err(sqlite_err)?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok(serde_json::json!({
+                            "burst_id": r.get::<_, String>(0)?,
+                            "clauses_json": r.get::<_, String>(1)?,
+                            "routes_json": r.get::<_, String>(2)?,
+                            "updated_at": r.get::<_, String>(3)?,
+                        }))
+                    })
+                    .map_err(sqlite_err)?;
+                for r in rows {
+                    out.burst_traces.push(r.map_err(sqlite_err)?);
+                }
+            }
+
+            {
+                let mut stmt = conn
+                    .prepare("SELECT entry_id, fingerprint, expires_at, dismissed_at FROM inbox_dismissals")
+                    .map_err(sqlite_err)?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok(serde_json::json!({
+                            "entry_id": r.get::<_, String>(0)?,
+                            "fingerprint": r.get::<_, String>(1)?,
+                            "expires_at": r.get::<_, Option<String>>(2)?,
+                            "dismissed_at": r.get::<_, String>(3)?,
+                        }))
+                    })
+                    .map_err(sqlite_err)?;
+                for r in rows {
+                    out.inbox_dismissals.push(r.map_err(sqlite_err)?);
+                }
+            }
+
+            {
+                let mut stmt = conn
+                    .prepare("SELECT watcher_id, scope_key, fingerprint, notified_at, cooldown_until FROM watcher_cooldowns")
+                    .map_err(sqlite_err)?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok(serde_json::json!({
+                            "watcher_id": r.get::<_, String>(0)?,
+                            "scope_key": r.get::<_, String>(1)?,
+                            "fingerprint": r.get::<_, String>(2)?,
+                            "notified_at": r.get::<_, String>(3)?,
+                            "cooldown_until": r.get::<_, String>(4)?,
+                        }))
+                    })
+                    .map_err(sqlite_err)?;
+                for r in rows {
+                    out.watcher_cooldowns.push(r.map_err(sqlite_err)?);
+                }
+            }
+
+            {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT entry_id, fingerprint, decision_kind, canonical_entry_id, group_key,
+                                override_title, override_summary, override_severity, operator_brief_json,
+                                original_title, original_category, project_id, reason, law_id,
+                                curated_by, expires_at, user_restored, created_at, updated_at
+                         FROM inbox_curation_decisions",
+                    )
+                    .map_err(sqlite_err)?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok(serde_json::json!({
+                            "entry_id": r.get::<_, String>(0)?,
+                            "fingerprint": r.get::<_, String>(1)?,
+                            "decision_kind": r.get::<_, String>(2)?,
+                            "canonical_entry_id": r.get::<_, Option<String>>(3)?,
+                            "group_key": r.get::<_, Option<String>>(4)?,
+                            "override_title": r.get::<_, Option<String>>(5)?,
+                            "override_summary": r.get::<_, Option<String>>(6)?,
+                            "override_severity": r.get::<_, Option<String>>(7)?,
+                            "operator_brief_json": r.get::<_, Option<String>>(8)?,
+                            "original_title": r.get::<_, Option<String>>(9)?,
+                            "original_category": r.get::<_, Option<String>>(10)?,
+                            "project_id": r.get::<_, Option<String>>(11)?,
+                            "reason": r.get::<_, String>(12)?,
+                            "law_id": r.get::<_, Option<String>>(13)?,
+                            "curated_by": r.get::<_, String>(14)?,
+                            "expires_at": r.get::<_, Option<String>>(15)?,
+                            "user_restored": r.get::<_, i64>(16)?,
+                            "created_at": r.get::<_, String>(17)?,
+                            "updated_at": r.get::<_, String>(18)?,
+                        }))
+                    })
+                    .map_err(sqlite_err)?;
+                for r in rows {
+                    out.inbox_curation_decisions.push(r.map_err(sqlite_err)?);
+                }
+            }
+
+            Ok(out)
+        })
+    }
+
+    /// Atomically replace all runtime tables inside one `Immediate` transaction (`ANV-03` / `C7`).
     #[allow(clippy::too_many_arguments)]
     pub fn replace_runtime_tables_atomic(
         &self,
@@ -1356,6 +1737,7 @@ impl DaemonStore {
         placements: &[PlacementDecisionRecordDto],
         completion_notifs: &[serde_json::Value],
         conflicts: &[anvil_protocol::WorkspaceSyncConflictDto],
+        extra_rows: &ExtraDaemonRuntimeRows,
     ) -> Result<Vec<anvil_protocol::WorkspaceSyncConflictDto>> {
         self.with_conn(|conn| {
             let tx = conn
@@ -1376,6 +1758,7 @@ impl DaemonStore {
                 placements,
                 completion_notifs,
                 conflicts,
+                extra_rows,
             )?;
             tx.commit().map_err(sqlite_err)?;
             Ok(effective_conflicts)
@@ -1383,7 +1766,7 @@ impl DaemonStore {
     }
 
     /// Canonical single-transaction implementation of runtime-table replacement shared by both
-    /// SQLite (`replace_runtime_tables_atomic`) and PostgreSQL (`run_combined_pg_tx`) (`H1`).
+    /// SQLite (`replace_runtime_tables_atomic`) and PostgreSQL (`run_combined_pg_tx`) (`H1` / `C7`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn replace_runtime_tables_on_tx(
         tx: &Transaction<'_>,
@@ -1400,6 +1783,7 @@ impl DaemonStore {
         placements: &[PlacementDecisionRecordDto],
         completion_notifs: &[serde_json::Value],
         conflicts: &[anvil_protocol::WorkspaceSyncConflictDto],
+        extra_rows: &ExtraDaemonRuntimeRows,
     ) -> Result<Vec<anvil_protocol::WorkspaceSyncConflictDto>> {
         clear_runtime_tables_on_tx(tx)?;
 
@@ -1660,6 +2044,128 @@ impl DaemonStore {
             .map_err(sqlite_err)?;
         }
 
+        // C7: Restore `burst_traces`, `inbox_dismissals`, `watcher_cooldowns`, and
+        // `inbox_curation_decisions` inside the same ACID transaction.
+        for row in &extra_rows.burst_traces {
+            if let (Some(bid), Some(cj), Some(rj), Some(ua)) = (
+                row.get("burst_id").and_then(|v| v.as_str()),
+                row.get("clauses_json").and_then(|v| v.as_str()),
+                row.get("routes_json").and_then(|v| v.as_str()),
+                row.get("updated_at").and_then(|v| v.as_str()),
+            ) {
+                tx.execute(
+                    "INSERT INTO burst_traces (burst_id, clauses_json, routes_json, updated_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(burst_id) DO UPDATE SET
+                        clauses_json = excluded.clauses_json,
+                        routes_json = excluded.routes_json,
+                        updated_at = excluded.updated_at",
+                    params![bid, cj, rj, ua],
+                )
+                .map_err(sqlite_err)?;
+            }
+        }
+        for row in &extra_rows.inbox_dismissals {
+            if let (Some(eid), Some(fp), Some(da)) = (
+                row.get("entry_id").and_then(|v| v.as_str()),
+                row.get("fingerprint").and_then(|v| v.as_str()),
+                row.get("dismissed_at").and_then(|v| v.as_str()),
+            ) {
+                let exp = row.get("expires_at").and_then(|v| v.as_str());
+                tx.execute(
+                    "INSERT INTO inbox_dismissals (entry_id, fingerprint, expires_at, dismissed_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(entry_id) DO UPDATE SET
+                        fingerprint = excluded.fingerprint,
+                        expires_at = excluded.expires_at,
+                        dismissed_at = excluded.dismissed_at",
+                    params![eid, fp, exp, da],
+                )
+                .map_err(sqlite_err)?;
+            }
+        }
+        for row in &extra_rows.watcher_cooldowns {
+            if let (Some(wid), Some(sk), Some(fp), Some(na), Some(cu)) = (
+                row.get("watcher_id").and_then(|v| v.as_str()),
+                row.get("scope_key").and_then(|v| v.as_str()),
+                row.get("fingerprint").and_then(|v| v.as_str()),
+                row.get("notified_at").and_then(|v| v.as_str()),
+                row.get("cooldown_until").and_then(|v| v.as_str()),
+            ) {
+                tx.execute(
+                    "INSERT INTO watcher_cooldowns (watcher_id, scope_key, fingerprint, notified_at, cooldown_until)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(watcher_id, scope_key) DO UPDATE SET
+                        fingerprint = excluded.fingerprint,
+                        notified_at = excluded.notified_at,
+                        cooldown_until = excluded.cooldown_until",
+                    params![wid, sk, fp, na, cu],
+                )
+                .map_err(sqlite_err)?;
+            }
+        }
+        for row in &extra_rows.inbox_curation_decisions {
+            if let (Some(eid), Some(fp), Some(dk), Some(reason), Some(cb), Some(ca), Some(ua)) = (
+                row.get("entry_id").and_then(|v| v.as_str()),
+                row.get("fingerprint").and_then(|v| v.as_str()),
+                row.get("decision_kind").and_then(|v| v.as_str()),
+                row.get("reason").and_then(|v| v.as_str()),
+                row.get("curated_by").and_then(|v| v.as_str()),
+                row.get("created_at").and_then(|v| v.as_str()),
+                row.get("updated_at").and_then(|v| v.as_str()),
+            ) {
+                let ur = row.get("user_restored").and_then(|v| v.as_i64()).unwrap_or(0);
+                tx.execute(
+                    "INSERT INTO inbox_curation_decisions (
+                        entry_id, fingerprint, decision_kind, canonical_entry_id, group_key,
+                        override_title, override_summary, override_severity, operator_brief_json,
+                        original_title, original_category, project_id, reason, law_id,
+                        curated_by, expires_at, user_restored, created_at, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                     ON CONFLICT(entry_id) DO UPDATE SET
+                        fingerprint = excluded.fingerprint,
+                        decision_kind = excluded.decision_kind,
+                        canonical_entry_id = excluded.canonical_entry_id,
+                        group_key = excluded.group_key,
+                        override_title = excluded.override_title,
+                        override_summary = excluded.override_summary,
+                        override_severity = excluded.override_severity,
+                        operator_brief_json = excluded.operator_brief_json,
+                        original_title = excluded.original_title,
+                        original_category = excluded.original_category,
+                        project_id = excluded.project_id,
+                        reason = excluded.reason,
+                        law_id = excluded.law_id,
+                        curated_by = excluded.curated_by,
+                        expires_at = excluded.expires_at,
+                        user_restored = excluded.user_restored,
+                        updated_at = excluded.updated_at",
+                    params![
+                        eid,
+                        fp,
+                        dk,
+                        row.get("canonical_entry_id").and_then(|v| v.as_str()),
+                        row.get("group_key").and_then(|v| v.as_str()),
+                        row.get("override_title").and_then(|v| v.as_str()),
+                        row.get("override_summary").and_then(|v| v.as_str()),
+                        row.get("override_severity").and_then(|v| v.as_str()),
+                        row.get("operator_brief_json").and_then(|v| v.as_str()),
+                        row.get("original_title").and_then(|v| v.as_str()),
+                        row.get("original_category").and_then(|v| v.as_str()),
+                        row.get("project_id").and_then(|v| v.as_str()),
+                        reason,
+                        row.get("law_id").and_then(|v| v.as_str()),
+                        cb,
+                        row.get("expires_at").and_then(|v| v.as_str()),
+                        ur,
+                        ca,
+                        ua,
+                    ],
+                )
+                .map_err(sqlite_err)?;
+            }
+        }
+
         if std::env::var("ANVIL_TEST_FAIL_REPLACE_AT_STAGE")
             .ok()
             .as_deref()
@@ -1827,6 +2333,71 @@ impl DaemonStore {
                     "INSERT INTO cluster_meta (key, value) VALUES (?1, ?2)
                      ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                     params![key, encoded],
+                )
+                .map_err(sqlite_err)?;
+            }
+            tx.commit().map_err(sqlite_err)?;
+            Ok(out)
+        })
+    }
+
+    /// Atomically read-modify-write TWO related JSON documents stored in `cluster_meta` inside
+    /// ONE `Immediate` database transaction (`H5`), failing closed on corrupt JSON and rolling
+    /// back both keys if either serialization or write fails.
+    pub fn update_meta_json_pair_tx<T1, T2, F, R>(&self, key1: &str, key2: &str, f: F) -> Result<R>
+    where
+        T1: serde::de::DeserializeOwned + serde::Serialize + Default,
+        T2: serde::de::DeserializeOwned + serde::Serialize + Default,
+        F: FnOnce(&mut T1, &mut T2) -> Result<(bool, bool, R)>,
+    {
+        self.with_conn(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
+            let raw1: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM cluster_meta WHERE key = ?1",
+                    params![key1],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            let raw2: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM cluster_meta WHERE key = ?1",
+                    params![key2],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            let mut val1: T1 = match raw1 {
+                Some(ref s) if !s.trim().is_empty() => serde_json::from_str(s).map_err(|e| {
+                    RuntimeError::Storage(format!("corrupt cluster_meta JSON for '{key1}': {e}"))
+                })?,
+                _ => T1::default(),
+            };
+            let mut val2: T2 = match raw2 {
+                Some(ref s) if !s.trim().is_empty() => serde_json::from_str(s).map_err(|e| {
+                    RuntimeError::Storage(format!("corrupt cluster_meta JSON for '{key2}': {e}"))
+                })?,
+                _ => T2::default(),
+            };
+            let (changed1, changed2, out) = f(&mut val1, &mut val2)?;
+            if changed1 {
+                let encoded1 = serde_json::to_string(&val1)?;
+                tx.execute(
+                    "INSERT INTO cluster_meta (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![key1, encoded1],
+                )
+                .map_err(sqlite_err)?;
+            }
+            if changed2 {
+                let encoded2 = serde_json::to_string(&val2)?;
+                tx.execute(
+                    "INSERT INTO cluster_meta (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![key2, encoded2],
                 )
                 .map_err(sqlite_err)?;
             }
@@ -3294,7 +3865,7 @@ impl DaemonStore {
             Option<String>,
         );
         let token_hash = hash_token(raw_token.trim());
-        self.with_conn(|conn| {
+        let verified = self.with_conn(|conn| {
             let row: Option<DeviceRow> = conn
                 .query_row(
                     "SELECT device_id, label, surface_json, scopes_json, created_at, last_used_at, expires_at, revoked_at
@@ -3340,21 +3911,72 @@ impl DaemonStore {
                 .map(AuthScope::normalize_list)
                 .unwrap_or_else(|_| AuthScope::default_paired());
             let now = Utc::now();
-            let _ = conn.execute(
-                "UPDATE paired_devices SET last_used_at = ?2 WHERE device_id = ?1",
-                params![&device_id, format_ts(&now)],
-            );
-            Ok(Some(PairedDeviceDto {
-                device_id,
-                label,
-                surface: serde_json::from_str(&surface_json).unwrap_or(ClientSurface::Mobile),
-                scopes,
-                created_at: parse_ts(&created_raw),
-                last_used_at: Some(now),
-                expires_at,
-                revoked_at: None,
-            }))
-        })
+            Ok(Some((
+                PairedDeviceDto {
+                    device_id,
+                    label,
+                    surface: serde_json::from_str(&surface_json).unwrap_or(ClientSurface::Mobile),
+                    scopes,
+                    created_at: parse_ts(&created_raw),
+                    last_used_at: Some(now),
+                    expires_at,
+                    revoked_at: None,
+                },
+                now,
+            )))
+        })?;
+
+        let Some((dto, now)) = verified else {
+            return Ok(None);
+        };
+
+        // H16: Debounce `paired_devices.last_used_at` DB writes to at most once per 60s per
+        // device and flush asynchronously via `spawn_blocking` when a Tokio runtime is active so
+        // read-only authenticated HTTP/WS traffic never acquires a SQLite write lock per request.
+        let should_flush = {
+            let mut throttle = self
+                .device_last_used_throttle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let now_inst = Instant::now();
+            if throttle.len() >= 4096 && !throttle.contains_key(&dto.device_id) {
+                throttle.retain(|_, t| now_inst.saturating_duration_since(*t) < DEVICE_LAST_USED_DEBOUNCE);
+            }
+            match throttle.get(&dto.device_id) {
+                Some(prev) if now_inst.saturating_duration_since(*prev) < DEVICE_LAST_USED_DEBOUNCE => {
+                    false
+                }
+                _ => {
+                    throttle.insert(dto.device_id.clone(), now_inst);
+                    true
+                }
+            }
+        };
+        if should_flush {
+            let device_id_for_update = dto.device_id.clone();
+            let ts = format_ts(&now);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let store = self.clone();
+                handle.spawn_blocking(move || {
+                    let _ = store.with_conn(|conn| {
+                        let _ = conn.execute(
+                            "UPDATE paired_devices SET last_used_at = ?2 WHERE device_id = ?1",
+                            params![&device_id_for_update, &ts],
+                        );
+                        Ok(())
+                    });
+                });
+            } else {
+                let _ = self.with_conn(|conn| {
+                    let _ = conn.execute(
+                        "UPDATE paired_devices SET last_used_at = ?2 WHERE device_id = ?1",
+                        params![&device_id_for_update, &ts],
+                    );
+                    Ok(())
+                });
+            }
+        }
+        Ok(Some(dto))
     }
 
     pub fn list_devices(&self) -> Result<Vec<PairedDeviceDto>> {
@@ -3782,58 +4404,62 @@ impl DaemonStore {
             ));
         }
         self.with_conn(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
             let mut removed = 0usize;
             if require_device_match {
                 let owner_did = did.expect("checked above");
                 removed += if let Some(ref token_val) = tok {
-                    conn.execute(
+                    tx.execute(
                         "DELETE FROM device_push_tokens WHERE device_id = ?1 AND push_token = ?2",
                         params![owner_did, token_val],
                     )
                     .map_err(sqlite_err)?
                 } else {
-                    conn.execute(
+                    tx.execute(
                         "DELETE FROM device_push_tokens WHERE device_id = ?1",
                         params![owner_did],
                     )
                     .map_err(sqlite_err)?
                 };
                 if removed > 0 {
-                    let _ = conn.execute(
+                    tx.execute(
                         "DELETE FROM inbox_push_receipts WHERE device_id = ?1",
                         params![owner_did],
-                    );
+                    )
+                    .map_err(sqlite_err)?;
                 }
-            } else {
-                if let Some(owner_did) = did {
-                    removed += if let Some(ref token_val) = tok {
-                        conn.execute(
-                            "DELETE FROM device_push_tokens WHERE device_id = ?1 AND push_token = ?2",
-                            params![owner_did, token_val],
-                        )
-                        .map_err(sqlite_err)?
-                    } else {
-                        conn.execute(
-                            "DELETE FROM device_push_tokens WHERE device_id = ?1",
-                            params![owner_did],
-                        )
-                        .map_err(sqlite_err)?
-                    };
-                    if removed > 0 {
-                        let _ = conn.execute(
-                            "DELETE FROM inbox_push_receipts WHERE device_id = ?1",
-                            params![owner_did],
-                        );
-                    }
-                } else if let Some(ref token_val) = tok {
-                    removed += conn
-                        .execute(
-                            "DELETE FROM device_push_tokens WHERE push_token = ?1",
-                            params![token_val],
-                        )
-                        .map_err(sqlite_err)?;
+            } else if let Some(owner_did) = did {
+                removed += if let Some(ref token_val) = tok {
+                    tx.execute(
+                        "DELETE FROM device_push_tokens WHERE device_id = ?1 AND push_token = ?2",
+                        params![owner_did, token_val],
+                    )
+                    .map_err(sqlite_err)?
+                } else {
+                    tx.execute(
+                        "DELETE FROM device_push_tokens WHERE device_id = ?1",
+                        params![owner_did],
+                    )
+                    .map_err(sqlite_err)?
+                };
+                if removed > 0 {
+                    tx.execute(
+                        "DELETE FROM inbox_push_receipts WHERE device_id = ?1",
+                        params![owner_did],
+                    )
+                    .map_err(sqlite_err)?;
                 }
+            } else if let Some(ref token_val) = tok {
+                removed += tx
+                    .execute(
+                        "DELETE FROM device_push_tokens WHERE push_token = ?1",
+                        params![token_val],
+                    )
+                    .map_err(sqlite_err)?;
             }
+            tx.commit().map_err(sqlite_err)?;
             Ok(removed > 0)
         })
     }
@@ -3924,10 +4550,13 @@ impl DaemonStore {
                         .map_err(sqlite_err)?;
                 }
             }
-            let _ = tx.execute(
+            // M8: Propagate cleanup error instead of swallowing with `let _ =` (in Postgres,
+            // a swallowed error inside a transaction aborts it with SQLSTATE 25P02 on commit).
+            tx.execute(
                 "DELETE FROM inbox_push_receipts WHERE pushed_at < ?1",
                 params![&cutoff_str],
-            );
+            )
+            .map_err(sqlite_err)?;
             tx.commit().map_err(sqlite_err)?;
             Ok(())
         })
@@ -4207,33 +4836,36 @@ impl DaemonStore {
             // - `pm_review_brief`: at most 1 per `(goal_id, project_id, dispatch_mode)` so a PM is never double-briefed.
             // - `qa_pass` / `specialist_run`: deduplicate per `(goal_id, project_id, dispatch_mode, target_agent_profile_id)`
             //   so `unlimited` projects like `world-economy` can run deep web research AND live globe QA simultaneously!
+            // M8: Fail closed on corrupt `dispatch_json` rows in the duplicate-exclusion guard so
+            // malformed stored rows can never silently bypass in-flight concurrency protection.
             let mut dup_stmt = tx
                 .prepare(
                     "SELECT dispatch_json FROM goal_dispatches
                      WHERE goal_id = ?1 AND id != ?2 AND status IN ('dispatched', 'running')",
                 )
                 .map_err(sqlite_err)?;
-            let existing_in_flight: Vec<GoalDispatchDto> = dup_stmt
+            let dup_rows = dup_stmt
                 .query_map(params![&dispatch.goal_id, dispatch_id], |r| {
                     r.get::<_, String>(0)
                 })
-                .map_err(sqlite_err)?
-                .filter_map(|r| r.ok())
-                .filter_map(|s| serde_json::from_str::<GoalDispatchDto>(&s).ok())
-                .filter(|d| {
-                    if d.project_id != dispatch.project_id {
-                        return false;
-                    }
-                    if d.dispatch_mode != dispatch.dispatch_mode {
-                        return false;
-                    }
-                    if dispatch.dispatch_mode.is_direct_agent_pass() {
-                        d.target_agent_profile_id == dispatch.target_agent_profile_id
-                    } else {
-                        true
-                    }
-                })
-                .collect();
+                .map_err(sqlite_err)?;
+            let mut existing_in_flight: Vec<GoalDispatchDto> = Vec::new();
+            for row in dup_rows {
+                let raw_json = row.map_err(sqlite_err)?;
+                let d: GoalDispatchDto = serde_json::from_str(&raw_json).map_err(|e| {
+                    RuntimeError::Storage(format!(
+                        "corrupt goal_dispatches.dispatch_json while checking in-flight duplicates for goal '{}': {e}",
+                        dispatch.goal_id
+                    ))
+                })?;
+                let matches_track = d.project_id == dispatch.project_id
+                    && d.dispatch_mode == dispatch.dispatch_mode
+                    && (!dispatch.dispatch_mode.is_direct_agent_pass()
+                        || d.target_agent_profile_id == dispatch.target_agent_profile_id);
+                if matches_track {
+                    existing_in_flight.push(d);
+                }
+            }
             drop(dup_stmt);
             if let Some(existing) = existing_in_flight.into_iter().next() {
                 dispatch.status = GoalDispatchStatus::Skipped;
@@ -6054,18 +6686,25 @@ impl DaemonStore {
             return Ok(Vec::new());
         }
         self.with_conn(|conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT prompt_json FROM question_prompts
-                     WHERE message_id = ?1 AND status = 'pending'",
-                )
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_err)?;
-            let raws: Vec<String> = stmt
-                .query_map(params![mid], |r| r.get::<_, String>(0))
-                .map_err(sqlite_err)?
-                .filter_map(|r| r.ok())
-                .collect();
-            drop(stmt);
+            let raws: Vec<String> = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT prompt_json FROM question_prompts
+                         WHERE message_id = ?1 AND status = 'pending'",
+                    )
+                    .map_err(sqlite_err)?;
+                let rows = stmt
+                    .query_map(params![mid], |r| r.get::<_, String>(0))
+                    .map_err(sqlite_err)?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r.map_err(sqlite_err)?);
+                }
+                out
+            };
 
             let mut updated = Vec::new();
             for raw in raws {
@@ -6080,9 +6719,10 @@ impl DaemonStore {
                     qp.resolved_by = Some(resolved_by.to_string());
                 }
                 qp.resolved_at = Some(now);
-                upsert_question_prompt_conn(conn, &qp, Some(mid))?;
+                upsert_question_prompt_conn(&tx, &qp, Some(mid))?;
                 updated.push(qp);
             }
+            tx.commit().map_err(sqlite_err)?;
             Ok(updated)
         })
     }
@@ -6674,7 +7314,10 @@ impl DaemonStore {
             ));
         }
         self.with_conn(|conn| {
-            conn.execute(
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
+            tx.execute(
                 "UPDATE inbox_curation_decisions
                  SET user_restored = 1, updated_at = ?2
                  WHERE entry_id = ?1",
@@ -6683,7 +7326,7 @@ impl DaemonStore {
             .map_err(sqlite_err)?;
             // If this was a superseded question prompt, re-open it cleanly when restored by user.
             if let Some(pid) = eid.strip_prefix("question:")
-                && let Some(raw) = conn
+                && let Some(raw) = tx
                     .query_row(
                         "SELECT prompt_json FROM question_prompts WHERE prompt_id = ?1",
                         params![pid],
@@ -6702,7 +7345,7 @@ impl DaemonStore {
                 qp.resolved_by = None;
                 qp.resolved_at = None;
                 let prompt_json = serde_json::to_string(&qp)?;
-                conn.execute(
+                tx.execute(
                     "UPDATE question_prompts
                      SET status = 'pending', prompt_json = ?2, updated_at = ?3
                      WHERE prompt_id = ?1",
@@ -6710,6 +7353,7 @@ impl DaemonStore {
                 )
                 .map_err(sqlite_err)?;
             }
+            tx.commit().map_err(sqlite_err)?;
             Ok(())
         })?;
         let all = self.list_all_inbox_curations()?;
@@ -8491,5 +9135,283 @@ mod quota_burn_tests {
             .claim_pairing_code_for_caller(&code.code, None, None, "ip:127.0.0.1")
             .expect("unrelated caller bucket must not be blocked by attacker IP");
         assert_eq!(claimed.device.label, "Legit Phone");
+    }
+
+    #[test]
+    fn phase_d_c6_postgres_schema_alters_columns_before_dependent_indexes() {
+        let sql = super::POSTGRES_SCHEMA_SQL;
+        let alter_topic = sql
+            .find("ALTER TABLE question_prompts ADD COLUMN IF NOT EXISTS topic_key")
+            .expect("C6: POSTGRES_SCHEMA_SQL must alter question_prompts.topic_key");
+        let idx_topic = sql
+            .find("CREATE INDEX IF NOT EXISTS idx_question_prompts_topic")
+            .expect("C6: POSTGRES_SCHEMA_SQL must create idx_question_prompts_topic");
+        assert!(
+            alter_topic < idx_topic,
+            "C6: ALTER TABLE question_prompts ADD COLUMN IF NOT EXISTS topic_key ({alter_topic}) MUST precede idx_question_prompts_topic ({idx_topic})"
+        );
+
+        let alter_fingerprint = sql
+            .find("ALTER TABLE question_prompts ADD COLUMN IF NOT EXISTS fingerprint")
+            .expect("C6: must alter question_prompts.fingerprint");
+        assert!(alter_fingerprint < idx_topic);
+    }
+
+    #[test]
+    fn phase_d_h4_prune_operational_tables_vetoed_terminal_spans_and_bounded_tables() {
+        use super::{DaemonStore, format_ts};
+
+        let store = DaemonStore::open_in_memory().expect("in-memory daemon store");
+        let now = Utc::now();
+        let old_40d = format_ts(&(now - Duration::days(40)));
+        let old_100d = format_ts(&(now - Duration::days(100)));
+        let fresh = format_ts(&now);
+        let future = format_ts(&(now + Duration::days(2)));
+
+        store
+            .with_conn(|conn| {
+                // H4: 'vetoed' goal_dispatches (NOT legacy 'cancelled') must be pruned when aged.
+                conn.execute(
+                    "INSERT INTO goal_dispatches (id, goal_id, status, dispatch_json, created_at, updated_at)
+                     VALUES ('gd-vetoed', 'g1', 'vetoed', '{}', ?1, ?1), ('gd-pending', 'g1', 'pending_veto', '{}', ?1, ?1)",
+                    super::params![&old_40d],
+                )
+                .unwrap();
+
+                // H4: 2005 fresh terminal execution_spans + 3 active 'running' spans -> cap of 2000
+                // must prune ONLY excess terminal spans and NEVER delete active 'running' spans!
+                for i in 0..2005 {
+                    let ts = format_ts(&(now - Duration::seconds(i)));
+                    conn.execute(
+                        "INSERT INTO execution_spans (span_id, building_id, status, started_at, span_json)
+                         VALUES (?1, 'b1', 'completed', ?2, '{}')",
+                        super::params![format!("sp-term-{i:04}"), ts],
+                    )
+                    .unwrap();
+                }
+                for i in 0..3 {
+                    let ts = format_ts(&(now - Duration::days(5)));
+                    conn.execute(
+                        "INSERT INTO execution_spans (span_id, building_id, status, started_at, span_json)
+                         VALUES (?1, 'b1', 'running', ?2, '{}')",
+                        super::params![format!("sp-active-{i}"), ts],
+                    )
+                    .unwrap();
+                }
+
+                // H4: Newly bounded tables.
+                conn.execute(
+                    "INSERT INTO burst_traces (burst_id, clauses_json, routes_json, updated_at)
+                     VALUES ('bt-old', '[]', '[]', ?1), ('bt-fresh', '[]', '[]', ?2)",
+                    super::params![&old_40d, &fresh],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO placement_decisions (decision_id, project_id, chosen_node_id, created_at, decision_json)
+                     VALUES ('pd-old', 'p1', 'n1', ?1, '{}'), ('pd-fresh', 'p1', 'n1', ?2, '{}')",
+                    super::params![&old_40d, &fresh],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO execution_checkpoints (checkpoint_id, project_id, status, created_at, checkpoint_json)
+                     VALUES ('ec-old', 'p1', 'completed', ?1, '{}'), ('ec-active', 'p1', 'active', ?1, '{}')",
+                    super::params![&old_40d],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO interventions (intervention_id, project_id, created_at, intervention_json)
+                     VALUES ('iv-old', 'p1', ?1, '{}'), ('iv-fresh', 'p1', ?2, '{}')",
+                    super::params![&old_100d, &fresh],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO completion_notifications (dedup_key, project_id, work_item_id, message_id, delivered_at)
+                     VALUES ('cn-old', 'p1', 'wi-1', NULL, ?1), ('cn-fresh', 'p1', 'wi-2', NULL, ?2)",
+                    super::params![&old_40d, &fresh],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO inbox_curation_decisions (entry_id, fingerprint, decision_kind, reason, curated_by, expires_at, user_restored, created_at, updated_at)
+                     VALUES ('ic-exp', 'f1', 'suppress', 'old', 'steward', ?1, 0, ?1, ?1),
+                            ('ic-live', 'f2', 'suppress', 'live', 'steward', ?2, 0, ?3, ?3)",
+                    super::params![&old_40d, &future, &fresh],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO device_push_tokens (device_id, device_label, platform, push_token, bundle_id, environment, preferences_json, registered_at, updated_at, invalidated_at)
+                     VALUES ('dev-inv', 'Old iPhone', 'apns', 'tok-old', 'com.anvil', 'production', '{}', ?1, ?1, ?1),
+                            ('dev-ok', 'Live iPhone', 'apns', 'tok-live', 'com.anvil', 'production', '{}', ?1, ?2, NULL)",
+                    super::params![&old_40d, &fresh],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO quota_usage_samples (date_utc, sampled_at, provider, window_id, window_kind, remaining_percent, used_percent)
+                     VALUES ('2025-01-01', ?1, 'codex', 'w1', 'weekly', 50.0, 50.0),
+                            ('2026-12-22', ?2, 'codex', 'w1', 'weekly', 90.0, 10.0)",
+                    super::params![&old_40d, &fresh],
+                )
+                .unwrap();
+                Ok(())
+            })
+            .unwrap();
+
+        let summary = store.prune_operational_tables(now).unwrap();
+        assert_eq!(summary.goal_dispatches, 1, "H4: aged vetoed goal_dispatch must be pruned");
+        assert_eq!(summary.execution_spans, 5, "H4: only 5 excess terminal spans over 2000 cap must be pruned");
+        assert_eq!(summary.burst_traces, 1);
+        assert_eq!(summary.placement_decisions, 1);
+        assert_eq!(summary.execution_checkpoints, 1);
+        assert_eq!(summary.interventions, 1);
+        assert_eq!(summary.completion_notifications, 1);
+        assert_eq!(summary.inbox_curation_decisions, 1);
+        assert_eq!(summary.device_push_tokens, 1);
+        assert_eq!(summary.quota_usage_samples, 1);
+
+        // Verify all 3 active 'running' execution_spans survived the 2000-row cap!
+        let active_spans: i64 = store
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM execution_spans WHERE status = 'running'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(super::sqlite_err)
+            })
+            .unwrap();
+        assert_eq!(active_spans, 3, "H4: active running spans must never be pruned by 2000 cap");
+    }
+
+    #[test]
+    fn phase_d_h5_update_meta_json_pair_tx_rolls_back_both_keys_on_error() {
+        let store = super::DaemonStore::open_in_memory().expect("in-memory store");
+        store
+            .update_meta_json_pair_tx::<Vec<String>, Vec<String>, _, _>(
+                "pair_a",
+                "pair_b",
+                |a, b| {
+                    a.push("v1".into());
+                    b.push("t1".into());
+                    Ok((true, true, ()))
+                },
+            )
+            .unwrap();
+
+        // Failing closure must roll back BOTH keys atomically.
+        let err = store
+            .update_meta_json_pair_tx::<Vec<String>, Vec<String>, _, _>(
+                "pair_a",
+                "pair_b",
+                |a, b| {
+                    a.push("v2-aborted".into());
+                    b.push("t2-aborted".into());
+                    Err::<(bool, bool, ()), _>(crate::error::RuntimeError::InvalidArgument(
+                        "abort".into(),
+                    ))
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("abort"));
+        let a_raw = store.get_meta("pair_a").unwrap().unwrap();
+        let b_raw = store.get_meta("pair_b").unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<Vec<String>>(&a_raw).unwrap(), vec!["v1"]);
+        assert_eq!(serde_json::from_str::<Vec<String>>(&b_raw).unwrap(), vec!["t1"]);
+
+        // Corrupt JSON in second key must fail closed without clobbering first key.
+        store.set_meta("pair_b", "{not-json").unwrap();
+        let corrupt_err = store
+            .update_meta_json_pair_tx::<Vec<String>, Vec<String>, _, _>(
+                "pair_a",
+                "pair_b",
+                |a, _| {
+                    a.push("should-not-commit".into());
+                    Ok((true, true, ()))
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(corrupt_err, crate::error::RuntimeError::Storage(_)));
+        let a_after = store.get_meta("pair_a").unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<Vec<String>>(&a_after).unwrap(), vec!["v1"]);
+    }
+
+    #[test]
+    fn phase_d_h16_verify_device_token_debounces_last_used_at() {
+        let store = super::DaemonStore::open_in_memory().expect("in-memory store");
+        let code = store
+            .create_pairing_code("Phone".into(), super::ClientSurface::Mobile, 300, None)
+            .unwrap();
+        let claimed = store
+            .claim_pairing_code_for_caller(&code.code, None, None, "ip:127.0.0.1")
+            .unwrap();
+
+        // First verification writes last_used_at to DB.
+        assert!(store.verify_device_token(&claimed.token).unwrap().is_some());
+        let first_db_ts: Option<String> = store
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT last_used_at FROM paired_devices WHERE device_id = ?1",
+                    super::params![&claimed.device.device_id],
+                    |r| r.get(0),
+                )
+                .map_err(super::sqlite_err)
+            })
+            .unwrap();
+        assert!(first_db_ts.is_some());
+
+        // Overwrite DB last_used_at to a sentinel timestamp; an immediate second verify within
+        // the 60s debounce window MUST NOT execute an UPDATE on SQLite!
+        let sentinel = "2020-01-01T00:00:00Z";
+        store
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE paired_devices SET last_used_at = ?2 WHERE device_id = ?1",
+                    super::params![&claimed.device.device_id, sentinel],
+                )
+                .map_err(super::sqlite_err)?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(store.verify_device_token(&claimed.token).unwrap().is_some());
+        let second_db_ts: Option<String> = store
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT last_used_at FROM paired_devices WHERE device_id = ?1",
+                    super::params![&claimed.device.device_id],
+                    |r| r.get(0),
+                )
+                .map_err(super::sqlite_err)
+            })
+            .unwrap();
+        assert_eq!(
+            second_db_ts.as_deref(),
+            Some(sentinel),
+            "H16: second verify within 60s window must be debounced (no SQLite UPDATE)"
+        );
+    }
+
+    #[test]
+    fn phase_d_m8_claim_goal_dispatch_fails_closed_on_corrupt_json() {
+        let store = super::DaemonStore::open_in_memory().expect("in-memory store");
+        let now = super::format_ts(&Utc::now());
+        store
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO goal_dispatches (id, goal_id, status, execute_at, dispatch_json, created_at, updated_at)
+                     VALUES ('gd-corrupt', 'g1', 'pending_veto', ?1, '{not-valid-json', ?1, ?1)",
+                    super::params![&now],
+                )
+                .map_err(super::sqlite_err)?;
+                Ok(())
+            })
+            .unwrap();
+        let err = store
+            .claim_goal_dispatch_for_execution("gd-corrupt", Utc::now(), "sig-test")
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::error::RuntimeError::Serde(_) | crate::error::RuntimeError::Storage(_)
+            ),
+            "M8: corrupt dispatch_json must fail closed with Serde/Storage error, got: {err:?}"
+        );
     }
 }

@@ -459,11 +459,23 @@ impl HistoryStore for PostgresHistoryStore {
     }
 
     async fn clear_all(&self) -> Result<()> {
-        let client = self.pool.get().await.map_err(pool_err)?;
-        client
-            .execute("TRUNCATE TABLE history_messages, chat_stacks RESTART IDENTITY", &[])
+        let mut client = self.pool.get().await.map_err(pool_err)?;
+        // L2: Use transactional `DELETE FROM` instead of `TRUNCATE TABLE` (which takes
+        // ACCESS EXCLUSIVE locks and cannot safely participate in low-contention transactions).
+        let tx = client.transaction().await.map_err(pg_err)?;
+        tx.execute("DELETE FROM history_messages", &[])
             .await
             .map_err(pg_err)?;
+        tx.execute("DELETE FROM chat_stacks", &[])
+            .await
+            .map_err(pg_err)?;
+        tx.execute(
+            "SELECT setval(pg_get_serial_sequence('history_messages', 'seq'), 1, false)",
+            &[],
+        )
+        .await
+        .map_err(pg_err)?;
+        tx.commit().await.map_err(pg_err)?;
         Ok(())
     }
 

@@ -131,23 +131,23 @@ impl InboxStewardCoordinator {
     }
 
     pub fn config(&self) -> InboxStewardConfigDto {
-        self.config.read().expect("inbox_steward config lock").clone()
+        self.config.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn set_config(&self, cfg: InboxStewardConfigDto) -> InboxStewardConfigDto {
         let clamped = cfg.clamped();
-        *self.config.write().expect("inbox_steward config lock") = clamped.clone();
-        self.status.write().expect("inbox_steward status lock").enabled = clamped.enabled;
+        *self.config.write().unwrap_or_else(|e| e.into_inner()) = clamped.clone();
+        self.status.write().unwrap_or_else(|e| e.into_inner()).enabled = clamped.enabled;
         // Invalidate fingerprint so policy updates take effect on the next pass.
         *self
             .last_fingerprint
             .write()
-            .expect("inbox_steward fp lock") = None;
+            .unwrap_or_else(|e| e.into_inner()) = None;
         clamped
     }
 
     pub fn status(&self, active_curations_count: usize, active_model: Option<String>) -> InboxStewardStatusDto {
-        let mut st = self.status.read().expect("inbox_steward status lock").clone();
+        let mut st = self.status.read().unwrap_or_else(|e| e.into_inner()).clone();
         st.enabled = self.config().enabled;
         st.active_curations_count = active_curations_count;
         if active_model.is_some() {
@@ -160,14 +160,14 @@ impl InboxStewardCoordinator {
         *self
             .last_fingerprint
             .write()
-            .expect("inbox_steward fp lock") = None;
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     pub fn register_sender(&self, tx: mpsc::UnboundedSender<InboxStewardTrigger>) {
         *self
             .trigger_tx
             .write()
-            .expect("inbox_steward trigger_tx lock") = Some(tx);
+            .unwrap_or_else(|e| e.into_inner()) = Some(tx);
     }
 
     pub fn notify_event(&self, reason: impl Into<String>, urgent_answer: bool) {
@@ -177,7 +177,7 @@ impl InboxStewardCoordinator {
         if let Some(tx) = self
             .trigger_tx
             .read()
-            .expect("inbox_steward trigger_tx lock")
+            .unwrap_or_else(|e| e.into_inner())
             .as_ref()
         {
             let _ = tx.send(InboxStewardTrigger::Event {
@@ -195,7 +195,7 @@ impl InboxStewardCoordinator {
         let tx_opt = self
             .trigger_tx
             .read()
-            .expect("inbox_steward trigger_tx lock")
+            .unwrap_or_else(|e| e.into_inner())
             .clone();
         if let Some(tx) = tx_opt {
             let (reply_tx, reply_rx) = oneshot::channel();
@@ -230,13 +230,13 @@ impl InboxStewardCoordinator {
         let same = self
             .last_fingerprint
             .read()
-            .expect("inbox_steward fp lock")
+            .unwrap_or_else(|e| e.into_inner())
             .as_deref()
             == Some(fingerprint);
         if same {
             self.status
                 .write()
-                .expect("inbox_steward status lock")
+                .unwrap_or_else(|e| e.into_inner())
                 .total_zero_llm_skips += 1;
         }
         same
@@ -246,8 +246,8 @@ impl InboxStewardCoordinator {
         *self
             .last_fingerprint
             .write()
-            .expect("inbox_steward fp lock") = Some(fingerprint);
-        let mut st = self.status.write().expect("inbox_steward status lock");
+            .unwrap_or_else(|e| e.into_inner()) = Some(fingerprint);
+        let mut st = self.status.write().unwrap_or_else(|e| e.into_inner());
         st.total_zero_llm_skips += 1;
         st.last_summary = Some(note.to_string());
     }
@@ -255,12 +255,12 @@ impl InboxStewardCoordinator {
     fn is_within_min_interval(&self, now: DateTime<Utc>, min_secs: u64) -> bool {
         self.last_sweep_at
             .read()
-            .expect("inbox_steward sweep lock")
+            .unwrap_or_else(|e| e.into_inner())
             .is_some_and(|prev| (now - prev).num_seconds() < min_secs as i64)
     }
 
     fn mark_running(&self, running: bool, model: Option<String>) {
-        let mut st = self.status.write().expect("inbox_steward status lock");
+        let mut st = self.status.write().unwrap_or_else(|e| e.into_inner());
         st.running = running;
         if model.is_some() {
             st.active_model = model;
@@ -279,12 +279,12 @@ impl InboxStewardCoordinator {
         *self
             .last_fingerprint
             .write()
-            .expect("inbox_steward fp lock") = Some(fingerprint);
+            .unwrap_or_else(|e| e.into_inner()) = Some(fingerprint);
         *self
             .last_sweep_at
             .write()
-            .expect("inbox_steward sweep lock") = Some(now);
-        let mut st = self.status.write().expect("inbox_steward status lock");
+            .unwrap_or_else(|e| e.into_inner()) = Some(now);
+        let mut st = self.status.write().unwrap_or_else(|e| e.into_inner());
         st.running = false;
         st.active_model = Some(model);
         st.last_run_at = Some(now);
@@ -299,8 +299,8 @@ impl InboxStewardCoordinator {
         *self
             .last_sweep_at
             .write()
-            .expect("inbox_steward sweep lock") = Some(now);
-        let mut st = self.status.write().expect("inbox_steward status lock");
+            .unwrap_or_else(|e| e.into_inner()) = Some(now);
+        let mut st = self.status.write().unwrap_or_else(|e| e.into_inner());
         st.running = false;
         st.last_run_at = Some(now);
         st.last_error = Some(err);

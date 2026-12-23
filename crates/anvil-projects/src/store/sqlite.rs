@@ -246,6 +246,7 @@ CREATE TABLE IF NOT EXISTS project_artifacts (
     artifact_json TEXT NOT NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
+    purged_at TEXT,
     PRIMARY KEY (project_id, artifact_id)
 );
 
@@ -287,63 +288,142 @@ impl SqliteProjectStore {
         )
         .map_err(sqlite_err)?;
         conn.execute_batch(SCHEMA_SQL).map_err(sqlite_err)?;
-        // Backfill columns on existing SQLite databases without failing if already present.
-        let _ = conn.execute(
-            "ALTER TABLE projects ADD COLUMN properties_json TEXT NOT NULL DEFAULT '{}'",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE projects ADD COLUMN stack_revision INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
-        let _ = conn.execute("ALTER TABLE project_leases ADD COLUMN role TEXT", []);
-        let _ = conn.execute(
-            "ALTER TABLE project_leases ADD COLUMN owned_paths_json TEXT NOT NULL DEFAULT '[]'",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE project_leases ADD COLUMN worktree_path TEXT",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE project_leases ADD COLUMN access TEXT NOT NULL DEFAULT 'read_write'",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE project_leases ADD COLUMN skills_json TEXT NOT NULL DEFAULT '[]'",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE project_leases ADD COLUMN context_policy TEXT NOT NULL DEFAULT 'project_only'",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE work_items ADD COLUMN origin TEXT NOT NULL DEFAULT 'user'",
-            [],
-        );
-        let _ = conn.execute("ALTER TABLE work_items ADD COLUMN required_harness TEXT", []);
-        let _ = conn.execute("ALTER TABLE work_items ADD COLUMN required_model TEXT", []);
-        let _ = conn.execute(
-            "ALTER TABLE work_items ADD COLUMN metadata_json TEXT NOT NULL DEFAULT '{}'",
-            [],
-        );
-        let _ = conn.execute("ALTER TABLE project_threads ADD COLUMN requested_model TEXT", []);
-        let _ = conn.execute(
-            "ALTER TABLE project_threads ADD COLUMN effective_permissions_json TEXT",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE project_threads ADD COLUMN active_turn_id TEXT",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE project_threads ADD COLUMN provider_backoff_json TEXT",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE project_threads ADD COLUMN paired_state_json TEXT",
-            [],
-        );
+        // M8: Check PRAGMA table_info before ALTER TABLE so genuine SQLite I/O/corruption errors
+        // propagate instead of being swallowed by blanket `let _ =`.
+        for (table, column, sql) in [
+            (
+                "projects",
+                "properties_json",
+                "ALTER TABLE projects ADD COLUMN properties_json TEXT NOT NULL DEFAULT '{}'",
+            ),
+            (
+                "projects",
+                "stack_revision",
+                "ALTER TABLE projects ADD COLUMN stack_revision INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "project_leases",
+                "role",
+                "ALTER TABLE project_leases ADD COLUMN role TEXT",
+            ),
+            (
+                "project_leases",
+                "owned_paths_json",
+                "ALTER TABLE project_leases ADD COLUMN owned_paths_json TEXT NOT NULL DEFAULT '[]'",
+            ),
+            (
+                "project_leases",
+                "worktree_path",
+                "ALTER TABLE project_leases ADD COLUMN worktree_path TEXT",
+            ),
+            (
+                "project_leases",
+                "access",
+                "ALTER TABLE project_leases ADD COLUMN access TEXT NOT NULL DEFAULT 'read_write'",
+            ),
+            (
+                "project_leases",
+                "skills_json",
+                "ALTER TABLE project_leases ADD COLUMN skills_json TEXT NOT NULL DEFAULT '[]'",
+            ),
+            (
+                "project_leases",
+                "context_policy",
+                "ALTER TABLE project_leases ADD COLUMN context_policy TEXT NOT NULL DEFAULT 'project_only'",
+            ),
+            (
+                "work_items",
+                "origin",
+                "ALTER TABLE work_items ADD COLUMN origin TEXT NOT NULL DEFAULT 'user'",
+            ),
+            (
+                "work_items",
+                "required_harness",
+                "ALTER TABLE work_items ADD COLUMN required_harness TEXT",
+            ),
+            (
+                "work_items",
+                "required_model",
+                "ALTER TABLE work_items ADD COLUMN required_model TEXT",
+            ),
+            (
+                "work_items",
+                "metadata_json",
+                "ALTER TABLE work_items ADD COLUMN metadata_json TEXT NOT NULL DEFAULT '{}'",
+            ),
+            (
+                "project_threads",
+                "requested_model",
+                "ALTER TABLE project_threads ADD COLUMN requested_model TEXT",
+            ),
+            (
+                "project_threads",
+                "effective_permissions_json",
+                "ALTER TABLE project_threads ADD COLUMN effective_permissions_json TEXT",
+            ),
+            (
+                "project_threads",
+                "active_turn_id",
+                "ALTER TABLE project_threads ADD COLUMN active_turn_id TEXT",
+            ),
+            (
+                "project_threads",
+                "provider_backoff_json",
+                "ALTER TABLE project_threads ADD COLUMN provider_backoff_json TEXT",
+            ),
+            (
+                "project_threads",
+                "paired_state_json",
+                "ALTER TABLE project_threads ADD COLUMN paired_state_json TEXT",
+            ),
+            (
+                "project_artifacts",
+                "purged_at",
+                "ALTER TABLE project_artifacts ADD COLUMN purged_at TEXT",
+            ),
+        ] {
+            sqlite_ensure_column(&conn, table, column, sql)?;
+        }
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_project_artifacts_purged
+                 ON project_artifacts (project_id, purged_at, created_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_project_leases_closed_updated
+                 ON project_leases (project_id, state, updated_at DESC);",
+        )
+        .map_err(sqlite_err)?;
+        // Backfill `purged_at` for legacy purged artifact tombstones created before the column existed.
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT project_id, artifact_id, artifact_json FROM project_artifacts
+                     WHERE purged_at IS NULL AND artifact_json LIKE '%\"purged_at\"%'",
+                )
+                .map_err(sqlite_err)?;
+            let to_backfill: Vec<(String, String, String)> = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(sqlite_err)?
+                .filter_map(|r| r.ok())
+                .filter_map(|(pid, aid, raw)| {
+                    serde_json::from_str::<ProjectArtifact>(&raw)
+                        .ok()
+                        .and_then(|a| a.purged_at.map(|ts| (pid, aid, format_ts(&ts))))
+                })
+                .collect();
+            drop(stmt);
+            for (pid, aid, ts) in to_backfill {
+                conn.execute(
+                    "UPDATE project_artifacts SET purged_at = ?3 WHERE project_id = ?1 AND artifact_id = ?2",
+                    params![pid, aid, ts],
+                )
+                .map_err(sqlite_err)?;
+            }
+        }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -617,9 +697,18 @@ impl ProjectStore for SqliteProjectStore {
             let Some(props_json) = props_json else {
                 return Err(ProjectError::ProjectNotFound(lease.project_id.to_string()));
             };
-            let default_ws_path: Option<String> = serde_json::from_str::<ProjectProperties>(&props_json)
-                .ok()
-                .and_then(|p| p.git_repo.as_acquired().map(|b| b.path.clone()));
+            // M8: Fail closed on corrupt `properties_json` inside lease conflict validation so a
+            // malformed project row can never bypass default workspace path overlap checks.
+            let parsed_props: ProjectProperties = serde_json::from_str(&props_json).map_err(|e| {
+                ProjectError::Store(format!(
+                    "corrupt projects.properties_json for '{}': {e}",
+                    lease.project_id
+                ))
+            })?;
+            let default_ws_path: Option<String> = parsed_props
+                .git_repo
+                .as_acquired()
+                .map(|b| b.path.clone());
             let mut displaced: Vec<StackLease> = Vec::new();
             if lease.state.is_open() {
                 // Never allow re-opening an already-closed lease_id (prevents a stale worker upsert
@@ -1593,6 +1682,82 @@ impl ProjectStore for SqliteProjectStore {
         .await
     }
 
+    async fn prune_closed_leases(
+        &self,
+        older_than: chrono::DateTime<chrono::Utc>,
+        max_keep_per_project: usize,
+    ) -> Result<usize> {
+        let cutoff = format_ts(&older_than);
+        let keep = max_keep_per_project.max(1) as i64;
+        self.with_conn(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
+            let mut deleted = tx
+                .execute(
+                    "DELETE FROM project_leases
+                     WHERE state NOT IN ('active', 'negotiating', 'waiting_for_user')
+                       AND updated_at < ?1",
+                    params![&cutoff],
+                )
+                .map_err(sqlite_err)?;
+            let pids: Vec<String> = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT DISTINCT project_id FROM project_leases
+                         WHERE state NOT IN ('active', 'negotiating', 'waiting_for_user')",
+                    )
+                    .map_err(sqlite_err)?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(sqlite_err)?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r.map_err(sqlite_err)?);
+                }
+                out
+            };
+            for pid in pids {
+                deleted += tx
+                    .execute(
+                        "DELETE FROM project_leases
+                         WHERE project_id = ?1
+                           AND state NOT IN ('active', 'negotiating', 'waiting_for_user')
+                           AND lease_id NOT IN (
+                               SELECT lease_id FROM project_leases
+                               WHERE project_id = ?1
+                                 AND state NOT IN ('active', 'negotiating', 'waiting_for_user')
+                               ORDER BY updated_at DESC
+                               LIMIT ?2
+                           )",
+                        params![&pid, keep],
+                    )
+                    .map_err(sqlite_err)?;
+            }
+            tx.commit().map_err(sqlite_err)?;
+            Ok(deleted)
+        })
+        .await
+    }
+
+    async fn prune_purged_artifacts(
+        &self,
+        older_than: chrono::DateTime<chrono::Utc>,
+    ) -> Result<usize> {
+        let cutoff = format_ts(&older_than);
+        self.with_conn(move |conn| {
+            let deleted = conn
+                .execute(
+                    "DELETE FROM project_artifacts
+                     WHERE purged_at IS NOT NULL AND purged_at < ?1",
+                    params![&cutoff],
+                )
+                .map_err(sqlite_err)?;
+            Ok(deleted)
+        })
+        .await
+    }
+
     async fn checkpoint_wal(&self, truncate: bool) -> Result<()> {
         let pragma = if truncate {
             "PRAGMA wal_checkpoint(TRUNCATE);"
@@ -1600,7 +1765,7 @@ impl ProjectStore for SqliteProjectStore {
             "PRAGMA wal_checkpoint(PASSIVE);"
         };
         self.with_conn(move |conn| {
-            let _ = conn.execute_batch(pragma);
+            conn.execute_batch(pragma).map_err(sqlite_err)?;
             Ok(())
         })
         .await
@@ -2366,13 +2531,15 @@ impl ProjectStore for SqliteProjectStore {
         let artifact = artifact.clone();
         self.with_conn(move |conn| {
             let json = serde_json::to_string(&artifact)?;
+            let purged_str = artifact.purged_at.as_ref().map(format_ts);
             conn.execute(
                 r#"
-                INSERT INTO project_artifacts (project_id, artifact_id, artifact_json, created_at, updated_at)
-                VALUES (?1, ?2, ?3, ?4, ?5)
+                INSERT INTO project_artifacts (project_id, artifact_id, artifact_json, created_at, updated_at, purged_at)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                 ON CONFLICT(project_id, artifact_id) DO UPDATE SET
                     artifact_json = excluded.artifact_json,
-                    updated_at = excluded.updated_at
+                    updated_at = excluded.updated_at,
+                    purged_at = excluded.purged_at
                 "#,
                 params![
                     artifact.project_id.as_str(),
@@ -2380,6 +2547,7 @@ impl ProjectStore for SqliteProjectStore {
                     json,
                     format_ts(&artifact.created_at),
                     format_ts(&artifact.updated_at),
+                    purged_str,
                 ],
             )
             .map_err(sqlite_err)?;
@@ -2419,16 +2587,24 @@ impl ProjectStore for SqliteProjectStore {
         limit: usize,
     ) -> Result<Vec<ProjectArtifact>> {
         let pid_opt = project_id.map(|p| p.as_str().to_string());
+        let sql_limit: i64 = if limit > 0 { limit as i64 } else { -1 };
         self.with_conn(move |conn| {
             let mut rows_out: Vec<ProjectArtifact> = Vec::new();
+            let purged_clause = if include_purged {
+                "1 = 1"
+            } else {
+                "purged_at IS NULL"
+            };
             if let Some(pid) = pid_opt {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT artifact_json FROM project_artifacts WHERE project_id = ?1 ORDER BY created_at DESC, artifact_id ASC",
-                    )
-                    .map_err(sqlite_err)?;
+                let sql = format!(
+                    "SELECT artifact_json FROM project_artifacts
+                     WHERE project_id = ?1 AND {purged_clause}
+                     ORDER BY created_at DESC, artifact_id ASC
+                     LIMIT ?2"
+                );
+                let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
                 let iter = stmt
-                    .query_map(params![pid], |row| row.get::<_, String>(0))
+                    .query_map(params![pid, sql_limit], |row| row.get::<_, String>(0))
                     .map_err(sqlite_err)?;
                 for item in iter {
                     let raw = item.map_err(sqlite_err)?;
@@ -2439,13 +2615,15 @@ impl ProjectStore for SqliteProjectStore {
                     }
                 }
             } else {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT artifact_json FROM project_artifacts ORDER BY created_at DESC, artifact_id ASC",
-                    )
-                    .map_err(sqlite_err)?;
+                let sql = format!(
+                    "SELECT artifact_json FROM project_artifacts
+                     WHERE {purged_clause}
+                     ORDER BY created_at DESC, artifact_id ASC
+                     LIMIT ?1"
+                );
+                let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
                 let iter = stmt
-                    .query_map([], |row| row.get::<_, String>(0))
+                    .query_map(params![sql_limit], |row| row.get::<_, String>(0))
                     .map_err(sqlite_err)?;
                 for item in iter {
                     let raw = item.map_err(sqlite_err)?;
@@ -2455,9 +2633,6 @@ impl ProjectStore for SqliteProjectStore {
                         rows_out.push(art);
                     }
                 }
-            }
-            if limit > 0 && rows_out.len() > limit {
-                rows_out.truncate(limit);
             }
             Ok(rows_out)
         })
@@ -2846,6 +3021,32 @@ fn sqlite_err(err: rusqlite::Error) -> ProjectError {
     ProjectError::Store(err.to_string())
 }
 
+/// M8: Check `PRAGMA table_info(<table>)` before running SQLite `ALTER TABLE ... ADD COLUMN`
+/// so real I/O/corruption errors propagate instead of being swallowed via `let _ =`.
+fn sqlite_ensure_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    alter_sql: &str,
+) -> Result<()> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(sqlite_err)?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(sqlite_err)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(sqlite_err)?;
+    if cols.iter().any(|c| c.eq_ignore_ascii_case(column)) {
+        return Ok(());
+    }
+    match conn.execute(alter_sql, []) {
+        Ok(_) => Ok(()),
+        Err(err) if err.to_string().to_ascii_lowercase().contains("duplicate column name") => Ok(()),
+        Err(err) => Err(sqlite_err(err)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3118,6 +3319,146 @@ mod tests {
         assert!(
             proj_err.to_string().contains("corrupt properties_json"),
             "M5: corrupt properties_json must fail closed, got: {proj_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn phase_d_h4_m8_artifact_sql_filter_pruning_and_corrupt_lease_fail_closed() {
+        use crate::{
+            ArtifactKind, ArtifactRetentionPolicy, ArtifactSourceKind, HarnessKind, LeaseState,
+            ProjectArtifact, StackLease,
+        };
+
+        let store = SqliteProjectStore::in_memory().unwrap();
+        let pid = ProjectId::new("phase-d-proj");
+        store
+            .upsert_project(&Project::new(pid.clone(), "Phase D Project"))
+            .await
+            .unwrap();
+
+        let now = Utc::now();
+        let old = now - chrono::Duration::days(45);
+        let mk_art = |id: &str, purged_at: Option<DateTime<Utc>>, updated_at: DateTime<Utc>| {
+            ProjectArtifact {
+                id: id.to_string(),
+                project_id: pid.clone(),
+                title: format!("Artifact {id}"),
+                caption: None,
+                kind: ArtifactKind::Other,
+                mime_type: "text/plain".to_string(),
+                storage_rel_path: format!("artifacts/{id}.txt"),
+                size_bytes: 12,
+                sha256: Some("abc".to_string()),
+                width: None,
+                height: None,
+                duration_ms: None,
+                source_kind: ArtifactSourceKind::Operator,
+                source_id: None,
+                backing_project_id: None,
+                work_item_id: None,
+                requested_by_user: false,
+                retention: ArtifactRetentionPolicy::default(),
+                expires_at: None,
+                purged_at,
+                created_at: updated_at,
+                updated_at,
+            }
+        };
+
+        store.upsert_artifact(&mk_art("a-live-1", None, now)).await.unwrap();
+        store
+            .upsert_artifact(&mk_art("a-live-2", None, now - chrono::Duration::seconds(10)))
+            .await
+            .unwrap();
+        store
+            .upsert_artifact(&mk_art("a-purged-old", Some(old), old))
+            .await
+            .unwrap();
+        store
+            .upsert_artifact(&mk_art("a-purged-recent", Some(now), now))
+            .await
+            .unwrap();
+
+        // H4: SQL `purged_at IS NULL` + `LIMIT` returns only live artifacts up to limit.
+        let top_one = store.list_artifacts(Some(&pid), false, 1).await.unwrap();
+        assert_eq!(top_one.len(), 1);
+        assert_eq!(top_one[0].id, "a-live-1");
+
+        // H4: `prune_purged_artifacts` deletes ONLY aged purged tombstones.
+        let pruned_arts = store
+            .prune_purged_artifacts(now - chrono::Duration::days(30))
+            .await
+            .unwrap();
+        assert_eq!(pruned_arts, 1);
+        let all_remaining = store.list_artifacts(Some(&pid), true, 10).await.unwrap();
+        assert_eq!(all_remaining.len(), 3);
+        assert!(!all_remaining.iter().any(|a| a.id == "a-purged-old"));
+
+        // H4: `prune_closed_leases` deletes ONLY aged non-Active/non-Negotiating leases.
+        let mut old_closed = StackLease::new(
+            "lease-old-closed",
+            pid.clone(),
+            "thread-old",
+            "codex",
+            HarnessKind::Codex,
+            1,
+            Vec::new(),
+        );
+        old_closed.state = LeaseState::Released;
+        old_closed.updated_at = old;
+        store.upsert_lease(&old_closed).await.unwrap();
+
+        let active_lease = StackLease::new(
+            "lease-active",
+            pid.clone(),
+            "thread-active",
+            "agy",
+            HarnessKind::Agy,
+            1,
+            Vec::new(),
+        );
+        store.upsert_lease(&active_lease).await.unwrap();
+
+        let pruned_leases = store
+            .prune_closed_leases(now - chrono::Duration::days(30), 0)
+            .await
+            .unwrap();
+        assert_eq!(pruned_leases, 1);
+        let remaining_leases = store.list_leases(&pid, 20).await.unwrap();
+        assert!(!remaining_leases.iter().any(|l| l.lease_id == "lease-old-closed"));
+        assert!(remaining_leases.iter().any(|l| l.lease_id == "lease-active"));
+
+        // M8: Corrupt `projects.properties_json` MUST fail closed in `upsert_lease_returning_displaced`!
+        store
+            .with_conn({
+                let pid_s = pid.to_string();
+                move |conn| {
+                    conn.execute(
+                        "UPDATE projects SET properties_json = '{corrupt-props' WHERE id = ?1",
+                        params![pid_s],
+                    )
+                    .map_err(sqlite_err)?;
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+        let next_lease = StackLease::new(
+            "lease-next",
+            pid.clone(),
+            "thread-next",
+            "codex",
+            HarnessKind::Codex,
+            2,
+            Vec::new(),
+        );
+        let err = store
+            .upsert_lease_returning_displaced(&next_lease)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("corrupt projects.properties_json"),
+            "M8: upsert_lease_returning_displaced must fail closed on corrupt properties_json, got: {err}"
         );
     }
 }

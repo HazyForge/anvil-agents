@@ -1156,6 +1156,25 @@ impl ProjectRegistry {
         self.store.prune_harness_events(max_per_project).await
     }
 
+    /// Prune old closed `project_leases` rows while retaining a bounded audit tail per project (`H4`).
+    pub async fn prune_closed_leases(
+        &self,
+        older_than: chrono::DateTime<chrono::Utc>,
+        max_keep_per_project: usize,
+    ) -> Result<usize> {
+        self.store
+            .prune_closed_leases(older_than, max_keep_per_project)
+            .await
+    }
+
+    /// Permanently delete aged purged `project_artifacts` tombstone rows (`H4`).
+    pub async fn prune_purged_artifacts(
+        &self,
+        older_than: chrono::DateTime<chrono::Utc>,
+    ) -> Result<usize> {
+        self.store.prune_purged_artifacts(older_than).await
+    }
+
     /// Checkpoint the underlying projects SQLite WAL file.
     pub async fn checkpoint_wal(&self, truncate: bool) -> Result<()> {
         self.store.checkpoint_wal(truncate).await

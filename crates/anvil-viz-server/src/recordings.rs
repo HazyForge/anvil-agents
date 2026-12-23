@@ -182,6 +182,8 @@ fn configured_max_recordings() -> usize {
 pub struct RecordingStore {
     dir: PathBuf,
     max_retained: usize,
+    /// M9: Serialize mutating recording writes/prunes/deletes so concurrent saves never interleave.
+    op_lock: std::sync::Arc<std::sync::Mutex<()>>,
 }
 
 impl RecordingStore {
@@ -189,6 +191,7 @@ impl RecordingStore {
         Self {
             dir,
             max_retained: configured_max_recordings(),
+            op_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
         }
     }
 
@@ -287,7 +290,7 @@ impl RecordingStore {
     }
 
     /// Save (or overwrite) a recording and its `.meta.json` sidecar atomically on disk, then
-    /// enforce the configured retention cap (`M6`, `M7`).
+    /// enforce the configured retention cap (`M6`, `M7`, `M9`).
     pub fn save(&self, rec: &RecordedSimulationDto) -> Result<SavedRecordingMetaDto, String> {
         let id = validate_recording_id(&rec.id)?;
         let payload = serde_json::to_vec_pretty(rec)
@@ -296,23 +299,29 @@ impl RecordingStore {
         let meta = meta_from_recording(rec, size_bytes);
         let meta_bytes = serde_json::to_vec_pretty(&meta)
             .map_err(|e| format!("failed serializing recording metadata '{id}': {e}"))?;
+        let _g = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
         anvil_protocol::atomic_write_file(&self.path_for(&id), &payload)
             .map_err(|e| format!("failed saving recording '{id}': {e}"))?;
         anvil_protocol::atomic_write_file(&self.meta_path_for(&id), &meta_bytes)
             .map_err(|e| format!("failed saving recording metadata '{id}': {e}"))?;
-        let _ = self.prune_excess(self.max_retained);
+        let _ = self.prune_excess_locked(self.max_retained);
         Ok(meta)
     }
 
-    /// Retain at most `max_keep` newest recordings, pruning older `.json` + `.meta.json` pairs (`M7`).
+    /// Retain at most `max_keep` newest recordings, pruning older `.json` + `.meta.json` pairs (`M7`/`M9`).
     pub fn prune_excess(&self, max_keep: usize) -> Result<usize, String> {
+        let _g = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.prune_excess_locked(max_keep)
+    }
+
+    fn prune_excess_locked(&self, max_keep: usize) -> Result<usize, String> {
         let listed = self.list()?;
         if listed.len() <= max_keep {
             return Ok(0);
         }
         let mut removed = 0usize;
         for victim in listed.into_iter().skip(max_keep) {
-            if self.delete_permanently(&victim.id).unwrap_or(false) {
+            if self.delete_permanently_locked(&victim.id).unwrap_or(false) {
                 removed += 1;
             }
         }
@@ -321,6 +330,11 @@ impl RecordingStore {
 
     /// Permanently delete a saved recording file and its sidecar from disk (cannot be undone).
     pub fn delete_permanently(&self, raw_id: &str) -> Result<bool, String> {
+        let _g = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.delete_permanently_locked(raw_id)
+    }
+
+    fn delete_permanently_locked(&self, raw_id: &str) -> Result<bool, String> {
         let id = validate_recording_id(raw_id)?;
         let path = self.path_for(&id);
         let meta_path = self.meta_path_for(&id);

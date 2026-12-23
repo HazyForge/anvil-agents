@@ -1664,13 +1664,19 @@ async fn dispatch_to_target_entity(
 
 pub fn record_inter_agent_message(runtime: &AnvilRuntime, msg: &InterAgentMessageDto) {
     let _g = comms_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let mut list = load_inter_agent_messages_locked(runtime);
-    list.insert(0, msg.clone());
-    list.truncate(MAX_RETAINED_COMMS);
-    if let Ok(json) = serde_json::to_string(&list) {
-        let _ = runtime
-            .store()
-            .set_meta(META_INTER_AGENT_COMMS_JSON, &json);
+    let msg_owned = msg.clone();
+    if let Err(err) = runtime
+        .store()
+        .update_meta_json_tx::<Vec<InterAgentMessageDto>, _, _>(
+            META_INTER_AGENT_COMMS_JSON,
+            |list| {
+                list.insert(0, msg_owned);
+                list.truncate(MAX_RETAINED_COMMS);
+                Ok((true, ()))
+            },
+        )
+    {
+        tracing::warn!(error = %err, "failed persisting inter-agent communication record");
     }
 }
 

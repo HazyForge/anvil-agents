@@ -290,7 +290,7 @@ fn extract_bearer(headers: &HeaderMap) -> Option<String> {
     None
 }
 
-fn authorize_client(
+async fn authorize_client(
     state: &HttpState,
     remote: SocketAddr,
     headers: &HeaderMap,
@@ -311,14 +311,14 @@ fn authorize_client(
                 auth_kind: "admin",
             });
         }
-        if let Some(device) = state
-            .mesh
-            .runtime()
-            .store()
-            .verify_device_token(&tok)
+        let store = Arc::clone(state.mesh.runtime().store());
+        let tok_owned = tok;
+        let verified = tokio::task::spawn_blocking(move || store.verify_device_token(&tok_owned))
+            .await
             .ok()
-            .flatten()
-        {
+            .and_then(|r| r.ok())
+            .flatten();
+        if let Some(device) = verified {
             return Ok(AuthenticatedCaller {
                 scopes: device.scopes,
                 device_id: Some(device.device_id),
@@ -383,7 +383,7 @@ async fn health(
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Json<Value> {
-    let caller_auth = authorize_client(&state, remote, &headers);
+    let caller_auth = authorize_client(&state, remote, &headers).await;
     let peer_auth = authorize_peer(&state, &headers).is_ok();
     let is_loopback = is_loopback_ip(remote.ip());
 
@@ -472,30 +472,37 @@ async fn claim_pairing_code(
     }
 
     let caller_bucket = format!("ip:{}", remote.ip());
-    match state
-        .mesh
-        .runtime()
-        .store()
-        .claim_pairing_code_for_caller(&body.code, body.label, body.surface, &caller_bucket)
-    {
-        Ok(claimed) => {
+    let store = Arc::clone(state.mesh.runtime().store());
+    let code = body.code;
+    let label = body.label;
+    let surface = body.surface;
+    let claim_res = tokio::task::spawn_blocking(move || {
+        store.claim_pairing_code_for_caller(&code, label, surface, &caller_bucket)
+    })
+    .await;
+    match claim_res {
+        Ok(Ok(claimed)) => {
             record_pair_ip_outcome(&state, remote.ip(), true);
             (
                 StatusCode::OK,
                 Json(serde_json::to_value(claimed).unwrap_or_else(|_| json!({}))),
             )
         }
-        Err(anvil_runtime::RuntimeError::RateLimited(msg)) => {
+        Ok(Err(anvil_runtime::RuntimeError::RateLimited(msg))) => {
             record_pair_ip_outcome(&state, remote.ip(), false);
             (StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": msg })))
         }
-        Err(err) => {
+        Ok(Err(err)) => {
             record_pair_ip_outcome(&state, remote.ip(), false);
             (
                 StatusCode::UNAUTHORIZED,
                 Json(json!({ "error": err.to_string() })),
             )
         }
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "pairing claim worker aborted" })),
+        ),
     }
 }
 
@@ -539,7 +546,7 @@ async fn dispatch_http_rpc(
     request: ClientRequest,
     map_payload: impl FnOnce(ClientResponsePayload) -> Option<Value>,
 ) -> (StatusCode, Json<Value>) {
-    let auth = match authorize_client(state, remote, headers) {
+    let auth = match authorize_client(state, remote, headers).await {
         Ok(c) => c,
         Err(code) => {
             let msg = if code == StatusCode::FORBIDDEN {
@@ -720,7 +727,7 @@ async fn cluster_status(
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    if let Err(code) = authorize_client(&state, remote, &headers) {
+    if let Err(code) = authorize_client(&state, remote, &headers).await {
         let msg = if code == StatusCode::FORBIDDEN {
             "forbidden"
         } else {
@@ -740,7 +747,7 @@ async fn discover_mesh_peers(
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    if let Err(code) = authorize_client(&state, remote, &headers) {
+    if let Err(code) = authorize_client(&state, remote, &headers).await {
         let msg = if code == StatusCode::FORBIDDEN {
             "forbidden"
         } else {
@@ -758,7 +765,7 @@ async fn rpc_handler(
     headers: HeaderMap,
     Json(frame): Json<ClientRequestFrame>,
 ) -> impl IntoResponse {
-    let auth = match authorize_client(&state, remote, &headers) {
+    let auth = match authorize_client(&state, remote, &headers).await {
         Ok(caller) => caller,
         Err(code) => {
             let msg = if code == StatusCode::FORBIDDEN {
@@ -1675,7 +1682,7 @@ async fn ws_upgrade(
         )
             .into_response();
     }
-    let initial_auth = match authorize_client(&state, remote, &headers) {
+    let initial_auth = match authorize_client(&state, remote, &headers).await {
         Ok(c) => Some(c),
         Err(StatusCode::FORBIDDEN) => {
             return (
@@ -1911,21 +1918,25 @@ async fn handle_ws(
                                             surface: client.surface.clone(),
                                             auth_kind: "admin",
                                         });
-                                    } else if let Some(device) = state
-                                        .mesh
-                                        .runtime()
-                                        .store()
-                                        .verify_device_token(tok)
+                                    } else {
+                                        let store = Arc::clone(state.mesh.runtime().store());
+                                        let tok_owned = tok.to_string();
+                                        let verified = tokio::task::spawn_blocking(move || {
+                                            store.verify_device_token(&tok_owned)
+                                        })
+                                        .await
                                         .ok()
-                                        .flatten()
-                                    {
-                                        caller = Some(AuthenticatedCaller {
-                                            scopes: device.scopes,
-                                            device_id: Some(device.device_id),
-                                            device_label: device.label,
-                                            surface: device.surface,
-                                            auth_kind: "paired_device",
-                                        });
+                                        .and_then(|r| r.ok())
+                                        .flatten();
+                                        if let Some(device) = verified {
+                                            caller = Some(AuthenticatedCaller {
+                                                scopes: device.scopes,
+                                                device_id: Some(device.device_id),
+                                                device_label: device.label,
+                                                surface: device.surface,
+                                                auth_kind: "paired_device",
+                                            });
+                                        }
                                     }
                                 } else if allows_unauthenticated_client(&state, remote) {
                                     caller = Some(AuthenticatedCaller {
@@ -2348,25 +2359,40 @@ async fn peer_events(
         return (code, Json(json!({ "error": "unauthorized peer" }))).into_response();
     }
     let rt = state.mesh.runtime();
-    let head_cursor = rt.head_cursor();
     let state_epoch = rt.state_epoch();
     let store = Arc::clone(rt.store());
     let after_seq = q.after_seq;
     let limit = q.limit;
-    let db_res = tokio::task::spawn_blocking(move || {
-        let term_at_after_seq = store.event_term_at_seq(after_seq).ok().flatten();
-        let min_retained_seq = store.min_event_seq().ok().flatten().unwrap_or(0);
-        let events = store.all_events_after(after_seq, limit);
-        (term_at_after_seq, min_retained_seq, events)
+    // L1: Query head_cursor, event_term_at_seq, min_event_seq, and all_events_after together
+    // inside one `spawn_blocking` closure and propagate any DB error as HTTP 500 rather than
+    // swallowing errors with `.ok().flatten()`.
+    let db_res = tokio::task::spawn_blocking(move || -> anvil_runtime::Result<_> {
+        let head_cursor = store.head_cursor()?;
+        let term_at_after_seq = store.event_term_at_seq(after_seq)?;
+        let min_retained_seq = store.min_event_seq()?.unwrap_or(0);
+        let events = store.all_events_after(after_seq, limit)?;
+        Ok((head_cursor, term_at_after_seq, min_retained_seq, events))
     })
     .await;
-    let Ok((term_at_after_seq, min_retained_seq, events_res)) = db_res else {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "event replication worker aborted" })),
-        )
-            .into_response();
+    let (head_cursor, term_at_after_seq, min_retained_seq, events) = match db_res {
+        Ok(Ok(tuple)) => tuple,
+        Ok(Err(err)) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "event replication worker aborted" })),
+            )
+                .into_response();
+        }
     };
+    let state_epoch_after = rt.state_epoch();
+    let epoch_changed_during_read = state_epoch_after != state_epoch;
     let term_diverged = q.after_seq > 0
         && q.after_seq_term
             .is_some_and(|ft| term_at_after_seq.is_some_and(|lt| lt != ft));
@@ -2374,33 +2400,25 @@ async fn peer_events(
         q.after_seq > 0 && min_retained_seq > 1 && q.after_seq < min_retained_seq;
     let snapshot_required = q.after_seq > head_cursor.seq
         || pruned_below_cursor
-        || q.state_epoch.is_some_and(|e| e != state_epoch)
+        || epoch_changed_during_read
+        || q.state_epoch.is_some_and(|e| e != state_epoch_after)
         || term_diverged;
     let chat_activities = rt.active_chat_activities();
-    match events_res {
-        Ok(events) => {
-            let last_seq = events.last().map(|e| e.cursor.seq).unwrap_or(q.after_seq);
-            let has_more = !events.is_empty() && last_seq < head_cursor.seq;
-            let body = PeerEventsResponse {
-                term: rt.leadership().current_term(),
-                leader_id: rt.identity().node_id.clone(),
-                events,
-                head_cursor,
-                snapshot_required,
-                state_epoch,
-                chat_activities,
-                term_at_after_seq,
-                term_diverged,
-                has_more,
-            };
-            (StatusCode::OK, Json(body)).into_response()
-        }
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": err.to_string() })),
-        )
-            .into_response(),
-    }
+    let last_seq = events.last().map(|e| e.cursor.seq).unwrap_or(q.after_seq);
+    let has_more = !events.is_empty() && last_seq < head_cursor.seq;
+    let body = PeerEventsResponse {
+        term: rt.leadership().current_term(),
+        leader_id: rt.identity().node_id.clone(),
+        events,
+        head_cursor,
+        snapshot_required,
+        state_epoch: state_epoch_after,
+        chat_activities,
+        term_at_after_seq,
+        term_diverged,
+        has_more,
+    };
+    (StatusCode::OK, Json(body)).into_response()
 }
 
 async fn peer_snapshot(

@@ -244,8 +244,16 @@ impl PgToSql for DbValue {
         match self {
             DbValue::Null => Ok(IsNull::Yes),
             DbValue::Int(v) => match *ty {
-                PgType::INT4 => (*v as i32).to_sql(ty, out),
-                PgType::INT2 => (*v as i16).to_sql(ty, out),
+                PgType::INT4 => {
+                    let narrowed = i32::try_from(*v)
+                        .map_err(|e| Box::new(e) as Box<dyn StdError + Sync + Send>)?;
+                    narrowed.to_sql(ty, out)
+                }
+                PgType::INT2 => {
+                    let narrowed = i16::try_from(*v)
+                        .map_err(|e| Box::new(e) as Box<dyn StdError + Sync + Send>)?;
+                    narrowed.to_sql(ty, out)
+                }
                 PgType::FLOAT8 => (*v as f64).to_sql(ty, out),
                 PgType::FLOAT4 => (*v as f32).to_sql(ty, out),
                 PgType::BOOL => (*v != 0).to_sql(ty, out),
@@ -561,47 +569,38 @@ impl<'a> DbRow<'a> {
 }
 
 /// Convert SQLite numbered placeholders (`?1`, `?2`, ...) to PostgreSQL placeholders (`$1`, `$2`, ...),
-/// safely skipping single-quoted SQL string literals (including `''` escapes).
+/// safely skipping single-quoted SQL string literals (including `''` escapes) and preserving
+/// multi-byte UTF-8 characters inside and outside quotes (`L2`).
 pub fn sql_placeholders_to_postgres(sql: &str) -> String {
-    let bytes = sql.as_bytes();
     let mut out = String::with_capacity(sql.len() + 8);
-    let mut i = 0usize;
+    let mut chars = sql.chars().peekable();
     let mut in_single_quote = false;
 
-    while i < bytes.len() {
-        let b = bytes[i];
+    while let Some(ch) = chars.next() {
         if in_single_quote {
-            out.push(b as char);
-            if b == b'\'' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                    out.push('\'');
-                    i += 2;
-                    continue;
+            out.push(ch);
+            if ch == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    out.push(chars.next().unwrap());
+                } else {
+                    in_single_quote = false;
                 }
-                in_single_quote = false;
             }
-            i += 1;
             continue;
         }
-        if b == b'\'' {
+        if ch == '\'' {
             in_single_quote = true;
             out.push('\'');
-            i += 1;
             continue;
         }
-        if b == b'?' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+        if ch == '?' && chars.peek().is_some_and(|c| c.is_ascii_digit()) {
             out.push('$');
-            i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                out.push(bytes[i] as char);
-                i += 1;
+            while chars.peek().is_some_and(|c| c.is_ascii_digit()) {
+                out.push(chars.next().unwrap());
             }
             continue;
         }
-        // Preserve multi-byte UTF-8 characters safely.
-        let ch = sql[i..].chars().next().unwrap();
         out.push(ch);
-        i += ch.len_utf8();
     }
     out
 }
@@ -727,8 +726,13 @@ impl PgSyncPool {
             recycling_method: RecyclingMethod::Fast,
         };
         let mgr = Manager::from_config(pg_cfg, NoTls, mgr_cfg);
+        let effective_max = std::env::var("ANVIL_PG_POOL_MAX_SIZE")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(max_size)
+            .clamp(4, 32);
         let pool = Pool::builder(mgr)
-            .max_size(max_size.max(4))
+            .max_size(effective_max)
             .build()
             .map_err(|e| DbError::Message(format!("build postgres pool: {e}")))?;
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -1306,6 +1310,40 @@ mod tests {
         assert_eq!(
             sql_placeholders_to_postgres(sql),
             "SELECT 'what?' FROM t WHERE id = $1"
+        );
+    }
+
+    #[test]
+    fn phase_d_l2_m9_utf8_sql_placeholders_and_checked_int_casts() {
+        use tokio_postgres::types::private::BytesMut;
+        use tokio_postgres::types::{ToSql, Type};
+
+        // L2: Multi-byte UTF-8 inside single-quoted string literals must never be corrupted.
+        let sql = "SELECT 'café ?1 🚀 ''it''s ?2''', ?1, ?2";
+        assert_eq!(
+            sql_placeholders_to_postgres(sql),
+            "SELECT 'café ?1 🚀 ''it''s ?2''', $1, $2"
+        );
+
+        // M9: Out-of-range i64 must return Err for INT4 and INT2 instead of silent `as i32` truncation.
+        let mut buf = BytesMut::new();
+        assert!(
+            super::DbValue::Int(i64::MAX)
+                .to_sql(&Type::INT4, &mut buf)
+                .is_err(),
+            "M9: i64::MAX must fail INT4 conversion instead of silently truncating"
+        );
+        assert!(
+            super::DbValue::Int(i64::MAX)
+                .to_sql(&Type::INT2, &mut buf)
+                .is_err(),
+            "M9: i64::MAX must fail INT2 conversion instead of silently truncating"
+        );
+        assert!(
+            super::DbValue::Int(42)
+                .to_sql(&Type::INT4, &mut buf)
+                .is_ok(),
+            "M9: in-range i64 must succeed INT4 conversion"
         );
     }
 }

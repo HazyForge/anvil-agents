@@ -680,12 +680,23 @@ impl AnvilRuntime {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
 
+        // C7: Recover any interrupted SQLite snapshot/profile swap journal BEFORE opening
+        // `daemon.db` / `messages.db` / `projects.db` so a crash mid-rename never leaves mixed DBs.
+        if let Some(ref dir) = config.data_dir {
+            Self::recover_interrupted_swap_journal(dir);
+        }
+
         let (daemon_store, history, project_store): (
             Arc<DaemonStore>,
             Arc<dyn HistoryStore>,
             Arc<dyn ProjectStore>,
         ) = if let Some(ref db_url) = database_url {
-            let pg_pool = anvil_messages::store::postgres::build_pg_pool(db_url, 20)
+            let pg_max = std::env::var("ANVIL_PG_POOL_MAX_SIZE")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(12)
+                .clamp(4, 32);
+            let pg_pool = anvil_messages::store::postgres::build_pg_pool(db_url, pg_max)
                 .map_err(|e| RuntimeError::Storage(format!("connect postgres pool: {e}")))?;
             let ds = Arc::new(DaemonStore::open_postgres(db_url)?);
             let hs: Arc<dyn HistoryStore> = Arc::new(
@@ -1168,15 +1179,15 @@ impl AnvilRuntime {
     }
 
     pub fn history(&self) -> Arc<dyn HistoryStore> {
-        Arc::clone(&self.core.read().expect("runtime core lock").history)
+        Arc::clone(&self.core.read().unwrap_or_else(|e| e.into_inner()).history)
     }
 
     pub fn registry(&self) -> ProjectRegistry {
-        self.core.read().expect("runtime core lock").registry.clone()
+        self.core.read().unwrap_or_else(|e| e.into_inner()).registry.clone()
     }
 
     pub fn workers(&self) -> WorkerRegistry {
-        self.core.read().expect("runtime core lock").workers.clone()
+        self.core.read().unwrap_or_else(|e| e.into_inner()).workers.clone()
     }
 
     pub fn artifact_store(&self) -> &crate::artifacts::ProjectArtifactStore {
@@ -2028,23 +2039,23 @@ impl AnvilRuntime {
     pub fn outbound_bus(&self) -> OutboundChatBus {
         self.core
             .read()
-            .expect("runtime core lock")
+            .unwrap_or_else(|e| e.into_inner())
             .outbound_bus
             .clone()
     }
 
     fn ingress(&self) -> MessageIngress {
-        self.core.read().expect("runtime core lock").ingress.clone()
+        self.core.read().unwrap_or_else(|e| e.into_inner()).ingress.clone()
     }
 
     pub(crate) fn floor_tx(&self) -> mpsc::UnboundedSender<ProjectFloorTrigger> {
-        self.core.read().expect("runtime core lock").floor_tx.clone()
+        self.core.read().unwrap_or_else(|e| e.into_inner()).floor_tx.clone()
     }
 
     fn agent_wake_tx(&self) -> mpsc::UnboundedSender<AgentWakeRequest> {
         self.core
             .read()
-            .expect("runtime core lock")
+            .unwrap_or_else(|e| e.into_inner())
             .agent_wake_tx
             .clone()
     }
@@ -2052,7 +2063,7 @@ impl AnvilRuntime {
     pub fn burst_config(&self) -> BurstConfig {
         self.core
             .read()
-            .expect("runtime core lock")
+            .unwrap_or_else(|e| e.into_inner())
             .burst_config
             .clone()
     }
@@ -2060,7 +2071,7 @@ impl AnvilRuntime {
     pub fn checkpoint_interval_secs(&self) -> u64 {
         self.core
             .read()
-            .expect("runtime core lock")
+            .unwrap_or_else(|e| e.into_inner())
             .checkpoint_interval_secs
     }
 
@@ -2090,7 +2101,7 @@ impl AnvilRuntime {
     }
 
     fn current_burst_snapshot(&self) -> BurstConfigSnapshot {
-        let g = self.core.read().expect("runtime core lock");
+        let g = self.core.read().unwrap_or_else(|e| e.into_inner());
         BurstConfigSnapshot {
             quiet_window_ms: g.burst_config.quiet_window.as_millis() as u64,
             max_window_ms: g.burst_config.max_window.as_millis() as u64,
@@ -2226,7 +2237,7 @@ impl AnvilRuntime {
         }
 
         let (old_ingress, old_outbound, old_registry, old_workers, burst_cfg, checkpoint_secs) = {
-            let g = self.core.read().expect("runtime core lock");
+            let g = self.core.read().unwrap_or_else(|e| e.into_inner());
             (
                 g.ingress.clone(),
                 g.outbound_bus.clone(),
@@ -2268,98 +2279,207 @@ impl AnvilRuntime {
             conflicts.clear();
         }
 
-        // 2. Clear conversational ledger tables while keeping identity, paired devices, and hooks.
-        self.daemon_store.clear_runtime_tables()?;
+        // 2 & 3. Clear runtime tables, reset durable stores, and rebuild pipeline stack inside a
+        //        unified recovery block (`C7`) so any post-teardown error unconditionally respawns
+        //        ingress, outbound bus, and background loops instead of leaving the daemon dead.
+        let reset_outcome: Result<(
+            Arc<dyn HistoryStore>,
+            ProjectRegistry,
+            MessageIngress,
+            mpsc::UnboundedReceiver<anvil_messages::MessageBurst>,
+            BuiltPipelineStack,
+        )> = async {
+            self.daemon_store.clear_runtime_tables()?;
 
-        // 3. Reset durable runtime stores & Markdown KB before reopening clean stores.
-        //    (Never touches git repo files or workspaces/ on disk.)
-        let (history, project_store): (Arc<dyn HistoryStore>, Arc<dyn ProjectStore>) =
-            if self.database_url.is_some() {
-                let (cur_history, cur_project_store) = {
-                    let g = self.core.read().expect("runtime core lock");
-                    (Arc::clone(&g.history), Arc::clone(g.registry.store()))
-                };
-                cur_history
-                    .clear_all()
-                    .await
-                    .map_err(|e| RuntimeError::Storage(format!("clear postgres history: {e}")))?;
-                cur_project_store
-                    .clear_all()
-                    .await
-                    .map_err(|e| RuntimeError::Storage(format!("clear postgres projects: {e}")))?;
-                if let Some(ref dir) = self.data_dir {
-                    let kb_projects = dir.join("projects");
-                    if kb_projects.exists() {
-                        let _ = std::fs::remove_dir_all(&kb_projects);
-                    }
-                }
-                (cur_history, cur_project_store)
-            } else {
-                if let Some(ref dir) = self.data_dir {
-                    for rel in [
-                        "messages.db",
-                        "messages.db-wal",
-                        "messages.db-shm",
-                        "projects.db",
-                        "projects.db-wal",
-                        "projects.db-shm",
-                    ] {
-                        let p = dir.join(rel);
-                        if p.exists() {
-                            let _ = std::fs::remove_file(&p);
+            let (history, project_store): (Arc<dyn HistoryStore>, Arc<dyn ProjectStore>) =
+                if self.database_url.is_some() {
+                    let (cur_history, cur_project_store) = {
+                        let g = self.core.read().unwrap_or_else(|e| e.into_inner());
+                        (Arc::clone(&g.history), Arc::clone(g.registry.store()))
+                    };
+                    cur_history
+                        .clear_all()
+                        .await
+                        .map_err(|e| RuntimeError::Storage(format!("clear postgres history: {e}")))?;
+                    cur_project_store
+                        .clear_all()
+                        .await
+                        .map_err(|e| RuntimeError::Storage(format!("clear postgres projects: {e}")))?;
+                    if let Some(ref dir) = self.data_dir {
+                        let kb_projects = dir.join("projects");
+                        if kb_projects.exists() {
+                            let _ = std::fs::remove_dir_all(&kb_projects);
                         }
                     }
-                    let kb_projects = dir.join("projects");
-                    if kb_projects.exists() {
-                        let _ = std::fs::remove_dir_all(&kb_projects);
+                    (cur_history, cur_project_store)
+                } else {
+                    if let Some(ref dir) = self.data_dir {
+                        // Checkpoint and drop open SQLite handles before deleting files (`C7`).
+                        let _ = self.history().checkpoint_wal(true).await;
+                        let _ = old_registry.checkpoint_wal(true).await;
+                        {
+                            let mut g = self.core.write().unwrap_or_else(|e| e.into_inner());
+                            g.history = Arc::new(InMemoryHistoryStore::new());
+                            g.registry = ProjectRegistry::new(
+                                Arc::new(InMemoryProjectStore::new()),
+                                Arc::new(InMemoryKnowledgeBase::new()),
+                                Arc::new(LocalGitLogReader::new()),
+                            );
+                        }
+                        for rel in [
+                            "messages.db",
+                            "messages.db-wal",
+                            "messages.db-shm",
+                            "projects.db",
+                            "projects.db-wal",
+                            "projects.db-shm",
+                        ] {
+                            let p = dir.join(rel);
+                            if p.exists() {
+                                let _ = std::fs::remove_file(&p);
+                            }
+                        }
+                        let kb_projects = dir.join("projects");
+                        if kb_projects.exists() {
+                            let _ = std::fs::remove_dir_all(&kb_projects);
+                        }
+                        let _ = anvil_protocol::sync_parent_dir(&dir.join("messages.db"));
                     }
-                }
 
-                let h: Arc<dyn HistoryStore> = match &self.data_dir {
-                    Some(dir) => Arc::new(
-                        SqliteHistoryStore::open(dir.join("messages.db"))
-                            .map_err(|e| RuntimeError::Storage(format!("reopen messages.db: {e}")))?,
-                    ),
-                    None => Arc::new(InMemoryHistoryStore::new()),
+                    let h: Arc<dyn HistoryStore> = match &self.data_dir {
+                        Some(dir) => Arc::new(
+                            SqliteHistoryStore::open(dir.join("messages.db"))
+                                .map_err(|e| RuntimeError::Storage(format!("reopen messages.db: {e}")))?,
+                        ),
+                        None => Arc::new(InMemoryHistoryStore::new()),
+                    };
+                    let ps: Arc<dyn ProjectStore> = match &self.data_dir {
+                        Some(dir) => Arc::new(
+                            SqliteProjectStore::open(dir.join("projects.db"))
+                                .map_err(|e| RuntimeError::Storage(format!("reopen projects.db: {e}")))?,
+                        ),
+                        None => Arc::new(InMemoryProjectStore::new()),
+                    };
+                    (h, ps)
                 };
-                let ps: Arc<dyn ProjectStore> = match &self.data_dir {
-                    Some(dir) => Arc::new(
-                        SqliteProjectStore::open(dir.join("projects.db"))
-                            .map_err(|e| RuntimeError::Storage(format!("reopen projects.db: {e}")))?,
-                    ),
-                    None => Arc::new(InMemoryProjectStore::new()),
-                };
-                (h, ps)
+            let kb: Arc<dyn KnowledgeBase> = match &self.data_dir {
+                Some(dir) => Arc::new(MarkdownKb::new(dir)),
+                None => Arc::new(InMemoryKnowledgeBase::new()),
             };
-        let kb: Arc<dyn KnowledgeBase> = match &self.data_dir {
-            Some(dir) => Arc::new(MarkdownKb::new(dir)),
-            None => Arc::new(InMemoryKnowledgeBase::new()),
-        };
-        let git = Arc::new(LocalGitLogReader::new());
-        let registry = ProjectRegistry::new(project_store, kb, git);
-        let (ingress, burst_rx) =
-            MessageIngress::spawn(Arc::clone(&history), burst_cfg.clone())
-                .map_err(|e| RuntimeError::Internal(format!("respawn ingress: {e}")))?;
+            let git = Arc::new(LocalGitLogReader::new());
+            let registry = ProjectRegistry::new(project_store, kb, git);
+            let (ingress, burst_rx) =
+                MessageIngress::spawn(Arc::clone(&history), burst_cfg.clone())
+                    .map_err(|e| RuntimeError::Internal(format!("respawn ingress: {e}")))?;
 
-        let BuiltPipelineStack {
-            outbound_bus,
-            pipeline,
-            final_organizer,
-        } = build_pipeline_stack(
-            self,
-            &self.identity.node_id,
-            self.enable_live_llm,
-            self.outbound_batch_config,
-            &self.ai_components,
-            Arc::clone(&history),
-            registry.clone(),
-            old_workers.clone(),
-        )?;
+            let stack = match build_pipeline_stack(
+                self,
+                &self.identity.node_id,
+                self.enable_live_llm,
+                self.outbound_batch_config,
+                &self.ai_components,
+                Arc::clone(&history),
+                registry.clone(),
+                old_workers.clone(),
+            ) {
+                Ok(s) => s,
+                Err(err) => {
+                    let _ = ingress.shutdown().await;
+                    return Err(err);
+                }
+            };
+            Ok((history, registry, ingress, burst_rx, stack))
+        }
+        .await;
+
+        let (
+            history,
+            registry,
+            ingress,
+            burst_rx,
+            BuiltPipelineStack {
+                outbound_bus,
+                pipeline,
+                final_organizer,
+            },
+        ) = match reset_outcome {
+            Ok(ok) => ok,
+            Err(reset_err) => {
+                // C7: Always restart ingress, outbound bus, and background loops even if reset failed!
+                let fallback_history: Arc<dyn HistoryStore> = if self.database_url.is_some() {
+                    self.history()
+                } else {
+                    match &self.data_dir {
+                        Some(dir) => Arc::new(
+                            SqliteHistoryStore::open(dir.join("messages.db")).unwrap_or_else(|_| {
+                                SqliteHistoryStore::in_memory().expect("fallback history")
+                            }),
+                        ),
+                        None => self.history(),
+                    }
+                };
+                let fallback_reg = if self.database_url.is_some() {
+                    old_registry.clone()
+                } else {
+                    match &self.data_dir {
+                        Some(dir) => {
+                            let ps: Arc<dyn ProjectStore> = Arc::new(
+                                SqliteProjectStore::open(dir.join("projects.db")).unwrap_or_else(
+                                    |_| SqliteProjectStore::in_memory().expect("fallback projects"),
+                                ),
+                            );
+                            ProjectRegistry::new(
+                                ps,
+                                Arc::new(MarkdownKb::new(dir)),
+                                Arc::new(LocalGitLogReader::new()),
+                            )
+                        }
+                        None => old_registry.clone(),
+                    }
+                };
+                if let Ok((rb_ingress, rb_burst_rx)) =
+                    MessageIngress::spawn(Arc::clone(&fallback_history), burst_cfg.clone())
+                    && let Ok(rb_stack) = build_pipeline_stack(
+                        self,
+                        &self.identity.node_id,
+                        self.enable_live_llm,
+                        self.outbound_batch_config,
+                        &self.ai_components,
+                        Arc::clone(&fallback_history),
+                        fallback_reg.clone(),
+                        old_workers.clone(),
+                    )
+                {
+                    let (ftx, frx) = mpsc::unbounded_channel();
+                    let (atx, arx) = mpsc::unbounded_channel();
+                    {
+                        let mut g = self.core.write().unwrap_or_else(|e| e.into_inner());
+                        g.history = fallback_history;
+                        g.registry = fallback_reg.clone();
+                        g.ingress = rb_ingress;
+                        g.outbound_bus = rb_stack.outbound_bus;
+                        g.floor_tx = ftx;
+                        g.agent_wake_tx = atx;
+                    }
+                    self.in_flight_schedules.set_registry(fallback_reg);
+                    self.spawn_background_loops(
+                        rb_burst_rx,
+                        frx,
+                        arx,
+                        rb_stack.pipeline,
+                        rb_stack.final_organizer,
+                        checkpoint_secs,
+                    )
+                    .await;
+                }
+                return Err(reset_err);
+            }
+        };
         let (floor_tx, floor_rx) = mpsc::unbounded_channel();
         let (agent_wake_tx, agent_wake_rx) = mpsc::unbounded_channel();
 
         {
-            let mut g = self.core.write().expect("runtime core lock");
+            let mut g = self.core.write().unwrap_or_else(|e| e.into_inner());
             g.history = history;
             g.registry = registry.clone();
             g.ingress = ingress;
@@ -2559,6 +2679,19 @@ impl AnvilRuntime {
         }
         let parsed_completion_notifs = snapshot.completion_notifications_json;
         let parsed_conflicts = snapshot.workspace_sync_conflicts;
+        let mut parsed_artifacts = Vec::with_capacity(snapshot.project_artifacts_json.len());
+        for (idx, v) in snapshot.project_artifacts_json.into_iter().enumerate() {
+            let art = serde_json::from_value::<anvil_projects::ProjectArtifact>(v).map_err(|e| {
+                RuntimeError::Storage(format!("snapshot project_artifact #{idx} invalid: {e}"))
+            })?;
+            parsed_artifacts.push(art);
+        }
+        let parsed_extra_rows = crate::event_log::ExtraDaemonRuntimeRows {
+            burst_traces: snapshot.burst_traces_json,
+            inbox_dismissals: snapshot.inbox_dismissals_json,
+            watcher_cooldowns: snapshot.watcher_cooldowns_json,
+            inbox_curation_decisions: snapshot.inbox_curation_decisions_json,
+        };
 
         let using_postgres = self.database_url.is_some();
 
@@ -2705,6 +2838,13 @@ impl AnvilRuntime {
                     .await
                     .map_err(|e| RuntimeError::Storage(format!("restore watermark: {e}")))?;
             }
+            for artifact in &parsed_artifacts {
+                registry
+                    .store()
+                    .upsert_artifact(artifact)
+                    .await
+                    .map_err(|e| RuntimeError::Storage(format!("restore project_artifact: {e}")))?;
+            }
             for doc in &snapshot.kb_docs {
                 let pid = ProjectId::new(doc.project_id.clone());
                 registry
@@ -2752,10 +2892,29 @@ impl AnvilRuntime {
         let prev_goals = self.daemon_store.list_global_goals()?;
         let prev_dispatches = self.daemon_store.list_all_goal_dispatches()?;
         let prev_checkpoints = self.daemon_store.list_all_execution_checkpoints()?;
+        let prev_spans = self.daemon_store.list_all_execution_spans()?;
+        let prev_interventions = self.daemon_store.list_all_interventions()?;
+        let prev_placements = self.daemon_store.list_all_placement_decisions()?;
+        let prev_completion_notifs: Vec<serde_json::Value> = self
+            .daemon_store
+            .list_all_completion_notifications()?
+            .into_iter()
+            .map(|(pid, wid, mid, ts)| {
+                json!({
+                    "project_id": pid,
+                    "work_item_id": wid,
+                    "message_id": mid,
+                    "delivered_at": ts.to_rfc3339(),
+                })
+            })
+            .collect();
+        let prev_extra_rows = self.daemon_store.export_extra_runtime_rows()?;
         let prev_conflicts = self.daemon_store.list_workspace_sync_conflicts(None)?;
+        let prev_gd_cfg = self.goal_director_config();
+        let prev_model_kb = self.model_expertise_kb();
 
         let (old_ingress, old_outbound, old_registry, old_workers, default_burst, default_chk) = {
-            let g = self.core.read().expect("runtime core lock");
+            let g = self.core.read().unwrap_or_else(|e| e.into_inner());
             (
                 g.ingress.clone(),
                 g.outbound_bus.clone(),
@@ -2842,10 +3001,12 @@ impl AnvilRuntime {
                 let pd_owned = parsed_placements.clone();
                 let cn_owned = parsed_completion_notifs.clone();
                 let conf_owned = parsed_conflicts.clone();
+                let extra_owned = parsed_extra_rows.clone();
+                let artifacts_owned = parsed_artifacts.clone();
 
-                // H1: Run history + projects + daemon table replacement inside ONE PostgreSQL
+                // H1 / C7: Run history + projects + daemon table replacement inside ONE PostgreSQL
                 // ACID transaction. Any SQL error or injected fault automatically rolls back ALL
-                // 29 tables with zero partial state.
+                // tables with zero partial state.
                 let effective_conflicts = crate::sql_backend::run_combined_pg_tx(
                     pg_pool,
                     true,
@@ -2872,6 +3033,7 @@ impl AnvilRuntime {
                                 &parsed_schedules,
                                 &parsed_contexts,
                                 &watermarks_pairs,
+                                &artifacts_owned,
                             )
                             .await
                             .map_err(|e| {
@@ -2905,6 +3067,7 @@ impl AnvilRuntime {
                             &pd_owned,
                             &cn_owned,
                             &conf_owned,
+                            &extra_owned,
                         )?;
                         tx.commit()
                             .map_err(|e| RuntimeError::Storage(format!("commit postgres restore: {e}")))?;
@@ -2923,19 +3086,43 @@ impl AnvilRuntime {
                 self.daemon_store.sync_postgres_sequences()?;
 
                 // Swap KB markdown directory only AFTER Postgres ACID commit succeeds.
+                // C7: Guard against post-commit KB rename desync — if renaming staged KB fails,
+                // re-hydrate `snapshot.kb_docs` directly into `dir/projects` instead of failing
+                // into a rollback against an already-committed Postgres state.
                 if let (Some(dir), Some(sdir)) = (&self.data_dir, &staging_dir) {
                     let rdir =
                         dir.join(format!(".restore-rollback-{}", uuid::Uuid::new_v4().simple()));
-                    std::fs::create_dir_all(&rdir)?;
-                    rollback_dir = Some(rdir.clone());
                     let cur_kb = dir.join("projects");
                     let bak_kb = rdir.join("projects");
-                    if cur_kb.exists() {
-                        std::fs::rename(&cur_kb, &bak_kb)?;
-                    }
                     let staged_kb = sdir.join("projects");
-                    if staged_kb.exists() {
-                        std::fs::rename(&staged_kb, &cur_kb)?;
+                    let swap_kb_res: std::io::Result<()> = (|| {
+                        std::fs::create_dir_all(&rdir)?;
+                        if cur_kb.exists() {
+                            std::fs::rename(&cur_kb, &bak_kb)?;
+                        }
+                        if staged_kb.exists() {
+                            std::fs::rename(&staged_kb, &cur_kb)?;
+                        }
+                        let _ = anvil_protocol::sync_parent_dir(&cur_kb);
+                        Ok(())
+                    })();
+                    if let Err(kb_err) = swap_kb_res {
+                        tracing::warn!(
+                            error = %kb_err,
+                            "post-commit KB directory rename failed during Postgres restore; re-hydrating KB docs directly to avoid DB/KB desync"
+                        );
+                        if !cur_kb.exists() && bak_kb.exists() {
+                            let _ = std::fs::rename(&bak_kb, &cur_kb);
+                        }
+                        let kb_direct = MarkdownKb::new(dir);
+                        for doc in &snapshot.kb_docs {
+                            let pid = ProjectId::new(doc.project_id.clone());
+                            let _ = kb_direct
+                                .write_doc(&pid, &doc.slug, &doc.title, &doc.content)
+                                .await;
+                        }
+                    } else {
+                        rollback_dir = Some(rdir);
                     }
                     let _ = std::fs::remove_dir_all(sdir);
                 } else if let Some(ref sdir) = staging_dir {
@@ -2960,12 +3147,32 @@ impl AnvilRuntime {
                 let (history, registry) = if let (Some(dir), Some(sdir)) =
                     (&self.data_dir, &staging_dir)
                 {
+                    // C7: Checkpoint & close BOTH staged and live SQLite handles before renaming
+                    // DB files so WAL sidecars are flushed and no open FD lingers on unlinked inodes.
+                    let _ = staged_history.checkpoint_wal(true).await;
+                    let _ = staged_registry.checkpoint_wal(true).await;
                     drop(staged_history);
                     drop(staged_registry);
+
+                    let _ = self.history().checkpoint_wal(true).await;
+                    let _ = old_registry.checkpoint_wal(true).await;
+                    {
+                        let mut g = self.core.write().unwrap_or_else(|e| e.into_inner());
+                        g.history = Arc::new(InMemoryHistoryStore::new());
+                        g.registry = ProjectRegistry::new(
+                            Arc::new(InMemoryProjectStore::new()),
+                            Arc::new(InMemoryKnowledgeBase::new()),
+                            Arc::new(LocalGitLogReader::new()),
+                        );
+                    }
+
                     let rdir =
                         dir.join(format!(".restore-rollback-{}", uuid::Uuid::new_v4().simple()));
                     std::fs::create_dir_all(&rdir)?;
                     rollback_dir = Some(rdir.clone());
+                    // C7: Write durable swap journal BEFORE mutating live SQLite files so a hard
+                    // crash mid-swap automatically restores `.restore-rollback-*` on next boot.
+                    Self::write_swap_journal(dir, &rdir, "swapping")?;
                     let move_files =
                         |src_root: &std::path::Path, dst_root: &std::path::Path| -> std::io::Result<()> {
                             for rel in [
@@ -2996,6 +3203,7 @@ impl AnvilRuntime {
                     move_files(sdir, dir).map_err(|swap_err| {
                         RuntimeError::Storage(format!("atomic snapshot swap failed: {swap_err}"))
                     })?;
+                    let _ = anvil_protocol::sync_parent_dir(&dir.join("messages.db"));
                     let _ = std::fs::remove_dir_all(sdir);
 
                     let h: Arc<dyn HistoryStore> = Arc::new(
@@ -3027,6 +3235,7 @@ impl AnvilRuntime {
                     &parsed_placements,
                     &parsed_completion_notifs,
                     &parsed_conflicts,
+                    &parsed_extra_rows,
                 )?;
                 sqlite_daemon_mutated = true;
                 (history, registry, effective_conflicts)
@@ -3117,7 +3326,8 @@ impl AnvilRuntime {
         ) = match restore_outcome {
             Ok(ok) => ok,
             Err(restore_err) => {
-                // H1: Guaranteed cleanup, rollback, and loop restart on EVERY post-teardown error!
+                // H1 / C7: Guaranteed cleanup, lossless rollback (all daemon tables + cluster_meta
+                // goal/model-KB keys), and loop restart on EVERY post-teardown error!
                 if let Some(ref sdir) = staging_dir {
                     let _ = std::fs::remove_dir_all(sdir);
                 }
@@ -3131,13 +3341,16 @@ impl AnvilRuntime {
                         &prev_goals,
                         &prev_dispatches,
                         &prev_checkpoints,
-                        &[],
-                        &[],
-                        &[],
-                        &[],
+                        &prev_spans,
+                        &prev_interventions,
+                        &prev_placements,
+                        &prev_completion_notifs,
                         &prev_conflicts,
+                        &prev_extra_rows,
                     );
                 }
+                let _ = self.update_goal_director_config(prev_gd_cfg);
+                self.persist_model_expertise_kb_local(&prev_model_kb);
                 if let Ok(mut map) = self.workspace_sync_conflicts.write() {
                     map.clear();
                     for conflict in &prev_conflicts {
@@ -3173,6 +3386,10 @@ impl AnvilRuntime {
                         }
                     }
                     let _ = std::fs::remove_dir_all(rdir);
+                    let _ = anvil_protocol::sync_parent_dir(&dir.join("messages.db"));
+                }
+                if let Some(ref dir) = self.data_dir {
+                    Self::clear_swap_journal(dir);
                 }
                 let prev_history: Arc<dyn HistoryStore> = if using_postgres {
                     self.history()
@@ -3221,7 +3438,7 @@ impl AnvilRuntime {
                     let (ftx, frx) = mpsc::unbounded_channel();
                     let (atx, arx) = mpsc::unbounded_channel();
                     {
-                        let mut g = self.core.write().expect("runtime core lock");
+                        let mut g = self.core.write().unwrap_or_else(|e| e.into_inner());
                         g.history = prev_history;
                         g.registry = prev_reg;
                         g.ingress = rb_ingress;
@@ -3245,14 +3462,20 @@ impl AnvilRuntime {
             }
         };
 
-        if let Some(ref rdir) = rollback_dir {
+        if let Some(ref dir) = self.data_dir {
+            if let Some(ref rdir) = rollback_dir {
+                let _ = Self::write_swap_journal(dir, rdir, "committed");
+                let _ = std::fs::remove_dir_all(rdir);
+            }
+            Self::clear_swap_journal(dir);
+        } else if let Some(ref rdir) = rollback_dir {
             let _ = std::fs::remove_dir_all(rdir);
         }
         let (floor_tx, floor_rx) = mpsc::unbounded_channel();
         let (agent_wake_tx, agent_wake_rx) = mpsc::unbounded_channel();
 
         {
-            let mut g = self.core.write().expect("runtime core lock");
+            let mut g = self.core.write().unwrap_or_else(|e| e.into_inner());
             g.history = history;
             g.registry = registry.clone();
             g.ingress = ingress;
@@ -3750,7 +3973,7 @@ impl AnvilRuntime {
         let _lifecycle = self.lifecycle_lock.lock().await;
 
         let (old_ingress, history, registry, workers, outbound_bus, prev_chk) = {
-            let g = self.core.read().expect("runtime core lock");
+            let g = self.core.read().unwrap_or_else(|e| e.into_inner());
             (
                 g.ingress.clone(),
                 Arc::clone(&g.history),
@@ -3792,7 +4015,7 @@ impl AnvilRuntime {
         let (agent_wake_tx, agent_wake_rx) = mpsc::unbounded_channel();
 
         {
-            let mut g = self.core.write().expect("runtime core lock");
+            let mut g = self.core.write().unwrap_or_else(|e| e.into_inner());
             g.ingress = new_ingress;
             g.floor_tx = floor_tx;
             g.agent_wake_tx = agent_wake_tx;
@@ -3902,7 +4125,6 @@ impl AnvilRuntime {
         {
             return;
         }
-        let mut map = self.persisted_peer_endpoints();
         let next = PersistedPeerEndpoint {
             node_id: clean_id.to_string(),
             label: if label.trim().is_empty() {
@@ -3915,18 +4137,26 @@ impl AnvilRuntime {
             sandbox,
             last_seen_at: Utc::now(),
         };
-        let unchanged = map.get(clean_id).is_some_and(|prev| {
-            prev.label == next.label
-                && prev.advertise_addr == next.advertise_addr
-                && prev.worker_only == next.worker_only
-                && prev.sandbox == next.sandbox
-        });
-        if unchanged {
-            return;
-        }
-        map.insert(clean_id.to_string(), next);
-        if let Ok(raw) = serde_json::to_string(&map) {
-            let _ = self.daemon_store.set_meta(META_KNOWN_PEER_ENDPOINTS, &raw);
+        if let Err(err) = self
+            .daemon_store
+            .update_meta_json_tx::<HashMap<String, PersistedPeerEndpoint>, _, _>(
+                META_KNOWN_PEER_ENDPOINTS,
+                |map| {
+                    let unchanged = map.get(clean_id).is_some_and(|prev| {
+                        prev.label == next.label
+                            && prev.advertise_addr == next.advertise_addr
+                            && prev.worker_only == next.worker_only
+                            && prev.sandbox == next.sandbox
+                    });
+                    if unchanged {
+                        return Ok((false, ()));
+                    }
+                    map.insert(clean_id.to_string(), next);
+                    Ok((true, ()))
+                },
+            )
+        {
+            tracing::warn!(error = %err, peer = clean_id, "failed persisting known peer endpoint");
         }
     }
 
@@ -4859,7 +5089,20 @@ impl AnvilRuntime {
             }
         }
 
-        let _refresh_guard = self.quota_refresh_lock.lock().await;
+        let refresh_guard = Arc::clone(&self.quota_refresh_lock).lock_owned().await;
+        self.refresh_subscription_quotas_holding_guard(refresh, refresh_guard)
+            .await
+    }
+
+    async fn refresh_subscription_quotas_holding_guard(
+        &self,
+        refresh: bool,
+        _refresh_guard: tokio::sync::OwnedMutexGuard<()>,
+    ) -> (
+        SubscriptionQuotasSnapshot,
+        std::collections::HashMap<String, Vec<anvil_protocol::SubscriptionQuotaDto>>,
+    ) {
+        const QUOTA_CACHE_TTL: Duration = Duration::from_secs(25);
         if !refresh {
             let q_guard = self.quota_cache.read().await;
             let p_guard = self.per_node_quota_cache.read().await;
@@ -4938,7 +5181,12 @@ impl AnvilRuntime {
             subscriptions: merged,
         };
         let retention = self.goal_director_config().daily_usage_retention_days;
-        let _ = self.daemon_store.record_quota_snapshot(&snap, retention);
+        let store = Arc::clone(&self.daemon_store);
+        let snap_for_db = snap.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = store.record_quota_snapshot(&snap_for_db, retention);
+        })
+        .await;
         let now_inst = std::time::Instant::now();
         *self.quota_cache.write().await = Some((now_inst, snap.clone()));
         *self.per_node_quota_cache.write().await = Some((now_inst, per_node.clone()));
@@ -4977,10 +5225,17 @@ impl AnvilRuntime {
             &mut cached_snap.subscriptions,
             Utc::now(),
         );
-        if needs_bg_refresh && self.enable_live_llm && self.quota_refresh_lock.try_lock().is_ok() {
+        // L4: Hold `OwnedMutexGuard` inside the spawned refresh task so concurrent callers cannot
+        // spawn duplicate refreshes while the task is queued or running.
+        if needs_bg_refresh
+            && self.enable_live_llm
+            && let Ok(refresh_guard) = Arc::clone(&self.quota_refresh_lock).try_lock_owned()
+        {
             let rt_bg = self.clone();
             tokio::spawn(async move {
-                let _ = rt_bg.inspect_subscription_quotas_with_per_node(false).await;
+                let _ = rt_bg
+                    .refresh_subscription_quotas_holding_guard(false, refresh_guard)
+                    .await;
             });
         }
         cached_snap
@@ -5012,10 +5267,15 @@ impl AnvilRuntime {
                 &mut snap.subscriptions,
                 Utc::now(),
             );
-            if stale && self.enable_live_llm && self.quota_refresh_lock.try_lock().is_ok() {
+            if stale
+                && self.enable_live_llm
+                && let Ok(refresh_guard) = Arc::clone(&self.quota_refresh_lock).try_lock_owned()
+            {
                 let rt_bg = self.clone();
                 tokio::spawn(async move {
-                    let _ = rt_bg.inspect_subscription_quotas_with_per_node(false).await;
+                    let _ = rt_bg
+                        .refresh_subscription_quotas_holding_guard(false, refresh_guard)
+                        .await;
                 });
             }
             return (snap, per_node);
@@ -5036,10 +5296,12 @@ impl AnvilRuntime {
                 .map(|(at, snap)| (snap.clone(), at.elapsed() >= max_age))
         };
         if let Some((snap, stale)) = cached {
-            if stale && self.resource_refresh_lock.try_lock().is_ok() {
+            if stale
+                && let Ok(refresh_guard) = Arc::clone(&self.resource_refresh_lock).try_lock_owned()
+            {
                 let rt_bg = self.clone();
                 tokio::spawn(async move {
-                    let _guard = rt_bg.resource_refresh_lock.lock().await;
+                    let _guard = refresh_guard;
                     if let Some((at, _)) = rt_bg.resource_cache.read().await.as_ref()
                         && at.elapsed() < max_age
                     {
@@ -5402,7 +5664,7 @@ impl AnvilRuntime {
     pub fn telemetry_watch_config(&self) -> TelemetryWatchConfig {
         self.telemetry_watch_config
             .read()
-            .expect("telemetry_watch_config lock")
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
 
@@ -5415,7 +5677,7 @@ impl AnvilRuntime {
         *self
             .telemetry_watch_config
             .write()
-            .expect("telemetry_watch_config lock") = clamped.clone();
+            .unwrap_or_else(|e| e.into_inner()) = clamped.clone();
         if let Ok(raw) = serde_json::to_string(&clamped) {
             let _ = self
                 .daemon_store
@@ -5754,7 +6016,7 @@ impl AnvilRuntime {
     pub fn goal_director_config(&self) -> GoalDirectorConfigDto {
         self.goal_director_config
             .read()
-            .expect("goal_director_config lock")
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
 
@@ -5766,7 +6028,7 @@ impl AnvilRuntime {
         *self
             .goal_director_config
             .write()
-            .expect("goal_director_config lock") = clamped.clone();
+            .unwrap_or_else(|e| e.into_inner()) = clamped.clone();
         if let Ok(raw) = serde_json::to_string(&clamped) {
             let _ = self
                 .daemon_store
@@ -18384,6 +18646,21 @@ impl AnvilRuntime {
             }
         }
         let workspace_sync_conflicts = self.list_workspace_sync_conflicts(None);
+        // C7: Export `project_artifacts` + `burst_traces` + `inbox_dismissals` +
+        // `watcher_cooldowns` + `inbox_curation_decisions` so profile switches and snapshot
+        // restores never silently drop artifacts or inbox state.
+        let mut project_artifacts_json = Vec::new();
+        for art in self
+            .registry()
+            .list_artifacts(None, true, 0)
+            .await
+            .map_err(|e| RuntimeError::Storage(format!("export project_artifacts: {e}")))?
+        {
+            project_artifacts_json.push(serde_json::to_value(art).map_err(|e| {
+                RuntimeError::Storage(format!("serialize project_artifact: {e}"))
+            })?);
+        }
+        let extra_daemon_rows = self.daemon_store.export_extra_runtime_rows()?;
 
         let mut messages_json = Vec::with_capacity(messages.len());
         for m in messages {
@@ -18434,6 +18711,11 @@ impl AnvilRuntime {
             completion_notifications_json,
             revoked_device_ids,
             device_scopes,
+            project_artifacts_json,
+            burst_traces_json: extra_daemon_rows.burst_traces,
+            inbox_dismissals_json: extra_daemon_rows.inbox_dismissals,
+            watcher_cooldowns_json: extra_daemon_rows.watcher_cooldowns,
+            inbox_curation_decisions_json: extra_daemon_rows.inbox_curation_decisions,
         })
     }
 
@@ -18669,7 +18951,7 @@ impl AnvilRuntime {
             *self
                 .goal_director_config
                 .write()
-                .expect("goal_director_config lock") = gd_cfg.clamped();
+                .unwrap_or_else(|e| e.into_inner()) = gd_cfg.clamped();
         }
         if let Some(kb) = snapshot.model_expertise_kb {
             self.persist_model_expertise_kb_local(&kb);
@@ -19579,7 +19861,7 @@ impl AnvilRuntime {
                 *self
                     .goal_director_config
                     .write()
-                    .expect("goal_director_config lock") = clamped.clone();
+                    .unwrap_or_else(|e| e.into_inner()) = clamped.clone();
                 if let Ok(raw) = serde_json::to_string(&clamped) {
                     let _ = self
                         .daemon_store
@@ -19717,6 +19999,7 @@ impl AnvilRuntime {
     pub async fn run_storage_maintenance_pass(&self) {
         const MAX_RETAINED_HARNESS_EVENTS_PER_PROJECT: usize = 5_000;
         const MAX_RETAINED_DAEMON_EVENTS: usize = 25_000;
+        const MAX_RETAINED_CLOSED_LEASES_PER_PROJECT: usize = 200;
 
         let profiles = Arc::clone(&self.profiles);
         let pruned_backups = tokio::task::spawn_blocking(move || {
@@ -19725,25 +20008,46 @@ impl AnvilRuntime {
         .await
         .unwrap_or(0);
 
-        let pruned_harness = self
-            .registry()
-            .prune_harness_events(MAX_RETAINED_HARNESS_EVENTS_PER_PROJECT)
-            .await
-            .unwrap_or(0);
-        let protected_seq = self.leadership.min_online_voting_peer_seq();
-        let store = Arc::clone(&self.daemon_store);
-        let (pruned_events, pruned_ops) = tokio::task::spawn_blocking(move || {
-            let evs = store
-                .prune_old_events(MAX_RETAINED_DAEMON_EVENTS, protected_seq)
-                .unwrap_or(0);
-            let ops = store
-                .prune_operational_tables(Utc::now())
+        // H4: On shared PostgreSQL, only the writable Leader may prune shared DB tables so
+        // Followers never contend with Leader maintenance transactions.
+        let can_prune_db = self.database_url.is_none() || self.leadership.is_writable_leader();
+
+        let (pruned_harness, pruned_leases, pruned_artifacts, pruned_events, pruned_ops) =
+            if can_prune_db {
+                let cutoff_30d = Utc::now() - chrono::Duration::days(30);
+                let ph = self
+                    .registry()
+                    .prune_harness_events(MAX_RETAINED_HARNESS_EVENTS_PER_PROJECT)
+                    .await
+                    .unwrap_or(0);
+                let pl = self
+                    .registry()
+                    .prune_closed_leases(cutoff_30d, MAX_RETAINED_CLOSED_LEASES_PER_PROJECT)
+                    .await
+                    .unwrap_or(0);
+                let pa = self
+                    .registry()
+                    .prune_purged_artifacts(cutoff_30d)
+                    .await
+                    .unwrap_or(0);
+                let protected_seq = self.leadership.min_online_voting_peer_seq();
+                let store = Arc::clone(&self.daemon_store);
+                let (evs, ops) = tokio::task::spawn_blocking(move || {
+                    let evs = store
+                        .prune_old_events(MAX_RETAINED_DAEMON_EVENTS, protected_seq)
+                        .unwrap_or(0);
+                    let ops = store
+                        .prune_operational_tables(Utc::now())
+                        .unwrap_or_default();
+                    let _ = store.checkpoint_wal(true);
+                    (evs, ops)
+                })
+                .await
                 .unwrap_or_default();
-            let _ = store.checkpoint_wal(true);
-            (evs, ops)
-        })
-        .await
-        .unwrap_or_default();
+                (ph, pl, pa, evs, ops)
+            } else {
+                (0, 0, 0, 0, crate::event_log::OperationalPruneSummary::default())
+            };
 
         let artifact_store = self.artifact_store.clone();
         let data_dir_opt = self.data_dir.clone();
@@ -19763,6 +20067,8 @@ impl AnvilRuntime {
 
         if pruned_backups > 0
             || pruned_harness > 0
+            || pruned_leases > 0
+            || pruned_artifacts > 0
             || pruned_events > 0
             || pruned_ops.total() > 0
             || pruned_orphan_dirs > 0
@@ -19770,11 +20076,104 @@ impl AnvilRuntime {
             tracing::info!(
                 pruned_backups,
                 pruned_harness,
+                pruned_leases,
+                pruned_artifacts,
                 pruned_events,
                 pruned_operational = pruned_ops.total(),
                 pruned_orphan_dirs,
-                "storage maintenance sweeper reclaimed old telemetry, operational rows, orphan dirs & auto-backups"
+                "storage maintenance sweeper reclaimed old telemetry, operational rows, closed leases, purged tombstones, orphan dirs & auto-backups"
             );
+        }
+    }
+
+    const RESTORE_SWAP_JOURNAL_FILE: &'static str = ".restore-swap.json";
+
+    fn write_swap_journal(
+        data_dir: &std::path::Path,
+        rollback_dir: &std::path::Path,
+        stage: &str,
+    ) -> Result<()> {
+        let Some(rname) = rollback_dir.file_name().and_then(|n| n.to_str()) else {
+            return Ok(());
+        };
+        let payload = serde_json::json!({
+            "rollback_dir": rname,
+            "stage": stage,
+            "updated_at": Utc::now().to_rfc3339(),
+        });
+        let bytes = serde_json::to_vec_pretty(&payload)?;
+        anvil_protocol::atomic_write_file(&data_dir.join(Self::RESTORE_SWAP_JOURNAL_FILE), &bytes)?;
+        Ok(())
+    }
+
+    fn clear_swap_journal(data_dir: &std::path::Path) {
+        let p = data_dir.join(Self::RESTORE_SWAP_JOURNAL_FILE);
+        if p.exists() {
+            let _ = std::fs::remove_file(&p);
+            let _ = anvil_protocol::sync_parent_dir(&p);
+        }
+    }
+
+    /// Startup crash recovery for interrupted SQLite file swaps (`C7`): if a prior
+    /// `replace_runtime_state_locked` crashed mid-rename while `.restore-swap.json` had
+    /// `stage == "swapping"`, restore every backed-up file from `.restore-rollback-*` cleanly
+    /// BEFORE opening SQLite connections!
+    pub(crate) fn recover_interrupted_swap_journal(data_dir: &std::path::Path) {
+        let journal_path = data_dir.join(Self::RESTORE_SWAP_JOURNAL_FILE);
+        if !journal_path.is_file() {
+            return;
+        }
+        let Ok(raw) = std::fs::read_to_string(&journal_path) else {
+            return;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return;
+        };
+        let stage = val.get("stage").and_then(|v| v.as_str()).unwrap_or("");
+        let Some(rname) = val
+            .get("rollback_dir")
+            .and_then(|v| v.as_str())
+            .filter(|s| s.starts_with(".restore-rollback-") && !s.contains('/') && !s.contains('\\'))
+        else {
+            Self::clear_swap_journal(data_dir);
+            return;
+        };
+        let rdir = data_dir.join(rname);
+        if stage == "swapping" && rdir.is_dir() {
+            tracing::warn!(
+                rollback_dir = %rdir.display(),
+                "C7: detected interrupted SQLite restore swap journal on startup; rolling back to pre-swap backup"
+            );
+            for rel in [
+                "messages.db",
+                "messages.db-wal",
+                "messages.db-shm",
+                "projects.db",
+                "projects.db-wal",
+                "projects.db-shm",
+                "projects",
+            ] {
+                let bak = rdir.join(rel);
+                if bak.exists() {
+                    let cur = data_dir.join(rel);
+                    if cur.exists() {
+                        if cur.is_dir() {
+                            let _ = std::fs::remove_dir_all(&cur);
+                        } else {
+                            let _ = std::fs::remove_file(&cur);
+                        }
+                    }
+                    let _ = std::fs::rename(&bak, &cur);
+                }
+            }
+            let _ = anvil_protocol::sync_parent_dir(&data_dir.join("messages.db"));
+            let _ = std::fs::remove_dir_all(&rdir);
+            Self::clear_swap_journal(data_dir);
+        } else if stage == "committed" {
+            if rdir.is_dir() {
+                let _ = std::fs::remove_dir_all(&rdir);
+            }
+            Self::clear_swap_journal(data_dir);
         }
     }
 
@@ -23083,7 +23482,7 @@ impl AnvilRuntime {
         let mut map = self
             .burst_destinations
             .write()
-            .expect("burst_destinations lock");
+            .unwrap_or_else(|e| e.into_inner());
         if map.len() > 256 {
             map.clear();
         }
@@ -23093,7 +23492,7 @@ impl AnvilRuntime {
     fn lookup_burst_context(&self, burst_id: &str) -> Option<(String, Vec<String>)> {
         self.burst_destinations
             .read()
-            .expect("burst_destinations lock")
+            .unwrap_or_else(|e| e.into_inner())
             .get(burst_id)
             .cloned()
     }
@@ -28063,19 +28462,26 @@ fn record_in_flight_one_shot_marker(
     task_id: &str,
     fired_at: chrono::DateTime<Utc>,
 ) {
-    let mut map = load_in_flight_one_shot_markers(store);
-    map.insert(task_id.to_string(), fired_at);
-    if let Ok(raw) = serde_json::to_string(&map) {
-        let _ = store.set_meta(META_IN_FLIGHT_ONE_SHOT_TASKS, &raw);
+    if let Err(err) = store.update_meta_json_tx::<HashMap<String, chrono::DateTime<Utc>>, _, _>(
+        META_IN_FLIGHT_ONE_SHOT_TASKS,
+        |map| {
+            map.insert(task_id.to_string(), fired_at);
+            Ok((true, ()))
+        },
+    ) {
+        tracing::warn!(error = %err, task_id, "failed recording in-flight one-shot marker");
     }
 }
 
 fn clear_in_flight_one_shot_marker(store: &DaemonStore, task_id: &str) {
-    let mut map = load_in_flight_one_shot_markers(store);
-    if map.remove(task_id).is_some()
-        && let Ok(raw) = serde_json::to_string(&map)
-    {
-        let _ = store.set_meta(META_IN_FLIGHT_ONE_SHOT_TASKS, &raw);
+    if let Err(err) = store.update_meta_json_tx::<HashMap<String, chrono::DateTime<Utc>>, _, _>(
+        META_IN_FLIGHT_ONE_SHOT_TASKS,
+        |map| {
+            let removed = map.remove(task_id).is_some();
+            Ok((removed, ()))
+        },
+    ) {
+        tracing::warn!(error = %err, task_id, "failed clearing in-flight one-shot marker");
     }
 }
 

@@ -268,6 +268,21 @@ pub struct PeerRuntimeSnapshot {
     /// Active paired device scope assignments replicated across snapshot catch-up (`M2` — contains device IDs & scopes only, never bearer tokens).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub device_scopes: BTreeMap<String, Vec<AuthScope>>,
+    /// Persisted project artifact metadata rows (`C7` — never silently wiped across profile switch/restore).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub project_artifacts_json: Vec<Value>,
+    /// Persisted burst traces (`C7`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub burst_traces_json: Vec<Value>,
+    /// Persisted inbox dismissals (`C7`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inbox_dismissals_json: Vec<Value>,
+    /// Persisted watcher cooldowns (`C7`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub watcher_cooldowns_json: Vec<Value>,
+    /// Persisted inbox curation decisions (`C7`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inbox_curation_decisions_json: Vec<Value>,
 }
 
 /// Request sent to `POST /v1/peer/repo/state` to inspect a peer's local git state and

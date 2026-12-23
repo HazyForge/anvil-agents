@@ -298,6 +298,23 @@ fn exhaustion_store() -> &'static StdMutex<ExhaustionStoreState> {
     })
 }
 
+fn lock_exhaustion_file(path: &Path) -> std::io::Result<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut lock_os = path.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let lock_path = PathBuf::from(lock_os);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    file.lock()?;
+    Ok(file)
+}
+
 fn read_exhaustion_file(path: &Path) -> BTreeMap<String, ProviderExhaustionRecord> {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return BTreeMap::new();
@@ -305,10 +322,13 @@ fn read_exhaustion_file(path: &Path) -> BTreeMap<String, ProviderExhaustionRecor
     serde_json::from_str::<BTreeMap<String, ProviderExhaustionRecord>>(&raw).unwrap_or_default()
 }
 
-fn write_exhaustion_file(path: &Path, records: &BTreeMap<String, ProviderExhaustionRecord>) {
-    if let Ok(bytes) = serde_json::to_vec_pretty(records) {
-        let _ = anvil_protocol::atomic_write_file(path, &bytes);
-    }
+fn write_exhaustion_file(
+    path: &Path,
+    records: &BTreeMap<String, ProviderExhaustionRecord>,
+) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(records)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    anvil_protocol::atomic_write_file(path, &bytes)
 }
 
 fn sync_exhaustion_state_from_disk(state: &mut ExhaustionStoreState, target_path: Option<PathBuf>) {
@@ -331,7 +351,7 @@ pub fn record_provider_quota_exhausted(pool: &str, reason: &str, severity: Exhau
     let cred_stamp = (severity == ExhaustionSeverity::AuthError)
         .then(|| credential_stamp_for_pool(pool))
         .flatten();
-    record_provider_quota_exhausted_inner(
+    let _ = record_provider_quota_exhausted_inner(
         default_provider_exhaustion_path().as_deref(),
         pool,
         reason,
@@ -348,7 +368,18 @@ pub fn record_provider_quota_exhausted_at(
     severity: ExhaustionSeverity,
     now_secs: u64,
 ) {
-    record_provider_quota_exhausted_inner(path, pool, reason, severity, now_secs, None);
+    let _ = record_provider_quota_exhausted_inner(path, pool, reason, severity, now_secs, None);
+}
+
+/// Checked variant propagating disk/lock persistence errors (`M9`).
+pub fn record_provider_quota_exhausted_at_checked(
+    path: Option<&Path>,
+    pool: &str,
+    reason: &str,
+    severity: ExhaustionSeverity,
+    now_secs: u64,
+) -> std::io::Result<()> {
+    record_provider_quota_exhausted_inner(path, pool, reason, severity, now_secs, None)
 }
 
 fn record_provider_quota_exhausted_inner(
@@ -358,10 +389,10 @@ fn record_provider_quota_exhausted_inner(
     severity: ExhaustionSeverity,
     now_secs: u64,
     credential_stamp: Option<String>,
-) {
+) -> std::io::Result<()> {
     let key = pool.trim().to_ascii_lowercase();
     if key.is_empty() {
-        return;
+        return Ok(());
     }
     let clean_reason: String = reason
         .split_whitespace()
@@ -379,13 +410,27 @@ fn record_provider_quota_exhausted_inner(
         credential_stamp,
     };
     let mut guard = exhaustion_store().lock().unwrap_or_else(|e| e.into_inner());
-    sync_exhaustion_state_from_disk(&mut guard, path.map(Path::to_path_buf));
+    let _flock = match path {
+        Some(p) => Some(lock_exhaustion_file(p)?),
+        None => None,
+    };
+    if let Some(p) = path {
+        // Always refresh from disk inside the cross-process lock so concurrent processes never clobber sibling entries.
+        guard.path = Some(p.to_path_buf());
+        guard.records = read_exhaustion_file(p);
+    } else {
+        sync_exhaustion_state_from_disk(&mut guard, None);
+    }
     guard.records.retain(|_, r| r.is_active_at(now_secs));
     guard.records.insert(key, rec);
     if let Some(ref p) = guard.path {
-        write_exhaustion_file(p, &guard.records);
+        if let Err(err) = write_exhaustion_file(p, &guard.records) {
+            tracing::warn!(path = %p.display(), error = %err, "failed persisting provider exhaustion state");
+            return Err(err);
+        }
         guard.last_mtime = std::fs::metadata(p).and_then(|m| m.modified()).ok();
     }
+    Ok(())
 }
 
 /// Latch a builder-observed quota/backoff/auth signal into the shared fleet exhaustion store when
@@ -425,11 +470,19 @@ pub fn clear_provider_quota_exhausted_at(path: Option<&Path>, pool: &str) {
         return;
     }
     let mut guard = exhaustion_store().lock().unwrap_or_else(|e| e.into_inner());
-    sync_exhaustion_state_from_disk(&mut guard, path.map(Path::to_path_buf));
+    let _flock = path.and_then(|p| lock_exhaustion_file(p).ok());
+    if let Some(p) = path {
+        guard.path = Some(p.to_path_buf());
+        guard.records = read_exhaustion_file(p);
+    } else {
+        sync_exhaustion_state_from_disk(&mut guard, None);
+    }
     if guard.records.remove(&key).is_some()
         && let Some(ref p) = guard.path
     {
-        write_exhaustion_file(p, &guard.records);
+        if let Err(err) = write_exhaustion_file(p, &guard.records) {
+            tracing::warn!(path = %p.display(), error = %err, "failed clearing provider exhaustion state");
+        }
         guard.last_mtime = std::fs::metadata(p).and_then(|m| m.modified()).ok();
     }
 }
@@ -446,11 +499,14 @@ pub fn get_provider_quota_exhausted(pool: &str) -> Option<ProviderExhaustionReco
     }
     let now_secs = now_epoch_secs();
     let mut guard = exhaustion_store().lock().unwrap_or_else(|e| e.into_inner());
+    let _flock = path.as_deref().and_then(|p| lock_exhaustion_file(p).ok());
     sync_exhaustion_state_from_disk(&mut guard, path);
     if evict_credential_recovered_auth_latches(&mut guard.records, credential_stamp_for_pool)
         && let Some(ref p) = guard.path
     {
-        write_exhaustion_file(p, &guard.records);
+        if let Err(err) = write_exhaustion_file(p, &guard.records) {
+            tracing::warn!(path = %p.display(), error = %err, "failed persisting evicted auth latch");
+        }
         guard.last_mtime = std::fs::metadata(p).and_then(|m| m.modified()).ok();
     }
     guard
@@ -490,8 +546,16 @@ pub fn list_exhausted_provider_pools() -> Vec<ProviderExhaustionRecord> {
     if evict_credential_recovered_auth_latches(&mut guard.records, credential_stamp_for_pool)
         && let Some(ref p) = guard.path
     {
-        write_exhaustion_file(p, &guard.records);
-        guard.last_mtime = std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        if let Ok(_file_lock) = lock_exhaustion_file(p) {
+            if let Err(err) = write_exhaustion_file(p, &guard.records) {
+                eprintln!(
+                    "anvil-cli-runtime: failed persisting credential-recovered exhaustion state to {}: {err}",
+                    p.display()
+                );
+            } else {
+                guard.last_mtime = std::fs::metadata(p).and_then(|m| m.modified()).ok();
+            }
+        }
     }
     guard
         .records
@@ -638,7 +702,56 @@ mod tests {
             .flatten()
             .filter_map(|e| e.file_name().into_string().ok())
             .collect();
-        assert_eq!(entries, vec!["provider-exhaustion.json".to_string()]);
+        assert!(entries.iter().any(|e| e == "provider-exhaustion.json"));
+        assert!(
+            !entries.iter().any(|e| e.contains(".tmp")),
+            "atomic write must leave no .tmp files behind; got {entries:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase_d_m9_exhaustion_checked_writer_preserves_entries_under_file_lock() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-exhaustion-m9-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("provider-exhaustion.json");
+
+        let t1 = target.clone();
+        let h1 = std::thread::spawn(move || {
+            record_provider_quota_exhausted_at_checked(
+                Some(&t1),
+                "openai-codex",
+                "weekly limit reached",
+                ExhaustionSeverity::HardQuota,
+                20_000,
+            )
+            .unwrap();
+        });
+        let t2 = target.clone();
+        let h2 = std::thread::spawn(move || {
+            record_provider_quota_exhausted_at_checked(
+                Some(&t2),
+                "claude-code",
+                "oauth token expired",
+                ExhaustionSeverity::AuthError,
+                20_000,
+            )
+            .unwrap();
+        });
+        h1.join().unwrap();
+        h2.join().unwrap();
+
+        let loaded = read_exhaustion_file(&target);
+        assert!(loaded.contains_key("openai-codex"));
+        assert!(loaded.contains_key("claude-code"));
+        assert!(dir.join("provider-exhaustion.json.lock").is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

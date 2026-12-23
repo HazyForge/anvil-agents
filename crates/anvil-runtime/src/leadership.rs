@@ -8,7 +8,7 @@
 //! - `Quorum` failover (default for 3+ node clusters).
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use anvil_projects::{ClusterNodeSummary, WorkerId};
@@ -78,6 +78,10 @@ pub struct LeadershipController {
     failover_policy: FailoverPolicy,
     was_previously_leader_at_boot: bool,
     store: Arc<DaemonStore>,
+    /// Serializes durable election-state (`term`, `voted_for`, `last_role`) DB persistence outside
+    /// `self.state` so readers (`is_leader`, `current_term`, `is_writable_leader`, etc.) NEVER
+    /// stall behind SQLite/Postgres I/O (`H16`). Lock order: `election_io_lock` -> `state`.
+    election_io_lock: Arc<Mutex<()>>,
     state: Arc<RwLock<LeadershipState>>,
 }
 
@@ -140,6 +144,7 @@ impl LeadershipController {
             failover_policy,
             was_previously_leader_at_boot,
             store,
+            election_io_lock: Arc::new(Mutex::new(())),
             state: Arc::new(RwLock::new(LeadershipState {
                 role,
                 term: if single_node { initial_term } else { persisted_term },
@@ -168,6 +173,36 @@ impl LeadershipController {
         &self.self_node
     }
 
+    /// Persist `(term, voted_for)` and/or `last_role` AFTER `self.state` has been released (`H16`),
+    /// serialized by `election_io_lock` and guarded against overwriting a newer in-memory term.
+    fn persist_election_and_role_unlocked(
+        &self,
+        election_state: Option<(u64, Option<NodeId>)>,
+        last_role: Option<&str>,
+    ) -> crate::error::Result<()> {
+        if election_state.is_none() && last_role.is_none() {
+            return Ok(());
+        }
+        let _io_guard = self
+            .election_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((term, voted_for)) = election_state {
+            let latest_term = self
+                .state
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .term;
+            if latest_term <= term {
+                self.store.save_election_state(term, voted_for.as_ref())?;
+            }
+        }
+        if let Some(role_val) = last_role {
+            let _ = self.store.set_meta("last_role", role_val);
+        }
+        Ok(())
+    }
+
     pub fn self_advertise_addr(&self) -> Option<&str> {
         self.self_advertise_addr.as_deref()
     }
@@ -181,7 +216,7 @@ impl LeadershipController {
     pub fn self_platform(&self) -> NodePlatform {
         self.state
             .read()
-            .expect("leadership lock")
+            .unwrap_or_else(|e| e.into_inner())
             .self_platform
             .clone()
     }
@@ -189,14 +224,14 @@ impl LeadershipController {
     pub fn set_self_platform(&self, platform: NodePlatform) {
         self.state
             .write()
-            .expect("leadership lock")
+            .unwrap_or_else(|e| e.into_inner())
             .self_platform = platform;
     }
 
     pub fn self_harnesses(&self) -> Vec<String> {
         self.state
             .read()
-            .expect("leadership lock")
+            .unwrap_or_else(|e| e.into_inner())
             .self_harnesses
             .clone()
     }
@@ -204,13 +239,13 @@ impl LeadershipController {
     pub fn role(&self) -> NodeRole {
         self.state
             .read()
-            .expect("leadership lock")
+            .unwrap_or_else(|e| e.into_inner())
             .role
             .clone()
     }
 
     pub fn is_leader(&self) -> bool {
-        let guard = self.state.read().expect("leadership lock");
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
         !guard.self_platform.is_non_voting() && guard.role.is_leader()
     }
 
@@ -219,7 +254,7 @@ impl LeadershipController {
     pub fn is_sandbox(&self) -> bool {
         self.state
             .read()
-            .expect("leadership lock")
+            .unwrap_or_else(|e| e.into_inner())
             .self_platform
             .is_sandbox()
     }
@@ -228,7 +263,7 @@ impl LeadershipController {
     pub fn is_worker_only(&self) -> bool {
         self.state
             .read()
-            .expect("leadership lock")
+            .unwrap_or_else(|e| e.into_inner())
             .self_platform
             .is_worker_only()
     }
@@ -238,7 +273,7 @@ impl LeadershipController {
     pub fn is_non_voting(&self) -> bool {
         self.state
             .read()
-            .expect("leadership lock")
+            .unwrap_or_else(|e| e.into_inner())
             .self_platform
             .is_non_voting()
     }
@@ -247,7 +282,7 @@ impl LeadershipController {
     pub fn last_leader_contact_elapsed(&self) -> Duration {
         self.state
             .read()
-            .expect("leadership lock")
+            .unwrap_or_else(|e| e.into_inner())
             .last_leader_contact
             .elapsed()
     }
@@ -281,7 +316,7 @@ impl LeadershipController {
 
     /// Count of voting nodes currently considered online (excluding non-voting worker/Sandbox nodes).
     pub fn reachable_voting_nodes(&self) -> usize {
-        let guard = self.state.read().expect("leadership lock");
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
         let self_vote = usize::from(!guard.self_platform.is_non_voting());
         self_vote
             + guard
@@ -300,7 +335,7 @@ impl LeadershipController {
     /// loops MUST gate on this rather than raw `is_leader()` (`ANV-07`).
     pub fn is_writable_leader(&self) -> bool {
         let requires_quorum = self.requires_quorum();
-        let guard = self.state.read().expect("leadership lock");
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
         if !guard.role.is_leader() {
             return false;
         }
@@ -333,7 +368,7 @@ impl LeadershipController {
     /// Also enforces `!draining_shutdown` and continuing quorum lease authority (`H12`).
     pub fn is_leader_for_takeover_reconciliation(&self) -> bool {
         let requires_quorum = self.requires_quorum();
-        let guard = self.state.read().expect("leadership lock");
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
         if !guard.role.is_leader()
             || guard.self_platform.is_non_voting()
             || guard.pending_reconciliation.is_some()
@@ -360,7 +395,7 @@ impl LeadershipController {
     /// `Drop` so panics, cancellations, and overlapping reconcilers never leak or prematurely
     /// lift the write barrier (`H2`).
     pub fn enter_takeover_reconciliation(&self) -> TakeoverReconciliationGuard {
-        let mut guard = self.state.write().expect("leadership lock");
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
         guard.reconciling_takeover_count = guard.reconciling_takeover_count.saturating_add(1);
         TakeoverReconciliationGuard {
             state: Arc::clone(&self.state),
@@ -371,7 +406,7 @@ impl LeadershipController {
     /// Refcounted manual toggle for takeover reconciliation barrier (prefer
     /// [`Self::enter_takeover_reconciliation`] for RAII safety).
     pub fn set_takeover_reconciliation(&self, active: bool) {
-        let mut guard = self.state.write().expect("leadership lock");
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
         if active {
             guard.reconciling_takeover_count = guard.reconciling_takeover_count.saturating_add(1);
         } else {
@@ -382,7 +417,7 @@ impl LeadershipController {
     pub fn is_reconciling_takeover(&self) -> bool {
         self.state
             .read()
-            .expect("leadership lock")
+            .unwrap_or_else(|e| e.into_inner())
             .reconciling_takeover_count
             > 0
     }
@@ -390,20 +425,20 @@ impl LeadershipController {
     /// Enter graceful shutdown drain mode: rejects new mutating RPCs and elections while keeping
     /// existing leadership intact long enough for teardown events to replicate to online followers.
     pub fn set_draining_shutdown(&self, draining: bool) {
-        let mut guard = self.state.write().expect("leadership lock");
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
         guard.draining_shutdown = draining;
     }
 
     pub fn is_draining_shutdown(&self) -> bool {
         self.state
             .read()
-            .expect("leadership lock")
+            .unwrap_or_else(|e| e.into_inner())
             .draining_shutdown
     }
 
     /// Return advertise addresses of online voting peers whose `last_applied_seq < target_seq`.
     pub fn lagging_online_voting_peer_addrs(&self, target_seq: u64) -> Vec<String> {
-        let guard = self.state.read().expect("leadership lock");
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
         guard
             .peers_by_id
             .values()
@@ -421,7 +456,7 @@ impl LeadershipController {
     /// Lowest `last_applied_seq` among currently online voting peers (used to protect
     /// unreplicated tail events from periodic event-log retention pruning).
     pub fn min_online_voting_peer_seq(&self) -> Option<u64> {
-        let guard = self.state.read().expect("leadership lock");
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
         guard
             .peers_by_id
             .values()
@@ -438,7 +473,7 @@ impl LeadershipController {
     /// Current cluster health state (`Healthy`, `DegradedNoQuorum`, `PartitionedSuspended`, `Reconciling`).
     pub fn cluster_health(&self) -> ClusterHealthState {
         let requires_quorum = self.requires_quorum();
-        let guard = self.state.read().expect("leadership lock");
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
         if guard.pending_reconciliation.is_some() {
             return ClusterHealthState::Reconciling;
         }
@@ -459,7 +494,7 @@ impl LeadershipController {
         }
         let total = self.total_voting_nodes();
         let quorum = self.quorum_size();
-        let mut guard = self.state.write().expect("leadership lock");
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
         if !guard.role.is_leader() {
             return false;
         }
@@ -503,7 +538,7 @@ impl LeadershipController {
         let requires_quorum = self.requires_quorum();
         let lease_dur = lease_duration.max(Duration::from_millis(400));
 
-        let mut guard = self.state.write().expect("leadership lock");
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
         if !guard.role.is_leader() {
             return (false, false);
         }
@@ -546,11 +581,17 @@ impl LeadershipController {
 
     /// Record pending split-brain / partition divergence requiring explicit operator reconciliation (`ANV-07`).
     pub fn set_pending_reconciliation(&self, summary: ReconciliationSummaryDto) {
-        let mut guard = self.state.write().expect("leadership lock");
-        guard.cluster_health = ClusterHealthState::Reconciling;
-        guard.degraded_reason = Some(summary.reason.clone());
+        {
+            let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+            guard.cluster_health = ClusterHealthState::Reconciling;
+            guard.degraded_reason = Some(summary.reason.clone());
+            guard.pending_reconciliation = Some(summary.clone());
+        }
+        let _io_guard = self
+            .election_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _ = self.store.save_pending_reconciliation(Some(&summary));
-        guard.pending_reconciliation = Some(summary);
     }
 
     /// Atomically record pending split-brain divergence ONLY if this node is still a non-leader
@@ -561,17 +602,23 @@ impl LeadershipController {
         &self,
         summary: ReconciliationSummaryDto,
     ) -> bool {
-        let mut guard = self.state.write().expect("leadership lock");
-        if guard.role.is_leader()
-            || guard.term > summary.leader_term
-            || guard.pending_reconciliation.is_some()
         {
-            return false;
+            let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+            if guard.role.is_leader()
+                || guard.term > summary.leader_term
+                || guard.pending_reconciliation.is_some()
+            {
+                return false;
+            }
+            guard.cluster_health = ClusterHealthState::Reconciling;
+            guard.degraded_reason = Some(summary.reason.clone());
+            guard.pending_reconciliation = Some(summary.clone());
         }
-        guard.cluster_health = ClusterHealthState::Reconciling;
-        guard.degraded_reason = Some(summary.reason.clone());
+        let _io_guard = self
+            .election_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _ = self.store.save_pending_reconciliation(Some(&summary));
-        guard.pending_reconciliation = Some(summary);
         true
     }
 
@@ -584,15 +631,26 @@ impl LeadershipController {
         leader_id: &NodeId,
         snapshot_id: String,
     ) -> bool {
-        let mut guard = self.state.write().expect("leadership lock");
-        if let Some(ref mut pending) = guard.pending_reconciliation
-            && pending.local_term == local_term
-            && pending.local_seq == local_seq
-            && &pending.leader_id == leader_id
-            && pending.recovery_snapshot_id.is_none()
-        {
-            pending.recovery_snapshot_id = Some(snapshot_id);
-            let _ = self.store.save_pending_reconciliation(Some(pending));
+        let updated = {
+            let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref mut pending) = guard.pending_reconciliation
+                && pending.local_term == local_term
+                && pending.local_seq == local_seq
+                && &pending.leader_id == leader_id
+                && pending.recovery_snapshot_id.is_none()
+            {
+                pending.recovery_snapshot_id = Some(snapshot_id);
+                Some(pending.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(pending) = updated {
+            let _io_guard = self
+                .election_io_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let _ = self.store.save_pending_reconciliation(Some(&pending));
             return true;
         }
         false
@@ -601,38 +659,44 @@ impl LeadershipController {
     pub fn pending_reconciliation(&self) -> Option<ReconciliationSummaryDto> {
         self.state
             .read()
-            .expect("leadership lock")
+            .unwrap_or_else(|e| e.into_inner())
             .pending_reconciliation
             .clone()
     }
 
     pub fn clear_pending_reconciliation(&self) {
-        let mut guard = self.state.write().expect("leadership lock");
-        guard.pending_reconciliation = None;
-        let _ = self.store.save_pending_reconciliation(None);
-        if guard.cluster_health == ClusterHealthState::Reconciling
-            || guard.role.is_leader()
-            || matches!(guard.role, NodeRole::Follower { .. })
         {
-            guard.cluster_health = ClusterHealthState::Healthy;
-            guard.degraded_reason = None;
+            let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+            guard.pending_reconciliation = None;
+            if guard.cluster_health == ClusterHealthState::Reconciling
+                || guard.role.is_leader()
+                || matches!(guard.role, NodeRole::Follower { .. })
+            {
+                guard.cluster_health = ClusterHealthState::Healthy;
+                guard.degraded_reason = None;
+            }
         }
+        let _io_guard = self
+            .election_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _ = self.store.save_pending_reconciliation(None);
     }
 
     pub fn current_term(&self) -> u64 {
-        self.state.read().expect("leadership lock").term
+        self.state.read().unwrap_or_else(|e| e.into_inner()).term
     }
 
     /// Timestamp when this node was elected into its current `Leader` role (`C5`).
     pub fn elected_at(&self) -> Option<DateTime<Utc>> {
-        match self.state.read().expect("leadership lock").role {
+        match self.state.read().unwrap_or_else(|e| e.into_inner()).role {
             NodeRole::Leader { elected_at, .. } => Some(elected_at),
             _ => None,
         }
     }
 
     pub fn leader_addr(&self) -> Option<String> {
-        let guard = self.state.read().expect("leadership lock");
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
         match &guard.role {
             NodeRole::Leader { .. } => self.self_advertise_addr.clone(),
             NodeRole::Follower { leader_addr, .. } => leader_addr.clone(),
@@ -641,7 +705,7 @@ impl LeadershipController {
     }
 
     pub fn leader_id(&self) -> Option<NodeId> {
-        let guard = self.state.read().expect("leadership lock");
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
         match &guard.role {
             NodeRole::Leader { .. } => Some(self.self_node.node_id.clone()),
             NodeRole::Follower { leader_id, .. } => Some(leader_id.clone()),
@@ -650,7 +714,7 @@ impl LeadershipController {
     }
 
     pub fn configured_peer_addrs(&self) -> Vec<String> {
-        let guard = self.state.read().expect("leadership lock");
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
         let self_norm = self.self_advertise_addr.as_deref().map(normalize_addr);
         let mut seen_addrs = std::collections::HashSet::new();
         let mut seen_nodes = std::collections::HashSet::new();
@@ -675,7 +739,7 @@ impl LeadershipController {
 
     /// Return configured peer URLs that have not yet been bound to a resolved `NodeId`.
     pub fn unmapped_configured_peer_addrs(&self) -> Vec<String> {
-        let guard = self.state.read().expect("leadership lock");
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
         let self_norm = self.self_advertise_addr.as_deref().map(normalize_addr);
         let mut seen = std::collections::HashSet::new();
         guard
@@ -705,7 +769,7 @@ impl LeadershipController {
         node_id: NodeId,
         advertise_addr: Option<&str>,
     ) {
-        let mut guard = self.state.write().expect("leadership lock");
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
         let dialed_norm = normalize_addr(dialed_addr);
         let adv_norm = advertise_addr.map(normalize_addr).filter(|s| !s.is_empty());
 
@@ -740,7 +804,7 @@ impl LeadershipController {
         let Some(ref leader_id) = resp.leader_id else {
             return false;
         };
-        let mut guard = self.state.write().expect("leadership lock");
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
         if !guard.self_platform.is_non_voting() || resp.term < guard.term {
             return false;
         }
@@ -754,10 +818,11 @@ impl LeadershipController {
             .as_deref()
             .map(normalize_addr)
             .filter(|s| !s.is_empty());
+        let mut persist_term: Option<u64> = None;
         if resp.term != guard.term {
             guard.term = resp.term;
             guard.voted_for = None;
-            let _ = self.store.save_election_state(guard.term, None);
+            persist_term = Some(guard.term);
         }
         guard.role = NodeRole::Follower {
             term: resp.term,
@@ -790,11 +855,16 @@ impl LeadershipController {
                 &self.self_node.node_id,
             );
         }
-        prev_leader.as_ref() != Some(leader_id) || prev_term != resp.term
+        let changed = prev_leader.as_ref() != Some(leader_id) || prev_term != resp.term;
+        drop(guard);
+        if let Some(t) = persist_term {
+            let _ = self.persist_election_and_role_unlocked(Some((t, None)), None);
+        }
+        changed
     }
 
     pub fn merge_discovered_peer_addrs(&self, addrs: Vec<String>) {
-        let mut guard = self.state.write().expect("leadership lock");
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
         let self_norm = self
             .self_advertise_addr
             .as_deref()
@@ -832,7 +902,7 @@ impl LeadershipController {
         if needle.is_empty() {
             return None;
         }
-        let mut guard = self.state.write().expect("leadership lock");
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
         let matched_node = guard
             .peers_by_id
             .values()
@@ -884,7 +954,7 @@ impl LeadershipController {
     /// Snapshot all known cluster nodes (self first, then peers sorted online-first by label)
     /// as compact [`ClusterNodeSummary`] records for Categorizer, System Ops, and PM context.
     pub fn cluster_node_summaries(&self) -> Vec<ClusterNodeSummary> {
-        let guard = self.state.read().expect("leadership lock");
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::with_capacity(1 + guard.peers_by_id.len());
         out.push(ClusterNodeSummary {
             node_id: self.self_node.node_id.to_string(),
@@ -942,7 +1012,7 @@ impl LeadershipController {
     }
 
     pub fn total_known_nodes(&self) -> usize {
-        let guard = self.state.read().expect("leadership lock");
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
         let mut known_ids: std::collections::HashSet<&NodeId> = guard
             .peers_by_id
             .keys()
@@ -968,7 +1038,7 @@ impl LeadershipController {
 
     /// Total voting nodes participating in Raft elections & quorum (excludes non-voting worker/Sandbox nodes).
     pub fn total_voting_nodes(&self) -> usize {
-        let guard = self.state.read().expect("leadership lock");
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
         let self_vote = usize::from(!guard.self_platform.is_non_voting());
         let mut voting_peer_ids: std::collections::HashSet<&NodeId> = guard
             .peers_by_id
@@ -1008,7 +1078,7 @@ impl LeadershipController {
         if node_id == self.self_node.node_id {
             return;
         }
-        let mut guard = self.state.write().expect("leadership lock");
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
         let current_term = guard.term;
         let norm = normalize_addr(addr);
         if !norm.is_empty() {
@@ -1070,7 +1140,7 @@ impl LeadershipController {
     /// Non-voting nodes (`--sandbox`/`--worker-only`) and nodes with unresolved partition
     /// divergence (`pending_reconciliation`) NEVER start elections.
     pub fn election_timeout_elapsed(&self, timeout: Duration) -> bool {
-        let guard = self.state.read().expect("leadership lock");
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
         if guard.self_platform.is_non_voting()
             || guard.role.is_leader()
             || guard.pending_reconciliation.is_some()
@@ -1082,12 +1152,19 @@ impl LeadershipController {
 
     /// Build a `PeerVoteRequest` for a new election term (`term + 1`), voting for self.
     pub fn begin_election(&self, my_cursor: EventCursor) -> PeerVoteRequest {
-        let mut guard = self.state.write().expect("leadership lock");
-        guard.term += 1;
-        let term = guard.term;
-        guard.voted_for = Some(self.self_node.node_id.clone());
-        guard.role = NodeRole::Electing { term };
-        guard.last_leader_contact = Instant::now();
+        let _io_guard = self
+            .election_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let term = {
+            let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+            guard.term += 1;
+            let term = guard.term;
+            guard.voted_for = Some(self.self_node.node_id.clone());
+            guard.role = NodeRole::Electing { term };
+            guard.last_leader_contact = Instant::now();
+            term
+        };
         let _ = self
             .store
             .save_election_state(term, Some(&self.self_node.node_id));
@@ -1133,7 +1210,7 @@ impl LeadershipController {
         let total_nodes = self.total_voting_nodes();
         let requires_quorum = self.requires_quorum();
         let quorum = self.quorum_size();
-        let mut guard = self.state.write().expect("leadership lock");
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
         if guard.self_platform.is_non_voting()
             || guard.draining_shutdown
             || guard.pending_reconciliation.is_some()
@@ -1149,7 +1226,8 @@ impl LeadershipController {
             };
             guard.lease_valid_until = None;
             guard.lease_valid_until_utc = None;
-            let _ = self.store.save_election_state(guard.term, None);
+            drop(guard);
+            let _ = self.persist_election_and_role_unlocked(Some((highest_seen_term, None)), None);
             return None;
         }
         if guard.term != election_term || !matches!(guard.role, NodeRole::Electing { .. }) {
@@ -1173,7 +1251,6 @@ impl LeadershipController {
                 term: election_term,
                 elected_at: Utc::now(),
             };
-            let _ = self.store.set_meta("last_role", "leader");
             guard.last_leader_contact = Instant::now();
             guard.missed_quorum_rounds = 0;
             guard.lease_valid_until = Some(Instant::now() + lease_dur);
@@ -1183,6 +1260,8 @@ impl LeadershipController {
                 guard.cluster_health = ClusterHealthState::Healthy;
                 guard.degraded_reason = None;
             }
+            drop(guard);
+            let _ = self.persist_election_and_role_unlocked(None, Some("leader"));
             Some(election_term)
         } else {
             guard.lease_valid_until = None;
@@ -1212,105 +1291,132 @@ impl LeadershipController {
         req: PeerVoteRequest,
         my_cursor: EventCursor,
     ) -> (PeerVoteResponse, bool) {
-        let mut guard = self.state.write().expect("leadership lock");
-        let was_leader = guard.role.is_leader();
+        // H16: Serialize vote persistence with `election_io_lock` and release `self.state.write()`
+        // BEFORE synchronous `save_election_state` DB I/O so readers never block on storage I/O
+        // while preserving C5 fail-closed vote durability.
+        let _io_guard = self
+            .election_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (
+            stepped_down,
+            prev_voted_for,
+            mut vote_granted,
+            persist_term,
+            persist_voted_for,
+        ) = {
+            let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+            let was_leader = guard.role.is_leader();
 
-        // Non-voting nodes (`--sandbox` / `--worker-only`) NEVER grant election votes or disturb voting quorum.
-        if guard.self_platform.is_non_voting() {
-            let (cur_id, cur_addr) = match &guard.role {
-                NodeRole::Follower {
-                    leader_id,
-                    leader_addr,
-                    ..
-                } => (Some(leader_id.clone()), leader_addr.clone()),
-                _ => (None, None),
-            };
-            return (
-                PeerVoteResponse {
-                    term: guard.term,
-                    vote_granted: false,
-                    voter_id: self.self_node.node_id.clone(),
-                    voter_label: self.self_node.label.clone(),
-                    current_leader_id: cur_id,
-                    current_leader_addr: cur_addr,
-                    voter_non_voting: true,
-                },
-                false,
-            );
-        }
+            // Non-voting nodes (`--sandbox` / `--worker-only`) NEVER grant election votes or disturb voting quorum.
+            if guard.self_platform.is_non_voting() {
+                let (cur_id, cur_addr) = match &guard.role {
+                    NodeRole::Follower {
+                        leader_id,
+                        leader_addr,
+                        ..
+                    } => (Some(leader_id.clone()), leader_addr.clone()),
+                    _ => (None, None),
+                };
+                return (
+                    PeerVoteResponse {
+                        term: guard.term,
+                        vote_granted: false,
+                        voter_id: self.self_node.node_id.clone(),
+                        voter_label: self.self_node.label.clone(),
+                        current_leader_id: cur_id,
+                        current_leader_addr: cur_addr,
+                        voter_non_voting: true,
+                    },
+                    false,
+                );
+            }
 
-        if req.term < guard.term {
-            let (cur_id, cur_addr) = match &guard.role {
-                NodeRole::Leader { .. } => (
-                    Some(self.self_node.node_id.clone()),
-                    self.self_advertise_addr.clone(),
-                ),
-                NodeRole::Follower {
-                    leader_id,
-                    leader_addr,
-                    ..
-                } => (Some(leader_id.clone()), leader_addr.clone()),
-                NodeRole::Electing { .. } => (None, None),
-            };
-            return (
-                PeerVoteResponse {
-                    term: guard.term,
-                    vote_granted: false,
-                    voter_id: self.self_node.node_id.clone(),
-                    voter_label: self.self_node.label.clone(),
-                    current_leader_id: cur_id,
-                    current_leader_addr: cur_addr,
-                    voter_non_voting: false,
-                },
-                false,
-            );
-        }
+            if req.term < guard.term {
+                let (cur_id, cur_addr) = match &guard.role {
+                    NodeRole::Leader { .. } => (
+                        Some(self.self_node.node_id.clone()),
+                        self.self_advertise_addr.clone(),
+                    ),
+                    NodeRole::Follower {
+                        leader_id,
+                        leader_addr,
+                        ..
+                    } => (Some(leader_id.clone()), leader_addr.clone()),
+                    NodeRole::Electing { .. } => (None, None),
+                };
+                return (
+                    PeerVoteResponse {
+                        term: guard.term,
+                        vote_granted: false,
+                        voter_id: self.self_node.node_id.clone(),
+                        voter_label: self.self_node.label.clone(),
+                        current_leader_id: cur_id,
+                        current_leader_addr: cur_addr,
+                        voter_non_voting: false,
+                    },
+                    false,
+                );
+            }
 
-        let mut stepped_down = false;
-        let prev_voted_for = guard.voted_for.clone();
-        if req.term > guard.term {
-            guard.term = req.term;
-            guard.voted_for = None;
-            guard.role = NodeRole::Electing { term: req.term };
-            guard.lease_valid_until = None;
-            guard.lease_valid_until_utc = None;
-            stepped_down = was_leader;
-        }
+            let mut stepped_down = false;
+            let prev_voted_for = guard.voted_for.clone();
+            if req.term > guard.term {
+                guard.term = req.term;
+                guard.voted_for = None;
+                guard.role = NodeRole::Electing { term: req.term };
+                guard.lease_valid_until = None;
+                guard.lease_valid_until_utc = None;
+                stepped_down = was_leader;
+            }
 
-        // C5 (Raft §5.4.1): Compare candidate log term BEFORE sequence number so a candidate
-        // with an older term can never win over a voter with newer-term committed entries.
-        let can_vote = !guard.role.is_leader()
-            && guard
-                .voted_for
-                .as_ref()
-                .is_none_or(|v| v == &req.candidate_id);
-        let candidate_up_to_date = cursor_is_at_least_as_fresh(req.last_cursor, my_cursor);
+            // C5 (Raft §5.4.1): Compare candidate log term BEFORE sequence number so a candidate
+            // with an older term can never win over a voter with newer-term committed entries.
+            let can_vote = !guard.role.is_leader()
+                && guard
+                    .voted_for
+                    .as_ref()
+                    .is_none_or(|v| v == &req.candidate_id);
+            let candidate_up_to_date = cursor_is_at_least_as_fresh(req.last_cursor, my_cursor);
 
-        let mut vote_granted = can_vote && candidate_up_to_date;
+            let vote_granted = can_vote && candidate_up_to_date;
+            if vote_granted {
+                guard.voted_for = Some(req.candidate_id.clone());
+            }
+            (
+                stepped_down,
+                prev_voted_for,
+                vote_granted,
+                guard.term,
+                guard.voted_for.clone(),
+            )
+        };
+
+        // C5: Persist (term, voted_for) durably OUTSIDE `self.state` BEFORE granting the vote;
+        // fail closed on storage error.
+        let save_res = self
+            .store
+            .save_election_state(persist_term, persist_voted_for.as_ref());
+
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
         if vote_granted {
-            guard.voted_for = Some(req.candidate_id.clone());
-            // C5: Persist (term, voted_for) durably BEFORE granting the vote; fail closed on storage error.
-            if let Err(err) = self
-                .store
-                .save_election_state(guard.term, guard.voted_for.as_ref())
-            {
+            if let Err(err) = save_res {
                 tracing::error!(
-                    term = guard.term,
+                    term = persist_term,
                     candidate = %req.candidate_id,
                     error = %err,
                     "refusing vote grant: failed to persist election state durably"
                 );
-                guard.voted_for = if stepped_down { None } else { prev_voted_for };
+                if guard.term == persist_term {
+                    guard.voted_for = if stepped_down { None } else { prev_voted_for };
+                }
                 vote_granted = false;
             } else {
                 guard.last_leader_contact = Instant::now();
             }
-        } else if let Err(err) = self
-            .store
-            .save_election_state(guard.term, guard.voted_for.as_ref())
-        {
+        } else if let Err(err) = save_res {
             tracing::warn!(
-                term = guard.term,
+                term = persist_term,
                 error = %err,
                 "failed persisting updated election term state"
             );
@@ -1399,7 +1505,7 @@ impl LeadershipController {
         if leader_id == &self.self_node.node_id {
             return false;
         }
-        let mut guard = self.state.write().expect("leadership lock");
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
         if guard.role.is_leader()
             || guard.pending_reconciliation.is_some()
             || resp.term < guard.term
@@ -1411,10 +1517,11 @@ impl LeadershipController {
             NodeRole::Follower { leader_id, .. } => Some(leader_id.clone()),
             _ => None,
         };
+        let mut persist_term: Option<u64> = None;
         if resp.term > guard.term {
             guard.term = resp.term;
             guard.voted_for = None;
-            let _ = self.store.save_election_state(guard.term, None);
+            persist_term = Some(guard.term);
         }
         let effective_addr = resp
             .current_leader_addr
@@ -1436,7 +1543,6 @@ impl LeadershipController {
             leader_label,
             leader_addr: effective_addr.clone(),
         };
-        let _ = self.store.set_meta("last_role", "follower");
         guard.last_leader_contact = Instant::now();
         guard.lease_valid_until = None;
         guard.lease_valid_until_utc = None;
@@ -1457,7 +1563,13 @@ impl LeadershipController {
                 &self.self_node.node_id,
             );
         }
-        prev_leader.as_ref() != Some(leader_id) || prev_term != resp.term
+        let changed = prev_leader.as_ref() != Some(leader_id) || prev_term != resp.term;
+        drop(guard);
+        let _ = self.persist_election_and_role_unlocked(
+            persist_term.map(|t| (t, None)),
+            Some("follower"),
+        );
+        changed
     }
 
     /// Handle an incoming Leader heartbeat. Returns `(response, leadership_changed)`.
@@ -1468,7 +1580,7 @@ impl LeadershipController {
         my_mesh_provider: Option<MeshProviderKind>,
     ) -> (PeerHeartbeatResponse, bool) {
         let requires_quorum = self.requires_quorum();
-        let mut guard = self.state.write().expect("leadership lock");
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
 
         // M3: Deterministic same-term dual-leader collision tie-break so two simultaneous Leaders
         // at the exact same term never mutually depose each other into an oscillation loop.
@@ -1514,6 +1626,8 @@ impl LeadershipController {
             req.term >= guard.term && !keep_self_leader_and_bump
         };
         let mut role_changed = false;
+        let mut persist_election: Option<(u64, Option<NodeId>)> = None;
+        let mut persist_last_role: Option<&'static str> = None;
 
         if keep_self_leader_and_bump {
             let new_term = req.term.saturating_add(1);
@@ -1551,16 +1665,7 @@ impl LeadershipController {
                     &self.self_node.node_id,
                 );
             }
-            if let Err(err) = self
-                .store
-                .save_election_state(guard.term, guard.voted_for.as_ref())
-            {
-                tracing::warn!(
-                    term = guard.term,
-                    error = %err,
-                    "failed persisting bumped term during dual-leader/stale-takeover defense"
-                );
-            }
+            persist_election = Some((guard.term, guard.voted_for.clone()));
             role_changed = true;
         } else if accepted {
             let prev_leader = match &guard.role {
@@ -1572,7 +1677,7 @@ impl LeadershipController {
             if req.term > guard.term {
                 guard.term = req.term;
                 guard.voted_for = None;
-                let _ = self.store.save_election_state(guard.term, None);
+                persist_election = Some((guard.term, None));
             }
             let leader_addr = if req.leader_addr.trim().is_empty() {
                 None
@@ -1586,7 +1691,7 @@ impl LeadershipController {
                 leader_addr: leader_addr.clone(),
             };
             if prev_leader.as_ref() != Some(&req.leader_id) || prev_term != req.term {
-                let _ = self.store.set_meta("last_role", "follower");
+                persist_last_role = Some("follower");
             }
             guard.last_leader_contact = Instant::now();
             guard.lease_valid_until = None;
@@ -1666,24 +1771,34 @@ impl LeadershipController {
             follower_build: guard.self_build.clone(),
             update_status: guard.self_update_status.clone(),
         };
+        drop(guard);
+        if let Err(err) =
+            self.persist_election_and_role_unlocked(persist_election, persist_last_role)
+        {
+            tracing::warn!(
+                term = resp.term,
+                error = %err,
+                "failed persisting heartbeat election state"
+            );
+        }
         (resp, role_changed)
     }
 
     /// Register this daemon's compile-time & binary SHA-256 build identity.
     pub fn set_self_build(&self, build: NodeBuildInfo) {
-        self.state.write().expect("leadership lock").self_build = Some(build);
+        self.state.write().unwrap_or_else(|e| e.into_inner()).self_build = Some(build);
     }
 
     /// Return this daemon's registered build identity (if initialized by `anvil-agentd`).
     pub fn self_build(&self) -> Option<NodeBuildInfo> {
-        self.state.read().expect("leadership lock").self_build.clone()
+        self.state.read().unwrap_or_else(|e| e.into_inner()).self_build.clone()
     }
 
     /// Update this daemon's live peer self-update status advertised in heartbeat responses.
     pub fn set_self_update_status(&self, status: PeerUpdateNodeStatus) {
         self.state
             .write()
-            .expect("leadership lock")
+            .unwrap_or_else(|e| e.into_inner())
             .self_update_status = Some(status);
     }
 
@@ -1691,7 +1806,7 @@ impl LeadershipController {
     pub fn self_update_status(&self) -> Option<PeerUpdateNodeStatus> {
         self.state
             .read()
-            .expect("leadership lock")
+            .unwrap_or_else(|e| e.into_inner())
             .self_update_status
             .clone()
     }
@@ -1704,7 +1819,7 @@ impl LeadershipController {
         state_epoch: u64,
     ) -> Option<PeerHeartbeatRequest> {
         let quorum_size = self.quorum_size();
-        let guard = self.state.read().expect("leadership lock");
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
         if !guard.role.is_leader() {
             return None;
         }
@@ -1765,9 +1880,10 @@ impl LeadershipController {
         my_head_cursor: EventCursor,
     ) -> (Option<PeerInfo>, bool) {
         let requires_quorum = self.requires_quorum();
-        let mut guard = self.state.write().expect("leadership lock");
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
         let addr = normalize_addr(peer_addr);
         let mut stepped_down = false;
+        let mut persist_election: Option<(u64, Option<NodeId>)> = None;
 
         if ack.term > guard.term && !ack.follower_platform.is_non_voting() {
             let stale_two_node_peer = !requires_quorum
@@ -1782,9 +1898,7 @@ impl LeadershipController {
                     elected_at: Utc::now(),
                 };
                 guard.last_leader_contact = Instant::now();
-                let _ = self
-                    .store
-                    .save_election_state(guard.term, guard.voted_for.as_ref());
+                persist_election = Some((guard.term, guard.voted_for.clone()));
             } else {
                 guard.term = ack.term;
                 guard.voted_for = None;
@@ -1792,7 +1906,7 @@ impl LeadershipController {
                 guard.last_leader_contact = Instant::now();
                 guard.lease_valid_until = None;
                 guard.lease_valid_until_utc = None;
-                let _ = self.store.save_election_state(guard.term, None);
+                persist_election = Some((guard.term, None));
                 stepped_down = true;
             }
         }
@@ -1837,13 +1951,17 @@ impl LeadershipController {
             &self.self_node.node_id,
         );
         let changed = if !was_online { Some(info) } else { None };
+        drop(guard);
+        if persist_election.is_some() {
+            let _ = self.persist_election_and_role_unlocked(persist_election, None);
+        }
         (changed, stepped_down)
     }
 
     /// Register a non-disruptive peer announcement (e.g. a non-voting Sandbox node joining an
     /// active cluster) without touching election term, leadership role, or voting quorum.
     pub fn record_peer_announce(&self, req: PeerAnnounceRequest) -> (PeerAnnounceResponse, PeerInfo) {
-        let mut guard = self.state.write().expect("leadership lock");
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
         let addr = normalize_addr(&req.advertise_addr);
         if !addr.is_empty()
             && self
@@ -1923,7 +2041,7 @@ impl LeadershipController {
 
     /// Mark a peer address unreachable/offline. Returns `Some(PeerInfo)` if it transitioned from online -> offline.
     pub fn mark_peer_addr_offline(&self, peer_addr: &str) -> Option<PeerInfo> {
-        let mut guard = self.state.write().expect("leadership lock");
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
         let norm = normalize_addr(peer_addr);
         let node_id = guard.peers_by_addr.get(&norm).cloned()?;
         let entry = guard.peers_by_id.get_mut(&node_id)?;
@@ -1939,7 +2057,7 @@ impl LeadershipController {
         if node_id == &self.self_node.node_id {
             return None;
         }
-        let mut guard = self.state.write().expect("leadership lock");
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
         let entry = guard.peers_by_id.get_mut(node_id)?;
         if entry.online {
             entry.online = false;
@@ -1960,7 +2078,7 @@ impl LeadershipController {
         {
             return WorkerId::new(self.self_node.node_id.as_str());
         }
-        let guard = self.state.read().expect("leadership lock");
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
         if let Some(peer) = guard
             .peers_by_id
             .values()
@@ -1984,7 +2102,7 @@ impl LeadershipController {
                 host_id: self.self_node.node_id.clone(),
             };
         }
-        let guard = self.state.read().expect("leadership lock");
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
         let matched = guard
             .peers_by_id
             .values()
@@ -2019,7 +2137,7 @@ impl LeadershipController {
 
     /// Fast zero-IO snapshot of known cluster peers from in-memory leadership state.
     pub fn peers_snapshot(&self) -> Vec<PeerInfo> {
-        let guard = self.state.read().expect("leadership lock");
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
         let mut peers: Vec<PeerInfo> = guard.peers_by_id.values().cloned().collect();
         peers.sort_by(|a, b| a.node_id.cmp(&b.node_id));
         peers
@@ -2036,7 +2154,7 @@ impl LeadershipController {
         let requires_quorum = self.requires_quorum();
         let writable = self.is_writable_leader();
         let cluster_health = self.cluster_health();
-        let guard = self.state.read().expect("leadership lock");
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
         let mut peers: Vec<PeerInfo> = guard.peers_by_id.values().cloned().collect();
         peers.sort_by(|a, b| a.node_id.cmp(&b.node_id));
         let reachable_voting_nodes = usize::from(!guard.self_platform.is_non_voting())

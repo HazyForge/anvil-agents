@@ -287,6 +287,22 @@ impl EventArchiveStore {
         self.dir.join("state.json")
     }
 
+    fn state_corrupt_lock_path(&self) -> PathBuf {
+        self.dir.join("state.json.corrupt-lock")
+    }
+
+    fn sequence_baseline_path_for_profile(
+        &self,
+        profile_id: &str,
+        state_epoch: u64,
+        cutoff_seq: u64,
+    ) -> PathBuf {
+        let encoded = encode_profile_filename(profile_id);
+        self.dir
+            .join("baselines")
+            .join(format!("{encoded}.e{state_epoch}.s{cutoff_seq}.json.gz"))
+    }
+
     fn baseline_path_for_profile(&self, profile_id: &str) -> PathBuf {
         let encoded = encode_profile_filename(profile_id);
         self.dir.join("baselines").join(format!("{encoded}.json.gz"))
@@ -347,33 +363,40 @@ impl EventArchiveStore {
         let meta_json = serde_json::to_vec_pretty(&meta)
             .map_err(|e| format!("failed serializing archive metadata '{id}': {e}"))?;
 
+        let _g = self
+            .state_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         atomic_write_bytes(&self.gz_path_for(&id), &gz_bytes)?;
         atomic_write_bytes(&self.meta_path_for(&id), &meta_json)?;
-        let _ = self.prune_excess_archives(self.max_retained);
+        let _ = self.prune_excess_archives_locked(self.max_retained);
         Ok(meta)
     }
 
     /// Retain at most `max_keep` newest event archives, protecting any `last_archive_id`
-    /// currently referenced by an active profile watermark (`M7`).
+    /// currently referenced by an active profile watermark (`M7`/`M9`).
     pub fn prune_excess_archives(&self, max_keep: usize) -> Result<usize, String> {
+        let _g = self
+            .state_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.prune_excess_archives_locked(max_keep)
+    }
+
+    fn prune_excess_archives_locked(&self, max_keep: usize) -> Result<usize, String> {
         let listed = self.list_archives()?;
         if listed.len() <= max_keep {
             return Ok(0);
         }
-        let protected: BTreeSet<String> = {
-            let _g = self
-                .state_lock
-                .lock()
-                .map_err(|_| "archive state lock poisoned".to_string())?;
-            self.read_state_index_locked()
-                .map(|idx| {
-                    idx.profiles
-                        .values()
-                        .filter_map(|p| p.last_archive_id.clone())
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
+        let protected: BTreeSet<String> = self
+            .read_state_index_locked()
+            .map(|idx| {
+                idx.profiles
+                    .values()
+                    .filter_map(|p| p.last_archive_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut kept = 0usize;
         let mut removed = 0usize;
         for meta in listed {
@@ -381,7 +404,7 @@ impl EventArchiveStore {
                 kept += 1;
                 continue;
             }
-            if self.delete_archive(&meta.id).unwrap_or(false) {
+            if self.delete_archive_locked(&meta.id).unwrap_or(false) {
                 removed += 1;
             }
         }
@@ -498,6 +521,14 @@ impl EventArchiveStore {
 
     /// Permanently delete an archive bundle and its metadata sidecar from disk.
     pub fn delete_archive(&self, raw_id: &str) -> Result<bool, String> {
+        let _g = self
+            .state_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.delete_archive_locked(raw_id)
+    }
+
+    fn delete_archive_locked(&self, raw_id: &str) -> Result<bool, String> {
         let id = validate_recording_id(raw_id)?;
         let mut deleted = false;
         for path in [
@@ -515,6 +546,15 @@ impl EventArchiveStore {
     }
 
     fn read_state_index_locked(&self) -> Result<ArchiveStateIndexFile, String> {
+        let lock_path = self.state_corrupt_lock_path();
+        if lock_path.is_file() {
+            let note = fs::read_to_string(&lock_path).unwrap_or_default();
+            return Err(format!(
+                "archive state index is locked due to prior corruption ({}): {}",
+                lock_path.display(),
+                note.trim()
+            ));
+        }
         let path = self.state_index_path();
         if !path.exists() {
             return Ok(ArchiveStateIndexFile::default());
@@ -524,16 +564,27 @@ impl EventArchiveStore {
         match serde_json::from_str::<ArchiveStateIndexFile>(&raw) {
             Ok(idx) => Ok(idx),
             Err(parse_err) => {
-                // M5: Quarantine corrupt state.json and fail closed instead of silently wiping watermarks.
+                // H1 / M5: Quarantine by COPY (keeping corrupt `state.json` in place!) AND write
+                // `state.json.corrupt-lock` so subsequent requests/restarts never silently reset
+                // to an empty watermark index.
                 let quarantine = self
                     .dir
                     .join(format!("state.json.corrupt.{}", unix_now_ms()));
-                let _ = fs::rename(&path, &quarantine);
+                let _ = fs::copy(&path, &quarantine);
                 let _ = anvil_protocol::sync_parent_dir(&quarantine);
+                let _ = atomic_write_bytes(
+                    &lock_path,
+                    format!(
+                        "quarantined={} parse_error={parse_err}\n",
+                        quarantine.display()
+                    )
+                    .as_bytes(),
+                );
                 Err(format!(
-                    "corrupt archive state index {} quarantined to {}: {parse_err}",
+                    "corrupt archive state index {} quarantined by copy to {} (original preserved; {} written): {parse_err}",
                     path.display(),
-                    quarantine.display()
+                    quarantine.display(),
+                    lock_path.display()
                 ))
             }
         }
@@ -574,17 +625,28 @@ impl EventArchiveStore {
         &self,
         profile_id: &str,
     ) -> Option<(ProfileArchiveStateDto, Vec<VizEvent>)> {
-        let state = self.load_profile_state(profile_id)?;
+        let _g = self.state_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self
+            .read_state_index_locked()
+            .ok()?
+            .profiles
+            .get(profile_id)
+            .cloned()?;
+        let seq_path = self.sequence_baseline_path_for_profile(
+            profile_id,
+            state.state_epoch,
+            state.cutoff_seq,
+        );
         let primary = self.baseline_path_for_profile(profile_id);
-        let path = if primary.is_file() {
+        let legacy = self.legacy_baseline_path_for_profile(profile_id);
+        let path = if seq_path.is_file() {
+            seq_path
+        } else if primary.is_file() {
             primary
+        } else if legacy.is_file() {
+            legacy
         } else {
-            let legacy = self.legacy_baseline_path_for_profile(profile_id);
-            if legacy.is_file() {
-                legacy
-            } else {
-                return None;
-            }
+            return None;
         };
         let compressed = fs::read(&path).ok()?;
         let raw = gunzip_bytes(&compressed).ok()?;
@@ -598,7 +660,9 @@ impl EventArchiveStore {
         Some((state, baseline.events))
     }
 
-    /// Atomically persist both the compact baseline events and the profile watermark state.
+    /// Atomically persist both the sequence-keyed compact baseline events and the profile watermark
+    /// state (`M9`): writes `<encoded>.e<epoch>.s<cutoff_seq>.json.gz` BEFORE updating `state.json`
+    /// so a crash between writes never overwrites the previously active baseline file.
     pub fn save_profile_checkpoint(
         &self,
         state: &ProfileArchiveStateDto,
@@ -607,7 +671,7 @@ impl EventArchiveStore {
         let _g = self
             .state_lock
             .lock()
-            .map_err(|_| "archive state lock poisoned".to_string())?;
+            .unwrap_or_else(|e| e.into_inner());
         let baseline = StoredProfileBaseline {
             profile_id: state.profile_id.clone(),
             state_epoch: state.state_epoch,
@@ -619,10 +683,45 @@ impl EventArchiveStore {
             .map_err(|e| format!("failed serializing profile baseline: {e}"))?;
         let gz = gzip_bytes(&raw)?;
         let mut idx = self.read_state_index_locked()?;
-        atomic_write_bytes(&self.baseline_path_for_profile(&state.profile_id), &gz)?;
+        let seq_path = self.sequence_baseline_path_for_profile(
+            &state.profile_id,
+            state.state_epoch,
+            state.cutoff_seq,
+        );
+        atomic_write_bytes(&seq_path, &gz)?;
         idx.profiles.insert(state.profile_id.clone(), state.clone());
         self.write_state_index_locked(&idx)?;
+        // Prune superseded baseline files for this profile strictly AFTER `state.json` commits.
+        self.cleanup_old_baselines_for_profile_locked(&state.profile_id, Some(&seq_path));
         Ok(())
+    }
+
+    fn cleanup_old_baselines_for_profile_locked(
+        &self,
+        profile_id: &str,
+        keep_path: Option<&Path>,
+    ) {
+        let baselines_dir = self.dir.join("baselines");
+        let encoded = encode_profile_filename(profile_id);
+        let prefix = format!("{encoded}.e");
+        let primary = self.baseline_path_for_profile(profile_id);
+        let legacy = self.legacy_baseline_path_for_profile(profile_id);
+        if let Ok(entries) = fs::read_dir(&baselines_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if keep_path.is_some_and(|k| k == p) {
+                    continue;
+                }
+                let fname = entry.file_name();
+                let name = fname.to_string_lossy();
+                if (name.starts_with(&prefix) && name.ends_with(".json.gz"))
+                    || p == primary
+                    || p == legacy
+                {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
     }
 
     /// Clear the active archive watermark and compact baseline for `profile_id` (leaving saved
@@ -631,21 +730,29 @@ impl EventArchiveStore {
         let _g = self
             .state_lock
             .lock()
-            .map_err(|_| "archive state lock poisoned".to_string())?;
+            .unwrap_or_else(|e| e.into_inner());
         let mut idx = self.read_state_index_locked()?;
         let existed = idx.profiles.remove(profile_id).is_some();
-        let mut b_existed = false;
-        for bpath in [
-            self.baseline_path_for_profile(profile_id),
-            self.legacy_baseline_path_for_profile(profile_id),
-        ] {
-            if bpath.exists() {
-                b_existed = true;
-                let _ = fs::remove_file(&bpath);
-            }
-        }
         if existed {
             self.write_state_index_locked(&idx)?;
+        }
+        let baselines_dir = self.dir.join("baselines");
+        let encoded = encode_profile_filename(profile_id);
+        let prefix = format!("{encoded}.e");
+        let mut b_existed = false;
+        if let Ok(entries) = fs::read_dir(&baselines_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let fname = entry.file_name();
+                let name = fname.to_string_lossy();
+                if (name.starts_with(&prefix) && name.ends_with(".json.gz"))
+                    || p == self.baseline_path_for_profile(profile_id)
+                    || p == self.legacy_baseline_path_for_profile(profile_id)
+                {
+                    b_existed = true;
+                    let _ = fs::remove_file(&p);
+                }
+            }
         }
         Ok(existed || b_existed)
     }
@@ -841,15 +948,46 @@ mod tests {
         assert_eq!(listed[0].id, "arch-cap-4");
         assert_eq!(listed[1].id, "arch-cap-3");
 
-        // 3. Corrupt archives/state.json MUST be quarantined and fail closed without overwriting!
+        // 2b. M9: Saving an updated checkpoint writes a sequence-keyed baseline file before
+        //     updating `state.json` and cleans up the superseded baseline afterward.
+        let mut st_a2 = st_a.clone();
+        st_a2.cutoff_seq = 30;
+        st_a2.total_archived_events = 30;
+        store.save_profile_checkpoint(&st_a2, &ev_a).unwrap();
+        let (la2, ba2) = store.load_profile_checkpoint("team/alpha").unwrap();
+        assert_eq!(la2.cutoff_seq, 30);
+        assert_eq!(ba2.len(), 1);
+        let baselines: Vec<String> = fs::read_dir(dir.join("baselines"))
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        assert!(
+            baselines.iter().any(|n| n.ends_with(".e1.s30.json.gz")),
+            "M9: expected sequence-keyed baseline .e1.s30.json.gz, got {baselines:?}"
+        );
+        assert!(
+            !baselines.iter().any(|n| n.ends_with(".e1.s10.json.gz")),
+            "M9: superseded baseline .e1.s10.json.gz should be cleaned after state.json commit: {baselines:?}"
+        );
+
+        // 3. Corrupt archives/state.json MUST be quarantined by copy + corrupt-lock and fail closed
+        //    repeatedly without wiping watermarks! (Phase D H1)
         let state_path = dir.join("state.json");
         fs::write(&state_path, b"{corrupt-archive-state").unwrap();
         let err = store.load_profile_state_checked("team/alpha").unwrap_err();
         assert!(
             err.contains("quarantined"),
-            "M5: corrupt state.json must quarantine and fail closed, got: {err}"
+            "H1/M5: corrupt state.json must quarantine and fail closed, got: {err}"
         );
-        assert!(!state_path.exists());
+        assert!(
+            state_path.exists(),
+            "H1: corrupt state.json must stay in place after quarantine copy"
+        );
+        assert!(
+            dir.join("state.json.corrupt-lock").exists(),
+            "H1: state.json.corrupt-lock sentinel must be written"
+        );
         let quarantined: Vec<String> = fs::read_dir(&dir)
             .unwrap()
             .flatten()
@@ -857,6 +995,13 @@ mod tests {
             .filter(|n| n.starts_with("state.json.corrupt."))
             .collect();
         assert_eq!(quarantined.len(), 1);
+
+        // Subsequent request MUST STILL fail closed (never bootstrap empty state!).
+        let err2 = store.load_profile_state_checked("team/alpha").unwrap_err();
+        assert!(
+            err2.contains("corrupt-lock"),
+            "H1: subsequent load after corrupt quarantine must still fail closed, got: {err2}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

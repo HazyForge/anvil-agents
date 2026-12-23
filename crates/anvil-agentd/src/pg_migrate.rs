@@ -213,6 +213,7 @@ const ALL_TABLES: &[TableSpec] = &[
             "artifact_json",
             "created_at",
             "updated_at",
+            "purged_at",
         ],
     },
     // --- daemon.db (28) ---
@@ -589,8 +590,16 @@ impl ToSql for CellValue {
         match self {
             CellValue::Null => Ok(IsNull::Yes),
             CellValue::Int(v) => match *ty {
-                Type::INT4 => (*v as i32).to_sql(ty, out),
-                Type::INT2 => (*v as i16).to_sql(ty, out),
+                Type::INT4 => {
+                    let narrowed = i32::try_from(*v)
+                        .map_err(|e| Box::new(e) as Box<dyn StdError + Sync + Send>)?;
+                    narrowed.to_sql(ty, out)
+                }
+                Type::INT2 => {
+                    let narrowed = i16::try_from(*v)
+                        .map_err(|e| Box::new(e) as Box<dyn StdError + Sync + Send>)?;
+                    narrowed.to_sql(ty, out)
+                }
                 Type::FLOAT8 => (*v as f64).to_sql(ty, out),
                 Type::FLOAT4 => (*v as f32).to_sql(ty, out),
                 Type::BOOL => (*v != 0).to_sql(ty, out),
@@ -664,6 +673,31 @@ pub fn redact_database_url(raw: &str) -> String {
     format!("{}://{}@{}", &raw[..scheme_end], redacted_user, host_part)
 }
 
+fn pid_is_running(pid: u32) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if Path::new(&format!("/proc/{pid}")).exists() {
+            return true;
+        }
+    }
+    #[cfg(unix)]
+    {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 fn check_daemon_not_running(data_dir: &Path) -> Result<(), String> {
     let pid_file = data_dir.join("anvil-agentd.pid");
     let Ok(raw) = std::fs::read_to_string(&pid_file) else {
@@ -672,7 +706,7 @@ fn check_daemon_not_running(data_dir: &Path) -> Result<(), String> {
     let Ok(pid) = raw.trim().parse::<u32>() else {
         return Ok(());
     };
-    if pid > 1 && Path::new(&format!("/proc/{pid}")).exists() {
+    if pid_is_running(pid) {
         return Err(format!(
             "anvil-agentd (PID {pid}) appears to be running against {}. Stop it first (`systemctl --user stop anvil-agentd.service` or `anvil-agentd stop`) for a consistent snapshot, or pass `--allow-live` to override.",
             data_dir.display()
@@ -712,22 +746,31 @@ pub async fn run_sqlite_to_postgres_migration(
     // 1b. Verify PostgreSQL schema parity across all 41 tables & columns BEFORE migrating (`M4`).
     verify_postgres_schema_parity(&pg_pool).await?;
 
-    // 2. Optional clean slate (`--truncate`).
+    // 2 & 3. Run optional `--truncate` AND all 41-table inserts inside ONE PostgreSQL transaction
+    //        (`M9`) so any mid-migration failure rolls back cleanly without wiping target data.
+    //        Also read each SQLite DB inside a `BEGIN DEFERRED` read snapshot for point-in-time parity.
+    let mut pg_client = pg_pool
+        .get()
+        .await
+        .map_err(|e| format!("checkout postgres conn for migration tx: {e}"))?;
+    let pg_tx = pg_client
+        .transaction()
+        .await
+        .map_err(|e| format!("begin postgres migration tx: {e}"))?;
+
     if opts.truncate_first {
-        println!("Truncating all {} PostgreSQL tables (--truncate)...", ALL_TABLES.len());
-        let client = pg_pool
-            .get()
-            .await
-            .map_err(|e| format!("checkout postgres conn for truncate: {e}"))?;
-        let all_names: Vec<&str> = ALL_TABLES.iter().map(|t| t.table).collect();
-        let truncate_sql = format!("TRUNCATE TABLE {} RESTART IDENTITY", all_names.join(", "));
-        client
-            .execute(&truncate_sql, &[])
-            .await
-            .map_err(|e| format!("truncate postgres tables: {e}"))?;
+        println!(
+            "Clearing all {} PostgreSQL tables transactionally (--truncate)...",
+            ALL_TABLES.len()
+        );
+        for spec in ALL_TABLES {
+            pg_tx
+                .execute(&format!("DELETE FROM {}", spec.table), &[])
+                .await
+                .map_err(|e| format!("clear postgres table {}: {e}", spec.table))?;
+        }
     }
 
-    // 3. Migrate every table per source SQLite DB in read-only mode (originals preserved untouched).
     let mut reports = Vec::with_capacity(ALL_TABLES.len());
     let mut total_sqlite_rows = 0u64;
     let mut total_postgres_rows = 0u64;
@@ -742,7 +785,7 @@ pub async fn run_sqlite_to_postgres_migration(
         if !db_path.exists() {
             println!("Skipping {db_name} (not found at {})", db_path.display());
             for spec in specs {
-                let pg_count = count_pg_rows(&pg_pool, spec.table).await?;
+                let pg_count = count_pg_rows_tx(&pg_tx, spec.table).await?;
                 total_postgres_rows += pg_count;
                 reports.push(TableMigrationReport {
                     source_db: spec.source_db,
@@ -762,11 +805,14 @@ pub async fn run_sqlite_to_postgres_migration(
         )
         .map_err(|e| format!("open {} read-only: {e}", db_path.display()))?;
         let _ = sq_conn.pragma_update(None, "busy_timeout", 5000i64);
+        sq_conn
+            .execute_batch("BEGIN DEFERRED")
+            .map_err(|e| format!("begin sqlite read snapshot {}: {e}", db_path.display()))?;
 
         for spec in specs {
             let report = migrate_single_table(
                 &sq_conn,
-                &pg_pool,
+                &pg_tx,
                 spec,
                 batch_size,
                 opts.truncate_first,
@@ -784,7 +830,14 @@ pub async fn run_sqlite_to_postgres_migration(
             total_postgres_rows += report.postgres_rows;
             reports.push(report);
         }
+        let _ = sq_conn.execute_batch("ROLLBACK");
     }
+
+    pg_tx
+        .commit()
+        .await
+        .map_err(|e| format!("commit postgres migration tx: {e}"))?;
+    drop(pg_client);
 
     // 4. Synchronize identity sequences so subsequent inserts never collide with imported IDs.
     history_pg
@@ -888,12 +941,11 @@ pub async fn verify_postgres_schema_parity(pool: &deadpool_postgres::Pool) -> Re
     Ok(())
 }
 
-async fn count_pg_rows(pool: &deadpool_postgres::Pool, table: &str) -> Result<u64, String> {
-    let client = pool
-        .get()
-        .await
-        .map_err(|e| format!("pg conn for count({table}): {e}"))?;
-    let row = client
+async fn count_pg_rows_tx(
+    tx: &tokio_postgres::Transaction<'_>,
+    table: &str,
+) -> Result<u64, String> {
+    let row = tx
         .query_one(&format!("SELECT COUNT(*) FROM {table}"), &[])
         .await
         .map_err(|e| format!("count postgres {table}: {e}"))?;
@@ -903,12 +955,12 @@ async fn count_pg_rows(pool: &deadpool_postgres::Pool, table: &str) -> Result<u6
 
 async fn migrate_single_table(
     sq_conn: &Connection,
-    pg_pool: &deadpool_postgres::Pool,
+    pg_tx: &tokio_postgres::Transaction<'_>,
     spec: &TableSpec,
     batch_size: usize,
     truncate_first: bool,
 ) -> Result<TableMigrationReport, String> {
-    let pg_rows_before = count_pg_rows(pg_pool, spec.table).await?;
+    let pg_rows_before = count_pg_rows_tx(pg_tx, spec.table).await?;
     // Check whether the table exists in the source SQLite DB.
     let exists: i64 = sq_conn
         .query_row(
@@ -1022,8 +1074,8 @@ async fn migrate_single_table(
             break;
         }
         let chunk_len = batch.len();
-        copied_rows += flush_pg_batch(
-            pg_pool,
+        copied_rows += flush_pg_batch_tx(
+            pg_tx,
             spec.table,
             &col_list,
             cols.len(),
@@ -1036,7 +1088,7 @@ async fn migrate_single_table(
         }
     }
 
-    let postgres_rows = count_pg_rows(pg_pool, spec.table).await?;
+    let postgres_rows = count_pg_rows_tx(pg_tx, spec.table).await?;
     Ok(TableMigrationReport {
         source_db: spec.source_db,
         table: spec.table,
@@ -1059,8 +1111,8 @@ fn approx_row_bytes(row: &[CellValue]) -> usize {
 /// Insert a batch of SQLite rows into PostgreSQL using multi-row `INSERT ... VALUES (...), (...)`
 /// chunks capped both by PostgreSQL's 65,535 bind-parameter limit and an 8 MiB payload budget so
 /// 200k+ row tables migrate in seconds instead of hundreds of thousands of single-row round trips.
-async fn flush_pg_batch(
-    pool: &deadpool_postgres::Pool,
+async fn flush_pg_batch_tx(
+    tx: &tokio_postgres::Transaction<'_>,
     table: &str,
     col_list: &str,
     num_cols: usize,
@@ -1073,15 +1125,6 @@ async fn flush_pg_batch(
     const MAX_PARAMS_PER_STMT: usize = 30_000;
     const MAX_BYTES_PER_STMT: usize = 8 * 1024 * 1024;
     let max_rows_per_stmt = (MAX_PARAMS_PER_STMT / num_cols.max(1)).clamp(1, 500);
-
-    let mut client = pool
-        .get()
-        .await
-        .map_err(|e| format!("pg conn for batch insert {table}: {e}"))?;
-    let tx = client
-        .transaction()
-        .await
-        .map_err(|e| format!("pg begin tx {table}: {e}"))?;
 
     let mut inserted = 0u64;
     let mut start = 0usize;
@@ -1127,10 +1170,6 @@ async fn flush_pg_batch(
         inserted += n;
         start = end;
     }
-
-    tx.commit()
-        .await
-        .map_err(|e| format!("pg commit {table}: {e}"))?;
     Ok(inserted)
 }
 

@@ -87,16 +87,6 @@ fn read_all_aside_threads(runtime: &AnvilRuntime) -> Vec<ChatAsideThreadDto> {
         .unwrap_or_default()
 }
 
-fn write_all_aside_threads(runtime: &AnvilRuntime, mut threads: Vec<ChatAsideThreadDto>) {
-    threads.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-    if threads.len() > MAX_RETAINED_ASIDE_THREADS {
-        threads.truncate(MAX_RETAINED_ASIDE_THREADS);
-    }
-    if let Ok(encoded) = serde_json::to_string(&threads) {
-        let _ = runtime.store().set_meta(META_CHAT_ASIDES_JSON, &encoded);
-    }
-}
-
 /// List persisted Aside threads (newest first), optionally filtered to one chat `destination`.
 pub fn list_chat_aside_threads(
     runtime: &AnvilRuntime,
@@ -121,14 +111,19 @@ pub fn clear_chat_aside_thread(runtime: &AnvilRuntime, thread_id: &str) -> bool 
         return false;
     }
     let _guard = ASIDE_STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut all = read_all_aside_threads(runtime);
-    let before = all.len();
-    all.retain(|t| t.thread_id != needle);
-    if all.len() != before {
-        write_all_aside_threads(runtime, all);
-        true
-    } else {
-        false
+    match runtime
+        .store()
+        .update_meta_json_tx::<Vec<ChatAsideThreadDto>, _, _>(META_CHAT_ASIDES_JSON, |all| {
+            let before = all.len();
+            all.retain(|t| t.thread_id != needle);
+            let removed = all.len() != before;
+            Ok((removed, removed))
+        }) {
+        Ok(removed) => removed,
+        Err(err) => {
+            tracing::warn!(error = %err, thread_id = needle, "failed clearing chat aside thread");
+            false
+        }
     }
 }
 
@@ -198,57 +193,71 @@ fn load_or_create_thread(
     }
 }
 
-fn save_thread(runtime: &AnvilRuntime, mut thread: ChatAsideThreadDto) -> ChatAsideThreadDto {
+fn save_thread(runtime: &AnvilRuntime, thread: ChatAsideThreadDto) -> ChatAsideThreadDto {
     let _guard = ASIDE_STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut all = read_all_aside_threads(runtime);
-    // M11: Merge with any concurrent turns persisted on the same `thread_id` while our LLM call
-    // was in flight instead of clobbering sibling turns with a stale snapshot.
-    if let Some(pos) = all.iter().position(|t| t.thread_id == thread.thread_id) {
-        let existing = all.remove(pos);
-        if existing.created_at < thread.created_at {
-            thread.created_at = existing.created_at;
-        }
-        if thread.anchor.prompt_id.is_none() && existing.anchor.prompt_id.is_some() {
-            thread.anchor.prompt_id = existing.anchor.prompt_id;
-        }
-        if thread.anchor.entry_id.is_none() && existing.anchor.entry_id.is_some() {
-            thread.anchor.entry_id = existing.anchor.entry_id;
-        }
-        if thread.anchor.message_id.is_none() && existing.anchor.message_id.is_some() {
-            thread.anchor.message_id = existing.anchor.message_id;
-        }
-        if thread.anchor.project_id.is_none() && existing.anchor.project_id.is_some() {
-            thread.anchor.project_id = existing.anchor.project_id;
-        }
-        if thread.anchor.title.is_none() && existing.anchor.title.is_some() {
-            thread.anchor.title = existing.anchor.title;
-        }
-        if thread.anchor.excerpt.is_none() && existing.anchor.excerpt.is_some() {
-            thread.anchor.excerpt = existing.anchor.excerpt;
-        }
+    // H5 + M11: Merge concurrent turns and persist inside ONE Immediate DB transaction so
+    // concurrent processes or threads never clobber sibling turns.
+    let fallback = thread.clone();
+    match runtime
+        .store()
+        .update_meta_json_tx::<Vec<ChatAsideThreadDto>, _, _>(META_CHAT_ASIDES_JSON, |all| {
+            let mut merged = thread;
+            if let Some(pos) = all.iter().position(|t| t.thread_id == merged.thread_id) {
+                let existing = all.remove(pos);
+                if existing.created_at < merged.created_at {
+                    merged.created_at = existing.created_at;
+                }
+                if merged.anchor.prompt_id.is_none() && existing.anchor.prompt_id.is_some() {
+                    merged.anchor.prompt_id = existing.anchor.prompt_id;
+                }
+                if merged.anchor.entry_id.is_none() && existing.anchor.entry_id.is_some() {
+                    merged.anchor.entry_id = existing.anchor.entry_id;
+                }
+                if merged.anchor.message_id.is_none() && existing.anchor.message_id.is_some() {
+                    merged.anchor.message_id = existing.anchor.message_id;
+                }
+                if merged.anchor.project_id.is_none() && existing.anchor.project_id.is_some() {
+                    merged.anchor.project_id = existing.anchor.project_id;
+                }
+                if merged.anchor.title.is_none() && existing.anchor.title.is_some() {
+                    merged.anchor.title = existing.anchor.title;
+                }
+                if merged.anchor.excerpt.is_none() && existing.anchor.excerpt.is_some() {
+                    merged.anchor.excerpt = existing.anchor.excerpt;
+                }
 
-        let mut merged_turns = existing.turns;
-        for incoming in thread.turns {
-            if let Some(slot) = merged_turns
-                .iter_mut()
-                .find(|t| t.turn_id == incoming.turn_id)
-            {
-                *slot = incoming;
-            } else {
-                merged_turns.push(incoming);
+                let mut merged_turns = existing.turns;
+                for incoming in merged.turns {
+                    if let Some(slot) = merged_turns
+                        .iter_mut()
+                        .find(|t| t.turn_id == incoming.turn_id)
+                    {
+                        *slot = incoming;
+                    } else {
+                        merged_turns.push(incoming);
+                    }
+                }
+                merged_turns.sort_by_key(|t| t.created_at);
+                merged.turns = merged_turns;
             }
+            if merged.turns.len() > MAX_TURNS_PER_ASIDE_THREAD {
+                let excess = merged.turns.len() - MAX_TURNS_PER_ASIDE_THREAD;
+                merged.turns.drain(0..excess);
+            }
+            merged.updated_at = Utc::now();
+            all.insert(0, merged.clone());
+            all.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+            if all.len() > MAX_RETAINED_ASIDE_THREADS {
+                all.truncate(MAX_RETAINED_ASIDE_THREADS);
+            }
+            Ok((true, merged))
+        }) {
+        Ok(saved) => saved,
+        Err(err) => {
+            tracing::warn!(error = %err, thread_id = %fallback.thread_id, "failed persisting chat aside thread transactionally");
+            fallback
         }
-        merged_turns.sort_by_key(|t| t.created_at);
-        thread.turns = merged_turns;
     }
-    if thread.turns.len() > MAX_TURNS_PER_ASIDE_THREAD {
-        let excess = thread.turns.len() - MAX_TURNS_PER_ASIDE_THREAD;
-        thread.turns.drain(0..excess);
-    }
-    thread.updated_at = Utc::now();
-    all.insert(0, thread.clone());
-    write_all_aside_threads(runtime, all);
-    thread
 }
 
 fn push_inspected_source(sources: &Arc<Mutex<Vec<String>>>, label: String) {

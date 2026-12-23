@@ -600,6 +600,11 @@ impl ProjectArtifactStore {
             }
         }
 
+        // H4: Delete aged purged artifact tombstone rows (>30d old) so `project_artifacts` stays bounded.
+        let _ = registry
+            .prune_purged_artifacts(now - chrono::Duration::days(30))
+            .await;
+
         summary
     }
 

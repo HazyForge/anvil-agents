@@ -622,23 +622,40 @@ impl EntityAttachedToolManager {
             updated_at: now,
         };
 
+        // H5: Persist attached tool + clear tombstone atomically in ONE Immediate transaction,
+        // propagating any DB or corrupt-JSON errors instead of silently ignoring them.
         let _g = store_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let mut map = self.load_tools_locked();
-        let entry = map.entry(entity_id.clone()).or_default();
-        entry.retain(|t| !t.tool_name.eq_ignore_ascii_case(&tool_name));
-        entry.push(saved.clone());
-        entry.sort_by(|a, b| a.tool_name.cmp(&b.tool_name));
-        self.save_tools_locked(&map);
+        let saved_for_tx = saved.clone();
+        self.store
+            .update_meta_json_pair_tx::<
+                BTreeMap<String, Vec<EntityAttachedToolDto>>,
+                BTreeMap<String, Vec<String>>,
+                _,
+                _,
+            >(
+                META_ENTITY_ATTACHED_TOOLS_JSON,
+                META_ENTITY_ATTACHED_TOOL_TOMBSTONES_JSON,
+                |map, tombs| {
+                    let entry = map.entry(entity_id.clone()).or_default();
+                    entry.retain(|t| !t.tool_name.eq_ignore_ascii_case(&tool_name));
+                    entry.push(saved_for_tx);
+                    entry.sort_by(|a, b| a.tool_name.cmp(&b.tool_name));
 
-        // Clear any tombstone if the operator is re-attaching a previously deleted default tool.
-        let mut tombs = self.load_tombstones_locked();
-        if let Some(list) = tombs.get_mut(&entity_id) {
-            list.retain(|n| !n.eq_ignore_ascii_case(&tool_name));
-            if list.is_empty() {
-                tombs.remove(&entity_id);
-            }
-            self.save_tombstones_locked(&tombs);
-        }
+                    let mut tombs_changed = false;
+                    if let Some(list) = tombs.get_mut(&entity_id) {
+                        let before = list.len();
+                        list.retain(|n| !n.eq_ignore_ascii_case(&tool_name));
+                        if list.len() != before {
+                            tombs_changed = true;
+                        }
+                        if list.is_empty() {
+                            tombs.remove(&entity_id);
+                        }
+                    }
+                    Ok((true, tombs_changed, ()))
+                },
+            )
+            .map_err(|e| format!("failed persisting attached tool '{tool_name}': {e}"))?;
 
         Ok(saved)
     }
@@ -664,73 +681,92 @@ impl EntityAttachedToolManager {
             return Err("entity_id and tool_name must not be empty".to_string());
         }
 
-        let _g = store_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let mut map = self.load_tools_locked();
-        let mut removed = false;
-        if let Some(list) = map.get_mut(&key) {
-            let before = list.len();
-            list.retain(|t| !t.tool_name.eq_ignore_ascii_case(&tname));
-            removed = list.len() != before;
-            if list.is_empty() {
-                map.remove(&key);
-            }
-            if removed {
-                self.save_tools_locked(&map);
-            }
-        }
-
         let is_default = default_attached_tools_for_entity(&key)
             .iter()
             .any(|d| d.tool_name.eq_ignore_ascii_case(&tname));
-        if is_default {
-            let mut tombs = self.load_tombstones_locked();
-            let list = tombs.entry(key).or_default();
-            if !list.iter().any(|n| n.eq_ignore_ascii_case(&tname)) {
-                list.push(tname);
-                self.save_tombstones_locked(&tombs);
-                removed = true;
-            }
-        }
+
+        // H5: Persist tool removal + default tombstone atomically in ONE Immediate transaction.
+        let _g = store_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let removed = self
+            .store
+            .update_meta_json_pair_tx::<
+                BTreeMap<String, Vec<EntityAttachedToolDto>>,
+                BTreeMap<String, Vec<String>>,
+                _,
+                _,
+            >(
+                META_ENTITY_ATTACHED_TOOLS_JSON,
+                META_ENTITY_ATTACHED_TOOL_TOMBSTONES_JSON,
+                |map, tombs| {
+                    let mut map_changed = false;
+                    let mut removed = false;
+                    if let Some(list) = map.get_mut(&key) {
+                        let before = list.len();
+                        list.retain(|t| !t.tool_name.eq_ignore_ascii_case(&tname));
+                        if list.len() != before {
+                            map_changed = true;
+                            removed = true;
+                        }
+                        if list.is_empty() {
+                            map.remove(&key);
+                        }
+                    }
+                    let mut tombs_changed = false;
+                    if is_default {
+                        let list = tombs.entry(key.clone()).or_default();
+                        if !list.iter().any(|n| n.eq_ignore_ascii_case(&tname)) {
+                            list.push(tname.clone());
+                            tombs_changed = true;
+                            removed = true;
+                        }
+                    }
+                    Ok((map_changed, tombs_changed, removed))
+                },
+            )
+            .map_err(|e| format!("failed removing attached tool '{tname}': {e}"))?;
 
         Ok(removed)
     }
 
     pub fn save_pending_self_update(&self, receipt: &PendingSelfUpdateReceipt) {
         let _g = store_lock().lock().unwrap_or_else(|e| e.into_inner());
-        if let Ok(raw) = serde_json::to_string(receipt) {
-            let _ = self
-                .store
-                .set_meta(META_SELF_UPDATE_PENDING_RECEIPT_JSON, &raw);
+        if let Err(err) = self
+            .store
+            .update_meta_json_tx::<Option<PendingSelfUpdateReceipt>, _, _>(
+                META_SELF_UPDATE_PENDING_RECEIPT_JSON,
+                |slot| {
+                    *slot = Some(receipt.clone());
+                    Ok((true, ()))
+                },
+            )
+        {
+            warn!(error = %err, "failed saving pending self-update receipt");
         }
     }
 
     pub fn peek_pending_self_update(&self) -> Option<PendingSelfUpdateReceipt> {
         let _g = store_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let raw = self
-            .store
-            .get_meta(META_SELF_UPDATE_PENDING_RECEIPT_JSON)
+        self.store
+            .get_meta_json::<Option<PendingSelfUpdateReceipt>>(
+                META_SELF_UPDATE_PENDING_RECEIPT_JSON,
+            )
             .ok()
-            .flatten()?;
-        if raw.trim().is_empty() {
-            return None;
-        }
-        serde_json::from_str::<PendingSelfUpdateReceipt>(&raw).ok()
+            .flatten()
+            .flatten()
     }
 
     pub fn take_pending_self_update(&self) -> Option<PendingSelfUpdateReceipt> {
         let _g = store_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let raw = self
-            .store
-            .get_meta(META_SELF_UPDATE_PENDING_RECEIPT_JSON)
+        self.store
+            .update_meta_json_tx::<Option<PendingSelfUpdateReceipt>, _, _>(
+                META_SELF_UPDATE_PENDING_RECEIPT_JSON,
+                |slot| {
+                    let prev = slot.take();
+                    Ok((prev.is_some(), prev))
+                },
+            )
             .ok()
-            .flatten()?;
-        if raw.trim().is_empty() {
-            return None;
-        }
-        let _ = self
-            .store
-            .set_meta(META_SELF_UPDATE_PENDING_RECEIPT_JSON, "");
-        serde_json::from_str::<PendingSelfUpdateReceipt>(&raw).ok()
+            .flatten()
     }
 
     pub fn take_pending_self_update_if_matching(
@@ -738,22 +774,23 @@ impl EntityAttachedToolManager {
         expected_update_id: &str,
     ) -> Option<PendingSelfUpdateReceipt> {
         let _g = store_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let raw = self
-            .store
-            .get_meta(META_SELF_UPDATE_PENDING_RECEIPT_JSON)
+        self.store
+            .update_meta_json_tx::<Option<PendingSelfUpdateReceipt>, _, _>(
+                META_SELF_UPDATE_PENDING_RECEIPT_JSON,
+                |slot| {
+                    let matches = slot
+                        .as_ref()
+                        .is_some_and(|r| r.update_id == expected_update_id);
+                    if matches {
+                        let prev = slot.take();
+                        Ok((true, prev))
+                    } else {
+                        Ok((false, None))
+                    }
+                },
+            )
             .ok()
-            .flatten()?;
-        if raw.trim().is_empty() {
-            return None;
-        }
-        let receipt = serde_json::from_str::<PendingSelfUpdateReceipt>(&raw).ok()?;
-        if receipt.update_id != expected_update_id {
-            return None;
-        }
-        let _ = self
-            .store
-            .set_meta(META_SELF_UPDATE_PENDING_RECEIPT_JSON, "");
-        Some(receipt)
+            .flatten()
     }
 
     pub fn save_last_self_update_outcome(&self, outcome: &SelfUpdateOutcomeRecord) {
@@ -897,12 +934,6 @@ impl EntityAttachedToolManager {
             .unwrap_or_default()
     }
 
-    fn save_tools_locked(&self, map: &BTreeMap<String, Vec<EntityAttachedToolDto>>) {
-        if let Ok(raw) = serde_json::to_string(map) {
-            let _ = self.store.set_meta(META_ENTITY_ATTACHED_TOOLS_JSON, &raw);
-        }
-    }
-
     fn load_tombstones_locked(&self) -> BTreeMap<String, Vec<String>> {
         self.store
             .get_meta(META_ENTITY_ATTACHED_TOOL_TOMBSTONES_JSON)
@@ -910,14 +941,6 @@ impl EntityAttachedToolManager {
             .flatten()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default()
-    }
-
-    fn save_tombstones_locked(&self, map: &BTreeMap<String, Vec<String>>) {
-        if let Ok(raw) = serde_json::to_string(map) {
-            let _ = self
-                .store
-                .set_meta(META_ENTITY_ATTACHED_TOOL_TOMBSTONES_JSON, &raw);
-        }
     }
 }
 
