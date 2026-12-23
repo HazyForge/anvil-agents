@@ -18,6 +18,7 @@ pub mod efficiency_architect;
 pub mod error;
 pub mod event_log;
 pub mod goal_director;
+pub mod harness_auth;
 pub mod human_trier;
 pub mod identity;
 pub mod inbox_ingress;
@@ -70,6 +71,11 @@ pub use browser::{
     BrowserOsSessionHook, BrowserRuntimeManager, ParsedInstallSummary,
     build_browser_stack_install_script, connect_local_browseros_neo, parse_install_summary_json,
     sanitize_profile_slug, validate_loopback_oauth_callback,
+};
+pub use harness_auth::{
+    HarnessLoginCommandSpec, HarnessLoginManager, build_harness_login_command,
+    extract_callback_port_from_url_or_text, extract_device_code_from_text,
+    extract_oauth_url_from_text,
 };
 pub use capabilities::{
     LocalBrowserOsEndpoint, apply_capability_updates, detect_local_browser_binary,

@@ -499,6 +499,42 @@ pub fn clear_provider_quota_exhausted(pool: &str) {
     clear_provider_quota_exhausted_at(default_provider_exhaustion_path().as_deref(), pool);
 }
 
+/// Clear an active [`ExhaustionSeverity::AuthError`] latch for `pool` WITHOUT erasing an unrelated
+/// `HardQuota` / `BurstLimit` / `TransientRateLimit` cooldown. Returns `true` if a latch was removed.
+pub fn clear_provider_auth_error_only(pool: &str) -> bool {
+    clear_provider_auth_error_only_at(default_provider_exhaustion_path().as_deref(), pool)
+}
+
+pub fn clear_provider_auth_error_only_at(path: Option<&Path>, pool: &str) -> bool {
+    let key = pool.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return false;
+    }
+    let mut guard = exhaustion_store().lock().unwrap_or_else(|e| e.into_inner());
+    let _flock = path.and_then(|p| lock_exhaustion_file(p).ok());
+    if let Some(p) = path {
+        guard.path = Some(p.to_path_buf());
+        guard.records = read_exhaustion_file(p);
+    } else {
+        sync_exhaustion_state_from_disk(&mut guard, None);
+    }
+    let should_remove = guard
+        .records
+        .get(&key)
+        .is_some_and(|r| r.severity == ExhaustionSeverity::AuthError);
+    if !should_remove {
+        return false;
+    }
+    guard.records.remove(&key);
+    if let Some(ref p) = guard.path {
+        if let Err(err) = write_exhaustion_file(p, &guard.records) {
+            tracing::warn!(path = %p.display(), error = %err, "failed clearing provider auth error state");
+        }
+        guard.last_mtime = std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    }
+    true
+}
+
 pub fn clear_provider_quota_exhausted_at(path: Option<&Path>, pool: &str) {
     let key = pool.trim().to_ascii_lowercase();
     if key.is_empty() {
@@ -637,6 +673,37 @@ mod tests {
         assert_eq!(rec.severity, ExhaustionSeverity::BurstLimit);
         clear_provider_quota_exhausted_at(Some(&tmp), "anthropic-claude");
         assert!(get_provider_quota_exhausted_at(Some(&tmp), "anthropic-claude", 1100).is_none());
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn clear_provider_auth_error_only_preserves_hard_quota() {
+        let tmp = std::env::temp_dir().join(format!(
+            "anvil-exhaustion-auth-clear-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+        record_provider_quota_exhausted_at(
+            Some(&tmp),
+            "openai-codex",
+            "oauth expired",
+            ExhaustionSeverity::AuthError,
+            1000,
+        );
+        record_provider_quota_exhausted_at(
+            Some(&tmp),
+            "anthropic-claude",
+            "weekly limit reached",
+            ExhaustionSeverity::HardQuota,
+            1000,
+        );
+        assert!(clear_provider_auth_error_only_at(Some(&tmp), "openai-codex"));
+        assert!(get_provider_quota_exhausted_at(Some(&tmp), "openai-codex", 1100).is_none());
+        assert!(!clear_provider_auth_error_only_at(
+            Some(&tmp),
+            "anthropic-claude"
+        ));
+        assert!(get_provider_quota_exhausted_at(Some(&tmp), "anthropic-claude", 1100).is_some());
         let _ = std::fs::remove_file(&tmp);
     }
 

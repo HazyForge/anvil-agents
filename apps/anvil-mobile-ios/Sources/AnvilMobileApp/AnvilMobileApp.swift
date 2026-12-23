@@ -31,6 +31,18 @@ private struct RootContainerView: View {
                     .sheet(isPresented: $store.showPushSettingsSheet) {
                         PushSettingsSheetView(store: store)
                     }
+                    .sheet(isPresented: Binding(
+                        get: { store.browserHandoff.showAuthSheet },
+                        set: { store.browserHandoff.showAuthSheet = $0 }
+                    )) {
+                        HarnessAuthListSheetView(store: store.browserHandoff)
+                    }
+                    .sheet(item: Binding(
+                        get: { store.browserHandoff.activeSession },
+                        set: { store.browserHandoff.activeSession = $0 }
+                    )) { session in
+                        BrowserHandoffSheetView(store: store.browserHandoff, session: session)
+                    }
                     .task {
                         await PushNotificationManager.shared.ensureRegisteredOnLaunch()
                     }

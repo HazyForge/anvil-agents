@@ -1,7 +1,11 @@
-import React from "react";
+import React, { useState } from "react";
+import { bridgeApi } from "./client";
+import { harnessLoginTargetForQuota, isQuotaAuthError } from "./BrowserHandoffPanel";
 import type {
+  BrowserHandoffSessionDto,
   ClusterResourcesSnapshot,
   QuotaWindowDto,
+  StartHarnessLoginRequest,
   SubscriptionQuotaDto,
   SubscriptionQuotasSnapshot,
 } from "./types";
@@ -136,6 +140,7 @@ export interface QuotasResourcesModalProps {
   error: string | null;
   onRefresh: () => void;
   onClose: () => void;
+  onHandoffOpened?: (session: BrowserHandoffSessionDto) => void;
 }
 
 export const QuotasResourcesModal: React.FC<QuotasResourcesModalProps> = ({
@@ -146,7 +151,28 @@ export const QuotasResourcesModal: React.FC<QuotasResourcesModalProps> = ({
   error,
   onRefresh,
   onClose,
+  onHandoffOpened,
 }) => {
+  const [loginBusyKey, setLoginBusyKey] = useState<string | null>(null);
+  const [loginError, setLoginError] = useState<string | null>(null);
+  const [quickHarness, setQuickHarness] = useState("codex");
+  const [quickNode, setQuickNode] = useState("");
+  const [quickDeviceAuth, setQuickDeviceAuth] = useState(false);
+
+  const startLogin = async (key: string, req: StartHarnessLoginRequest) => {
+    if (loginBusyKey) return;
+    setLoginBusyKey(key);
+    setLoginError(null);
+    try {
+      const res = await bridgeApi.startHarnessLogin(req);
+      onHandoffOpened?.(res.session);
+      onClose();
+    } catch (err) {
+      setLoginError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoginBusyKey(null);
+    }
+  };
   React.useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
@@ -189,7 +215,7 @@ export const QuotasResourcesModal: React.FC<QuotasResourcesModalProps> = ({
           </div>
         </div>
 
-        {error && (
+        {(error || loginError) && (
           <div
             style={{
               marginBottom: 10,
@@ -201,9 +227,75 @@ export const QuotasResourcesModal: React.FC<QuotasResourcesModalProps> = ({
               fontSize: 12,
             }}
           >
-            {error}
+            {loginError || error}
           </div>
         )}
+
+        <div
+          style={{
+            marginBottom: 12,
+            padding: "8px 10px",
+            borderRadius: 10,
+            border: "1px solid #e2e8f0",
+            background: "#f8fafc",
+            display: "flex",
+            flexWrap: "wrap",
+            gap: 6,
+            alignItems: "center",
+          }}
+        >
+          <span style={{ fontSize: 11, fontWeight: 700, color: "#334155", marginRight: 2 }}>
+            Sign in harness:
+          </span>
+          <select
+            className="mini-btn"
+            value={quickHarness}
+            onChange={(e) => setQuickHarness(e.target.value)}
+            aria-label="Select harness to sign in"
+          >
+            <option value="codex">codex</option>
+            <option value="claude">claude</option>
+            <option value="pi">pi (google-ai-ultra)</option>
+            <option value="gemini">gemini</option>
+            <option value="agy">agy</option>
+          </select>
+          <select
+            className="mini-btn"
+            value={quickNode}
+            onChange={(e) => setQuickNode(e.target.value)}
+            aria-label="Select target node for sign in"
+          >
+            <option value="">local (leader)</option>
+            {(resources?.nodes ?? []).map((n) => (
+              <option key={n.node_id} value={n.node_label}>
+                {n.node_label}{n.online ? "" : " (offline)"}
+              </option>
+            ))}
+          </select>
+          <label style={{ fontSize: 11, color: "#475569", display: "inline-flex", gap: 4, alignItems: "center" }}>
+            <input
+              type="checkbox"
+              checked={quickDeviceAuth}
+              onChange={(e) => setQuickDeviceAuth(e.target.checked)}
+            />
+            device code
+          </label>
+          <button
+            type="button"
+            className="primary-btn brw-sm-btn"
+            disabled={loginBusyKey !== null}
+            onClick={() =>
+              void startLogin("quick", {
+                harness: quickHarness,
+                target_node: quickNode || null,
+                provider: quickHarness === "pi" ? "google-ai-ultra" : null,
+                device_auth: quickDeviceAuth,
+              })
+            }
+          >
+            {loginBusyKey === "quick" ? "Starting…" : "Sign in"}
+          </button>
+        </div>
 
         <div style={{ marginBottom: 14 }}>
           <div
@@ -267,9 +359,43 @@ export const QuotasResourcesModal: React.FC<QuotasResourcesModalProps> = ({
                   </div>
 
                   {sub.status !== "ok" ? (
-                    <div style={{ fontSize: 11.5, color: "#94a3b8" }}>
-                      {sub.status === "unconfigured" ? "Not signed in" : "Error"}
-                      {sub.error ? ` — ${sub.error}` : ""}
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        gap: 8,
+                      }}
+                    >
+                      <div style={{ fontSize: 11.5, color: "#94a3b8" }}>
+                        {sub.status === "unconfigured" ? "Not signed in" : "Error"}
+                        {sub.error ? ` — ${sub.error}` : ""}
+                      </div>
+                      {isQuotaAuthError(sub) && (() => {
+                        const target = harnessLoginTargetForQuota(sub.provider);
+                        if (!target) return null;
+                        const key = `${sub.provider}:${sub.source_node}`;
+                        return (
+                          <button
+                            type="button"
+                            className="primary-btn brw-sm-btn"
+                            disabled={loginBusyKey !== null}
+                            onClick={() =>
+                              void startLogin(key, {
+                                harness: target.harness,
+                                provider: target.provider ?? null,
+                                target_node: sub.source_node || null,
+                              })
+                            }
+                          >
+                            {loginBusyKey === key
+                              ? "Starting…"
+                              : sub.status === "unconfigured"
+                                ? "Sign in"
+                                : "Re-auth"}
+                          </button>
+                        );
+                      })()}
                     </div>
                   ) : (
                     <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>

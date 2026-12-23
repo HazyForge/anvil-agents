@@ -16,7 +16,8 @@ use anvil_protocol::{
     PeerRepoBundleApplyRequest, PeerRepoBundleApplyResponse, PeerRepoBundleExportRequest,
     PeerRepoBundleExportResponse, PeerRepoStateRequest, PeerRepoStateResponse,
     PeerTelemetryRequest, PeerUpdateApplyRequest, PeerUpdateRollbackRequest, PeerVoteRequest,
-    QuestionAnswerDto, SubscriptionTopic, VoiceCallChannel, VoiceConfigUpdateDto,
+    QuestionAnswerDto, StartHarnessLoginRequest, SubscriptionTopic, VoiceCallChannel,
+    VoiceConfigUpdateDto,
     VoiceProviderKind, WireError, WireErrorCode, constant_time_eq_str,
     is_allowed_origin, is_loopback_ip,
 };
@@ -236,11 +237,16 @@ pub fn build_http_router(state: HttpState) -> Router {
         )
         .route("/v1/usage/daily", get(get_daily_usage_http))
         .route("/v1/browser/handoffs", get(list_browser_handoffs))
+        .route("/v1/browser/handoffs/login", post(start_harness_login_http))
         .route("/v1/browser/handoffs/{id}/frame", get(browser_handoff_frame))
         .route("/v1/browser/handoffs/{id}/input", post(browser_handoff_input))
         .route(
             "/v1/browser/handoffs/{id}/relay-oauth",
             post(browser_handoff_relay_oauth),
+        )
+        .route(
+            "/v1/browser/handoffs/{id}/verify",
+            post(browser_handoff_verify_auth),
         )
         .route(
             "/v1/browser/handoffs/{id}/complete",
@@ -2838,7 +2844,13 @@ async fn peer_browser_rpc(
     if let Err((code, msg)) = authorize_leader_fencing(&state, &headers) {
         return (code, Json(json!({ "error": msg })));
     }
-    let resp = state.mesh.runtime().browser().handle_local_rpc(req).await;
+    let mut resp = state.mesh.runtime().browser().handle_local_rpc(req).await;
+    if let anvil_protocol::PeerBrowserRpcResponse::HarnessLoginStatus(ref mut status) = resp
+        && (status.verified || status.credentials_present)
+    {
+        let probed = state.mesh.runtime().refresh_local_platform_capabilities().await;
+        status.ready_harnesses = probed.ready_harnesses;
+    }
     (
         StatusCode::OK,
         Json(serde_json::to_value(resp).unwrap_or_else(|_| json!({}))),
@@ -2960,6 +2972,36 @@ async fn browser_handoff_close(
         remote,
         &headers,
         ClientRequest::CloseBrowserHandoff { session_id: id },
+    )
+    .await
+}
+
+async fn start_harness_login_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(request): Json<StartHarnessLoginRequest>,
+) -> impl IntoResponse {
+    call_browser_rpc_for_client(
+        &state,
+        remote,
+        &headers,
+        ClientRequest::StartHarnessLogin { request },
+    )
+    .await
+}
+
+async fn browser_handoff_verify_auth(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    call_browser_rpc_for_client(
+        &state,
+        remote,
+        &headers,
+        ClientRequest::VerifyBrowserHandoffAuth { session_id: id },
     )
     .await
 }

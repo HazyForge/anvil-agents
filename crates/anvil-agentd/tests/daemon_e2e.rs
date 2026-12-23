@@ -2326,6 +2326,10 @@ async fn system_ops_peer_browser_rpc_live_handoff_and_oauth_callback_relay_acros
         .expect("relay oauth callback via follower -> leader -> archlinux");
     assert!(relay_msg.contains("HTTP 200"), "unexpected relay msg: {relay_msg}");
     assert!(relay_msg.contains("OAuth login saved"));
+    assert!(
+        !relay_msg.contains("anvil_e2e_ok"),
+        "relay response must redact OAuth authorization code: {relay_msg}"
+    );
 
     let raw_oauth_req = oauth_srv.await.expect("oauth listener completed");
     assert!(raw_oauth_req.contains("GET /auth/callback?code=anvil_e2e_ok&state=s1"));

@@ -302,6 +302,7 @@ pub fn build_router_with_static_dir(bridge: LiveBridge, static_dir: Option<PathB
         .route("/api/ops/run", post(run_ops_code))
         .route("/api/ops/cancel", post(cancel_ops_code))
         .route("/api/browser/handoffs", get(list_browser_handoffs))
+        .route("/api/browser/handoffs/login", post(start_harness_login))
         .route(
             "/api/browser/handoffs/{id}/frame",
             get(browser_handoff_frame),
@@ -313,6 +314,10 @@ pub fn build_router_with_static_dir(bridge: LiveBridge, static_dir: Option<PathB
         .route(
             "/api/browser/handoffs/{id}/relay-oauth",
             post(browser_handoff_relay_oauth),
+        )
+        .route(
+            "/api/browser/handoffs/{id}/verify",
+            post(browser_handoff_verify_auth),
         )
         .route(
             "/api/browser/handoffs/{id}/complete",
@@ -789,6 +794,20 @@ async fn browser_handoff_close(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     ok_field_resp(bridge.close_browser_handoff(&id).await, "session")
+}
+
+async fn start_harness_login(
+    State(bridge): State<LiveBridge>,
+    Json(req): Json<anvil_protocol::StartHarnessLoginRequest>,
+) -> impl IntoResponse {
+    ok_field_resp(bridge.start_harness_login(req).await, "session")
+}
+
+async fn browser_handoff_verify_auth(
+    State(bridge): State<LiveBridge>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    ok_field_resp(bridge.verify_browser_handoff_auth(&id).await, "session")
 }
 
 fn ok_field_resp<T: serde::Serialize>(

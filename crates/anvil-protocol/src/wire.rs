@@ -11,6 +11,7 @@ use crate::auth::{
 };
 use crate::browser::{
     BrowserHandoffFrameDto, BrowserHandoffInput, BrowserHandoffSessionDto,
+    StartHarnessLoginRequest,
 };
 use crate::chat::{
     ChatArchiveSearchHitDto, ChatAsideAnchorDto, ChatStackSummaryDto, ChatTimelinePage,
@@ -415,6 +416,14 @@ pub enum ClientRequest {
     },
     /// Close and dismiss a Live Browser Handoff session.
     CloseBrowserHandoff {
+        session_id: String,
+    },
+    /// Start an interactive in-app harness login flow on a local or remote peer node.
+    StartHarnessLogin {
+        request: StartHarnessLoginRequest,
+    },
+    /// Verify credentials for a harness login handoff session and clear any `AuthError` latch.
+    VerifyBrowserHandoffAuth {
         session_id: String,
     },
 

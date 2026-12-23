@@ -1,6 +1,27 @@
 import React, { useState } from "react";
-import type { ClusterResourcesSnapshot, QuotaWindowDto, SubscriptionQuotasSnapshot } from "../types";
+import type {
+  ClusterResourcesSnapshot,
+  QuotaWindowDto,
+  StartHarnessLoginRequest,
+  SubscriptionQuotasSnapshot,
+} from "../types";
 import { RefreshIcon, XIcon } from "./AnvilIcon";
+
+export function harnessLoginTargetForQuota(
+  provider: string
+): { harness: string; provider?: string } | null {
+  const lower = provider.trim().toLowerCase();
+  if (lower === "openai-codex") return { harness: "codex" };
+  if (lower === "anthropic-claude") return { harness: "claude" };
+  if (lower === "google-ai-ultra-external") {
+    return { harness: "pi", provider: "google-ai-ultra" };
+  }
+  if (lower === "google-ai-ultra" || lower.startsWith("antigravity-")) {
+    return { harness: "agy" };
+  }
+  if (lower === "google-gemini-api") return { harness: "gemini" };
+  return null;
+}
 
 export function isShortBurstQuotaWindow(windowKind?: string | null, windowId?: string | null): boolean {
   const kind = (windowKind ?? "").trim().toLowerCase();
@@ -70,6 +91,7 @@ interface QuotasModalProps {
   quotas?: SubscriptionQuotasSnapshot | null;
   resources?: ClusterResourcesSnapshot | null;
   onRefresh: () => Promise<void>;
+  onStartHarnessLogin?: (req: StartHarnessLoginRequest) => Promise<void>;
   onClose: () => void;
 }
 
@@ -109,11 +131,31 @@ export const QuotasModal: React.FC<QuotasModalProps> = ({
   quotas,
   resources,
   onRefresh,
+  onStartHarnessLogin,
   onClose,
 }) => {
   const [refreshing, setRefreshing] = useState(false);
+  const [loginBusyKey, setLoginBusyKey] = useState<string | null>(null);
+  const [loginError, setLoginError] = useState<string | null>(null);
+  const [quickHarness, setQuickHarness] = useState("codex");
+  const [quickNode, setQuickNode] = useState("");
+  const [quickDeviceAuth, setQuickDeviceAuth] = useState(false);
 
   if (!open) return null;
+
+  const triggerLogin = async (key: string, req: StartHarnessLoginRequest) => {
+    if (!onStartHarnessLogin || loginBusyKey) return;
+    setLoginBusyKey(key);
+    setLoginError(null);
+    try {
+      await onStartHarnessLogin(req);
+      onClose();
+    } catch (e) {
+      setLoginError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoginBusyKey(null);
+    }
+  };
 
   const handleRefresh = async () => {
     setRefreshing(true);
@@ -155,12 +197,84 @@ export const QuotasModal: React.FC<QuotasModalProps> = ({
 
         <div className="modal-body">
           <div className="modal-stack">
+            {loginError && <div className="modal-alert error">{loginError}</div>}
+            {onStartHarnessLogin && (
+              <div className="telemetry-card">
+                <div className="telemetry-head">
+                  <div>
+                    <div className="telemetry-title">In-App Harness Sign-In</div>
+                    <div className="telemetry-sub">
+                      Authenticate any CLI on local or remote peer nodes without SSH.
+                    </div>
+                  </div>
+                </div>
+                <div className="handoff-input-bar">
+                  <select
+                    className="text-input"
+                    value={quickHarness}
+                    onChange={(e) => setQuickHarness(e.target.value)}
+                    aria-label="Harness"
+                  >
+                    <option value="codex">codex</option>
+                    <option value="claude">claude</option>
+                    <option value="pi">pi (google-ai-ultra)</option>
+                    <option value="gemini">gemini</option>
+                    <option value="agy">agy</option>
+                  </select>
+                  <select
+                    className="text-input"
+                    value={quickNode}
+                    onChange={(e) => setQuickNode(e.target.value)}
+                    aria-label="Target node"
+                  >
+                    <option value="">local (leader)</option>
+                    {(resources?.nodes ?? []).map((n) => (
+                      <option key={n.node_id} value={n.node_label}>
+                        {n.node_label} {n.online ? "" : "(offline)"}
+                      </option>
+                    ))}
+                  </select>
+                  <label className="telemetry-sub" style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                    <input
+                      type="checkbox"
+                      checked={quickDeviceAuth}
+                      onChange={(e) => setQuickDeviceAuth(e.target.checked)}
+                    />
+                    Device code
+                  </label>
+                  <button
+                    type="button"
+                    className="btn-primary-sm"
+                    disabled={loginBusyKey !== null}
+                    onClick={() =>
+                      void triggerLogin("quick", {
+                        harness: quickHarness,
+                        target_node: quickNode || null,
+                        provider: quickHarness === "pi" ? "google-ai-ultra" : null,
+                        device_auth: quickDeviceAuth,
+                      })
+                    }
+                  >
+                    {loginBusyKey === "quick" ? "Starting…" : "Sign in"}
+                  </button>
+                </div>
+              </div>
+            )}
             <div className="section-label">Subscription Quotas</div>
             {!quotas || (quotas.subscriptions ?? []).length === 0 ? (
               <div className="drawer-empty">No subscription telemetry reported yet.</div>
             ) : (
               <div className="quota-grid">
-                {(quotas.subscriptions ?? []).map((sub) => (
+                {(quotas.subscriptions ?? []).map((sub) => {
+                  const loginTarget = harnessLoginTargetForQuota(sub.provider);
+                  const needsAuth =
+                    sub.status === "unconfigured" ||
+                    (sub.status === "error" &&
+                      /auth|login|sign.?in|401|403|oauth|expired|token/i.test(
+                        `${sub.error ?? ""} ${sub.pool_note ?? ""}`
+                      ));
+                  const cardKey = `${sub.provider}:${sub.source_node}`;
+                  return (
                   <div key={sub.provider} className="telemetry-card">
                     <div className="telemetry-head">
                       <div>
@@ -170,9 +284,31 @@ export const QuotasModal: React.FC<QuotasModalProps> = ({
                           {sub.account ? ` · ${sub.account}` : ""}
                         </div>
                       </div>
-                      <span className={`mono-chip ${sub.status === "ok" ? "emerald" : ""}`}>
-                        {sub.status}
-                      </span>
+                      <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                        {onStartHarnessLogin && loginTarget && needsAuth && (
+                          <button
+                            type="button"
+                            className="btn-primary-sm"
+                            disabled={loginBusyKey !== null}
+                            onClick={() =>
+                              void triggerLogin(cardKey, {
+                                harness: loginTarget.harness,
+                                provider: loginTarget.provider ?? null,
+                                target_node: sub.source_node || null,
+                              })
+                            }
+                          >
+                            {loginBusyKey === cardKey
+                              ? "Starting…"
+                              : sub.status === "unconfigured"
+                                ? "Sign in"
+                                : "Re-auth"}
+                          </button>
+                        )}
+                        <span className={`mono-chip ${sub.status === "ok" ? "emerald" : ""}`}>
+                          {sub.status}
+                        </span>
+                      </div>
                     </div>
                     {sub.error && <div className="probe-line warn">{sub.error}</div>}
                     {(sub.windows ?? []).map((w) => {
@@ -206,7 +342,8 @@ export const QuotasModal: React.FC<QuotasModalProps> = ({
                       );
                     })}
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
 

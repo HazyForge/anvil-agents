@@ -208,8 +208,73 @@ pub struct BrowserHandoffSessionDto {
     pub status: BrowserHandoffStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completion_note: Option<String>,
+    /// Optional coding harness associated with an in-app sign-in flow (`codex`, `claude`, `pi`, `gemini`, `agy`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    /// Optional provider / quota pool targeted by this login flow (e.g. `google-ai-ultra`, `openai-codex`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_provider: Option<String>,
+    /// Lifecycle status of the harness sign-in flow (`starting`, `awaiting_user`, `verifying`, `verified`, `failed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_status: Option<String>,
+    /// Optional one-time device verification code for headless device-auth flows (never logged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_code: Option<String>,
+    /// Redacted summary if starting or verifying the harness login flow failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_error: Option<String>,
+    /// Timestamp when credentials were verified and any matching auth latch was cleared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// Request to start an interactive in-app harness login / re-authentication flow on a target node.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartHarnessLoginRequest {
+    /// Target coding harness: `codex`, `claude`, `pi`, `gemini`, or `agy`.
+    pub harness: String,
+    /// Target node selector (`None`/`"local"`, `node_id`, or peer label such as `"archlinux"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_node: Option<String>,
+    /// Optional provider slug (used by `pi auth login <provider>`, defaults to `"google-ai-ultra"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// Request headless device-code login mode when supported (`codex login --device-auth`, `pi --no-browser`).
+    #[serde(default)]
+    pub device_auth: bool,
+    /// Optional project context associated with this sign-in request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    /// Optional managed browser profile slug (defaults to `auth-<harness>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+}
+
+/// Result returned when starting, polling, or verifying a harness login flow on a node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessLoginVerifyResult {
+    pub node_id: NodeId,
+    pub node_label: String,
+    pub harness: String,
+    pub credentials_present: bool,
+    pub verified: bool,
+    pub login_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ready_harnesses: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cleared_pools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callback_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Live rendered frame + browser state returned to Studio / Mobile for interactive takeover.
@@ -345,6 +410,36 @@ pub enum PeerBrowserRpcRequest {
         #[serde(default = "default_profile")]
         profile: String,
     },
+    /// Start a coding harness login CLI on this node (`codex`, `claude`, `pi`, `gemini`, `agy`),
+    /// capturing its OAuth authorization URL, loopback callback port, and/or device code.
+    StartHarnessLogin {
+        login_id: String,
+        harness: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+        #[serde(default)]
+        device_auth: bool,
+    },
+    /// Poll an active/finished harness login flow, optionally verifying credentials and clearing
+    /// matching `AuthError` latches on this node.
+    CheckHarnessLogin {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        login_id: Option<String>,
+        harness: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+        #[serde(default)]
+        verify_and_clear: bool,
+    },
+    /// Deliver pasted authorization input (e.g. `code#state`) to an active login CLI's stdin.
+    DeliverHarnessLoginInput {
+        login_id: String,
+        text: String,
+    },
+    /// Terminate an active harness login CLI process and delete temporary capture scripts.
+    CancelHarnessLogin {
+        login_id: String,
+    },
 }
 
 /// Response returned from `POST /v1/peer/browser/rpc`.
@@ -394,6 +489,7 @@ pub enum PeerBrowserRpcResponse {
         target_url: String,
         body_excerpt: String,
     },
+    HarnessLoginStatus(HarnessLoginVerifyResult),
     Ack {
         message: String,
     },
@@ -416,4 +512,330 @@ fn default_viewport_w() -> u32 {
 
 fn default_viewport_h() -> u32 {
     800
+}
+
+/// Canonical list of coding harnesses supported by in-app login / re-auth flows.
+pub const SUPPORTED_AUTH_HARNESSES: &[&str] = &["codex", "claude", "pi", "gemini", "agy"];
+
+/// Normalize a user- or UI-supplied harness identifier to one of [`SUPPORTED_AUTH_HARNESSES`].
+pub fn normalize_auth_harness(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "codex" | "openai-codex" | "openai" => Some("codex"),
+        "claude" | "claude-cli" | "anthropic" | "anthropic-claude" => Some("claude"),
+        "pi" | "opencode" => Some("pi"),
+        "gemini" | "gemini-cli" => Some("gemini"),
+        "agy" | "antigravity" => Some("agy"),
+        _ => None,
+    }
+}
+
+/// Map a subscription quota pool identifier (from `SubscriptionQuotaDto.provider`) to the
+/// canonical `(harness, optional_provider)` pair used to start an in-app login flow.
+pub fn harness_login_target_for_quota_pool(pool: &str) -> Option<(&'static str, Option<&'static str>)> {
+    let lower = pool.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "openai-codex" => Some(("codex", None)),
+        "anthropic-claude" => Some(("claude", None)),
+        "google-ai-ultra-external" => Some(("pi", Some("google-ai-ultra"))),
+        "google-ai-ultra" | "antigravity-3p" => Some(("agy", None)),
+        p if p.starts_with("antigravity-") => Some(("agy", None)),
+        "google-gemini-api" => Some(("gemini", None)),
+        _ => None,
+    }
+}
+
+/// Normalize a `pi auth login <provider>` target (mapping pool slugs to CLI provider names).
+pub fn normalize_pi_auth_provider(raw: Option<&str>) -> String {
+    let trimmed = raw.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() {
+        return "google-ai-ultra".to_string();
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "google-ai-ultra-external" | "google-ai-ultra" | "google-ultra" | "google" => {
+            "google-ai-ultra".to_string()
+        }
+        "openai-codex" | "codex" | "openai" => "openai-codex".to_string(),
+        "anthropic-claude" | "anthropic" | "claude" => "anthropic".to_string(),
+        other => other
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .take(64)
+            .collect(),
+    }
+}
+
+/// Quota pool key(s) whose `AuthError` exhaustion latches should be cleared once `harness`
+/// verifies fresh local credentials.
+pub fn auth_pools_for_harness(harness: &str, provider: Option<&str>) -> Vec<&'static str> {
+    match normalize_auth_harness(harness) {
+        Some("codex") => vec!["openai-codex"],
+        Some("claude") => vec!["anthropic-claude"],
+        Some("pi") => match normalize_pi_auth_provider(provider).as_str() {
+            "openai-codex" => vec!["openai-codex"],
+            "anthropic" => vec!["anthropic-claude"],
+            _ => vec!["google-ai-ultra-external"],
+        },
+        Some("agy") => vec!["google-ai-ultra", "antigravity-3p"],
+        Some("gemini") => vec!["google-ai-ultra", "google-gemini-api"],
+        _ => Vec::new(),
+    }
+}
+
+fn is_sensitive_query_key(key: &str) -> bool {
+    matches!(
+        key.trim().to_ascii_lowercase().as_str(),
+        "code"
+            | "state"
+            | "access_token"
+            | "refresh_token"
+            | "id_token"
+            | "token"
+            | "code_verifier"
+            | "code_challenge"
+            | "client_secret"
+            | "api_key"
+            | "apikey"
+            | "key"
+            | "session_token"
+            | "jwt"
+            | "password"
+            | "sig"
+            | "signature"
+            | "auth"
+    )
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let lower = host.trim().to_ascii_lowercase();
+    lower == "localhost" || lower == "127.0.0.1" || lower == "[::1]" || lower == "::1"
+}
+
+/// Redact sensitive query parameters and fragments from URLs before storing, displaying, or logging.
+/// For loopback callback URLs (`localhost` / `127.0.0.1` / `[::1]`), drops the entire query string.
+pub fn redact_sensitive_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return redact_auth_secrets(trimmed);
+    };
+    let rest_no_frag = rest.split('#').next().unwrap_or(rest);
+    let (authority_and_path, query_opt) = match rest_no_frag.split_once('?') {
+        Some((ap, q)) => (ap, Some(q)),
+        None => (rest_no_frag, None),
+    };
+    let authority = authority_and_path
+        .split('/')
+        .next()
+        .unwrap_or(authority_and_path);
+    let host = if authority.starts_with('[') {
+        authority
+            .split(']')
+            .next()
+            .map(|h| format!("{h}]"))
+            .unwrap_or_default()
+    } else {
+        authority.split(':').next().unwrap_or(authority).to_string()
+    };
+    let Some(query) = query_opt else {
+        return format!("{scheme}://{authority_and_path}");
+    };
+    if query.is_empty() {
+        return format!("{scheme}://{authority_and_path}");
+    }
+    if is_loopback_host(&host) {
+        return format!("{scheme}://{authority_and_path}?[redacted]");
+    }
+    let mut kept = Vec::new();
+    let mut redacted_any = false;
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let k = pair.split('=').next().unwrap_or(pair);
+        if is_sensitive_query_key(k) {
+            redacted_any = true;
+            kept.push(format!("{k}=[redacted]"));
+        } else {
+            kept.push(pair.to_string());
+        }
+    }
+    if !redacted_any && kept.is_empty() {
+        format!("{scheme}://{authority_and_path}")
+    } else {
+        format!("{scheme}://{authority_and_path}?{}", kept.join("&"))
+    }
+}
+
+/// Validate an OAuth initiation URL before surfacing it to an authenticated client.
+/// Refuses non-http(s) schemes and URLs that already contain authorization codes, tokens, or secrets.
+pub fn sanitize_oauth_initiation_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let scheme_lc = scheme.to_ascii_lowercase();
+    if scheme_lc != "https" && scheme_lc != "http" {
+        return None;
+    }
+    if rest.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return None;
+    }
+    if let Some((_, query)) = rest.split('#').next().unwrap_or(rest).split_once('?') {
+        for pair in query.split('&') {
+            let k = pair
+                .split('=')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if matches!(
+                k.as_str(),
+                "code"
+                    | "access_token"
+                    | "refresh_token"
+                    | "id_token"
+                    | "client_secret"
+                    | "code_verifier"
+                    | "api_key"
+                    | "password"
+            ) {
+                return None;
+            }
+        }
+    }
+    Some(trimmed.to_string())
+}
+
+/// Redact tokens, authorization codes, cookies, JWTs, API keys, and sensitive URL query strings
+/// from arbitrary diagnostic or error text before returning or logging it.
+pub fn redact_auth_secrets(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for chunk in raw.split_inclusive(char::is_whitespace) {
+        let trimmed_end = chunk.trim_end();
+        let ws = &chunk[trimmed_end.len()..];
+        let cleaned = redact_secret_token(trimmed_end);
+        out.push_str(&cleaned);
+        out.push_str(ws);
+    }
+    out
+}
+
+fn redact_secret_token(tok: &str) -> String {
+    if tok.is_empty() {
+        return String::new();
+    }
+    let lower = tok.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let trimmed = tok.trim_end_matches(|c| matches!(c, ',' | '.' | ')' | ']' | '"' | '\''));
+        let suffix = &tok[trimmed.len()..];
+        return format!("{}{}", redact_sensitive_url(trimmed), suffix);
+    }
+    if tok.starts_with("sk-") && tok.len() > 12 {
+        return "[redacted-api-key]".to_string();
+    }
+    if tok.starts_with("ya29.") && tok.len() > 12 {
+        return "[redacted-token]".to_string();
+    }
+    if tok.starts_with("eyJ") && tok.split('.').count() == 3 && tok.len() > 24 {
+        return "[redacted-jwt]".to_string();
+    }
+    for prefix in [
+        "code=",
+        "state=",
+        "access_token=",
+        "refresh_token=",
+        "id_token=",
+        "client_secret=",
+        "code_verifier=",
+        "api_key=",
+        "token=",
+        "authorization:",
+        "cookie:",
+        "set-cookie:",
+    ] {
+        if let Some(idx) = lower.find(prefix) {
+            let head = &tok[..idx + prefix.len()];
+            return format!("{head}[redacted]");
+        }
+    }
+    if let Some((left, right)) = tok.split_once('#')
+        && left.len() >= 12
+        && right.len() >= 8
+        && left
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && right
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return "[redacted-code#state]".to_string();
+    }
+    tok.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_auth_harnesses_and_quota_pool_targets() {
+        assert_eq!(normalize_auth_harness("Codex"), Some("codex"));
+        assert_eq!(normalize_auth_harness("claude-cli"), Some("claude"));
+        assert_eq!(normalize_auth_harness("pi"), Some("pi"));
+        assert_eq!(normalize_auth_harness("gemini-cli"), Some("gemini"));
+        assert_eq!(normalize_auth_harness("antigravity"), Some("agy"));
+        assert_eq!(normalize_auth_harness("unknown-tool"), None);
+
+        assert_eq!(
+            harness_login_target_for_quota_pool("openai-codex"),
+            Some(("codex", None))
+        );
+        assert_eq!(
+            harness_login_target_for_quota_pool("anthropic-claude"),
+            Some(("claude", None))
+        );
+        assert_eq!(
+            harness_login_target_for_quota_pool("google-ai-ultra-external"),
+            Some(("pi", Some("google-ai-ultra")))
+        );
+        assert_eq!(
+            harness_login_target_for_quota_pool("antigravity-3p"),
+            Some(("agy", None))
+        );
+        assert_eq!(
+            auth_pools_for_harness("pi", Some("google-ai-ultra")),
+            vec!["google-ai-ultra-external"]
+        );
+        assert_eq!(
+            auth_pools_for_harness("pi", Some("openai-codex")),
+            vec!["openai-codex"]
+        );
+    }
+
+    #[test]
+    fn redacts_callback_urls_tokens_and_code_hash_state() {
+        assert_eq!(
+            redact_sensitive_url("http://127.0.0.1:1455/auth/callback?code=secret&state=xyz#frag"),
+            "http://127.0.0.1:1455/auth/callback?[redacted]"
+        );
+        assert_eq!(
+            redact_sensitive_url(
+                "https://auth.example.com/oauth?client_id=abc&code=secret&state=s1"
+            ),
+            "https://auth.example.com/oauth?client_id=abc&code=[redacted]&state=[redacted]"
+        );
+        assert!(
+            sanitize_oauth_initiation_url("https://auth.example.com/oauth?code=secret").is_none()
+        );
+        assert!(
+            sanitize_oauth_initiation_url("https://auth.example.com/oauth?client_id=abc&state=s1")
+                .is_some()
+        );
+        let msg = redact_auth_secrets(
+            "failed GET http://localhost:1455/cb?code=abc123&state=s1 with sk-1234567890abcdef and abcdefghijkl#state12345",
+        );
+        assert!(!msg.contains("abc123"));
+        assert!(!msg.contains("sk-1234567890abcdef"));
+        assert!(!msg.contains("state12345"));
+    }
 }

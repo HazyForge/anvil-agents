@@ -11695,6 +11695,10 @@ export default function App() {
         error={quotasError}
         onRefresh={() => void loadQuotasAndResources(true)}
         onClose={() => setQuotasModalOpen(false)}
+        onHandoffOpened={(session) => {
+          setBrowserHandoffs((prev) => upsertBrowserHandoff(prev, session));
+          setActiveHandoffId(session.session_id);
+        }}
       />
       <CommandPalette
         open={commandPaletteOpen}

@@ -10,6 +10,8 @@ import type {
 import type {
   BrowserHandoffFrameDto,
   BrowserHandoffInput,
+  BrowserHandoffSessionDto,
+  StartHarnessLoginRequest,
   ChatArchiveSearchHitDto,
   ChatAsideAnchorDto,
   ChatAsideThreadDto,
@@ -330,6 +332,12 @@ export const desktopApi = {
 
   closeHandoff: (sessionId: string) =>
     invoke<DesktopSnapshot>("close_handoff", { sessionId }),
+
+  startHarnessLogin: (request: StartHarnessLoginRequest) =>
+    invoke<BrowserHandoffSessionDto>("start_harness_login", { request }),
+
+  verifyHandoffAuth: (sessionId: string) =>
+    invoke<BrowserHandoffSessionDto>("verify_handoff_auth", { sessionId }),
 
   inspectWorkspaceTree: (projectId: string) =>
     invoke<PeerFsTreeResponse>("inspect_workspace_tree", { projectId }),

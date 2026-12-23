@@ -83,6 +83,8 @@ use anvil_protocol::{
     ProviderBackoffDto, QuestionAnswerDto, QuestionOptionDto, QuestionPromptDto,
     QuestionPromptSource, QuestionPromptStatus, QuotaDispatchMode, QuotaEntropyPosture,
     QuotaPacingMode, ReconciliationStrategy, ReconciliationSummaryDto, ReplicatedKbDoc,
+    StartHarnessLoginRequest, auth_pools_for_harness, normalize_auth_harness,
+    redact_auth_secrets, redact_sensitive_url, sanitize_oauth_initiation_url,
     ReplyContextDto, RuntimePoliciesDto, RuntimeProfileDto, RuntimeSnapshotDto, SkillContentDto,
     StructuredQuestionDto, SubscriptionQuotasSnapshot,
     TelemetryThresholdBreach, TelemetryWatchConfig, WireError, WireErrorCode, WorkspaceHostStatus,
@@ -663,6 +665,24 @@ pub struct AnvilRuntime {
     deferred_startup_remote_owners: Arc<Mutex<HashSet<String>>>,
     /// Shared `BurstPipeline` handle exposed to internal routers such as `voice_call`.
     burst_pipeline: Arc<std::sync::RwLock<Option<BurstPipeline>>>,
+}
+
+/// Enforce strict secret hygiene on a `BrowserHandoffSessionDto` before storing or broadcasting.
+fn sanitize_handoff_session(mut session: BrowserHandoffSessionDto) -> BrowserHandoffSessionDto {
+    session.target_url = session.target_url.map(|u| redact_sensitive_url(&u));
+    session.current_url = session.current_url.map(|u| redact_sensitive_url(&u));
+    session.completion_note = session.completion_note.map(|n| redact_auth_secrets(&n));
+    session.auth_error = session.auth_error.map(|e| redact_auth_secrets(&e));
+    if session.status == BrowserHandoffStatus::WaitingForUser {
+        session.oauth_url = session
+            .oauth_url
+            .as_deref()
+            .and_then(sanitize_oauth_initiation_url);
+    } else {
+        session.oauth_url = None;
+        session.device_code = None;
+    }
+    session
 }
 
 impl AnvilRuntime {
@@ -4808,7 +4828,17 @@ impl AnvilRuntime {
     ) -> std::result::Result<(NodeId, String, PeerBrowserRpcResponse), String> {
         let (node_id, node_label, is_local) = self.resolve_browser_target_node(target_node).await?;
         let resp = if is_local {
-            self.browser.handle_local_rpc(request).await
+            let local_resp = self.browser.handle_local_rpc(request).await;
+            if let PeerBrowserRpcResponse::HarnessLoginStatus(ref status) = local_resp
+                && (status.verified || status.credentials_present)
+            {
+                let probed = self.refresh_local_platform_capabilities().await;
+                let mut updated = status.clone();
+                updated.ready_harnesses = probed.ready_harnesses;
+                PeerBrowserRpcResponse::HarnessLoginStatus(updated)
+            } else {
+                local_resp
+            }
         } else if let Some(ops) = self.peer_ops() {
             ops.call_peer_browser_rpc(node_id.as_str(), &node_label, request)
                 .await
@@ -9611,16 +9641,17 @@ impl AnvilRuntime {
                 existing.project_id = normalized_project_id;
             }
             if let Some(url) = target_url {
-                existing.target_url = Some(url.to_string());
-                existing.current_url = Some(url.to_string());
+                existing.target_url = Some(redact_sensitive_url(url));
+                existing.current_url = Some(redact_sensitive_url(url));
             }
             if let Some(url) = oauth_url {
-                existing.oauth_url = Some(url.to_string());
+                existing.oauth_url = sanitize_oauth_initiation_url(url);
             }
             if callback_port.is_some() {
                 existing.callback_port = callback_port;
             }
             existing.updated_at = Utc::now();
+            let existing = sanitize_handoff_session(existing);
             self.browser.upsert_handoff(existing.clone()).await;
             let _ = self.emit_event(DaemonEvent::BrowserHandoffUpdated {
                 session: existing.clone(),
@@ -9629,7 +9660,7 @@ impl AnvilRuntime {
         }
 
         let mut cdp_port = None;
-        let mut current_url = launch_url.map(ToString::to_string);
+        let mut current_url = launch_url.map(redact_sensitive_url);
         let mut page_title = None;
         let mut interactive_stream = false;
         let mut resolved_backend = backend;
@@ -9653,8 +9684,8 @@ impl AnvilRuntime {
                 .await
             {
                 cdp_port = Some(port);
-                if url.is_some() {
-                    current_url = url;
+                if let Some(u) = url {
+                    current_url = Some(redact_sensitive_url(&u));
                 }
                 page_title = ptitle;
                 interactive_stream = true;
@@ -9665,7 +9696,7 @@ impl AnvilRuntime {
         }
 
         let now = Utc::now();
-        let session = BrowserHandoffSessionDto {
+        let session = sanitize_handoff_session(BrowserHandoffSessionDto {
             session_id: format!("brw-handoff-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
             node_id,
             node_label,
@@ -9673,24 +9704,361 @@ impl AnvilRuntime {
             backend: resolved_backend,
             title: title.trim().to_string(),
             reason: reason.trim().to_string(),
-            target_url: target_url.map(ToString::to_string),
+            target_url: target_url.map(redact_sensitive_url),
             current_url,
             page_title,
-            oauth_url: oauth_url.map(ToString::to_string),
+            oauth_url: oauth_url.and_then(sanitize_oauth_initiation_url),
             callback_port,
             profile: slug,
             cdp_port,
             interactive_stream,
             status: BrowserHandoffStatus::WaitingForUser,
             completion_note: None,
+            harness: None,
+            auth_provider: None,
+            auth_status: None,
+            device_code: None,
+            auth_error: None,
+            verified_at: None,
             created_at: now,
             updated_at: now,
-        };
+        });
 
         self.browser.upsert_handoff(session.clone()).await;
         let _ = self.emit_event(DaemonEvent::BrowserHandoffUpdated {
             session: session.clone(),
         });
+        Ok(session)
+    }
+
+    /// Start an interactive in-app login / re-auth flow for a coding harness (`codex`, `claude`,
+    /// `pi`, `gemini`, `agy`) on a local or remote peer node, open a Live Browser Handoff session
+    /// pointing at the captured OAuth URL (plus loopback callback relay / device code), and
+    /// automatically verify credentials + clear `AuthError` latches upon completion.
+    pub async fn start_harness_login(
+        &self,
+        req: StartHarnessLoginRequest,
+    ) -> std::result::Result<BrowserHandoffSessionDto, String> {
+        let harness = normalize_auth_harness(&req.harness).ok_or_else(|| {
+            format!(
+                "unsupported harness '{}' (expected one of: codex, claude, pi, gemini, agy)",
+                req.harness
+            )
+        })?;
+        let (node_id, node_label, _is_local) = self
+            .resolve_browser_target_node(req.target_node.as_deref())
+            .await?;
+        let provider = req
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                (harness == "pi").then(|| "google-ai-ultra".to_string())
+            });
+        let slug = req
+            .profile
+            .as_deref()
+            .map(sanitize_profile_slug)
+            .unwrap_or_else(|| format!("auth-{harness}"));
+        let normalized_project_id = req
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "*" && *s != "system_ops")
+            .map(ToString::to_string);
+
+        // Reuse an active in-progress login handoff for the same (node, harness, provider).
+        let existing_active = self.browser.list_handoffs().await.into_iter().find(|s| {
+            s.status == BrowserHandoffStatus::WaitingForUser
+                && s.node_id == node_id
+                && s.harness.as_deref() == Some(harness)
+                && s.auth_provider == provider
+                && s.auth_status.as_deref() != Some("failed")
+        });
+        if let Some(existing) = existing_active
+            && let Ok(updated) = self.verify_browser_handoff_auth(&existing.session_id).await
+            && updated.auth_status.as_deref() != Some("failed")
+        {
+            return Ok(updated);
+        }
+
+        let session_id = format!("brw-auth-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+        let (_, _, start_resp) = self
+            .call_browser_rpc_on_node(
+                Some(node_id.as_str()),
+                PeerBrowserRpcRequest::StartHarnessLogin {
+                    login_id: session_id.clone(),
+                    harness: harness.to_string(),
+                    provider: provider.clone(),
+                    device_auth: req.device_auth,
+                },
+            )
+            .await?;
+
+        let status = match start_resp {
+            PeerBrowserRpcResponse::HarnessLoginStatus(st) => st,
+            PeerBrowserRpcResponse::Error { message } => {
+                return Err(redact_auth_secrets(&message));
+            }
+            other => {
+                return Err(format!("unexpected start harness login response: {other:?}"));
+            }
+        };
+
+        let oauth_url = status
+            .auth_url
+            .as_deref()
+            .and_then(sanitize_oauth_initiation_url);
+        let launch_url = oauth_url.as_deref();
+
+        let mut cdp_port = None;
+        let mut current_url = launch_url.map(redact_sensitive_url);
+        let mut page_title = None;
+        let mut interactive_stream = false;
+        let mut resolved_backend = BrowserBackendKind::Auto;
+
+        if !status.verified
+            && let Ok((_, _, PeerBrowserRpcResponse::ManagedBrowserReady {
+                cdp_port: port,
+                current_url: url,
+                page_title: ptitle,
+                ..
+            })) = self
+                .call_browser_rpc_on_node(
+                    Some(node_id.as_str()),
+                    PeerBrowserRpcRequest::EnsureManagedBrowser {
+                        profile: slug.clone(),
+                        start_url: launch_url.map(ToString::to_string),
+                        viewport_width: 1280,
+                        viewport_height: 800,
+                    },
+                )
+                .await
+        {
+            cdp_port = Some(port);
+            if let Some(u) = url {
+                current_url = Some(redact_sensitive_url(&u));
+            }
+            page_title = ptitle;
+            interactive_stream = true;
+            resolved_backend = BrowserBackendKind::CuaDriver;
+        }
+
+        let display_harness = match harness {
+            "codex" => "Codex",
+            "claude" => "Claude",
+            "pi" => "Pi",
+            "gemini" => "Gemini",
+            "agy" => "Antigravity (agy)",
+            other => other,
+        };
+        let title = if let Some(ref prov) = provider {
+            format!("Sign in to {display_harness} ({prov}) on {node_label}")
+        } else {
+            format!("Sign in to {display_harness} on {node_label}")
+        };
+        let reason = if status.verified {
+            format!("{display_harness} credentials verified on {node_label}.")
+        } else if status.device_code.is_some() {
+            format!("Open the verification URL, enter the one-time device code, and click Verify Auth when done.")
+        } else if interactive_stream {
+            format!("Complete {display_harness} sign-in in the live browser below (or open the OAuth URL externally and relay the callback).")
+        } else if oauth_url.is_some() {
+            format!("No local Chromium on {node_label}; open the OAuth URL in your browser and paste the redirected callback URL (or code#state) below.")
+        } else if let Some(ref err) = status.error {
+            redact_auth_secrets(err)
+        } else {
+            format!("Waiting for {display_harness} login flow on {node_label} to emit an OAuth URL or device code.")
+        };
+
+        let now = Utc::now();
+        let auth_status = if status.verified {
+            "verified"
+        } else if status.error.is_some() && !status.login_active {
+            "failed"
+        } else if oauth_url.is_some() || status.device_code.is_some() || status.callback_port.is_some() {
+            "awaiting_user"
+        } else {
+            "starting"
+        };
+        let handoff_status = if status.verified {
+            BrowserHandoffStatus::Completed
+        } else {
+            BrowserHandoffStatus::WaitingForUser
+        };
+
+        let session = sanitize_handoff_session(BrowserHandoffSessionDto {
+            session_id,
+            node_id,
+            node_label,
+            project_id: normalized_project_id,
+            backend: resolved_backend,
+            title,
+            reason,
+            target_url: launch_url.map(redact_sensitive_url),
+            current_url,
+            page_title,
+            oauth_url,
+            callback_port: status.callback_port,
+            profile: slug,
+            cdp_port,
+            interactive_stream,
+            status: handoff_status,
+            completion_note: status.verified.then(|| {
+                let cleared = if status.cleared_pools.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (cleared auth latch: {})", status.cleared_pools.join(", "))
+                };
+                format!("Credentials verified on login{cleared}")
+            }),
+            harness: Some(harness.to_string()),
+            auth_provider: provider,
+            auth_status: Some(auth_status.to_string()),
+            device_code: status.device_code,
+            auth_error: status.error.as_deref().map(redact_auth_secrets),
+            verified_at: status.verified.then_some(now),
+            created_at: now,
+            updated_at: now,
+        });
+
+        self.browser.upsert_handoff(session.clone()).await;
+        let _ = self.emit_event(DaemonEvent::BrowserHandoffUpdated {
+            session: session.clone(),
+        });
+        if status.verified {
+            self.resolve_pending_replies_for_handoff(&session);
+            let rt_bg = self.clone();
+            tokio::spawn(async move {
+                let _ = rt_bg.inspect_subscription_quotas(true).await;
+            });
+        }
+        Ok(session)
+    }
+
+    /// Poll and verify credentials for an active harness login handoff session, clearing any
+    /// matching `AuthError` latch on the target node and refreshing quota telemetry once verified.
+    pub async fn verify_browser_handoff_auth(
+        &self,
+        session_id: &str,
+    ) -> std::result::Result<BrowserHandoffSessionDto, String> {
+        let mut session = self
+            .browser
+            .get_handoff(session_id)
+            .await
+            .ok_or_else(|| format!("unknown browser handoff session '{session_id}'"))?;
+        let Some(harness) = session.harness.clone() else {
+            return Err("this browser handoff session is not linked to a harness login flow".to_string());
+        };
+        let (_, _, resp) = self
+            .call_browser_rpc_on_node(
+                Some(session.node_id.as_str()),
+                PeerBrowserRpcRequest::CheckHarnessLogin {
+                    login_id: Some(session.session_id.clone()),
+                    harness: harness.clone(),
+                    provider: session.auth_provider.clone(),
+                    verify_and_clear: true,
+                },
+            )
+            .await?;
+        let status = match resp {
+            PeerBrowserRpcResponse::HarnessLoginStatus(st) => st,
+            PeerBrowserRpcResponse::Error { message } => {
+                return Err(redact_auth_secrets(&message));
+            }
+            other => {
+                return Err(format!("unexpected verify harness login response: {other:?}"));
+            }
+        };
+
+        let now = Utc::now();
+        let was_waiting = session.status == BrowserHandoffStatus::WaitingForUser;
+        let prev_status = session.auth_status.clone();
+        let prev_oauth = session.oauth_url.clone();
+        let prev_code = session.device_code.clone();
+        let prev_port = session.callback_port;
+        let prev_err = session.auth_error.clone();
+
+        if status.verified {
+            let cleared = if status.cleared_pools.is_empty() {
+                String::new()
+            } else {
+                format!(" (cleared auth latch: {})", status.cleared_pools.join(", "))
+            };
+            session.status = BrowserHandoffStatus::Completed;
+            session.auth_status = Some("verified".to_string());
+            session.auth_error = None;
+            session.verified_at = Some(now);
+            session.oauth_url = None;
+            session.device_code = None;
+            session.completion_note = Some(format!(
+                "Verified {harness} credentials on {}{cleared}",
+                session.node_label
+            ));
+            session.reason = format!(
+                "{harness} sign-in verified on {}{cleared}. Ready harnesses: {}",
+                session.node_label,
+                if status.ready_harnesses.is_empty() {
+                    "none".to_string()
+                } else {
+                    status.ready_harnesses.join(", ")
+                }
+            );
+        } else {
+            if let Some(url) = status.auth_url.as_deref().and_then(sanitize_oauth_initiation_url) {
+                session.oauth_url = Some(url);
+            }
+            if status.callback_port.is_some() {
+                session.callback_port = status.callback_port;
+            }
+            if status.device_code.is_some() {
+                session.device_code = status.device_code;
+            }
+            if let Some(ref err) = status.error {
+                session.auth_error = Some(redact_auth_secrets(err));
+            }
+            session.auth_status = Some(if !status.login_active && status.error.is_some() {
+                "failed".to_string()
+            } else if session.oauth_url.is_some()
+                || session.device_code.is_some()
+                || session.callback_port.is_some()
+            {
+                "awaiting_user".to_string()
+            } else {
+                "starting".to_string()
+            });
+        }
+
+        session.updated_at = now;
+        let session = sanitize_handoff_session(session);
+        self.browser.upsert_handoff(session.clone()).await;
+
+        let changed = session.status == BrowserHandoffStatus::Completed && was_waiting
+            || session.auth_status != prev_status
+            || session.oauth_url != prev_oauth
+            || session.device_code != prev_code
+            || session.callback_port != prev_port
+            || session.auth_error != prev_err;
+        if changed {
+            let _ = self.emit_event(DaemonEvent::BrowserHandoffUpdated {
+                session: session.clone(),
+            });
+        }
+        if status.verified && was_waiting {
+            self.resolve_pending_replies_for_handoff(&session);
+            // Only clear local Leader auth latches when login actually ran on this node.
+            if session.node_id == self.identity.node_id {
+                for pool in auth_pools_for_harness(&harness, session.auth_provider.as_deref()) {
+                    anvil_cli_runtime::clear_provider_auth_error_only(pool);
+                }
+            }
+            let rt_bg = self.clone();
+            tokio::spawn(async move {
+                let _ = rt_bg.inspect_subscription_quotas(true).await;
+            });
+        }
         Ok(session)
     }
 
@@ -9723,15 +10091,32 @@ impl AnvilRuntime {
             .await?;
         match resp {
             PeerBrowserRpcResponse::Frame(mut frame) => {
+                frame.current_url = frame.current_url.map(|u| redact_sensitive_url(&u));
                 frame.status = session.status;
+                let hit_loopback = frame.current_url.as_deref().is_some_and(|u| {
+                    let lc = u.to_ascii_lowercase();
+                    lc.starts_with("http://localhost")
+                        || lc.starts_with("http://127.0.0.1")
+                        || lc.starts_with("http://[::1]")
+                });
+                let stale_check = Utc::now().signed_duration_since(session.updated_at)
+                    >= chrono::Duration::seconds(3);
                 if frame.current_url != session.current_url || frame.page_title != session.page_title
                 {
-                    let mut updated = session;
+                    let mut updated = session.clone();
                     updated.current_url = frame.current_url.clone();
                     updated.page_title = frame.page_title.clone();
                     updated.interactive_stream = true;
                     updated.updated_at = Utc::now();
-                    self.browser.upsert_handoff(updated).await;
+                    self.browser.upsert_handoff(sanitize_handoff_session(updated)).await;
+                }
+                if session.harness.is_some()
+                    && session.status == BrowserHandoffStatus::WaitingForUser
+                    && (hit_loopback || stale_check)
+                {
+                    if let Ok(verified) = self.verify_browser_handoff_auth(&session.session_id).await {
+                        frame.status = verified.status;
+                    }
                 }
                 Ok(frame)
             }
@@ -9767,13 +10152,14 @@ impl AnvilRuntime {
             .await?;
         match resp {
             PeerBrowserRpcResponse::Frame(mut frame) => {
+                frame.current_url = frame.current_url.map(|u| redact_sensitive_url(&u));
                 frame.status = session.status;
                 let mut updated = session;
                 updated.current_url = frame.current_url.clone();
                 updated.page_title = frame.page_title.clone();
                 updated.interactive_stream = true;
                 updated.updated_at = Utc::now();
-                self.browser.upsert_handoff(updated).await;
+                self.browser.upsert_handoff(sanitize_handoff_session(updated)).await;
                 Ok(frame)
             }
             PeerBrowserRpcResponse::Error { message } => Err(message),
@@ -9796,18 +10182,82 @@ impl AnvilRuntime {
                 "browser handoff session '{session_id}' is closed and cannot relay OAuth callbacks"
             ));
         }
-        let normalized_url = crate::browser::resolve_oauth_callback_input(
-            callback_url,
+        let raw_trimmed = callback_url.trim();
+        let resolved_res = crate::browser::resolve_oauth_callback_input(
+            raw_trimmed,
             session.oauth_url.as_deref(),
             session.callback_port,
-        )?;
-        let msg = self
-            .relay_direct_oauth_callback(
-                Some(session.node_id.as_str()),
-                &normalized_url,
-                session.callback_port,
-            )
-            .await?;
+        );
+        let msg = match resolved_res {
+            Ok(normalized_url) => match self
+                .relay_direct_oauth_callback(
+                    Some(session.node_id.as_str()),
+                    &normalized_url,
+                    session.callback_port,
+                )
+                .await
+            {
+                Ok(ok_msg) => ok_msg,
+                Err(relay_err)
+                    if session.harness.is_some()
+                        && !raw_trimmed.to_ascii_lowercase().starts_with("http://")
+                        && !raw_trimmed.to_ascii_lowercase().starts_with("https://") =>
+                {
+                    let (_, node_label, resp) = self
+                        .call_browser_rpc_on_node(
+                            Some(session.node_id.as_str()),
+                            PeerBrowserRpcRequest::DeliverHarnessLoginInput {
+                                login_id: session.session_id.clone(),
+                                text: raw_trimmed.to_string(),
+                            },
+                        )
+                        .await?;
+                    match resp {
+                        PeerBrowserRpcResponse::Ack { .. } => {
+                            format!("Delivered pasted authorization code to active login session on '{node_label}'.")
+                        }
+                        PeerBrowserRpcResponse::Error { .. } => return Err(relay_err),
+                        _ => return Err(relay_err),
+                    }
+                }
+                Err(relay_err) => return Err(relay_err),
+            },
+            Err(parse_err)
+                if session.harness.is_some()
+                    && !raw_trimmed.is_empty()
+                    && !raw_trimmed.to_ascii_lowercase().starts_with("http://")
+                    && !raw_trimmed.to_ascii_lowercase().starts_with("https://")
+                    && !raw_trimmed.chars().any(char::is_whitespace) =>
+            {
+                let (_, node_label, resp) = self
+                    .call_browser_rpc_on_node(
+                        Some(session.node_id.as_str()),
+                        PeerBrowserRpcRequest::DeliverHarnessLoginInput {
+                            login_id: session.session_id.clone(),
+                            text: raw_trimmed.to_string(),
+                        },
+                    )
+                    .await?;
+                match resp {
+                    PeerBrowserRpcResponse::Ack { .. } => {
+                        format!("Delivered pasted authorization code to active login session on '{node_label}'.")
+                    }
+                    PeerBrowserRpcResponse::Error { message } => {
+                        return Err(redact_auth_secrets(&message));
+                    }
+                    _ => return Err(redact_auth_secrets(&parse_err)),
+                }
+            }
+            Err(parse_err) => return Err(redact_auth_secrets(&parse_err)),
+        };
+        if session.harness.is_some() {
+            let rt_verify = self.clone();
+            let sid = session.session_id.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+                let _ = rt_verify.verify_browser_handoff_auth(&sid).await;
+            });
+        }
         Ok(msg)
     }
 
@@ -9831,15 +10281,19 @@ impl AnvilRuntime {
                 status_code,
                 target_url,
                 body_excerpt,
-            } => Ok(format!(
-                "Relayed OAuth callback to '{node_label}' ({target_url}) -> HTTP {status_code}: {}",
-                if body_excerpt.trim().is_empty() {
-                    "(empty body)".to_string()
-                } else {
-                    body_excerpt.trim().to_string()
-                }
-            )),
-            PeerBrowserRpcResponse::Error { message } => Err(message),
+            } => {
+                let safe_url = redact_sensitive_url(&target_url);
+                let safe_excerpt = redact_auth_secrets(body_excerpt.trim());
+                Ok(format!(
+                    "Relayed OAuth callback to '{node_label}' ({safe_url}) -> HTTP {status_code}: {}",
+                    if safe_excerpt.is_empty() {
+                        "(empty body)".to_string()
+                    } else {
+                        safe_excerpt
+                    }
+                ))
+            }
+            PeerBrowserRpcResponse::Error { message } => Err(redact_auth_secrets(&message)),
             other => Err(format!("unexpected OAuth relay response: {other:?}")),
         }
     }
@@ -9880,9 +10334,18 @@ impl AnvilRuntime {
             .get_handoff(session_id)
             .await
             .ok_or_else(|| format!("unknown browser handoff session '{session_id}'"))?;
+        if session.harness.is_some()
+            && let Ok(verified) = self.verify_browser_handoff_auth(session_id).await
+            && verified.status == BrowserHandoffStatus::Completed
+        {
+            return Ok(verified);
+        }
         session.status = BrowserHandoffStatus::Completed;
-        session.completion_note = note;
+        session.completion_note = note.map(|n| redact_auth_secrets(&n));
+        session.oauth_url = None;
+        session.device_code = None;
         session.updated_at = Utc::now();
+        let session = sanitize_handoff_session(session);
         self.browser.upsert_handoff(session.clone()).await;
         let _ = self.emit_event(DaemonEvent::BrowserHandoffUpdated {
             session: session.clone(),
@@ -9900,8 +10363,21 @@ impl AnvilRuntime {
             .get_handoff(session_id)
             .await
             .ok_or_else(|| format!("unknown browser handoff session '{session_id}'"))?;
+        if session.harness.is_some() {
+            let _ = self
+                .call_browser_rpc_on_node(
+                    Some(session.node_id.as_str()),
+                    PeerBrowserRpcRequest::CancelHarnessLogin {
+                        login_id: session.session_id.clone(),
+                    },
+                )
+                .await;
+        }
         session.status = BrowserHandoffStatus::Closed;
+        session.oauth_url = None;
+        session.device_code = None;
         session.updated_at = Utc::now();
+        let session = sanitize_handoff_session(session);
         self.browser.upsert_handoff(session.clone()).await;
         let _ = self.emit_event(DaemonEvent::BrowserHandoffUpdated {
             session: session.clone(),
@@ -13554,6 +14030,8 @@ impl AnvilRuntime {
             | ClientRequest::RelayBrowserOAuthCallback { .. }
             | ClientRequest::CompleteBrowserHandoff { .. }
             | ClientRequest::CloseBrowserHandoff { .. }
+            | ClientRequest::StartHarnessLogin { .. }
+            | ClientRequest::VerifyBrowserHandoffAuth { .. }
             | ClientRequest::SendMessage { .. }
             | ClientRequest::RetryMessageProcessing { .. }
             | ClientRequest::FlushBurst
@@ -14011,6 +14489,30 @@ impl AnvilRuntime {
             }
             ClientRequest::CloseBrowserHandoff { session_id } => {
                 match self.close_browser_handoff(&session_id).await {
+                    Ok(session) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::BrowserHandoff(session),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::NotFound, err),
+                    ),
+                }
+            }
+            ClientRequest::StartHarnessLogin { request } => {
+                match self.start_harness_login(request).await {
+                    Ok(session) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::BrowserHandoff(session),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::InvalidRequest, err),
+                    ),
+                }
+            }
+            ClientRequest::VerifyBrowserHandoffAuth { session_id } => {
+                match self.verify_browser_handoff_auth(&session_id).await {
                     Ok(session) => DaemonWireFrame::ok(
                         req_id,
                         ClientResponsePayload::BrowserHandoff(session),
@@ -26669,6 +27171,8 @@ pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
         | ClientRequest::RelayBrowserOAuthCallback { .. }
         | ClientRequest::CompleteBrowserHandoff { .. }
         | ClientRequest::CloseBrowserHandoff { .. }
+        | ClientRequest::StartHarnessLogin { .. }
+        | ClientRequest::VerifyBrowserHandoffAuth { .. }
         | ClientRequest::SyncProjectWorkspace { .. }
         | ClientRequest::ResolveWorkspaceSyncConflict { .. }
         | ClientRequest::PromoteReplicaForRecovery { .. }
@@ -26796,6 +27300,8 @@ pub fn request_requires_leader(req: &ClientRequest) -> bool {
             | ClientRequest::RelayBrowserOAuthCallback { .. }
             | ClientRequest::CompleteBrowserHandoff { .. }
             | ClientRequest::CloseBrowserHandoff { .. }
+            | ClientRequest::StartHarnessLogin { .. }
+            | ClientRequest::VerifyBrowserHandoffAuth { .. }
             | ClientRequest::PublishOutbound { .. }
             | ClientRequest::FlushOutbound
             | ClientRequest::ResolvePendingReply { .. }
@@ -29407,6 +29913,12 @@ mod builder_error_tests {
             interactive_stream: true,
             status: BrowserHandoffStatus::WaitingForUser,
             completion_note: None,
+            harness: None,
+            auth_provider: None,
+            auth_status: None,
+            device_code: None,
+            auth_error: None,
+            verified_at: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
@@ -30157,6 +30669,12 @@ mod builder_error_tests {
                 cdp_port: None,
                 interactive_stream: true,
                 completion_note: None,
+                harness: None,
+                auth_provider: None,
+                auth_status: None,
+                device_code: None,
+                auth_error: None,
+                verified_at: None,
                 created_at: Utc::now(),
                 updated_at: Utc::now(),
             })

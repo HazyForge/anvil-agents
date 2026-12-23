@@ -24,7 +24,8 @@ pub use codex_oauth::{
 };
 pub use exhaustion::{
     ExhaustionSeverity, ProviderExhaustionRecord, classify_provider_auth_error,
-    classify_quota_exhaustion_error, clear_provider_quota_exhausted,
+    classify_quota_exhaustion_error, clear_provider_auth_error_only,
+    clear_provider_auth_error_only_at, clear_provider_quota_exhausted,
     clear_provider_quota_exhausted_at, credential_stamp_for_path, credential_watch_path_for_pool,
     default_provider_exhaustion_path, get_provider_quota_exhausted,
     get_provider_quota_exhausted_at, list_exhausted_provider_pools,

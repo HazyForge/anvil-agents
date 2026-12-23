@@ -279,11 +279,88 @@ where
         ready.insert("pi".to_string());
     }
 
+    if has_bin("ANVIL_GEMINI_BIN", "gemini")
+        && (has_env("GEMINI_API_KEY")
+            || has_env("GOOGLE_API_KEY")
+            || home.is_some_and(has_gemini_local_credentials))
+    {
+        ready.insert("gemini".to_string());
+    }
+
     if !ready.is_empty() {
         ready.insert("master".to_string());
     }
 
     ready.into_iter().collect()
+}
+
+/// Canonical check for whether a coding harness (`codex`, `claude`, `pi`, `gemini`, `agy`) has
+/// non-empty local auth credentials or API keys on this machine (zero network calls).
+pub fn has_local_credentials_for_harness(harness: &str) -> bool {
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let codex_home = std::env::var_os("CODEX_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let has_env = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+    };
+    match anvil_protocol::normalize_auth_harness(harness) {
+        Some("codex") => {
+            has_env("OPENAI_API_KEY")
+                || home
+                    .as_deref()
+                    .is_some_and(|h| has_codex_local_credentials(h, codex_home.as_deref()))
+        }
+        Some("claude") => {
+            has_env("ANTHROPIC_API_KEY")
+                || has_env("CLAUDE_CODE_OAUTH_TOKEN")
+                || home.as_deref().is_some_and(has_claude_local_credentials)
+        }
+        Some("pi") => {
+            has_env("OPENAI_API_KEY")
+                || has_env("ANTHROPIC_API_KEY")
+                || has_env("GEMINI_API_KEY")
+                || home.as_deref().is_some_and(has_pi_local_credentials)
+        }
+        Some("gemini") => {
+            has_env("GEMINI_API_KEY")
+                || has_env("GOOGLE_API_KEY")
+                || home.as_deref().is_some_and(has_gemini_local_credentials)
+        }
+        Some("agy") => {
+            has_env("GEMINI_API_KEY")
+                || has_env("GOOGLE_API_KEY")
+                || home.as_deref().is_some_and(has_agy_local_credentials)
+        }
+        _ => false,
+    }
+}
+
+/// Canonical credential file path watched to detect whether an in-app login flow updated disk state.
+pub fn credential_stamp_for_harness(harness: &str) -> Option<String> {
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)?;
+    let path = match anvil_protocol::normalize_auth_harness(harness) {
+        Some("codex") => anvil_cli_runtime::resolve_codex_auth_path(None)?,
+        Some("claude") => home.join(".claude").join(".credentials.json"),
+        Some("pi") => home.join(".pi").join("agent").join("auth.json"),
+        Some("gemini") => home.join(".gemini").join("oauth_creds.json"),
+        Some("agy") => {
+            let p1 = home.join(".gemini").join("jetski-standalone-oauth-token");
+            if p1.exists() {
+                p1
+            } else {
+                home.join(".gemini").join("oauth_creds.json")
+            }
+        }
+        _ => return None,
+    };
+    anvil_cli_runtime::credential_stamp_for_path(&path)
 }
 
 fn has_nonempty_str(val: &serde_json::Value, key: &str) -> bool {
@@ -305,6 +382,13 @@ fn has_claude_local_credentials(home: &Path) -> bool {
     };
     val.get("claudeAiOauth")
         .is_some_and(|oauth| has_nonempty_str(oauth, "accessToken"))
+}
+
+fn has_gemini_local_credentials(home: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(home.join(".gemini").join("oauth_creds.json")) else {
+        return false;
+    };
+    !raw.trim().is_empty()
 }
 
 fn has_agy_local_credentials(home: &Path) -> bool {
@@ -778,6 +862,16 @@ mod tests {
         let none_ready =
             probe_local_ready_harnesses_with(Some(&root), None, |_, _| false, |_| false);
         assert!(none_ready.is_empty());
+
+        // Gemini CLI becomes ready when binary + ~/.gemini/oauth_creds.json exist.
+        std::fs::write(root.join(".gemini/oauth_creds.json"), r#"{"access_token":"g"}"#).unwrap();
+        let with_gemini = probe_local_ready_harnesses_with(
+            Some(&root),
+            None,
+            |_env, bin| bin == "gemini",
+            |_env| false,
+        );
+        assert_eq!(with_gemini, vec!["gemini", "master"]);
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -326,8 +326,23 @@ export interface BrowserHandoffSessionDto {
   cdp_port?: number | null;
   interactive_stream: boolean;
   completion_note?: string | null;
+  harness?: string | null;
+  auth_provider?: string | null;
+  auth_status?: string | null;
+  device_code?: string | null;
+  auth_error?: string | null;
+  verified_at?: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface StartHarnessLoginRequest {
+  harness: string;
+  target_node?: string | null;
+  provider?: string | null;
+  device_auth?: boolean;
+  project_id?: string | null;
+  profile?: string | null;
 }
 
 export interface BrowserHandoffFrameDto {
@@ -497,6 +512,7 @@ export interface SubscriptionQuotaDto {
   account?: string | null;
   plan?: string | null;
   source_node: string;
+  pool_note?: string | null;
   error?: string | null;
   windows?: QuotaWindowDto[];
   fetched_at: string;

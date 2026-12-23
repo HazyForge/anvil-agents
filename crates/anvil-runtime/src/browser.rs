@@ -22,7 +22,7 @@ use std::time::Duration;
 use anvil_protocol::{
     BrowserHandoffFrameDto, BrowserHandoffInput, BrowserHandoffSessionDto, BrowserHandoffStatus,
     BrowserNodeStatusDto, BrowserStackInstallRequest, NodeId, PeerBrowserRpcRequest,
-    PeerBrowserRpcResponse, RemoteMcpToolSpec,
+    PeerBrowserRpcResponse, RemoteMcpToolSpec, redact_auth_secrets, redact_sensitive_url,
 };
 use async_trait::async_trait;
 use chrono::Utc;
@@ -550,6 +550,7 @@ pub struct BrowserRuntimeManager {
     managed: Arc<Mutex<HashMap<String, ManagedBrowserProcess>>>,
     cua_clients: Arc<Mutex<HashMap<String, Arc<McpClient>>>>,
     handoffs: Arc<Mutex<HashMap<String, BrowserHandoffSessionDto>>>,
+    logins: crate::harness_auth::HarnessLoginManager,
 }
 
 impl BrowserRuntimeManager {
@@ -559,6 +560,11 @@ impl BrowserRuntimeManager {
             .timeout(Duration::from_secs(10))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
+        let logins = crate::harness_auth::HarnessLoginManager::new(
+            node_id.clone(),
+            node_label.clone(),
+            data_dir.clone(),
+        );
         Self {
             node_id,
             node_label,
@@ -567,11 +573,13 @@ impl BrowserRuntimeManager {
             managed: Arc::new(Mutex::new(HashMap::new())),
             cua_clients: Arc::new(Mutex::new(HashMap::new())),
             handoffs: Arc::new(Mutex::new(HashMap::new())),
+            logins,
         }
     }
 
-    /// Stop and reap all managed Chromium + Xvfb process groups and clear CUA clients on shutdown (`M10`).
+    /// Stop and reap all managed Chromium + Xvfb process groups, active harness logins, and CUA clients on shutdown (`M10`).
     pub async fn shutdown_all(&self) {
+        self.logins.shutdown_all().await;
         let procs: Vec<ManagedBrowserProcess> = {
             let mut guard = self.managed.lock().await;
             guard.drain().map(|(_, p)| p).collect()
@@ -738,6 +746,61 @@ impl BrowserRuntimeManager {
                 }
                 PeerBrowserRpcResponse::Ack {
                     message: format!("Stopped managed browser profile '{slug}'"),
+                }
+            }
+            PeerBrowserRpcRequest::StartHarnessLogin {
+                login_id,
+                harness,
+                provider,
+                device_auth,
+            } => match self
+                .logins
+                .start_login(&login_id, &harness, provider.as_deref(), device_auth)
+                .await
+            {
+                Ok(res) => PeerBrowserRpcResponse::HarnessLoginStatus(res),
+                Err(message) => PeerBrowserRpcResponse::Error {
+                    message: redact_auth_secrets(&message),
+                },
+            },
+            PeerBrowserRpcRequest::CheckHarnessLogin {
+                login_id,
+                harness,
+                provider,
+                verify_and_clear,
+            } => match self
+                .logins
+                .check_login(
+                    login_id.as_deref(),
+                    &harness,
+                    provider.as_deref(),
+                    verify_and_clear,
+                )
+                .await
+            {
+                Ok(res) => PeerBrowserRpcResponse::HarnessLoginStatus(res),
+                Err(message) => PeerBrowserRpcResponse::Error {
+                    message: redact_auth_secrets(&message),
+                },
+            },
+            PeerBrowserRpcRequest::DeliverHarnessLoginInput { login_id, text } => {
+                match self.logins.deliver_input(&login_id, &text).await {
+                    Ok(()) => PeerBrowserRpcResponse::Ack {
+                        message: "Delivered authorization input to active login session".to_string(),
+                    },
+                    Err(message) => PeerBrowserRpcResponse::Error {
+                        message: redact_auth_secrets(&message),
+                    },
+                }
+            }
+            PeerBrowserRpcRequest::CancelHarnessLogin { login_id } => {
+                let cancelled = self.logins.cancel_login(&login_id).await;
+                PeerBrowserRpcResponse::Ack {
+                    message: if cancelled {
+                        "Cancelled active harness login session".to_string()
+                    } else {
+                        "No active harness login session to cancel".to_string()
+                    },
                 }
             }
         }
@@ -1220,7 +1283,7 @@ impl BrowserRuntimeManager {
                 .get("url")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
+                .map(redact_sensitive_url);
             page_title = parsed
                 .get("title")
                 .and_then(Value::as_str)
@@ -1840,18 +1903,24 @@ impl BrowserRuntimeManager {
         expected_port: Option<u16>,
     ) -> std::result::Result<PeerBrowserRpcResponse, String> {
         let target_url = validate_loopback_oauth_callback(callback_url, expected_port)?;
+        let safe_target_url = redact_sensitive_url(&target_url);
         let resp = self
             .http
             .get(&target_url)
             .send()
             .await
-            .map_err(|e| format!("failed delivering OAuth callback to {target_url}: {e}"))?;
+            .map_err(|e| {
+                format!(
+                    "failed delivering OAuth callback to {safe_target_url}: {}",
+                    redact_auth_secrets(&e.to_string())
+                )
+            })?;
         let status_code = resp.status().as_u16();
         let body = resp.text().await.unwrap_or_default();
-        let body_excerpt: String = body.chars().take(400).collect();
+        let body_excerpt: String = redact_auth_secrets(&body).chars().take(400).collect();
         Ok(PeerBrowserRpcResponse::OAuthCallbackRelayed {
             status_code,
-            target_url,
+            target_url: safe_target_url,
             body_excerpt,
         })
     }
@@ -1865,7 +1934,7 @@ pub fn validate_loopback_oauth_callback(
 ) -> std::result::Result<String, String> {
     let trimmed = raw.trim();
     let parsed = reqwest::Url::parse(trimmed)
-        .map_err(|e| format!("invalid OAuth callback URL '{trimmed}': {e}"))?;
+        .map_err(|e| format!("invalid OAuth callback URL: {e}"))?;
     if parsed.scheme() != "http" {
         return Err(format!(
             "OAuth callback relay only allows loopback http:// URLs (got '{}://')",

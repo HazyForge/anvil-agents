@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anvil_protocol::{
-    BrowserHandoffFrameDto, BrowserHandoffInput, ChatArchiveSearchHitDto, ChatAsideAnchorDto,
+    BrowserHandoffFrameDto, BrowserHandoffInput, BrowserHandoffSessionDto,
+    ChatArchiveSearchHitDto, ChatAsideAnchorDto,
     ChatAsideThreadDto, ChatStackSummaryDto,
     ClientRequest, ClientResponsePayload, ClientSurface, ContextCompositionReportDto, DaemonEvent,
     DaemonWireFrame, DiscoveredMeshPeer, ExecutionInboxDto, GlobalGoalDto, GlobalPauseStateDto,
@@ -14,7 +15,8 @@ use anvil_protocol::{
     GoalDirectorOverviewDto, GoalDispatchDto, InterAgentMessageDto, InterAgentRouteRequestDto,
     InterventionActionDto, PeerFsDiffResponse,
     PeerFsTreeResponse, QuestionAnswerDto, QuestionPromptDto, ReconciliationStrategy,
-    ResolveProductSpecChangeRequestDto, StageProductSpecChangeRequestDto, SystemPromptCatalogDto,
+    ResolveProductSpecChangeRequestDto, StageProductSpecChangeRequestDto, StartHarnessLoginRequest,
+    SystemPromptCatalogDto,
     WorkspaceSyncResolution,
 };
 use chrono::Utc;
@@ -1789,6 +1791,81 @@ impl DesktopEngine {
         }
     }
 
+    pub async fn start_harness_login(
+        &self,
+        app: &AppHandle,
+        request: StartHarnessLoginRequest,
+    ) -> Result<BrowserHandoffSessionDto, String> {
+        let conn = self.active_connection()?;
+        let session = transport::start_harness_login(
+            &self.http,
+            &conn.base_url,
+            conn.bearer_token.as_deref(),
+            request,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        self.store
+            .lock()
+            .unwrap()
+            .upsert_browser_handoff(session.clone());
+        if session.auth_status.as_deref() == Some("verified")
+            && let Ok(q) =
+                transport::fetch_quotas(&self.http, &conn.base_url, conn.bearer_token.as_deref(), true)
+                    .await
+        {
+            self.store.lock().unwrap().quotas = Some(q);
+        }
+        self.emit_and_sync_tray(app);
+        Ok(session)
+    }
+
+    pub async fn verify_handoff_auth(
+        &self,
+        app: &AppHandle,
+        session_id: String,
+    ) -> Result<BrowserHandoffSessionDto, String> {
+        let conn = self.active_connection()?;
+        match transport::verify_handoff_auth(
+            &self.http,
+            &conn.base_url,
+            conn.bearer_token.as_deref(),
+            session_id.clone(),
+        )
+        .await
+        {
+            Ok(session) => {
+                let verified = session.auth_status.as_deref() == Some("verified");
+                self.store
+                    .lock()
+                    .unwrap()
+                    .upsert_browser_handoff(session.clone());
+                if verified
+                    && let Ok(q) = transport::fetch_quotas(
+                        &self.http,
+                        &conn.base_url,
+                        conn.bearer_token.as_deref(),
+                        true,
+                    )
+                    .await
+                {
+                    self.store.lock().unwrap().quotas = Some(q);
+                }
+                self.emit_and_sync_tray(app);
+                Ok(session)
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                if is_unknown_handoff_error(&msg)
+                    && self.store.lock().unwrap().remove_browser_handoff(&session_id)
+                {
+                    self.emit_and_sync_tray(app);
+                }
+                Err(msg)
+            }
+        }
+    }
+
     pub async fn complete_handoff(
         &self,
         app: &AppHandle,
@@ -1809,8 +1886,20 @@ impl DesktopEngine {
         .await
         {
             Ok(ClientResponsePayload::BrowserHandoff(session)) => {
+                let is_verified = session.auth_status.as_deref() == Some("verified");
                 self.store.lock().unwrap().upsert_browser_handoff(session);
                 let _ = self.refresh_execution_inbox_inner(&conn).await;
+                if is_verified
+                    && let Ok(q) = transport::fetch_quotas(
+                        &self.http,
+                        &conn.base_url,
+                        conn.bearer_token.as_deref(),
+                        true,
+                    )
+                    .await
+                {
+                    self.store.lock().unwrap().quotas = Some(q);
+                }
                 self.emit_and_sync_tray(app);
             }
             Ok(_) => {}

@@ -111,6 +111,8 @@ pub fn run() {
             commands::relay_handoff_oauth,
             commands::complete_handoff,
             commands::close_handoff,
+            commands::start_harness_login,
+            commands::verify_handoff_auth,
             commands::inspect_workspace_tree,
             commands::inspect_workspace_file_diff,
             commands::inspect_context_composition,

@@ -126,6 +126,7 @@ final class ChatStore {
 
     @ObservationIgnored let guidelines: GuidelinesStore
     @ObservationIgnored let globalPause = GlobalPauseStore()
+    @ObservationIgnored let browserHandoff = BrowserHandoffStore()
     @ObservationIgnored private let core: AnvilMobileClient
     @ObservationIgnored private var observerBridge: ObserverBridge?
     @ObservationIgnored private var stateEpoch: UInt64 = 0
@@ -1198,6 +1199,7 @@ final class ChatStore {
         showPushSettingsSheet = false
         guidelines.reset()
         globalPause.reset()
+        browserHandoff.reset()
         selectedTab = .chat
         isPaired = false
         pairingError = nil
@@ -1225,16 +1227,23 @@ final class ChatStore {
             syncCurrentDevicePushTokenIfReady()
             guidelines.onConnected(isTabActive: selectedTab == .guidelines)
             if let saved = KeychainStore.load() {
+                let targetBase = snapshot.serverUrl.isEmpty ? saved.baseURL : snapshot.serverUrl
                 globalPause.connect(
-                    baseURL: snapshot.serverUrl.isEmpty ? saved.baseURL : snapshot.serverUrl,
+                    baseURL: targetBase,
+                    bearerToken: saved.bearerToken
+                )
+                browserHandoff.connect(
+                    baseURL: targetBase,
                     bearerToken: saved.bearerToken
                 )
             }
         } else if lostConnection {
             globalPause.disconnect()
+            browserHandoff.disconnect()
         } else if runtimeSwitched && snapshot.connectionPhase == .connected {
             // Switching profile or resetting the runtime can change the pause without an event.
             Task { await globalPause.refresh() }
+            Task { await browserHandoff.refreshAll() }
         }
         if activeProfileId != snapshot.activeProfileId {
             activeProfileId = snapshot.activeProfileId

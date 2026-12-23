@@ -9,7 +9,8 @@ use anvil_protocol::{
     ClusterStatus, ContextCompositionReportDto, DaemonHealthDto, DaemonWireFrame,
     DiscoveredMeshPeer, EventCursor, ExecutionInboxDto, GoalDirectorOverviewDto, PROTOCOL_VERSION,
     PeerFsDiffResponse, PeerFsTreeResponse, PendingReplyItem, ProfileCatalogDto,
-    ProjectOverviewDto, SubscriptionQuotasSnapshot, SubscriptionTopic, SystemPromptCatalogDto,
+    ProjectOverviewDto, StartHarnessLoginRequest, SubscriptionQuotasSnapshot, SubscriptionTopic,
+    SystemPromptCatalogDto,
     WireErrorCode,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -761,6 +762,50 @@ pub async fn dispatch_handoff_input(
         ClientResponsePayload::BrowserHandoffFrame(frame) => Ok(frame),
         other => Err(TransportError::Protocol(format!(
             "Unexpected handoff input payload: {other:?}"
+        ))),
+    }
+}
+
+pub async fn start_harness_login(
+    http: &reqwest::Client,
+    base_url: &str,
+    token: Option<&str>,
+    request: StartHarnessLoginRequest,
+) -> Result<BrowserHandoffSessionDto, TransportError> {
+    match call_rpc(
+        http,
+        base_url,
+        token,
+        ClientRequest::StartHarnessLogin { request },
+        None,
+    )
+    .await?
+    {
+        ClientResponsePayload::BrowserHandoff(session) => Ok(session),
+        other => Err(TransportError::Protocol(format!(
+            "Unexpected start harness login payload: {other:?}"
+        ))),
+    }
+}
+
+pub async fn verify_handoff_auth(
+    http: &reqwest::Client,
+    base_url: &str,
+    token: Option<&str>,
+    session_id: String,
+) -> Result<BrowserHandoffSessionDto, TransportError> {
+    match call_rpc(
+        http,
+        base_url,
+        token,
+        ClientRequest::VerifyBrowserHandoffAuth { session_id },
+        None,
+    )
+    .await?
+    {
+        ClientResponsePayload::BrowserHandoff(session) => Ok(session),
+        other => Err(TransportError::Protocol(format!(
+            "Unexpected verify handoff auth payload: {other:?}"
         ))),
     }
 }

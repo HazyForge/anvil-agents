@@ -505,8 +505,24 @@ export const App: React.FC = () => {
       />
 
       <BrowserHandoffModal
-        session={activeHandoff}
+        session={
+          activeHandoff
+            ? snapshot.browser_handoffs.find(
+                (h) => h.session_id === activeHandoff.session_id
+              ) ?? activeHandoff
+            : null
+        }
         onClose={() => setActiveHandoff(null)}
+        onSessionUpdated={(updated) => {
+          setActiveHandoff(updated);
+          setSnapshot((prev) => ({
+            ...prev,
+            browser_handoffs: [
+              updated,
+              ...prev.browser_handoffs.filter((h) => h.session_id !== updated.session_id),
+            ],
+          }));
+        }}
         onComplete={async (id) => {
           const next = await desktopApi.completeHandoff(id);
           setSnapshot(next);
@@ -524,6 +540,10 @@ export const App: React.FC = () => {
         onRefresh={async () => {
           const next = await desktopApi.refreshTelemetry(true);
           setSnapshot(next);
+        }}
+        onStartHarnessLogin={async (req) => {
+          const session = await desktopApi.startHarnessLogin(req);
+          setActiveHandoff(session);
         }}
         onClose={() => setQuotasOpen(false)}
       />

@@ -15,7 +15,8 @@ use anvil_protocol::{
     OpsCodeExecRequest, OpsPolicySummary, PROTOCOL_VERSION, PairedDeviceDto, PairingCodeDto,
     PeerFsDiffResponse, PeerFsTreeResponse, PendingReplyItem, ProfileCatalogDto, ProfileSeedMode,
     ProjectOverviewDto, QuestionAnswerDto, QuestionPromptDto, ReconciliationStrategy,
-    RuntimeProfileDto, RuntimeSnapshotDto, SubscriptionQuotasSnapshot, SubscriptionTopic,
+    RuntimeProfileDto, RuntimeSnapshotDto, StartHarnessLoginRequest, SubscriptionQuotasSnapshot,
+    SubscriptionTopic,
     VoiceBriefingAgendaDto, VoiceCallChannel, VoiceCallRecordDto, VoiceConfigDto,
     VoiceConfigUpdateDto, VoiceProviderKind, VoiceSessionBootstrapDto, VoiceToolExecResponseDto,
     WireError, WireErrorCode, WorkspaceSyncConflictDto, WorkspaceSyncResolution,
@@ -109,6 +110,8 @@ pub fn request_http_timeout(req: &ClientRequest) -> Option<Duration> {
         ClientRequest::CaptureBrowserHandoffFrame { .. }
         | ClientRequest::DispatchBrowserHandoffInput { .. }
         | ClientRequest::RelayBrowserOAuthCallback { .. }
+        | ClientRequest::StartHarnessLogin { .. }
+        | ClientRequest::VerifyBrowserHandoffAuth { .. }
         | ClientRequest::CreateProfile { .. }
         | ClientRequest::SwitchProfile { .. }
         | ClientRequest::CaptureSnapshot { .. }
@@ -1769,6 +1772,40 @@ impl DaemonClient {
             ClientRequest::CloseBrowserHandoff { session_id: session_id.to_string() },
             None,
             "close handoff",
+            true,
+            |p| match p {
+                ClientResponsePayload::BrowserHandoff(session) => Ok(session),
+                other => Err(other),
+            },
+        )
+        .await
+    }
+
+    pub async fn start_harness_login(
+        &self,
+        request: StartHarnessLoginRequest,
+    ) -> Result<BrowserHandoffSessionDto, String> {
+        self.call_expect(
+            ClientRequest::StartHarnessLogin { request },
+            None,
+            "start harness login",
+            true,
+            |p| match p {
+                ClientResponsePayload::BrowserHandoff(session) => Ok(session),
+                other => Err(other),
+            },
+        )
+        .await
+    }
+
+    pub async fn verify_browser_handoff_auth(
+        &self,
+        session_id: &str,
+    ) -> Result<BrowserHandoffSessionDto, String> {
+        self.call_expect(
+            ClientRequest::VerifyBrowserHandoffAuth { session_id: session_id.to_string() },
+            None,
+            "verify harness auth",
             true,
             |p| match p {
                 ClientResponsePayload::BrowserHandoff(session) => Ok(session),

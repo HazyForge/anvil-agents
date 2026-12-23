@@ -30,6 +30,10 @@ struct ChatView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
+                if store.connectionPhase == .connected {
+                    HarnessAuthBannerView(store: store.browserHandoff)
+                }
+
                 if store.inboxTotalCount > 0 {
                     Button {
                         composerFocused = false
@@ -264,6 +268,12 @@ struct ChatView: View {
                         }
 
                         Divider()
+
+                        Button {
+                            store.browserHandoff.showAuthSheet = true
+                        } label: {
+                            Label("Harness Sign-In…", systemImage: "person.badge.key")
+                        }
 
                         GlobalPauseMenuButton(store: store.globalPause)
                     } label: {

@@ -18,6 +18,7 @@ import type {
   BrowserHandoffFrameDto,
   BrowserHandoffInput,
   BrowserHandoffSessionDto,
+  StartHarnessLoginRequest,
   BuildingDebugSnapshotDto,
   BuiltinProcessContextSpec,
   BurstConfigDto,
@@ -260,6 +261,16 @@ export const bridgeApi = {
   closeBrowserHandoff: (sessionId: string) =>
     postJson<{ ok: boolean; session: BrowserHandoffSessionDto }>(
       `/api/browser/handoffs/${encodeURIComponent(sessionId)}/close`,
+      {}
+    ),
+  startHarnessLogin: (req: StartHarnessLoginRequest) =>
+    postJson<{ ok: boolean; session: BrowserHandoffSessionDto }>(
+      "/api/browser/handoffs/login",
+      req
+    ),
+  verifyBrowserHandoffAuth: (sessionId: string) =>
+    postJson<{ ok: boolean; session: BrowserHandoffSessionDto }>(
+      `/api/browser/handoffs/${encodeURIComponent(sessionId)}/verify`,
       {}
     ),
   flushBurst: () => postJson("/api/messages/flush"),

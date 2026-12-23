@@ -248,6 +248,12 @@ fn browser_cua_handoff_and_peer_rpc_roundtrip() {
         interactive_stream: true,
         status: BrowserHandoffStatus::WaitingForUser,
         completion_note: None,
+        harness: None,
+        auth_provider: None,
+        auth_status: None,
+        device_code: None,
+        auth_error: None,
+        verified_at: None,
         created_at: Utc::now(),
         updated_at: Utc::now(),
     };

@@ -7,24 +7,41 @@ import { RefreshIcon, XIcon } from "./AnvilIcon";
 interface BrowserHandoffModalProps {
   session: BrowserHandoffSessionDto | null;
   onClose: () => void;
+  onSessionUpdated?: (session: BrowserHandoffSessionDto) => void;
   onComplete: (sessionId: string) => Promise<void>;
   onDismissSession: (sessionId: string) => Promise<void>;
+}
+
+function redactDisplayUrl(raw: string): string {
+  try {
+    const u = new URL(raw);
+    const host = u.hostname.toLowerCase();
+    if (host === "localhost" || host === "127.0.0.1" || host === "[::1]") {
+      return `${u.origin}${u.pathname}${u.search ? "?[redacted]" : ""}`;
+    }
+    return `${u.origin}${u.pathname}`;
+  } catch {
+    return raw.split("?")[0];
+  }
 }
 
 export const BrowserHandoffModal: React.FC<BrowserHandoffModalProps> = ({
   session,
   onClose,
+  onSessionUpdated,
   onComplete,
   onDismissSession,
 }) => {
   const [frame, setFrame] = useState<BrowserHandoffFrameDto | null>(null);
   const [loading, setLoading] = useState(false);
+  const [verifying, setVerifying] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [expired, setExpired] = useState(false);
   const [navUrl, setNavUrl] = useState("");
   const [typeInput, setTypeInput] = useState("");
   const [oauthCallback, setOauthCallback] = useState("");
   const [oauthStatus, setOauthStatus] = useState<string | null>(null);
+  const [copiedCode, setCopiedCode] = useState(false);
   const imgRef = useRef<HTMLImageElement | null>(null);
 
   const handleHandoffError = useCallback((e: unknown) => {
@@ -38,6 +55,24 @@ export const BrowserHandoffModal: React.FC<BrowserHandoffModalProps> = ({
     }
   }, []);
 
+  const verifyAuth = useCallback(async () => {
+    if (!session || !session.harness || expired) return;
+    setVerifying(true);
+    try {
+      const updated = await desktopApi.verifyHandoffAuth(session.session_id);
+      onSessionUpdated?.(updated);
+      if (updated.auth_status === "verified") {
+        setOauthStatus(updated.completion_note || "Credentials verified and auth latch cleared.");
+      } else if (updated.auth_error) {
+        setError(updated.auth_error);
+      }
+    } catch (e) {
+      handleHandoffError(e);
+    } finally {
+      setVerifying(false);
+    }
+  }, [session, expired, onSessionUpdated, handleHandoffError]);
+
   const capture = useCallback(async () => {
     if (!session || !session.interactive_stream) return;
     setLoading(true);
@@ -45,14 +80,17 @@ export const BrowserHandoffModal: React.FC<BrowserHandoffModalProps> = ({
     try {
       const next = await desktopApi.captureHandoffFrame(session.session_id);
       setFrame(next);
-      if (next.current_url) setNavUrl(next.current_url);
+      if (next.current_url) setNavUrl(redactDisplayUrl(next.current_url));
       if (next.error) setError(next.error);
+      if (session.harness && next.status === "completed" && session.auth_status !== "verified") {
+        void verifyAuth();
+      }
     } catch (e) {
       handleHandoffError(e);
     } finally {
       setLoading(false);
     }
-  }, [session, handleHandoffError]);
+  }, [session, handleHandoffError, verifyAuth]);
 
   useEffect(() => {
     if (!session) {
@@ -62,19 +100,28 @@ export const BrowserHandoffModal: React.FC<BrowserHandoffModalProps> = ({
       return;
     }
     setExpired(false);
-    setError(null);
+    setError(session.auth_error ?? null);
     setOauthStatus(null);
-    setNavUrl(session.current_url || session.target_url || "");
+    setCopiedCode(false);
+    setNavUrl(redactDisplayUrl(session.current_url || session.target_url || ""));
   }, [session?.session_id]);
 
   useEffect(() => {
-    if (!session || !session.interactive_stream || expired) return;
-    void capture();
-    const timer = window.setInterval(() => {
+    if (!session || expired || session.status !== "waiting_for_user") return;
+    if (session.interactive_stream) {
       void capture();
-    }, 2500);
-    return () => window.clearInterval(timer);
-  }, [session, expired, capture]);
+      const timer = window.setInterval(() => {
+        void capture();
+      }, 2500);
+      return () => window.clearInterval(timer);
+    }
+    if (session.harness) {
+      const timer = window.setInterval(() => {
+        void verifyAuth();
+      }, 3000);
+      return () => window.clearInterval(timer);
+    }
+  }, [session, expired, capture, verifyAuth]);
 
   if (!session) return null;
 
@@ -84,7 +131,7 @@ export const BrowserHandoffModal: React.FC<BrowserHandoffModalProps> = ({
     try {
       const next = await desktopApi.dispatchHandoffInput(session.session_id, input);
       setFrame(next);
-      if (next.current_url) setNavUrl(next.current_url);
+      if (next.current_url) setNavUrl(redactDisplayUrl(next.current_url));
       if (next.error) setError(next.error);
     } catch (e) {
       handleHandoffError(e);
@@ -108,6 +155,11 @@ export const BrowserHandoffModal: React.FC<BrowserHandoffModalProps> = ({
       await desktopApi.relayHandoffOauth(session.session_id, oauthCallback.trim());
       setOauthCallback("");
       setOauthStatus("OAuth callback relayed to target node.");
+      if (session.harness) {
+        window.setTimeout(() => {
+          void verifyAuth();
+        }, 1200);
+      }
     } catch (e) {
       handleHandoffError(e);
     }
@@ -131,17 +183,37 @@ export const BrowserHandoffModal: React.FC<BrowserHandoffModalProps> = ({
               )}
               <span className="mono-chip">{session.node_label}</span>
               <span className="mono-chip">{session.backend}</span>
+              {session.harness && (
+                <span className="mono-chip">{session.harness}</span>
+              )}
+              {session.auth_status && (
+                <span
+                  className={`mono-chip ${session.auth_status === "verified" ? "emerald" : ""}`}
+                >
+                  {session.auth_status}
+                </span>
+              )}
             </div>
             <p className="modal-subtitle">{session.reason}</p>
           </div>
           <div className="modal-head-actions">
+            {!expired && session.harness && session.status === "waiting_for_user" && (
+              <button
+                type="button"
+                className="btn-ghost-sm"
+                disabled={verifying}
+                onClick={() => void verifyAuth()}
+              >
+                {verifying ? "Verifying…" : "Verify Auth"}
+              </button>
+            )}
             {!expired && (
               <button
                 type="button"
                 className="btn-primary-sm"
                 onClick={() => void onComplete(session.session_id).then(onClose)}
               >
-                Done — Resume Agent
+                {session.auth_status === "verified" ? "Done" : "Done — Resume Agent"}
               </button>
             )}
             <button
@@ -266,12 +338,29 @@ export const BrowserHandoffModal: React.FC<BrowserHandoffModalProps> = ({
             </>
           )}
 
-          {!expired && (session.oauth_url || session.callback_port != null) && (
+          {!expired && (session.oauth_url || session.callback_port != null || session.device_code) && (
             <div className="oauth-relay-card">
               <div className="section-label">OAuth Callback Relay</div>
+              {session.device_code && (
+                <div className="oauth-url-row">
+                  <span>Device code:</span>
+                  <code className="oauth-url-code">{session.device_code}</code>
+                  <button
+                    type="button"
+                    className="btn-ghost-xs"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(session.device_code!);
+                      setCopiedCode(true);
+                      window.setTimeout(() => setCopiedCode(false), 1800);
+                    }}
+                  >
+                    {copiedCode ? "Copied" : "Copy Code"}
+                  </button>
+                </div>
+              )}
               {session.oauth_url && (
                 <div className="oauth-url-row">
-                  <code className="oauth-url-code">{session.oauth_url}</code>
+                  <code className="oauth-url-code">{redactDisplayUrl(session.oauth_url)}</code>
                   <button
                     type="button"
                     className="btn-ghost-xs"
@@ -286,7 +375,7 @@ export const BrowserHandoffModal: React.FC<BrowserHandoffModalProps> = ({
                   className="text-input mono-input"
                   value={oauthCallback}
                   onChange={(e) => setOauthCallback(e.target.value)}
-                  placeholder={`Paste http://localhost:${session.callback_port ?? "PORT"}/… callback URL`}
+                  placeholder={`Paste http://localhost:${session.callback_port ?? "PORT"}/… or code#state`}
                 />
                 <button
                   type="button"

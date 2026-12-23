@@ -46,8 +46,11 @@ pub use autonomy::{
 pub use browser::{
     BrowserBackendKind, BrowserHandoffFrameDto, BrowserHandoffInput, BrowserHandoffSessionDto,
     BrowserHandoffStatus, BrowserNodeStatusDto, BrowserStackInstallBatchResult,
-    BrowserStackInstallRequest, BrowserStackNodeResult, PeerBrowserRpcRequest,
-    PeerBrowserRpcResponse, RemoteMcpToolSpec,
+    BrowserStackInstallRequest, BrowserStackNodeResult, HarnessLoginVerifyResult,
+    PeerBrowserRpcRequest, PeerBrowserRpcResponse, RemoteMcpToolSpec, SUPPORTED_AUTH_HARNESSES,
+    StartHarnessLoginRequest, auth_pools_for_harness, harness_login_target_for_quota_pool,
+    normalize_auth_harness, normalize_pi_auth_provider, redact_auth_secrets,
+    redact_sensitive_url, sanitize_oauth_initiation_url,
 };
 pub use chat::{
     ArtifactGalleryDto, ArtifactGalleryItemDto, ChatActivityState, ChatArchiveSearchHitDto,

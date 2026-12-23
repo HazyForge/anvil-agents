@@ -3,13 +3,15 @@
 use std::sync::Arc;
 
 use anvil_protocol::{
-    BrowserHandoffFrameDto, BrowserHandoffInput, ChatArchiveSearchHitDto, ChatAsideAnchorDto,
+    BrowserHandoffFrameDto, BrowserHandoffInput, BrowserHandoffSessionDto,
+    ChatArchiveSearchHitDto, ChatAsideAnchorDto,
     ChatAsideThreadDto, ChatStackSummaryDto,
     ContextCompositionReportDto, DiscoveredMeshPeer, GlobalGoalDto, GoalDirectorConfigDto,
     GoalDispatchDto, InterAgentMessageDto, InterAgentRouteRequestDto, InterventionActionDto,
     PeerFsDiffResponse, PeerFsTreeResponse,
     QuestionAnswerDto, ReconciliationStrategy, ReplyContextDto,
-    ResolveProductSpecChangeRequestDto, StageProductSpecChangeRequestDto, SystemPromptCatalogDto,
+    ResolveProductSpecChangeRequestDto, StageProductSpecChangeRequestDto, StartHarnessLoginRequest,
+    SystemPromptCatalogDto,
     WorkspaceSyncResolution,
 };
 use tauri::{AppHandle, State};
@@ -633,6 +635,24 @@ pub async fn close_handoff(
     session_id: String,
 ) -> Result<DesktopSnapshot, String> {
     engine.close_handoff(&app, session_id).await
+}
+
+#[tauri::command]
+pub async fn start_harness_login(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+    request: StartHarnessLoginRequest,
+) -> Result<BrowserHandoffSessionDto, String> {
+    engine.start_harness_login(&app, request).await
+}
+
+#[tauri::command]
+pub async fn verify_handoff_auth(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+    session_id: String,
+) -> Result<BrowserHandoffSessionDto, String> {
+    engine.verify_handoff_auth(&app, session_id).await
 }
 
 #[tauri::command]

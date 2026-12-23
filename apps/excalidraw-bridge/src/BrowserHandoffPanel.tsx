@@ -20,6 +20,34 @@ export function upsertBrowserHandoff(
     .slice(0, 32);
 }
 
+export function harnessLoginTargetForQuota(
+  provider: string
+): { harness: string; provider?: string } | null {
+  const lower = provider.trim().toLowerCase();
+  if (lower === "openai-codex") return { harness: "codex" };
+  if (lower === "anthropic-claude") return { harness: "claude" };
+  if (lower === "google-ai-ultra-external") {
+    return { harness: "pi", provider: "google-ai-ultra" };
+  }
+  if (lower === "google-ai-ultra" || lower.startsWith("antigravity-")) {
+    return { harness: "agy" };
+  }
+  if (lower === "google-gemini-api") return { harness: "gemini" };
+  return null;
+}
+
+export function isQuotaAuthError(sub: {
+  status: string;
+  error?: string | null;
+  pool_note?: string | null;
+}): boolean {
+  if (sub.status === "unconfigured") return true;
+  if (sub.status !== "error") return false;
+  return /auth|login|sign.?in|401|403|oauth|expired|token/i.test(
+    `${sub.error ?? ""} ${sub.pool_note ?? ""}`
+  );
+}
+
 /** Compact inline alert banner shown in Studio Chat whenever a machine awaits human browser handoff. */
 export function BrowserHandoffChatBanner({
   sessions,
@@ -226,6 +254,8 @@ export function BrowserHandoffModal({
   const [oauthCallbackInput, setOauthCallbackInput] = useState("");
   const [oauthStatus, setOauthStatus] = useState<string | null>(null);
   const [autoRefresh, setAutoRefresh] = useState(true);
+  const [verifyingAuth, setVerifyingAuth] = useState(false);
+  const [copiedDeviceCode, setCopiedDeviceCode] = useState(false);
   const imgRef = useRef<HTMLImageElement | null>(null);
 
   const sessionId = session?.session_id ?? null;
@@ -249,6 +279,27 @@ export function BrowserHandoffModal({
     [sessionId, onSessionExpired]
   );
 
+  const verifyAuth = useCallback(async () => {
+    if (!sessionId || !session?.harness) return;
+    setVerifyingAuth(true);
+    try {
+      const res = await bridgeApi.verifyBrowserHandoffAuth(sessionId);
+      onSessionUpdated(res.session);
+      if (res.session.auth_status === "verified") {
+        setOauthStatus(
+          res.session.completion_note || "Credentials verified and auth latch cleared."
+        );
+        setAutoRefresh(false);
+      } else if (res.session.auth_error) {
+        setErrorMsg(res.session.auth_error);
+      }
+    } catch (err) {
+      handlePossibleExpiry(err);
+    } finally {
+      setVerifyingAuth(false);
+    }
+  }, [sessionId, session?.harness, onSessionUpdated, handlePossibleExpiry]);
+
   const refreshFrame = useCallback(async () => {
     if (!sessionId) return;
     setLoadingFrame(true);
@@ -256,7 +307,11 @@ export function BrowserHandoffModal({
       const res = await bridgeApi.captureBrowserHandoffFrame(sessionId);
       setFrame(res.frame);
       if (res.frame.current_url) {
-        setUrlInput((prev) => (prev ? prev : res.frame.current_url ?? ""));
+        const safeUrl = formatSafeHandoffUrl(res.frame.current_url);
+        setUrlInput((prev) => (prev ? prev : safeUrl));
+      }
+      if (session?.harness && res.frame.status === "completed" && session.auth_status !== "verified") {
+        void verifyAuth();
       }
       setErrorMsg(null);
     } catch (err) {
@@ -264,27 +319,42 @@ export function BrowserHandoffModal({
     } finally {
       setLoadingFrame(false);
     }
-  }, [sessionId, handlePossibleExpiry]);
+  }, [sessionId, session?.harness, session?.auth_status, handlePossibleExpiry, verifyAuth]);
 
   useEffect(() => {
     setFrame(null);
-    setErrorMsg(null);
+    setErrorMsg(session?.auth_error ?? null);
     setOauthStatus(null);
-    setUrlInput(session?.current_url ?? session?.target_url ?? session?.oauth_url ?? "");
+    setCopiedDeviceCode(false);
+    setUrlInput(
+      session?.current_url
+        ? formatSafeHandoffUrl(session.current_url)
+        : session?.target_url
+          ? formatSafeHandoffUrl(session.target_url)
+          : ""
+    );
     if (session?.interactive_stream) {
       void refreshFrame();
     }
   }, [session?.session_id, session?.interactive_stream, refreshFrame]);
 
   useEffect(() => {
-    if (!session || !session.interactive_stream || !autoRefresh || session.status === "closed") {
+    if (!session || session.status !== "waiting_for_user") {
       return;
     }
-    const timer = window.setInterval(() => {
-      void refreshFrame();
-    }, 1500);
-    return () => window.clearInterval(timer);
-  }, [session, autoRefresh, refreshFrame]);
+    if (session.interactive_stream && autoRefresh) {
+      const timer = window.setInterval(() => {
+        void refreshFrame();
+      }, 1500);
+      return () => window.clearInterval(timer);
+    }
+    if (session.harness && !session.interactive_stream) {
+      const timer = window.setInterval(() => {
+        void verifyAuth();
+      }, 3000);
+      return () => window.clearInterval(timer);
+    }
+  }, [session, autoRefresh, refreshFrame, verifyAuth]);
 
   if (!session) return null;
 
@@ -373,6 +443,11 @@ export function BrowserHandoffModal({
       );
       setOauthStatus(res.message);
       setOauthCallbackInput("");
+      if (session.harness) {
+        window.setTimeout(() => {
+          void verifyAuth();
+        }, 1200);
+      }
     } catch (err) {
       handlePossibleExpiry(err);
     } finally {
@@ -422,6 +497,14 @@ export function BrowserHandoffModal({
             <strong>{session.title}</strong>
             <span className="brw-handoff-badge node">{session.node_label}</span>
             <span className="brw-handoff-badge backend">{session.backend}</span>
+            {session.harness && (
+              <span className="brw-handoff-badge">{session.harness}</span>
+            )}
+            {session.auth_status && (
+              <span className={`brw-handoff-badge status-${session.auth_status}`}>
+                {session.auth_status}
+              </span>
+            )}
             {session.cdp_port && (
               <span className="brw-handoff-badge">CDP :{session.cdp_port}</span>
             )}
@@ -536,6 +619,24 @@ export function BrowserHandoffModal({
         </form>
 
         <form className="brw-oauth-bar" onSubmit={handleRelayOAuth}>
+          {session.device_code && (
+            <div className="brw-oauth-head" style={{ marginBottom: 6 }}>
+              <span>
+                One-time device code: <strong><code>{session.device_code}</code></strong>
+              </span>
+              <button
+                type="button"
+                className="mini-btn"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(session.device_code!);
+                  setCopiedDeviceCode(true);
+                  window.setTimeout(() => setCopiedDeviceCode(false), 1800);
+                }}
+              >
+                {copiedDeviceCode ? "Copied" : "Copy Code"}
+              </button>
+            </div>
+          )}
           <div className="brw-oauth-head">
             <span>
               OAuth Callback Relay → <strong>{session.node_label}</strong>
@@ -588,13 +689,23 @@ export function BrowserHandoffModal({
             >
               Close Session
             </button>
+            {session.harness && session.status === "waiting_for_user" && (
+              <button
+                type="button"
+                className="mini-btn"
+                disabled={verifyingAuth || busyAction}
+                onClick={() => void verifyAuth()}
+              >
+                {verifyingAuth ? "Verifying…" : "Verify Auth"}
+              </button>
+            )}
             <button
               type="button"
               className="primary-btn brw-sm-btn"
               disabled={busyAction}
               onClick={() => void handleComplete()}
             >
-              I'm Done — Resume Ops
+              {session.auth_status === "verified" ? "Done" : "I'm Done — Resume Ops"}
             </button>
           </div>
         </div>

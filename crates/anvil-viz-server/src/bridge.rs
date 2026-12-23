@@ -2949,6 +2949,26 @@ impl LiveBridge {
         cli.close_browser_handoff(session_id).await
     }
 
+    pub async fn start_harness_login(
+        &self,
+        req: anvil_protocol::StartHarnessLoginRequest,
+    ) -> Result<anvil_protocol::BrowserHandoffSessionDto, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err("Studio is not attached to a live anvil-agentd daemon".to_string());
+        };
+        cli.start_harness_login(req).await
+    }
+
+    pub async fn verify_browser_handoff_auth(
+        &self,
+        session_id: &str,
+    ) -> Result<anvil_protocol::BrowserHandoffSessionDto, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err("Studio is not attached to a live anvil-agentd daemon".to_string());
+        };
+        cli.verify_browser_handoff_auth(session_id).await
+    }
+
     pub async fn run_ops_code(
         &self,
         req: anvil_protocol::OpsCodeExecRequest,
