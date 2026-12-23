@@ -2777,6 +2777,34 @@ impl DaemonClient {
         .await
     }
 
+    pub async fn stage_project_product_spec_changes(
+        &self,
+        project_id: &str,
+        changes: Vec<anvil_protocol::StageProductSpecChangeRequestDto>,
+    ) -> Result<serde_json::Value, String> {
+        self.call_json(
+            ClientRequest::StageProductSpecChange {
+                project_id: project_id.to_string(),
+                changes,
+            },
+            "stage_project_product_spec_changes",
+            true,
+        )
+        .await
+    }
+
+    pub async fn resolve_project_product_spec_change(
+        &self,
+        request: anvil_protocol::ResolveProductSpecChangeRequestDto,
+    ) -> Result<serde_json::Value, String> {
+        self.call_json(
+            ClientRequest::ResolveProductSpecChange { request },
+            "resolve_project_product_spec_change",
+            true,
+        )
+        .await
+    }
+
     pub async fn send_chat_aside(
         &self,
         destination: Option<String>,

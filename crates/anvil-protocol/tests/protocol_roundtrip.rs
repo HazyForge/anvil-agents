@@ -651,6 +651,7 @@ fn structured_question_prompt_protocol_roundtrip() {
         resolved_at: None,
         origin_voice_call_id: None,
         origin_voice_excerpt: None,
+        product_spec_change: None,
     };
 
     let answer = QuestionAnswerDto {

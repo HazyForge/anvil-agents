@@ -1784,6 +1784,7 @@ impl AnvilRuntime {
                     resolved_at: None,
                     origin_voice_call_id: Some(call_id.to_string()),
                     origin_voice_excerpt: excerpt,
+                    product_spec_change: None,
                 };
                 match admit_question_prompt(self.store(), qp.clone(), 0, now) {
                     Ok(_) => {

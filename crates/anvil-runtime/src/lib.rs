@@ -53,13 +53,17 @@ pub use artifacts::{
 pub use attached_tools::{
     DEFAULT_MANAGE_PRODUCT_SPEC_USAGE_CONTEXT, DEFAULT_SELF_UPDATE_USAGE_CONTEXT,
     DEFAULT_VOICE_CALL_USAGE_CONTEXT, EntityAttachedToolManager, HANDLER_MANAGE_PRODUCT_SPEC,
-    HANDLER_SELF_UPDATE_FROM_SOURCE, HANDLER_VOICE_CALL, PendingProductSpecAmendment,
-    PendingSelfUpdateReceipt, RuntimeProjectAttachedToolsPort, SelfUpdateInterruptedCheckpoint,
-    SelfUpdateOutcomeRecord, builtin_attachable_tools_catalog, default_attached_tools_for_entity,
+    HANDLER_SELF_UPDATE_FROM_SOURCE, HANDLER_VOICE_CALL, PRODUCT_SPEC_AMENDMENT_QUESTION_ID,
+    PRODUCT_SPEC_APPROVE_OPTION_LABEL, PRODUCT_SPEC_EDIT_APPROVE_OPTION_LABEL,
+    PRODUCT_SPEC_REJECT_OPTION_LABEL, PendingProductSpecAmendment, PendingSelfUpdateReceipt,
+    ResolvedProductSpecChangeOutcome, RuntimeProjectAttachedToolsPort,
+    SelfUpdateInterruptedCheckpoint, SelfUpdateOutcomeRecord, builtin_attachable_tools_catalog,
+    default_attached_tools_for_entity, derive_product_spec_topic_key,
     extract_do_not_interrupt_reason, find_builtin_attachable_tool, git_sha_matches,
-    manage_product_spec_parameters_schema, maybe_apply_approved_spec_amendment,
-    self_update_parameters_schema, validate_attached_tool_name, verify_pending_self_update_on_boot,
-    voice_call_parameters_schema,
+    list_open_product_spec_change_cards, manage_product_spec_parameters_schema,
+    maybe_apply_approved_spec_amendment, resolve_product_spec_change,
+    self_update_parameters_schema, stage_product_spec_changes, validate_attached_tool_name,
+    verify_pending_self_update_on_boot, voice_call_parameters_schema,
 };
 pub use autonomy::{AutonomyEngine, SlidingWindowBudget};
 pub use browser::{

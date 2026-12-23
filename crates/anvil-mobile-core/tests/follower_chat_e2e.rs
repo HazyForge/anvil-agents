@@ -907,6 +907,7 @@ async fn mobile_core_inbox_reels_push_registration_and_actions_via_follower() {
         superseded_by: None,
         origin_voice_call_id: None,
         origin_voice_excerpt: None,
+        product_spec_change: None,
     };
     daemon_wsl
         .runtime

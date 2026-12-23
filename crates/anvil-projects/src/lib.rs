@@ -23,7 +23,8 @@ pub use product_spec::{
     CANONICAL_PRODUCT_SPEC_REL_PATH, MAX_PRODUCT_SPEC_INJECT_CHARS,
     MAX_PRODUCT_SPEC_WRITE_CHARS, PRODUCT_SPEC_KB_SLUG, PRODUCT_SPEC_SEARCH_REL_PATHS,
     ProductSpecSourceKind, ResolvedProductSpec, append_settled_decision_markdown,
-    apply_approved_spec_amendment, is_reserved_product_spec_kb_slug, read_repo_product_spec,
+    apply_approved_spec_amendment, extract_section_excerpt, is_reserved_product_spec_kb_slug,
+    mutate_project_product_spec, parse_product_spec_sections, read_repo_product_spec,
     render_product_spec_prompt_section, resolve_project_product_spec,
     starter_product_spec_template, write_project_product_spec,
 };

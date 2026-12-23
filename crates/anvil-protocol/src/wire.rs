@@ -1267,7 +1267,8 @@ pub enum ClientRequest {
         entity_id: String,
         tool_name: String,
     },
-    /// Read a project's canonical filesystem-first Product Spec (`docs/PRODUCT_SPEC.md`, fallback KB).
+    /// Read a project's canonical filesystem-first Product Spec (`docs/PRODUCT_SPEC.md`, fallback KB),
+    /// parsed Markdown sections, and any open per-change / per-conflict spec Question Cards.
     GetProjectProductSpec {
         project_id: String,
     },
@@ -1275,6 +1276,17 @@ pub enum ClientRequest {
     UpdateProjectProductSpec {
         project_id: String,
         content: String,
+    },
+    /// Stage one or more distinct Product Spec change or conflict proposals — each item emits its
+    /// own focused Execution Inbox Question Card (never bundled into a monolithic card).
+    StageProductSpecChange {
+        project_id: String,
+        changes: Vec<crate::StageProductSpecChangeRequestDto>,
+    },
+    /// Operator-only resolution (`approve`, `edit_and_approve`, `reject`) of an individual pending
+    /// Product Spec change/conflict Question Card without clobbering sibling pending cards.
+    ResolveProductSpecChange {
+        request: crate::ResolveProductSpecChangeRequestDto,
     },
     /// Send a turn inside an in-chat Aside discussion with the omniscient read-only `aside_advisor`
     /// (never fires Categorizer, mutates stacks, or closes open Question Cards).

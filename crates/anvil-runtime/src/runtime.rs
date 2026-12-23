@@ -2009,6 +2009,7 @@ impl AnvilRuntime {
             resolved_at: None,
             origin_voice_call_id: None,
             origin_voice_excerpt: None,
+            product_spec_change: None,
         };
         let msg_id = format!("qs-ask-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
         let _ = self.emit_event(DaemonEvent::QuestionPromptUpdated {
@@ -5812,6 +5813,24 @@ impl AnvilRuntime {
         project_id: Option<String>,
         questions: Vec<StructuredQuestionDto>,
     ) -> Result<QuestionPromptDto> {
+        self.create_operator_question_prompt_with_options(
+            source, title, summary, project_id, None, None, questions,
+        )
+    }
+
+    /// Admit a structured operator question/approval prompt with explicit `topic_key` and optional
+    /// per-change/conflict Product Spec metadata (`wi-54`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_operator_question_prompt_with_options(
+        &self,
+        source: QuestionPromptSource,
+        title: String,
+        summary: Option<String>,
+        project_id: Option<String>,
+        topic_key: Option<String>,
+        product_spec_change: Option<anvil_protocol::ProductSpecChangeCardDto>,
+        questions: Vec<StructuredQuestionDto>,
+    ) -> Result<QuestionPromptDto> {
         let now = Utc::now();
         let prompt_id = format!(
             "qp-{}",
@@ -5825,7 +5844,7 @@ impl AnvilRuntime {
             destination: Some("local_chat".to_string()),
             worker_id: None,
             thread_id: None,
-            topic_key: None,
+            topic_key,
             fingerprint: None,
             superseded_by: None,
             title,
@@ -5838,6 +5857,7 @@ impl AnvilRuntime {
             resolved_at: None,
             origin_voice_call_id: None,
             origin_voice_excerpt: None,
+            product_spec_change,
         };
         let cooldown_h = self.inbox_steward.config().topic_reask_cooldown_hours;
         match crate::inbox_ingress::admit_question_prompt(
@@ -13197,6 +13217,8 @@ impl AnvilRuntime {
             | ClientRequest::DeleteEntityAttachedTool { .. }
             | ClientRequest::GetProjectProductSpec { .. }
             | ClientRequest::UpdateProjectProductSpec { .. }
+            | ClientRequest::StageProductSpecChange { .. }
+            | ClientRequest::ResolveProductSpecChange { .. }
             | ClientRequest::SendChatAside { .. }
             | ClientRequest::ListChatAsides { .. }
             | ClientRequest::ClearChatAside { .. }
@@ -17534,6 +17556,12 @@ impl AnvilRuntime {
                             self.registry().kb().as_ref(),
                         )
                         .await;
+                        let sections = anvil_projects::parse_product_spec_sections(&spec.content);
+                        let pending_changes =
+                            crate::attached_tools::list_open_product_spec_change_cards(
+                                self,
+                                &project_id,
+                            );
                         let starter = anvil_projects::starter_product_spec_template(
                             &project.name,
                             &project.summary,
@@ -17544,6 +17572,8 @@ impl AnvilRuntime {
                                 "ok": true,
                                 "canonical_rel_path": anvil_projects::CANONICAL_PRODUCT_SPEC_REL_PATH,
                                 "spec": spec,
+                                "sections": sections,
+                                "pending_changes": pending_changes,
                                 "starter_template": starter,
                             })),
                         )
@@ -17590,12 +17620,21 @@ impl AnvilRuntime {
                                     &self.workers(),
                                 )
                                 .await;
+                                let sections =
+                                    anvil_projects::parse_product_spec_sections(&saved.content);
+                                let pending_changes =
+                                    crate::attached_tools::list_open_product_spec_change_cards(
+                                        self,
+                                        &project_id,
+                                    );
                                 DaemonWireFrame::ok(
                                     req_id,
                                     ClientResponsePayload::Json(json!({
                                         "ok": true,
                                         "canonical_rel_path": anvil_projects::CANONICAL_PRODUCT_SPEC_REL_PATH,
                                         "spec": saved,
+                                        "sections": sections,
+                                        "pending_changes": pending_changes,
                                     })),
                                 )
                             }
@@ -17611,6 +17650,88 @@ impl AnvilRuntime {
                             WireErrorCode::NotFound,
                             format!("project '{project_id}' not found"),
                         ),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::Internal, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::StageProductSpecChange {
+                project_id,
+                changes,
+            } => {
+                let pid = ProjectId::new(&project_id);
+                match crate::attached_tools::stage_product_spec_changes(
+                    self,
+                    "operator",
+                    &pid,
+                    changes,
+                )
+                .await
+                {
+                    Ok(staged) => {
+                        let cards: Vec<_> = staged.iter().map(|(c, _)| c.clone()).collect();
+                        let prompts: Vec<_> = staged.iter().map(|(_, p)| p.clone()).collect();
+                        let pending_changes =
+                            crate::attached_tools::list_open_product_spec_change_cards(
+                                self,
+                                &project_id,
+                            );
+                        DaemonWireFrame::ok(
+                            req_id,
+                            ClientResponsePayload::Json(json!({
+                                "ok": true,
+                                "project_id": project_id,
+                                "staged_count": cards.len(),
+                                "cards": cards,
+                                "prompts": prompts,
+                                "pending_changes": pending_changes,
+                            })),
+                        )
+                    }
+                    Err(RuntimeError::NotFound(msg)) => {
+                        DaemonWireFrame::err(req_id, WireError::new(WireErrorCode::NotFound, msg))
+                    }
+                    Err(RuntimeError::Unauthorized(msg)) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::Unauthorized, msg),
+                    ),
+                    Err(RuntimeError::InvalidArgument(msg)) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::InvalidRequest, msg),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::Internal, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::ResolveProductSpecChange { request } => {
+                match crate::attached_tools::resolve_product_spec_change(self, request, true).await
+                {
+                    Ok(outcome) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::Json(json!({
+                            "ok": true,
+                            "action": outcome.action.as_str(),
+                            "applied": outcome.applied,
+                            "prompt": outcome.prompt,
+                            "spec": outcome.spec,
+                            "sections": outcome.sections,
+                            "pending_changes": outcome.pending_changes,
+                        })),
+                    ),
+                    Err(RuntimeError::NotFound(msg)) => {
+                        DaemonWireFrame::err(req_id, WireError::new(WireErrorCode::NotFound, msg))
+                    }
+                    Err(RuntimeError::Unauthorized(msg)) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::Unauthorized, msg),
+                    ),
+                    Err(RuntimeError::InvalidArgument(msg)) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::InvalidRequest, msg),
                     ),
                     Err(err) => DaemonWireFrame::err(
                         req_id,
@@ -24866,6 +24987,7 @@ impl AnvilRuntime {
                         resolved_at: None,
                         origin_voice_call_id: None,
                         origin_voice_excerpt: None,
+                        product_spec_change: None,
                     };
                     let cooldown_h = self.inbox_steward.config().topic_reask_cooldown_hours;
                     match crate::inbox_ingress::admit_question_prompt(
@@ -26018,6 +26140,7 @@ pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
         | ClientRequest::RouteInterAgentMessage { .. }
         | ClientRequest::SendChatAside { .. }
         | ClientRequest::ClearChatAside { .. }
+        | ClientRequest::StageProductSpecChange { .. }
         | ClientRequest::StartVoiceSession { .. }
         | ClientRequest::ExecuteVoiceTool { .. }
         | ClientRequest::EndVoiceSession { .. }
@@ -26085,6 +26208,7 @@ pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
         | ClientRequest::UpsertEntityAttachedTool { .. }
         | ClientRequest::DeleteEntityAttachedTool { .. }
         | ClientRequest::UpdateProjectProductSpec { .. }
+        | ClientRequest::ResolveProductSpecChange { .. }
         | ClientRequest::UpdateVoiceConfig { .. } => AuthScope::Admin,
     }
 }
@@ -26229,6 +26353,8 @@ pub fn request_requires_leader(req: &ClientRequest) -> bool {
             | ClientRequest::DeleteEntityAttachedTool { .. }
             | ClientRequest::GetProjectProductSpec { .. }
             | ClientRequest::UpdateProjectProductSpec { .. }
+            | ClientRequest::StageProductSpecChange { .. }
+            | ClientRequest::ResolveProductSpecChange { .. }
             | ClientRequest::SendChatAside { .. }
             | ClientRequest::ListChatAsides { .. }
             | ClientRequest::ClearChatAside { .. }
@@ -27092,6 +27218,7 @@ impl AnvilRuntime {
                     resolved_at: Some(Utc::now()),
                     origin_voice_call_id: None,
                     origin_voice_excerpt: None,
+                    product_spec_change: None,
                 };
                 let _ = self
                     .daemon_store
@@ -27161,6 +27288,7 @@ impl AnvilRuntime {
                     resolved_at: Some(Utc::now()),
                     origin_voice_call_id: None,
                     origin_voice_excerpt: None,
+                    product_spec_change: None,
                 };
                 let _ = self.daemon_store.upsert_question_prompt(&dismissed, None);
                 let _ = self.emit_event(DaemonEvent::QuestionPromptUpdated {
@@ -27252,6 +27380,7 @@ impl AnvilRuntime {
             resolved_at: None,
             origin_voice_call_id: None,
             origin_voice_excerpt: None,
+            product_spec_change: None,
         };
         let _ = self.daemon_store.upsert_question_prompt(&dto, None);
         let _ = self.emit_event(DaemonEvent::QuestionPromptUpdated {
@@ -28225,6 +28354,7 @@ fn question_prompt_dto_to_widget(dto: &QuestionPromptDto) -> QuestionPromptWidge
         resolved_by: dto.resolved_by.clone(),
         created_at: dto.created_at,
         resolved_at: dto.resolved_at,
+        product_spec_change: dto.product_spec_change.clone(),
     }
 }
 
@@ -28290,6 +28420,7 @@ fn question_prompt_widget_to_dto(w: QuestionPromptWidget) -> QuestionPromptDto {
         resolved_at: w.resolved_at,
         origin_voice_call_id: None,
         origin_voice_excerpt: None,
+        product_spec_change: w.product_spec_change,
     }
 }
 
@@ -29732,6 +29863,7 @@ mod builder_error_tests {
             resolved_at: Some(Utc::now()),
             origin_voice_call_id: None,
             origin_voice_excerpt: None,
+            product_spec_change: None,
         };
         rt.daemon_store
             .upsert_question_prompt(&closed_prompt, Some("msg-stale-pr-1"))
@@ -30414,6 +30546,7 @@ mod builder_error_tests {
             resolved_at: None,
             origin_voice_call_id: None,
             origin_voice_excerpt: None,
+            product_spec_change: None,
         };
         rt.daemon_store
             .upsert_question_prompt(&stale_qp, None)
@@ -30622,6 +30755,7 @@ mod builder_error_tests {
             resolved_at: None,
             origin_voice_call_id: None,
             origin_voice_excerpt: None,
+            product_spec_change: None,
         };
         rt.daemon_store.upsert_question_prompt(&qp, None).unwrap();
         rt.pending_builder_questions.lock().await.insert(
@@ -31648,6 +31782,7 @@ mod builder_error_tests {
             resolved_at: None,
             origin_voice_call_id: None,
             origin_voice_excerpt: None,
+            product_spec_change: None,
         };
         assert_eq!(
             resolve_control_plane_question_target(&qs_prompt),
@@ -32238,6 +32373,7 @@ mod builder_error_tests {
             resolved_at: None,
             origin_voice_call_id: None,
             origin_voice_excerpt: None,
+            product_spec_change: None,
         };
         rt.store()
             .upsert_question_prompt(&mk_prompt("qp-h5-live-lease", "codex"), None)
@@ -33249,6 +33385,7 @@ mod builder_error_tests {
                     resolved_at: None,
                     origin_voice_call_id: None,
                     origin_voice_excerpt: None,
+                    product_spec_change: None,
                 };
                 crate::inbox_ingress::admit_question_prompt(&st, qp, 12, now)
             }));

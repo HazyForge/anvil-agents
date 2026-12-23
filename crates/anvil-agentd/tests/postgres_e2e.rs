@@ -161,6 +161,7 @@ async fn postgres_stores_and_sqlite_migration_roundtrip_end_to_end() {
                     resolved_at: None,
                     origin_voice_call_id: None,
                     origin_voice_excerpt: None,
+                    product_spec_change: None,
                 },
                 None,
             )

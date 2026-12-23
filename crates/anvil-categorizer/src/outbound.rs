@@ -535,6 +535,8 @@ pub struct QuestionPromptWidget {
     pub created_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product_spec_change: Option<anvil_protocol::ProductSpecChangeCardDto>,
 }
 
 /// One media/file item rendered inside an interactive [`ArtifactGalleryWidget`] in Chat.

@@ -746,6 +746,7 @@ impl BurstPipeline {
                             resolved_by: None,
                             created_at: chrono::Utc::now(),
                             resolved_at: None,
+                            product_spec_change: None,
                         };
                         discovery_item = discovery_item.with_widget(ChatWidget::QuestionPrompt(widget));
                     }
@@ -1701,6 +1702,7 @@ impl BurstPipeline {
                             resolved_by: None,
                             created_at: chrono::Utc::now(),
                             resolved_at: None,
+                            product_spec_change: None,
                         };
                         clarify_item = clarify_item.with_widget(ChatWidget::QuestionPrompt(widget));
                     }

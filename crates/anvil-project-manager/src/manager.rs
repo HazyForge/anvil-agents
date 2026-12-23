@@ -6025,6 +6025,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 resolved_by: None,
                                 created_at: chrono::Utc::now(),
                                 resolved_at: None,
+                                product_spec_change: None,
                             };
                             let admitted = if let Some(ref bq) = bq_port {
                                 bq.admit_agent_question(&pid, candidate_widget).await

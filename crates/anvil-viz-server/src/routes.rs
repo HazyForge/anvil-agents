@@ -488,6 +488,14 @@ pub fn build_router_with_static_dir(bridge: LiveBridge, static_dir: Option<PathB
             "/api/projects/{project_id}/product-spec",
             get(get_project_product_spec_api).post(update_project_product_spec_api),
         )
+        .route(
+            "/api/projects/{project_id}/product-spec/changes",
+            post(stage_project_product_spec_changes_api),
+        )
+        .route(
+            "/api/projects/{project_id}/product-spec/changes/{prompt_id}/resolve",
+            post(resolve_project_product_spec_change_api),
+        )
         .route("/api/traces/messages", get(list_message_traces_api))
         .route("/api/traces/messages/{message_id}", get(get_message_trace_api))
         .route("/api/inbox", get(get_execution_inbox_api))
@@ -5112,6 +5120,27 @@ struct UpdateProjectProductSpecBody {
     content: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct StageProductSpecChangesBody {
+    #[serde(default)]
+    changes: Vec<anvil_protocol::StageProductSpecChangeRequestDto>,
+    #[serde(flatten)]
+    single: Option<anvil_protocol::StageProductSpecChangeRequestDto>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResolveProductSpecChangeBody {
+    action: anvil_protocol::ProductSpecChangeResolutionAction,
+    #[serde(default)]
+    edited_markdown: Option<String>,
+    #[serde(default)]
+    edited_section_heading: Option<String>,
+    #[serde(default)]
+    edited_mode: Option<anvil_protocol::ProductSpecApplyMode>,
+    #[serde(default)]
+    note: Option<String>,
+}
+
 async fn get_project_product_spec_api(
     State(bridge): State<LiveBridge>,
     Path(project_id): Path<String>,
@@ -5137,6 +5166,57 @@ async fn update_project_product_spec_api(
     };
     match cli
         .update_project_product_spec(&project_id, body.content)
+        .await
+    {
+        Ok(result) => (StatusCode::OK, Json(result)),
+        Err(err) => daemon_err_resp(err),
+    }
+}
+
+async fn stage_project_product_spec_changes_api(
+    State(bridge): State<LiveBridge>,
+    Path(project_id): Path<String>,
+    Json(body): Json<StageProductSpecChangesBody>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let changes = if !body.changes.is_empty() {
+        body.changes
+    } else if let Some(single) = body.single {
+        vec![single]
+    } else {
+        Vec::new()
+    };
+    match cli
+        .stage_project_product_spec_changes(&project_id, changes)
+        .await
+    {
+        Ok(result) => (StatusCode::OK, Json(result)),
+        Err(err) => daemon_err_resp(err),
+    }
+}
+
+async fn resolve_project_product_spec_change_api(
+    State(bridge): State<LiveBridge>,
+    Path((project_id, prompt_id)): Path<(String, String)>,
+    Json(body): Json<ResolveProductSpecChangeBody>,
+) -> impl IntoResponse {
+    let cli = match require_daemon(&bridge) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match cli
+        .resolve_project_product_spec_change(anvil_protocol::ResolveProductSpecChangeRequestDto {
+            project_id,
+            prompt_id,
+            action: body.action,
+            edited_markdown: body.edited_markdown,
+            edited_section_heading: body.edited_section_heading,
+            edited_mode: body.edited_mode,
+            note: body.note,
+        })
         .await
     {
         Ok(result) => (StatusCode::OK, Json(result)),

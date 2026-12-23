@@ -171,6 +171,173 @@ impl QuestionPromptStatus {
     }
 }
 
+/// Classification of a per-change or per-conflict Product Spec Execution Inbox Question Card.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProductSpecChangeKind {
+    /// Creating a project's initial `docs/PRODUCT_SPEC.md`.
+    InitialSpec,
+    /// Modifying, adding, or replacing one distinct section/requirement in `docs/PRODUCT_SPEC.md`.
+    #[default]
+    Amendment,
+    /// Operator gave an instruction that conflicts with the baseline `docs/PRODUCT_SPEC.md`.
+    Conflict,
+}
+
+impl ProductSpecChangeKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InitialSpec => "initial_spec",
+            Self::Amendment => "amendment",
+            Self::Conflict => "conflict",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "initial_spec" | "initial" | "create" => Some(Self::InitialSpec),
+            "amendment" | "change" | "update" => Some(Self::Amendment),
+            "conflict" | "contradiction" => Some(Self::Conflict),
+            _ => None,
+        }
+    }
+}
+
+/// How an approved Product Spec change card is applied to `docs/PRODUCT_SPEC.md`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProductSpecApplyMode {
+    /// Append `proposed_markdown` under `section_heading` (or create the section at EOF).
+    #[default]
+    AppendSection,
+    /// Replace the body under `section_heading` while preserving all other sections intact.
+    ReplaceSection,
+    /// Replace the entire `docs/PRODUCT_SPEC.md` document (used for `initial_spec` or full rewrites).
+    ReplaceFull,
+}
+
+impl ProductSpecApplyMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AppendSection => "append_section",
+            Self::ReplaceSection => "replace_section",
+            Self::ReplaceFull => "replace_full",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "append_section" | "append" => Some(Self::AppendSection),
+            "replace_section" | "update_section" => Some(Self::ReplaceSection),
+            "replace_full" | "full" => Some(Self::ReplaceFull),
+            _ => None,
+        }
+    }
+}
+
+/// One parsed Markdown heading section inside a project's `docs/PRODUCT_SPEC.md`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProductSpecSectionDto {
+    /// Full Markdown heading line (e.g. `"## 3. Product Invariants & Non-Negotiables"`).
+    pub heading: String,
+    /// Heading title text with leading `#` trimmed.
+    pub title: String,
+    /// Heading level (`1..=6`).
+    pub level: u8,
+    /// Section body Markdown (excluding the heading line).
+    pub body: String,
+    /// 1-indexed line number of the heading line in the document.
+    pub start_line: usize,
+    /// 1-indexed inclusive end line number of the section.
+    pub end_line: usize,
+}
+
+/// Structured per-change / per-conflict Product Spec metadata carried on an Execution Inbox
+/// [`QuestionPromptDto`] and surfaced by the Product Spec client APIs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProductSpecChangeCardDto {
+    pub prompt_id: String,
+    pub project_id: String,
+    #[serde(default)]
+    pub change_kind: ProductSpecChangeKind,
+    #[serde(default)]
+    pub mode: ProductSpecApplyMode,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section_heading: Option<String>,
+    /// Relevant excerpt from the current baseline `docs/PRODUCT_SPEC.md` being changed or contradicted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_excerpt: Option<String>,
+    /// Operator instruction quote that conflicts with the baseline `docs/PRODUCT_SPEC.md` (for `Conflict` cards).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflicting_instruction: Option<String>,
+    pub proposed_markdown: String,
+    pub rationale: String,
+    /// Stable per-change topic key (`product_spec:<project_id>:<kind>:<slug>`) preventing bundling/clobbering.
+    pub topic_key: String,
+    pub target_path: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Action taken by the operator to resolve an individual Product Spec change/conflict card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProductSpecChangeResolutionAction {
+    /// Approve and apply `proposed_markdown` directly to `docs/PRODUCT_SPEC.md`.
+    Approve,
+    /// Apply operator-edited Markdown (`edited_markdown`) to `docs/PRODUCT_SPEC.md`.
+    EditAndApprove,
+    /// Reject the proposed change and keep baseline `docs/PRODUCT_SPEC.md` unchanged.
+    Reject,
+}
+
+impl ProductSpecChangeResolutionAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Approve => "approve",
+            Self::EditAndApprove => "edit_and_approve",
+            Self::Reject => "reject",
+        }
+    }
+}
+
+/// Client/PM payload to stage one focused Product Spec change or conflict Question Card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageProductSpecChangeRequestDto {
+    #[serde(default)]
+    pub change_kind: ProductSpecChangeKind,
+    pub title: String,
+    #[serde(default)]
+    pub rationale: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<ProductSpecApplyMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section_heading: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_excerpt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflicting_instruction: Option<String>,
+    pub proposed_markdown: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic_key: Option<String>,
+}
+
+/// Client payload to approve, edit-and-apply, or reject a single pending Product Spec Question Card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolveProductSpecChangeRequestDto {
+    pub project_id: String,
+    pub prompt_id: String,
+    pub action: ProductSpecChangeResolutionAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_markdown: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_section_heading: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_mode: Option<ProductSpecApplyMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
 /// Interactive single-choice / multi-choice / multi-question card delivered inline in Chat.
 ///
 /// Used uniformly for BOTH Anvil-native clarifying questions and proxied builder-harness pauses.
@@ -215,6 +382,10 @@ pub struct QuestionPromptDto {
     /// Exact spoken excerpt from the originating voice call that required clarification.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_voice_excerpt: Option<String>,
+    /// Structured per-change / per-conflict Product Spec proposal metadata when this Question Card
+    /// represents an individual `docs/PRODUCT_SPEC.md` creation, amendment, or conflict resolution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product_spec_change: Option<ProductSpecChangeCardDto>,
 }
 
 /// One media/file item rendered inside an interactive [`ArtifactGalleryDto`] in Chat.

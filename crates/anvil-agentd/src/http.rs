@@ -201,6 +201,18 @@ pub fn build_http_router(state: HttpState) -> Router {
         .route("/v1/chats", get(list_chats).post(create_chat))
         .route("/v1/chats/search", get(search_chat_archive))
         .route("/v1/projects", get(list_projects))
+        .route(
+            "/v1/projects/{project_id}/product-spec",
+            get(get_project_product_spec_http).post(update_project_product_spec_http),
+        )
+        .route(
+            "/v1/projects/{project_id}/product-spec/changes",
+            post(stage_project_product_spec_changes_http),
+        )
+        .route(
+            "/v1/projects/{project_id}/product-spec/changes/{prompt_id}/resolve",
+            post(resolve_project_product_spec_change_http),
+        )
         .route("/v1/profiles", get(list_profiles))
         .route("/v1/doctor", get(get_cluster_doctor))
         .route("/v1/quotas", get(inspect_quotas))
@@ -1656,6 +1668,138 @@ async fn list_projects(
         ClientRequest::ListProjects,
         |p| match p {
             ClientResponsePayload::Projects { projects } => Some(json!({ "projects": projects })),
+            _ => None,
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct UpdateProjectProductSpecHttpBody {
+    content: String,
+}
+
+#[derive(Deserialize)]
+struct StageProductSpecChangesHttpBody {
+    #[serde(default)]
+    changes: Vec<anvil_protocol::StageProductSpecChangeRequestDto>,
+    #[serde(flatten)]
+    single: Option<anvil_protocol::StageProductSpecChangeRequestDto>,
+}
+
+#[derive(Deserialize)]
+struct ResolveProductSpecChangeHttpBody {
+    action: anvil_protocol::ProductSpecChangeResolutionAction,
+    #[serde(default)]
+    edited_markdown: Option<String>,
+    #[serde(default)]
+    edited_section_heading: Option<String>,
+    #[serde(default)]
+    edited_mode: Option<anvil_protocol::ProductSpecApplyMode>,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+async fn get_project_product_spec_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+) -> impl IntoResponse {
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        "http-get-project-product-spec",
+        ClientRequest::GetProjectProductSpec { project_id },
+        |p| match p {
+            ClientResponsePayload::Json(v) => Some(v),
+            _ => None,
+        },
+    )
+    .await
+}
+
+async fn update_project_product_spec_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+    Json(body): Json<UpdateProjectProductSpecHttpBody>,
+) -> impl IntoResponse {
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        "http-update-project-product-spec",
+        ClientRequest::UpdateProjectProductSpec {
+            project_id,
+            content: body.content,
+        },
+        |p| match p {
+            ClientResponsePayload::Json(v) => Some(v),
+            _ => None,
+        },
+    )
+    .await
+}
+
+async fn stage_project_product_spec_changes_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+    Json(body): Json<StageProductSpecChangesHttpBody>,
+) -> impl IntoResponse {
+    let changes = if !body.changes.is_empty() {
+        body.changes
+    } else if let Some(single) = body.single {
+        vec![single]
+    } else {
+        Vec::new()
+    };
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        "http-stage-project-product-spec-changes",
+        ClientRequest::StageProductSpecChange {
+            project_id,
+            changes,
+        },
+        |p| match p {
+            ClientResponsePayload::Json(v) => Some(v),
+            _ => None,
+        },
+    )
+    .await
+}
+
+async fn resolve_project_product_spec_change_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path((project_id, prompt_id)): Path<(String, String)>,
+    Json(body): Json<ResolveProductSpecChangeHttpBody>,
+) -> impl IntoResponse {
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        "http-resolve-project-product-spec-change",
+        ClientRequest::ResolveProductSpecChange {
+            request: anvil_protocol::ResolveProductSpecChangeRequestDto {
+                project_id,
+                prompt_id,
+                action: body.action,
+                edited_markdown: body.edited_markdown,
+                edited_section_heading: body.edited_section_heading,
+                edited_mode: body.edited_mode,
+                note: body.note,
+            },
+        },
+        |p| match p {
+            ClientResponsePayload::Json(v) => Some(v),
             _ => None,
         },
     )

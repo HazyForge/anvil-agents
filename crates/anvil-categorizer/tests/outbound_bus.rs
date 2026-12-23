@@ -1207,6 +1207,7 @@ async fn question_prompt_widget_passes_through_outbound_bus_and_preserves_requir
         resolved_by: None,
         created_at: Utc::now(),
         resolved_at: None,
+        product_spec_change: None,
     };
 
     bus.publish(

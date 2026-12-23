@@ -1354,11 +1354,16 @@ async fn wi50_phase_a_c2_h6_h9_m2_m3_m12_l5_regressions() {
             prompt_id: spec_qp.prompt_id.clone(),
             project_id: "wi50-proj".into(),
             entity_id: "project_manager:wi50-proj".into(),
+            change_kind: anvil_protocol::ProductSpecChangeKind::InitialSpec,
             title: "Spec test".into(),
             rationale: "test".into(),
             mode: "replace_full".into(),
             section_heading: None,
+            baseline_excerpt: None,
+            conflicting_instruction: None,
             proposed_markdown: "# Unauthorized Spec Write\n".into(),
+            topic_key: "product_spec:wi50-proj:initial_spec:spec-test".into(),
+            target_path: anvil_projects::CANONICAL_PRODUCT_SPEC_REL_PATH.into(),
             created_at: chrono::Utc::now(),
         });
     let non_admin_spec_ans = daemon
@@ -1811,4 +1816,248 @@ async fn m2_follower_forwards_revoke_device_and_update_scopes_to_leader_and_repl
     leader.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir_f);
     let _ = std::fs::remove_dir_all(&dir_l);
+}
+
+#[tokio::test]
+async fn wi54_product_spec_http_and_rpc_api_authz_validation_and_e2e_flow() {
+    let dir = temp_dir("wi54-spec-http-api");
+    let ws = dir.join("repo");
+    std::fs::create_dir_all(&ws).unwrap();
+    let port = free_port();
+    let admin_tok = format!("wi54-admin-{}", Uuid::new_v4().simple());
+
+    let mut cfg = solo_cfg(dir.clone(), "wi54-node", port, Some(admin_tok.clone()));
+    cfg.admin_token = Some(admin_tok.clone());
+    cfg.allow_unauthenticated_loopback = false;
+    let daemon = DaemonServer::start(cfg).await.expect("start daemon");
+
+    // Register project with local temp workspace (never touches live repo docs/PRODUCT_SPEC.md).
+    let mut proj = anvil_projects::Project::new("wi54-proj", "WI-54 Project")
+        .with_summary("Product Spec HTTP API test")
+        .with_workspace(anvil_projects::WorkspaceBinding::local(
+            ws.display().to_string(),
+        ));
+    proj.properties.git_repo = anvil_projects::PropertyState::Acquired(
+        anvil_projects::WorkspaceBinding::local(ws.display().to_string()),
+    );
+    daemon.runtime.registry().register_project(proj).await.unwrap();
+
+    // Mint paired View and Execute device tokens.
+    let view_code = daemon
+        .runtime
+        .store()
+        .create_pairing_code_with_scopes(
+            "View Client".into(),
+            ClientSurface::Mobile,
+            300,
+            vec![AuthScope::View],
+            None,
+        )
+        .unwrap();
+    let view_tok = daemon
+        .runtime
+        .store()
+        .claim_pairing_code(&view_code.code, None, None)
+        .unwrap()
+        .token;
+
+    let exec_code = daemon
+        .runtime
+        .store()
+        .create_pairing_code_with_scopes(
+            "Exec Client".into(),
+            ClientSurface::Mobile,
+            300,
+            vec![AuthScope::View, AuthScope::Execute],
+            None,
+        )
+        .unwrap();
+    let exec_tok = daemon
+        .runtime
+        .store()
+        .claim_pairing_code(&exec_code.code, None, None)
+        .unwrap()
+        .token;
+
+    let http = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{port}");
+
+    // 1. GET /v1/projects/wi54-proj/product-spec works with View scope (initially missing).
+    let r_get = http
+        .get(format!("{base}/v1/projects/wi54-proj/product-spec"))
+        .bearer_auth(&view_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_get.status(), reqwest::StatusCode::OK);
+    let j_get: serde_json::Value = r_get.json().await.unwrap();
+    assert_eq!(j_get["spec"]["exists"], false);
+    assert!(j_get["starter_template"].as_str().is_some_and(|s| s.contains("WI-54 Project")));
+    assert_eq!(j_get["sections"].as_array().unwrap().len(), 0);
+    assert_eq!(j_get["pending_changes"].as_array().unwrap().len(), 0);
+
+    // 2. Direct POST /v1/projects/wi54-proj/product-spec requires Admin (Execute gets 403).
+    let starter = j_get["starter_template"].as_str().unwrap().to_string();
+    let r_exec_write = http
+        .post(format!("{base}/v1/projects/wi54-proj/product-spec"))
+        .bearer_auth(&exec_tok)
+        .json(&serde_json::json!({ "content": starter }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_exec_write.status(), reqwest::StatusCode::FORBIDDEN);
+    assert!(!ws.join("docs/PRODUCT_SPEC.md").exists());
+
+    // Admin creates initial docs/PRODUCT_SPEC.md cleanly and receives parsed sections.
+    let r_admin_write = http
+        .post(format!("{base}/v1/projects/wi54-proj/product-spec"))
+        .bearer_auth(&admin_tok)
+        .json(&serde_json::json!({ "content": starter }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_admin_write.status(), reqwest::StatusCode::OK);
+    let j_write: serde_json::Value = r_admin_write.json().await.unwrap();
+    assert_eq!(j_write["spec"]["exists"], true);
+    assert!(j_write["sections"].as_array().unwrap().len() >= 6);
+    assert!(ws.join("docs/PRODUCT_SPEC.md").is_file());
+
+    // 3. Stage invalid conflict (missing conflicting_instruction) -> 400 Bad Request.
+    let r_bad_conflict = http
+        .post(format!("{base}/v1/projects/wi54-proj/product-spec/changes"))
+        .bearer_auth(&exec_tok)
+        .json(&serde_json::json!({
+            "change_kind": "conflict",
+            "title": "Missing quote",
+            "proposed_markdown": "- nope"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_bad_conflict.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 4. Execute scope stages 3 distinct changes (2 amendments + 1 conflict) -> 3 separate cards!
+    let r_stage = http
+        .post(format!("{base}/v1/projects/wi54-proj/product-spec/changes"))
+        .bearer_auth(&exec_tok)
+        .json(&serde_json::json!({
+            "changes": [
+                {
+                    "change_kind": "amendment",
+                    "title": "Require Passkeys",
+                    "section_heading": "## 3. Product Invariants & Non-Negotiables",
+                    "mode": "append_section",
+                    "rationale": "Stronger auth",
+                    "proposed_markdown": "- Support WebAuthn passkeys."
+                },
+                {
+                    "change_kind": "amendment",
+                    "title": "Replace Core Workflows",
+                    "section_heading": "## 2. Core Workflows & Experience",
+                    "mode": "replace_section",
+                    "rationale": "Refine UX journey",
+                    "proposed_markdown": "- Original proposed workflow."
+                },
+                {
+                    "change_kind": "conflict",
+                    "title": "Cloud Sync Conflict",
+                    "section_heading": "## 4. Boundaries & Non-Goals",
+                    "mode": "append_section",
+                    "conflicting_instruction": "Auto-upload all workspaces to third-party cloud",
+                    "rationale": "Contradicts local-first invariant",
+                    "proposed_markdown": "- Auto-upload all workspaces."
+                }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_stage.status(), reqwest::StatusCode::OK);
+    let j_stage: serde_json::Value = r_stage.json().await.unwrap();
+    assert_eq!(j_stage["staged_count"], 3);
+    let p1 = j_stage["cards"][0]["prompt_id"].as_str().unwrap().to_string();
+    let p2 = j_stage["cards"][1]["prompt_id"].as_str().unwrap().to_string();
+    let p3 = j_stage["cards"][2]["prompt_id"].as_str().unwrap().to_string();
+    assert_ne!(p1, p2);
+    assert_ne!(p2, p3);
+    assert_eq!(j_stage["cards"][2]["change_kind"], "conflict");
+
+    // 5. Verify GET /v1/projects/wi54-proj/product-spec surfaces all 3 pending_changes.
+    let j_get2: serde_json::Value = http
+        .get(format!("{base}/v1/projects/wi54-proj/product-spec"))
+        .bearer_auth(&view_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(j_get2["pending_changes"].as_array().unwrap().len(), 3);
+
+    // 6. Execute scope CANNOT resolve a Product Spec card (403 Forbidden, disk unchanged).
+    let r_exec_resolve = http
+        .post(format!("{base}/v1/projects/wi54-proj/product-spec/changes/{p1}/resolve"))
+        .bearer_auth(&exec_tok)
+        .json(&serde_json::json!({ "action": "approve" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_exec_resolve.status(), reqwest::StatusCode::FORBIDDEN);
+    assert!(
+        !std::fs::read_to_string(ws.join("docs/PRODUCT_SPEC.md"))
+            .unwrap()
+            .contains("WebAuthn passkeys")
+    );
+
+    // 7. Admin approves p1, edit-and-approves p2, and rejects p3 sequentially without clobbering.
+    let r_res1 = http
+        .post(format!("{base}/v1/projects/wi54-proj/product-spec/changes/{p1}/resolve"))
+        .bearer_auth(&admin_tok)
+        .json(&serde_json::json!({ "action": "approve" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_res1.status(), reqwest::StatusCode::OK);
+    let j_res1: serde_json::Value = r_res1.json().await.unwrap();
+    assert_eq!(j_res1["applied"], true);
+    assert_eq!(j_res1["pending_changes"].as_array().unwrap().len(), 2);
+
+    let r_res2 = http
+        .post(format!("{base}/v1/projects/wi54-proj/product-spec/changes/{p2}/resolve"))
+        .bearer_auth(&admin_tok)
+        .json(&serde_json::json!({
+            "action": "edit_and_approve",
+            "edited_markdown": "- Operator-edited instant onboarding workflow."
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_res2.status(), reqwest::StatusCode::OK);
+    let j_res2: serde_json::Value = r_res2.json().await.unwrap();
+    assert_eq!(j_res2["applied"], true);
+    assert_eq!(j_res2["pending_changes"].as_array().unwrap().len(), 1);
+
+    let r_res3 = http
+        .post(format!("{base}/v1/projects/wi54-proj/product-spec/changes/{p3}/resolve"))
+        .bearer_auth(&admin_tok)
+        .json(&serde_json::json!({
+            "action": "reject",
+            "note": "Keep local-first invariant"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_res3.status(), reqwest::StatusCode::OK);
+    let j_res3: serde_json::Value = r_res3.json().await.unwrap();
+    assert_eq!(j_res3["applied"], false);
+    assert_eq!(j_res3["pending_changes"].as_array().unwrap().len(), 0);
+
+    let final_disk = std::fs::read_to_string(ws.join("docs/PRODUCT_SPEC.md")).unwrap();
+    assert!(final_disk.contains("Support WebAuthn passkeys."));
+    assert!(final_disk.contains("Operator-edited instant onboarding workflow."));
+    assert!(!final_disk.contains("Original proposed workflow."));
+    assert!(!final_disk.contains("Auto-upload all workspaces."));
+
+    daemon.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

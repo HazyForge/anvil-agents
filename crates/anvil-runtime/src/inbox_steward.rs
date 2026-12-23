@@ -313,6 +313,10 @@ pub fn is_protected_critical_entry(entry: &InboxEntryDto) -> bool {
     entry.id.starts_with("browser_handoff:")
         || entry.id.starts_with("sync_conflict:")
         || entry.id == "cluster_reconciliation"
+        || entry
+            .metadata
+            .get("product_spec_change")
+            .is_some_and(|v| !v.is_null())
 }
 
 fn severity_rank(sev: InboxSeverity) -> u8 {
@@ -3575,6 +3579,7 @@ mod tests {
             resolved_at,
             origin_voice_call_id: None,
             origin_voice_excerpt: None,
+            product_spec_change: None,
         }
     }
 

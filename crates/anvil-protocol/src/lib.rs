@@ -53,9 +53,11 @@ pub use chat::{
     ArtifactGalleryDto, ArtifactGalleryItemDto, ChatActivityState, ChatArchiveSearchHitDto,
     ChatAsideAnchorDto, ChatAsideThreadDto, ChatAsideTurnDto, ChatDeliveryItemDto,
     ChatProcessingStage, ChatReceiptDto, ChatReceiptItemDto, ChatStackSummaryDto,
-    ChatTimelineEntry, ChatTimelinePage, ChatWidgetDto, PendingReplyItem, QuestionAnswerDto,
-    QuestionOptionDto, QuestionPromptDto, QuestionPromptSource, QuestionPromptStatus,
-    ReplyContextDto, StructuredQuestionDto,
+    ChatTimelineEntry, ChatTimelinePage, ChatWidgetDto, PendingReplyItem, ProductSpecApplyMode,
+    ProductSpecChangeCardDto, ProductSpecChangeKind, ProductSpecChangeResolutionAction,
+    ProductSpecSectionDto, QuestionAnswerDto, QuestionOptionDto, QuestionPromptDto,
+    QuestionPromptSource, QuestionPromptStatus, ReplyContextDto,
+    ResolveProductSpecChangeRequestDto, StageProductSpecChangeRequestDto, StructuredQuestionDto,
 };
 pub use cursor::{ClientIdentity, ClientSurface, EventCursor, SubscriptionTopic};
 pub use doctor::{ClusterDoctorReport, DoctorCheckDto, DoctorOverallStatus, DoctorSeverity};

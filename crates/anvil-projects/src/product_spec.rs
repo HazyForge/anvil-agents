@@ -325,6 +325,15 @@ pub async fn write_project_product_spec(
 
     let project_lock = spec_project_lock(project.id.as_str());
     let _spec_guard = project_lock.lock().await;
+    write_project_product_spec_unlocked(project, kb, &normalized).await
+}
+
+async fn write_project_product_spec_unlocked(
+    project: &Project,
+    kb: &dyn KnowledgeBase,
+    normalized: &str,
+) -> std::result::Result<ResolvedProductSpec, String> {
+    let normalized = normalized.to_string();
 
     let local_root = project.local_repo_path();
     let written_repo_file: Option<(String, PathBuf)> = if let Some(root) = local_root {
@@ -424,6 +433,138 @@ pub async fn write_project_product_spec(
     })
 }
 
+/// Atomically read, transform, and persist a project's Product Spec while holding the per-project
+/// serialization mutex so concurrent or sequential multi-card approvals can NEVER clobber each
+/// other's edits.
+pub async fn mutate_project_product_spec<F>(
+    project: &Project,
+    kb: &dyn KnowledgeBase,
+    mutator: F,
+) -> std::result::Result<(ResolvedProductSpec, bool), String>
+where
+    F: FnOnce(&ResolvedProductSpec) -> std::result::Result<Option<String>, String>,
+{
+    let project_lock = spec_project_lock(project.id.as_str());
+    let _spec_guard = project_lock.lock().await;
+
+    let current = resolve_project_product_spec(project, kb).await;
+    let Some(next_content) = mutator(&current)? else {
+        return Ok((current, false));
+    };
+    let trimmed = next_content.trim();
+    if trimmed.is_empty() {
+        return Err("Product Spec content must not be empty".to_string());
+    }
+    if next_content.chars().count() > MAX_PRODUCT_SPEC_WRITE_CHARS {
+        return Err(format!(
+            "Product Spec exceeds maximum size of {MAX_PRODUCT_SPEC_WRITE_CHARS} characters"
+        ));
+    }
+    let normalized = if next_content.ends_with('\n') {
+        next_content
+    } else {
+        format!("{next_content}\n")
+    };
+    let saved = write_project_product_spec_unlocked(project, kb, &normalized).await?;
+    Ok((saved, true))
+}
+
+/// Parse Markdown sections (`#` .. `######` headings outside fenced code blocks) from a project's
+/// `docs/PRODUCT_SPEC.md` so clients can render section pickers, excerpts, and structured diffs.
+pub fn parse_product_spec_sections(markdown: &str) -> Vec<anvil_protocol::ProductSpecSectionDto> {
+    let lines: Vec<&str> = markdown.lines().collect();
+    let mut headings: Vec<(usize, u8, String, String)> = Vec::new();
+    let mut in_fence = false;
+    let mut fence_char = '`';
+
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            let ch = trimmed.chars().next().unwrap_or('`');
+            if !in_fence {
+                in_fence = true;
+                fence_char = ch;
+            } else if ch == fence_char {
+                in_fence = false;
+            }
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+        if (1..=6).contains(&hashes) {
+            let rest = &trimmed[hashes..];
+            if rest.starts_with(' ') || rest.starts_with('\t') {
+                let title = rest.trim().trim_end_matches('#').trim().to_string();
+                if !title.is_empty() {
+                    headings.push((idx, hashes as u8, trimmed.trim_end().to_string(), title));
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(headings.len());
+    for (pos, (line_idx, level, heading, title)) in headings.iter().enumerate() {
+        let end_exclusive = headings
+            .iter()
+            .skip(pos + 1)
+            .find(|(_, next_lvl, _, _)| *next_lvl <= *level)
+            .map(|(next_idx, _, _, _)| *next_idx)
+            .unwrap_or(lines.len());
+        let body = if *line_idx + 1 < end_exclusive {
+            lines[*line_idx + 1..end_exclusive]
+                .join("\n")
+                .trim()
+                .to_string()
+        } else {
+            String::new()
+        };
+        out.push(anvil_protocol::ProductSpecSectionDto {
+            heading: heading.clone(),
+            title: title.clone(),
+            level: *level,
+            body,
+            start_line: *line_idx + 1,
+            end_line: end_exclusive.max(*line_idx + 1),
+        });
+    }
+    out
+}
+
+/// Extract a bounded excerpt of the matching section from `markdown` for baseline context on a
+/// Product Spec change or conflict Question Card.
+pub fn extract_section_excerpt(
+    markdown: &str,
+    section_heading: &str,
+    max_chars: usize,
+) -> Option<String> {
+    let needle = section_heading
+        .trim()
+        .trim_start_matches('#')
+        .trim()
+        .to_ascii_lowercase();
+    if needle.is_empty() || markdown.trim().is_empty() {
+        return None;
+    }
+    let sections = parse_product_spec_sections(markdown);
+    let matched = sections.iter().find(|s| {
+        let t = s.title.to_ascii_lowercase();
+        t == needle || t.contains(&needle) || needle.contains(&t)
+    })?;
+    let raw = if matched.body.is_empty() {
+        matched.heading.clone()
+    } else {
+        format!("{}\n{}", matched.heading, matched.body)
+    };
+    if raw.chars().count() > max_chars {
+        let prefix: String = raw.chars().take(max_chars).collect();
+        Some(format!("{prefix}…"))
+    } else {
+        Some(raw)
+    }
+}
+
 /// Idempotently append a verified operator Question Card decision under
 /// `## 6. Settled Product Decisions` (or `## Settled Product Decisions`).
 ///
@@ -497,6 +638,7 @@ pub fn append_settled_decision_markdown(
 ///
 /// Supported `mode` values:
 /// - `"replace_full"`: Replace the full Product Spec document with `proposed_markdown`.
+/// - `"replace_section"`: Replace the body under `section_heading` while preserving all other sections.
 /// - `"append_section"`: Append `proposed_markdown` under `section_heading` (or create it at EOF).
 pub fn apply_approved_spec_amendment(
     existing: &str,
@@ -511,7 +653,18 @@ pub fn apply_approved_spec_amendment(
         if existing.trim().is_empty() && !body.starts_with('#') {
             let mut starter = starter_product_spec_template(project_name, project_summary);
             if let Some(h) = section_heading.map(str::trim).filter(|s| !s.is_empty()) {
-                starter.push_str(&format!("\n{h}\n{body}\n"));
+                return apply_approved_spec_amendment(
+                    &starter,
+                    project_name,
+                    project_summary,
+                    if mode.eq_ignore_ascii_case("replace_section") {
+                        "replace_section"
+                    } else {
+                        "append_section"
+                    },
+                    Some(h),
+                    body,
+                );
             } else {
                 starter.push_str(&format!("\n{body}\n"));
             }
@@ -524,35 +677,113 @@ pub fn apply_approved_spec_amendment(
         };
     }
 
+    let replace_section = mode.eq_ignore_ascii_case("replace_section");
     if let Some(heading) = section_heading.map(str::trim).filter(|s| !s.is_empty()) {
         let heading_norm = heading.trim_start_matches('#').trim().to_ascii_lowercase();
         let lines: Vec<&str> = existing.lines().collect();
-        if let Some(h_idx) = lines.iter().position(|line| {
+        let mut in_fence = false;
+        let mut fence_char = '`';
+        let mut matched_idx: Option<(usize, usize)> = None;
+        for (idx, line) in lines.iter().enumerate() {
             let t = line.trim();
-            t.starts_with("##")
-                && t.trim_start_matches('#')
+            if t.starts_with("```") || t.starts_with("~~~") {
+                let ch = t.chars().next().unwrap_or('`');
+                if !in_fence {
+                    in_fence = true;
+                    fence_char = ch;
+                } else if ch == fence_char {
+                    in_fence = false;
+                }
+                continue;
+            }
+            if in_fence {
+                continue;
+            }
+            let hashes = t.bytes().take_while(|&b| b == b'#').count();
+            if hashes >= 2
+                && hashes <= 6
+                && t[hashes..].starts_with(' ')
+                && t[hashes..]
                     .trim()
                     .to_ascii_lowercase()
                     .contains(&heading_norm)
-        }) {
-            let insert_idx = lines
-                .iter()
-                .enumerate()
-                .skip(h_idx + 1)
-                .find(|(_, line)| line.trim_start().starts_with("## "))
-                .map(|(i, _)| i)
-                .unwrap_or(lines.len());
-            let mut out_lines: Vec<String> = lines.iter().map(|l| (*l).to_string()).collect();
-            let mut pos = insert_idx;
-            while pos > h_idx + 1 && out_lines[pos - 1].trim().is_empty() {
-                pos -= 1;
+            {
+                matched_idx = Some((idx, hashes));
+                break;
             }
-            out_lines.insert(pos, body.to_string());
-            let mut rendered = out_lines.join("\n");
-            if !rendered.ends_with('\n') {
-                rendered.push('\n');
+        }
+
+        if let Some((h_idx, h_level)) = matched_idx {
+            let mut end_idx = lines.len();
+            let mut in_inner_fence = false;
+            let mut inner_fence_ch = '`';
+            for (i, line) in lines.iter().enumerate().skip(h_idx + 1) {
+                let t = line.trim();
+                if t.starts_with("```") || t.starts_with("~~~") {
+                    let ch = t.chars().next().unwrap_or('`');
+                    if !in_inner_fence {
+                        in_inner_fence = true;
+                        inner_fence_ch = ch;
+                    } else if ch == inner_fence_ch {
+                        in_inner_fence = false;
+                    }
+                    continue;
+                }
+                if in_inner_fence {
+                    continue;
+                }
+                let hashes = t.bytes().take_while(|&b| b == b'#').count();
+                if (1..=h_level).contains(&hashes) && t[hashes..].starts_with(' ') {
+                    end_idx = i;
+                    break;
+                }
             }
-            return rendered;
+
+            if replace_section {
+                let mut out_lines: Vec<String> = Vec::with_capacity(lines.len());
+                // Preserve heading line unless `body` itself begins with the matching heading line.
+                let body_starts_with_heading = body
+                    .lines()
+                    .next()
+                    .map(|first| {
+                        let ft = first.trim();
+                        let fh = ft.bytes().take_while(|&b| b == b'#').count();
+                        fh >= 2
+                            && ft[fh..].starts_with(' ')
+                            && ft[fh..]
+                                .trim()
+                                .to_ascii_lowercase()
+                                .contains(&heading_norm)
+                    })
+                    .unwrap_or(false);
+                if body_starts_with_heading {
+                    out_lines.extend(lines[..h_idx].iter().map(|l| (*l).to_string()));
+                } else {
+                    out_lines.extend(lines[..=h_idx].iter().map(|l| (*l).to_string()));
+                }
+                out_lines.push(body.to_string());
+                if end_idx < lines.len() {
+                    out_lines.push(String::new());
+                    out_lines.extend(lines[end_idx..].iter().map(|l| (*l).to_string()));
+                }
+                let mut rendered = out_lines.join("\n");
+                if !rendered.ends_with('\n') {
+                    rendered.push('\n');
+                }
+                return rendered;
+            } else {
+                let mut out_lines: Vec<String> = lines.iter().map(|l| (*l).to_string()).collect();
+                let mut pos = end_idx;
+                while pos > h_idx + 1 && out_lines[pos - 1].trim().is_empty() {
+                    pos -= 1;
+                }
+                out_lines.insert(pos, body.to_string());
+                let mut rendered = out_lines.join("\n");
+                if !rendered.ends_with('\n') {
+                    rendered.push('\n');
+                }
+                return rendered;
+            }
         }
         let mut rendered = existing.trim_end().to_string();
         let formatted_heading = if heading.starts_with('#') {
@@ -802,5 +1033,91 @@ mod tests {
         let inv_pos = next.find("Sign-out clears local session").unwrap();
         let non_goals_pos = next.find("## 4. Boundaries & Non-Goals").unwrap();
         assert!(inv_pos < non_goals_pos);
+    }
+
+    #[test]
+    fn wi54_parse_sections_skips_fences_extracts_excerpts_and_replaces_section_cleanly() {
+        let doc = "# Product Spec — Atlas\n\n\
+            ## 1. Vision & Target Users\n\
+            Local-first studio.\n\n\
+            ```markdown\n\
+            ## Fake Heading Inside Code Fence\n\
+            not a section\n\
+            ```\n\n\
+            ## 2. Core Workflows & Experience\n\
+            - Old workflow bullet.\n\n\
+            ## 3. Product Invariants & Non-Negotiables\n\
+            - Never leak secrets.\n";
+
+        let sections = parse_product_spec_sections(doc);
+        assert_eq!(sections.len(), 4);
+        assert_eq!(sections[0].title, "Product Spec — Atlas");
+        assert_eq!(sections[1].title, "1. Vision & Target Users");
+        assert_eq!(sections[2].title, "2. Core Workflows & Experience");
+        assert_eq!(sections[3].title, "3. Product Invariants & Non-Negotiables");
+        assert!(
+            !sections.iter().any(|s| s.title.contains("Fake Heading")),
+            "fenced markdown headings must not be parsed as spec sections"
+        );
+
+        let excerpt = extract_section_excerpt(doc, "2. Core Workflows", 200).unwrap();
+        assert!(excerpt.contains("Old workflow bullet."));
+
+        let replaced = apply_approved_spec_amendment(
+            doc,
+            "Atlas",
+            "Local-first studio",
+            "replace_section",
+            Some("## 2. Core Workflows & Experience"),
+            "- New workflow bullet.\n- Second workflow bullet.",
+        );
+        assert!(replaced.contains("New workflow bullet."));
+        assert!(!replaced.contains("Old workflow bullet."));
+        assert!(replaced.contains("Local-first studio."));
+        assert!(replaced.contains("Never leak secrets."));
+    }
+
+    #[tokio::test]
+    async fn wi54_mutate_project_product_spec_serializes_concurrent_updates_without_clobbering() {
+        let tmp = std::env::temp_dir().join(format!(
+            "anvil-spec-wi54-concurrent-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let kb = InMemoryKnowledgeBase::new();
+        let proj = Project::new("atlas", "Atlas")
+            .with_summary("Concurrent spec test")
+            .with_workspace(WorkspaceBinding::local(tmp.display().to_string()));
+        let base = starter_product_spec_template("Atlas", "Concurrent spec test");
+        write_project_product_spec(&proj, &kb, &base).await.unwrap();
+
+        let f1 = mutate_project_product_spec(&proj, &kb, |cur| {
+            Ok(Some(apply_approved_spec_amendment(
+                &cur.content,
+                "Atlas",
+                "Concurrent spec test",
+                "append_section",
+                Some("## 2. Core Workflows & Experience"),
+                "- Concurrent change Alpha",
+            )))
+        });
+        let f2 = mutate_project_product_spec(&proj, &kb, |cur| {
+            Ok(Some(apply_approved_spec_amendment(
+                &cur.content,
+                "Atlas",
+                "Concurrent spec test",
+                "append_section",
+                Some("## 3. Product Invariants & Non-Negotiables"),
+                "- Concurrent change Beta",
+            )))
+        });
+        let (r1, r2) = tokio::join!(f1, f2);
+        r1.unwrap();
+        r2.unwrap();
+
+        let disk = std::fs::read_to_string(tmp.join("docs/PRODUCT_SPEC.md")).unwrap();
+        assert!(disk.contains("Concurrent change Alpha"));
+        assert!(disk.contains("Concurrent change Beta"));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

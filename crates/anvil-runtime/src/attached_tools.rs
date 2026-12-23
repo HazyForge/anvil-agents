@@ -30,8 +30,10 @@ use anvil_project_manager::{ProjectAttachedToolsPort, ResolvedAttachedTool};
 use anvil_projects::{ProjectId, ProjectSignalPacket, ProjectSignalSourceKind};
 use anvil_protocol::{
     BuiltinAttachedToolCatalogEntryDto, EntityAttachedToolDto, EntityAttachedToolKind,
-    NodeBuildInfo, QuestionAnswerDto, QuestionOptionDto, QuestionPromptDto, QuestionPromptSource,
-    QuestionPromptStatus, SettingActor, StructuredQuestionDto, UpsertEntityAttachedToolRequestDto,
+    NodeBuildInfo, ProductSpecApplyMode, ProductSpecChangeCardDto, ProductSpecChangeKind,
+    ProductSpecChangeResolutionAction, QuestionAnswerDto, QuestionOptionDto, QuestionPromptDto,
+    QuestionPromptSource, QuestionPromptStatus, ResolveProductSpecChangeRequestDto, SettingActor,
+    StageProductSpecChangeRequestDto, StructuredQuestionDto, UpsertEntityAttachedToolRequestDto,
 };
 use anvil_tools::ProjectManagerTool;
 use anvil_workers::DispatchMode;
@@ -45,11 +47,16 @@ use tokio::sync::broadcast;
 use tracing::{info, warn};
 use uuid::Uuid;
 
-/// Exact Question Card identifier and approval option label used by `manage_product_spec`
-/// amendment proposals (`H6`). Approval matches strictly on this exact selected option label —
-/// never substring-matching arbitrary `other_text`.
+/// Exact Question Card identifier and option labels used by `manage_product_spec`
+/// change/conflict proposals (`H6`, `wi-54`). Approval matches strictly on exact selected option
+/// labels — never substring-matching arbitrary `other_text`.
 pub const PRODUCT_SPEC_AMENDMENT_QUESTION_ID: &str = "spec_amendment_decision";
 pub const PRODUCT_SPEC_APPROVE_OPTION_LABEL: &str = "Approve & write to docs/PRODUCT_SPEC.md";
+pub const PRODUCT_SPEC_EDIT_APPROVE_OPTION_LABEL: &str = "Edit & apply to docs/PRODUCT_SPEC.md";
+pub const PRODUCT_SPEC_REJECT_OPTION_LABEL: &str = "Keep baseline (reject)";
+
+/// Maximum number of distinct spec changes/conflicts staged in a single call.
+const MAX_SPEC_CHANGES_PER_CALL: usize = 25;
 
 /// Maximum age of unacted pending Product Spec amendments retained in `META_PENDING_SPEC_AMENDMENTS_JSON`.
 const PENDING_SPEC_AMENDMENT_MAX_AGE_DAYS: i64 = 14;
@@ -157,17 +164,57 @@ Use `manage_product_spec` to read and evolve this project's canonical operator-o
 1. **Build autonomously within the Spec:** You and your builders/reviewers automatically receive `docs/PRODUCT_SPEC.md` in context. Make independent product, UX, and engineering calls freely whenever aligned with the spec or easily reversible — NEVER pester the Execution Inbox with nitty-gritty implementation questions.\n\
 2. **Focus Inbox questions on Spec gaps/boundaries:** Only raise a Question Card when a task hits a genuine spec gap, contradiction, scope boundary, or irreversible product/auth/security direction choice. Frame the question around the Product Spec so one operator answer anchors future work.\n\
 3. **Close the loop after operator answers (`action=\"record_settled_decision\"`):** Whenever the operator answers a product-decision Question Card (`prompt_id`), call `manage_product_spec(action=\"record_settled_decision\", prompt_id=..., title=..., decision=...)`. Anvil verifies `prompt_id` was genuinely answered by the operator for this project and appends a dated entry under `## 6. Settled Product Decisions` in `docs/PRODUCT_SPEC.md` without touching any other section.\n\
-4. **Propose new or refined core Spec sections (`action=\"propose_amendment\"`):** NEVER silently overwrite the core `docs/PRODUCT_SPEC.md`. When a project has no `docs/PRODUCT_SPEC.md` yet (or needs a core section added/updated), call `manage_product_spec(action=\"propose_amendment\", title=..., rationale=..., mode=..., section_heading=..., proposed_markdown=...)`. Anvil posts a 1-click Inbox approval card — when the operator clicks **Approve & write to docs/PRODUCT_SPEC.md**, Anvil automatically applies it to the repo file and updates active builder contracts.";
+4. **One focused Question Card per distinct change or conflict (`action=\"propose_amendment\"` / `action=\"propose_conflict\"`):** NEVER silently overwrite `docs/PRODUCT_SPEC.md`, and NEVER bundle multiple unrelated spec edits or conflicts into one monolithic Question Card. Whenever the operator proposes modifying `docs/PRODUCT_SPEC.md` OR gives an instruction that conflicts with the baseline `docs/PRODUCT_SPEC.md`, surface EACH distinct change or contradiction as its own focused Question Card (either via separate calls or by passing a `changes` array, which Anvil automatically splits into one independent Question Card per item). Include `change_kind` (`initial_spec`|`amendment`|`conflict`), target `section_heading`, `baseline_excerpt` (or `conflicting_instruction` quote), `proposed_markdown`, and `rationale`. Approving, editing, or rejecting any single card applies cleanly without clobbering sibling pending cards.";
 
 /// JSON Schema for the built-in `manage_product_spec` tool.
 pub fn manage_product_spec_parameters_schema() -> Value {
+    let single_change_props = json!({
+        "change_kind": {
+            "type": ["string", "null"],
+            "enum": ["initial_spec", "amendment", "conflict", null],
+            "description": "Classification of this single spec card: 'initial_spec' (create docs/PRODUCT_SPEC.md), 'amendment' (modify/add a section), or 'conflict' (operator instruction contradicts baseline spec)."
+        },
+        "title": {
+            "type": "string",
+            "description": "Short focused title for this single change or conflict."
+        },
+        "rationale": {
+            "type": ["string", "null"],
+            "description": "Why this specific spec addition, edit, or conflict resolution is needed."
+        },
+        "mode": {
+            "type": ["string", "null"],
+            "enum": ["append_section", "replace_section", "replace_full", null],
+            "description": "'append_section' (append under section_heading), 'replace_section' (replace body of section_heading preserving other sections), or 'replace_full' (initial spec or full replacement)."
+        },
+        "section_heading": {
+            "type": ["string", "null"],
+            "description": "Target Markdown heading (e.g. '## 3. Product Invariants & Non-Negotiables')."
+        },
+        "baseline_excerpt": {
+            "type": ["string", "null"],
+            "description": "Relevant excerpt from the current baseline docs/PRODUCT_SPEC.md being amended or contradicted (auto-extracted from section_heading if omitted)."
+        },
+        "conflicting_instruction": {
+            "type": ["string", "null"],
+            "description": "Exact quote/summary of the operator instruction that conflicts with the baseline spec (used when change_kind='conflict' or action='propose_conflict')."
+        },
+        "proposed_markdown": {
+            "type": "string",
+            "description": "Exact Markdown content to write upon operator approval."
+        },
+        "topic_key": {
+            "type": ["string", "null"],
+            "description": "Optional stable per-change topic key slug (auto-derived deterministically per change if omitted)."
+        }
+    });
     json!({
         "type": "object",
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["read", "record_settled_decision", "propose_amendment"],
-                "description": "'read' loads live docs/PRODUCT_SPEC.md (or starter template if missing); 'record_settled_decision' appends a verified answered Question Card decision to ## 6. Settled Product Decisions; 'propose_amendment' stages a core spec addition/edit in the Execution Inbox for 1-click operator approval."
+                "enum": ["read", "record_settled_decision", "propose_amendment", "propose_conflict"],
+                "description": "'read' loads live docs/PRODUCT_SPEC.md, parsed sections, and open pending spec cards; 'record_settled_decision' appends a verified answered Question Card decision to ## 6. Settled Product Decisions; 'propose_amendment' stages one or more individual spec creation/amendment Question Cards; 'propose_conflict' stages one or more individual instruction-vs-spec conflict Question Cards."
             },
             "prompt_id": {
                 "type": ["string", "null"],
@@ -175,28 +222,55 @@ pub fn manage_product_spec_parameters_schema() -> Value {
             },
             "title": {
                 "type": ["string", "null"],
-                "description": "Short decision or amendment title (e.g. 'Agent Key Lifetime' or 'Initial Product Spec')."
+                "description": "Short decision, amendment, or conflict title (for single-item calls or record_settled_decision)."
             },
             "decision": {
                 "type": ["string", "null"],
                 "description": "Required for action='record_settled_decision': concise summary of the operator's settled product decision."
             },
+            "change_kind": {
+                "type": ["string", "null"],
+                "enum": ["initial_spec", "amendment", "conflict", null],
+                "description": "For single-item propose_amendment/propose_conflict: 'initial_spec', 'amendment', or 'conflict'."
+            },
             "rationale": {
                 "type": ["string", "null"],
-                "description": "For action='propose_amendment': why this spec addition or update helps anchor future autonomous work."
+                "description": "For propose_amendment/propose_conflict: why this spec addition, edit, or conflict resolution is needed."
             },
             "mode": {
                 "type": ["string", "null"],
-                "enum": ["append_section", "replace_full", null],
-                "description": "For action='propose_amendment': 'append_section' (default, appends under section_heading) or 'replace_full' (initial spec draft or full replacement)."
+                "enum": ["append_section", "replace_section", "replace_full", null],
+                "description": "For propose_amendment/propose_conflict: 'append_section', 'replace_section', or 'replace_full'."
             },
             "section_heading": {
                 "type": ["string", "null"],
-                "description": "Target Markdown heading for mode='append_section' (e.g. '## 3. Product Invariants & Non-Negotiables')."
+                "description": "Target Markdown heading for section-scoped updates (e.g. '## 3. Product Invariants & Non-Negotiables')."
+            },
+            "baseline_excerpt": {
+                "type": ["string", "null"],
+                "description": "Excerpt from current baseline docs/PRODUCT_SPEC.md being changed or contradicted."
+            },
+            "conflicting_instruction": {
+                "type": ["string", "null"],
+                "description": "Operator instruction quote that conflicts with the baseline docs/PRODUCT_SPEC.md."
             },
             "proposed_markdown": {
                 "type": ["string", "null"],
-                "description": "Required for action='propose_amendment': exact Markdown content to write upon operator approval."
+                "description": "Exact Markdown content to write upon operator approval (for single-item calls)."
+            },
+            "topic_key": {
+                "type": ["string", "null"],
+                "description": "Optional stable per-change topic key slug."
+            },
+            "changes": {
+                "type": ["array", "null"],
+                "description": "Optional list of distinct proposed changes or conflicts — Anvil deterministically emits ONE separate focused Execution Inbox Question Card per element (never bundled into a monolithic card).",
+                "items": {
+                    "type": "object",
+                    "properties": single_change_props,
+                    "required": ["title", "proposed_markdown"],
+                    "additionalProperties": false
+                }
             }
         },
         "required": ["action"],
@@ -359,20 +433,105 @@ pub fn default_attached_tools_for_entity(entity_id: &str) -> Vec<EntityAttachedT
     out
 }
 
-/// Durable pending Product Spec amendment awaiting 1-click operator approval on a Question Card.
+/// Durable pending Product Spec change or conflict awaiting operator approval on its own
+/// dedicated Execution Inbox Question Card (`wi-54`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingProductSpecAmendment {
     pub prompt_id: String,
     pub project_id: String,
     pub entity_id: String,
+    #[serde(default)]
+    pub change_kind: ProductSpecChangeKind,
     pub title: String,
     pub rationale: String,
-    /// `"append_section"` | `"replace_full"`
+    /// `"append_section"` | `"replace_section"` | `"replace_full"`
     pub mode: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub section_heading: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_excerpt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflicting_instruction: Option<String>,
     pub proposed_markdown: String,
+    #[serde(default)]
+    pub topic_key: String,
+    #[serde(default = "default_target_spec_path")]
+    pub target_path: String,
     pub created_at: DateTime<Utc>,
+}
+
+fn default_target_spec_path() -> String {
+    anvil_projects::CANONICAL_PRODUCT_SPEC_REL_PATH.to_string()
+}
+
+impl PendingProductSpecAmendment {
+    pub fn to_card_dto(&self) -> ProductSpecChangeCardDto {
+        let mode = ProductSpecApplyMode::parse(&self.mode).unwrap_or(ProductSpecApplyMode::AppendSection);
+        let topic_key = if self.topic_key.trim().is_empty() {
+            derive_product_spec_topic_key(
+                &self.project_id,
+                self.change_kind,
+                self.section_heading.as_deref(),
+                &self.title,
+                None,
+            )
+        } else {
+            self.topic_key.clone()
+        };
+        let target_path = if self.target_path.trim().is_empty() {
+            default_target_spec_path()
+        } else {
+            self.target_path.clone()
+        };
+        ProductSpecChangeCardDto {
+            prompt_id: self.prompt_id.clone(),
+            project_id: self.project_id.clone(),
+            change_kind: self.change_kind,
+            mode,
+            title: self.title.clone(),
+            section_heading: self.section_heading.clone(),
+            baseline_excerpt: self.baseline_excerpt.clone(),
+            conflicting_instruction: self.conflicting_instruction.clone(),
+            proposed_markdown: self.proposed_markdown.clone(),
+            rationale: self.rationale.clone(),
+            topic_key,
+            target_path,
+            created_at: self.created_at,
+        }
+    }
+}
+
+/// Derive a stable, project-scoped per-change `topic_key` (`product_spec:<project_id>:<kind>:<slug>`)
+/// so every distinct change or conflict gets its own Question Card without colliding with or
+/// superseding sibling pending spec cards for the same project.
+pub fn derive_product_spec_topic_key(
+    project_id: &str,
+    change_kind: ProductSpecChangeKind,
+    section_heading: Option<&str>,
+    title: &str,
+    explicit_topic_key: Option<&str>,
+) -> String {
+    let pid_slug = crate::inbox_ingress::normalize_topic_slug(project_id);
+    let prefix = format!("product_spec:{pid_slug}");
+    if let Some(raw) = explicit_topic_key.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(norm) = crate::inbox_ingress::normalize_topic_key(raw)
+    {
+        if norm.starts_with(&format!("{prefix}:")) {
+            return norm;
+        }
+        return format!("{prefix}:{}:{}", change_kind.as_str(), norm);
+    }
+    let title_slug = crate::inbox_ingress::normalize_topic_slug(title);
+    if let Some(sec) = section_heading.map(str::trim).filter(|s| !s.is_empty()) {
+        let sec_slug = crate::inbox_ingress::normalize_topic_slug(sec);
+        if sec_slug != title_slug {
+            return format!(
+                "{prefix}:{}:{sec_slug}:{title_slug}",
+                change_kind.as_str()
+            );
+        }
+    }
+    format!("{prefix}:{}:{title_slug}", change_kind.as_str())
 }
 
 /// Durable pending receipt persisted immediately before triggering a detached self-update restart.
@@ -817,11 +976,15 @@ impl EntityAttachedToolManager {
 
     pub fn save_pending_spec_amendment(&self, proposal: PendingProductSpecAmendment) {
         let _g = store_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let mut map = self.load_pending_spec_amendments_locked();
-        Self::prune_stale_spec_amendments(&mut map);
-        map.insert(proposal.prompt_id.clone(), proposal);
-        Self::prune_stale_spec_amendments(&mut map);
-        self.save_pending_spec_amendments_locked(&map);
+        let _ = self.store.update_meta_json_tx::<BTreeMap<String, PendingProductSpecAmendment>, _, _>(
+            META_PENDING_SPEC_AMENDMENTS_JSON,
+            |map| {
+                Self::prune_stale_spec_amendments(map);
+                map.insert(proposal.prompt_id.clone(), proposal);
+                Self::prune_stale_spec_amendments(map);
+                Ok((true, ()))
+            },
+        );
     }
 
     pub fn has_pending_spec_amendment(&self, prompt_id: &str) -> bool {
@@ -839,19 +1002,40 @@ impl EntityAttachedToolManager {
         map.get(prompt_id.trim()).cloned()
     }
 
+    pub fn list_pending_spec_amendments_for_project(
+        &self,
+        project_id: &str,
+    ) -> Vec<PendingProductSpecAmendment> {
+        let _g = store_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.load_pending_spec_amendments_locked();
+        Self::prune_stale_spec_amendments(&mut map);
+        let mut out: Vec<PendingProductSpecAmendment> = map
+            .into_values()
+            .filter(|p| p.project_id.eq_ignore_ascii_case(project_id.trim()))
+            .collect();
+        out.sort_by_key(|p| p.created_at);
+        out
+    }
+
     pub fn remove_pending_spec_amendment(
         &self,
         prompt_id: &str,
     ) -> Option<PendingProductSpecAmendment> {
         let _g = store_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let mut map = self.load_pending_spec_amendments_locked();
-        let before_len = map.len();
-        let found = map.remove(prompt_id.trim());
-        Self::prune_stale_spec_amendments(&mut map);
-        if found.is_some() || map.len() != before_len {
-            self.save_pending_spec_amendments_locked(&map);
-        }
-        found
+        let pid = prompt_id.trim().to_string();
+        self.store
+            .update_meta_json_tx::<BTreeMap<String, PendingProductSpecAmendment>, _, _>(
+                META_PENDING_SPEC_AMENDMENTS_JSON,
+                |map| {
+                    let before_len = map.len();
+                    let found = map.remove(&pid);
+                    Self::prune_stale_spec_amendments(map);
+                    let dirty = found.is_some() || map.len() != before_len;
+                    Ok((dirty, found))
+                },
+            )
+            .ok()
+            .flatten()
     }
 
     pub fn take_pending_spec_amendment(
@@ -886,15 +1070,6 @@ impl EntityAttachedToolManager {
             .flatten()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default()
-    }
-
-    fn save_pending_spec_amendments_locked(
-        &self,
-        map: &BTreeMap<String, PendingProductSpecAmendment>,
-    ) {
-        if let Ok(raw) = serde_json::to_string(map) {
-            let _ = self.store.set_meta(META_PENDING_SPEC_AMENDMENTS_JSON, &raw);
-        }
     }
 
     fn resolve_entity_locked(
@@ -1311,6 +1486,615 @@ pub async fn verify_pending_self_update_on_boot(runtime: &AnvilRuntime, running:
 // Built-in Handler: `manage_product_spec` (docs/PRODUCT_SPEC.md)
 // =============================================================================
 
+/// List live pending Product Spec change/conflict cards for `project_id`, filtering out any
+/// entries whose underlying [`QuestionPromptDto`] is no longer open (`Pending`).
+pub fn list_open_product_spec_change_cards(
+    runtime: &AnvilRuntime,
+    project_id: &str,
+) -> Vec<ProductSpecChangeCardDto> {
+    let pending = runtime
+        .attached_tools()
+        .list_pending_spec_amendments_for_project(project_id);
+    let mut cards = Vec::new();
+    for item in pending {
+        let is_open = runtime
+            .daemon_store()
+            .get_question_prompt(&item.prompt_id)
+            .ok()
+            .flatten()
+            .is_some_and(|qp| qp.status.is_open());
+        if is_open {
+            cards.push(item.to_card_dto());
+        }
+    }
+    cards
+}
+
+/// Stage one or more distinct Product Spec change or conflict proposals for `project_id`.
+///
+/// Guarantees that EVERY item in `changes` is emitted individually as its own focused Execution
+/// Inbox Question Card with a unique per-change `topic_key`, structured `product_spec_change`
+/// metadata, baseline excerpt (auto-extracted when omitted), and independent pending amendment
+/// persistence so approving/editing/rejecting one card never clobbers sibling pending cards.
+pub async fn stage_product_spec_changes(
+    runtime: &AnvilRuntime,
+    entity_id: &str,
+    project_id: &ProjectId,
+    changes: Vec<StageProductSpecChangeRequestDto>,
+) -> crate::error::Result<Vec<(ProductSpecChangeCardDto, QuestionPromptDto)>> {
+    if changes.is_empty() {
+        return Err(crate::error::RuntimeError::InvalidArgument(
+            "at least one Product Spec change or conflict item is required".to_string(),
+        ));
+    }
+    if changes.len() > MAX_SPEC_CHANGES_PER_CALL {
+        return Err(crate::error::RuntimeError::InvalidArgument(format!(
+            "cannot stage more than {MAX_SPEC_CHANGES_PER_CALL} Product Spec changes in one request"
+        )));
+    }
+
+    let project = runtime
+        .registry()
+        .get_project(project_id)
+        .await
+        .map_err(|e| crate::error::RuntimeError::Storage(e.to_string()))?
+        .ok_or_else(|| {
+            crate::error::RuntimeError::NotFound(format!("project '{project_id}' not found"))
+        })?;
+    if let Some(root) = project.local_repo_path()
+        && let Err(msg) = runtime.enforce_sandbox_path_if_enabled(&root.to_string_lossy())
+    {
+        return Err(crate::error::RuntimeError::Unauthorized(msg));
+    }
+
+    let current = anvil_projects::resolve_project_product_spec(
+        &project,
+        runtime.registry().kb().as_ref(),
+    )
+    .await;
+    let target_path = current
+        .relative_path
+        .clone()
+        .unwrap_or_else(|| anvil_projects::CANONICAL_PRODUCT_SPEC_REL_PATH.to_string());
+
+    // Pre-validate every item BEFORE emitting any card so partial invalid batches fail cleanly.
+    struct PreparedChange {
+        change_kind: ProductSpecChangeKind,
+        mode: ProductSpecApplyMode,
+        title: String,
+        rationale: String,
+        section_heading: Option<String>,
+        baseline_excerpt: Option<String>,
+        conflicting_instruction: Option<String>,
+        proposed_markdown: String,
+        topic_key: String,
+    }
+
+    let mut prepared: Vec<PreparedChange> = Vec::with_capacity(changes.len());
+    let mut batch_topic_keys: HashSet<String> = HashSet::new();
+
+    for (idx, item) in changes.into_iter().enumerate() {
+        let title = item.title.trim().to_string();
+        if title.is_empty() {
+            return Err(crate::error::RuntimeError::InvalidArgument(format!(
+                "change #{}: title must not be empty",
+                idx + 1
+            )));
+        }
+        let proposed_markdown = item.proposed_markdown.trim().to_string();
+        if proposed_markdown.is_empty() {
+            return Err(crate::error::RuntimeError::InvalidArgument(format!(
+                "change #{}: proposed_markdown must not be empty",
+                idx + 1
+            )));
+        }
+        if proposed_markdown.chars().count() > anvil_projects::MAX_PRODUCT_SPEC_WRITE_CHARS {
+            return Err(crate::error::RuntimeError::InvalidArgument(format!(
+                "change #{}: proposed_markdown exceeds maximum Product Spec size of {} characters",
+                idx + 1,
+                anvil_projects::MAX_PRODUCT_SPEC_WRITE_CHARS
+            )));
+        }
+        let change_kind = item.change_kind;
+        let mode = item.mode.unwrap_or_else(|| match change_kind {
+            ProductSpecChangeKind::InitialSpec => ProductSpecApplyMode::ReplaceFull,
+            ProductSpecChangeKind::Amendment | ProductSpecChangeKind::Conflict => {
+                ProductSpecApplyMode::AppendSection
+            }
+        });
+        let section_heading = item
+            .section_heading
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let conflicting_instruction = item
+            .conflicting_instruction
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if change_kind == ProductSpecChangeKind::Conflict && conflicting_instruction.is_none() {
+            return Err(crate::error::RuntimeError::InvalidArgument(format!(
+                "change #{}: conflict cards require a non-empty `conflicting_instruction` quote",
+                idx + 1
+            )));
+        }
+        let baseline_excerpt = item
+            .baseline_excerpt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                if s.chars().count() > 1_200 {
+                    format!("{}…", s.chars().take(1_200).collect::<String>())
+                } else {
+                    s.to_string()
+                }
+            })
+            .or_else(|| {
+                section_heading.as_deref().and_then(|h| {
+                    anvil_projects::extract_section_excerpt(&current.content, h, 800)
+                })
+            });
+        let rationale = {
+            let r = item.rationale.trim();
+            if r.is_empty() {
+                match change_kind {
+                    ProductSpecChangeKind::InitialSpec => {
+                        "Establish canonical docs/PRODUCT_SPEC.md anchor for autonomous work."
+                            .to_string()
+                    }
+                    ProductSpecChangeKind::Conflict => {
+                        "Operator instruction conflicts with baseline docs/PRODUCT_SPEC.md; choose whether to update the spec or keep baseline."
+                            .to_string()
+                    }
+                    ProductSpecChangeKind::Amendment => {
+                        "Proposed spec anchor update for operator approval.".to_string()
+                    }
+                }
+            } else {
+                r.to_string()
+            }
+        };
+
+        let mut topic_key = derive_product_spec_topic_key(
+            project_id.as_str(),
+            change_kind,
+            section_heading.as_deref(),
+            &title,
+            item.topic_key.as_deref(),
+        );
+        if !batch_topic_keys.insert(topic_key.clone()) {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(proposed_markdown.as_bytes());
+            h.update(b"|");
+            h.update(idx.to_string().as_bytes());
+            let d = h.finalize();
+            let suffix = format!("{:02x}{:02x}{:02x}{:02x}", d[0], d[1], d[2], d[3]);
+            topic_key = format!("{topic_key}:{suffix}");
+            batch_topic_keys.insert(topic_key.clone());
+        }
+
+        prepared.push(PreparedChange {
+            change_kind,
+            mode,
+            title,
+            rationale,
+            section_heading,
+            baseline_excerpt,
+            conflicting_instruction,
+            proposed_markdown,
+            topic_key,
+        });
+    }
+
+    let mut staged = Vec::with_capacity(prepared.len());
+    for item in prepared {
+        let now = Utc::now();
+        let preview: String = item.proposed_markdown.chars().take(1_200).collect();
+        let target_hint = item
+            .section_heading
+            .as_deref()
+            .map(|h| format!(" under `{h}`"))
+            .unwrap_or_default();
+
+        let (card_header, title_prefix, mut body_parts) = match item.change_kind {
+            ProductSpecChangeKind::InitialSpec => (
+                "Initial Product Spec",
+                format!("Product Spec Draft ({})", project.name),
+                vec![format!(
+                    "Approve creating `{target_path}` (`{}`) for `{}`?",
+                    item.mode.as_str(),
+                    project.name
+                )],
+            ),
+            ProductSpecChangeKind::Conflict => (
+                "Product Spec Conflict",
+                format!("Product Spec Conflict ({})", project.name),
+                vec![format!(
+                    "An instruction conflicts with `{target_path}`{target_hint} for `{}`. Should Anvil update the spec (`{}`) or keep baseline?",
+                    project.name,
+                    item.mode.as_str()
+                )],
+            ),
+            ProductSpecChangeKind::Amendment => (
+                "Product Spec Proposal",
+                format!("Product Spec Proposal ({})", project.name),
+                vec![format!(
+                    "Approve writing this Product Spec update (`{}`{target_hint}) to `{target_path}` for `{}`?",
+                    item.mode.as_str(),
+                    project.name
+                )],
+            ),
+        };
+
+        if let Some(ref conflict_quote) = item.conflicting_instruction {
+            body_parts.push(format!("Conflicting instruction: \"{conflict_quote}\""));
+        }
+        if let Some(ref excerpt) = item.baseline_excerpt {
+            body_parts.push(format!("Current baseline:\n```markdown\n{excerpt}\n```"));
+        }
+        body_parts.push(format!("Rationale: {}", item.rationale));
+        body_parts.push(format!("Proposed spec Markdown:\n```markdown\n{preview}\n```"));
+
+        let q = StructuredQuestionDto {
+            id: PRODUCT_SPEC_AMENDMENT_QUESTION_ID.to_string(),
+            header: Some(card_header.to_string()),
+            question: body_parts.join("\n\n"),
+            options: vec![
+                QuestionOptionDto {
+                    label: PRODUCT_SPEC_APPROVE_OPTION_LABEL.to_string(),
+                    description: Some(
+                        "Apply this proposed update directly to the repo's docs/PRODUCT_SPEC.md (and refresh active agents)."
+                            .to_string(),
+                    ),
+                    recommended: item.change_kind != ProductSpecChangeKind::Conflict,
+                },
+                QuestionOptionDto {
+                    label: PRODUCT_SPEC_EDIT_APPROVE_OPTION_LABEL.to_string(),
+                    description: Some(
+                        "Apply your edited Markdown (supplied via Other / editor) directly to docs/PRODUCT_SPEC.md."
+                            .to_string(),
+                    ),
+                    recommended: false,
+                },
+                QuestionOptionDto {
+                    label: PRODUCT_SPEC_REJECT_OPTION_LABEL.to_string(),
+                    description: Some(
+                        "Reject this change and leave baseline docs/PRODUCT_SPEC.md unchanged."
+                            .to_string(),
+                    ),
+                    recommended: item.change_kind == ProductSpecChangeKind::Conflict,
+                },
+            ],
+            multi_select: false,
+            allow_other: true,
+            is_secret: false,
+        };
+
+        let mut card = ProductSpecChangeCardDto {
+            prompt_id: String::new(),
+            project_id: project_id.to_string(),
+            change_kind: item.change_kind,
+            mode: item.mode,
+            title: item.title.clone(),
+            section_heading: item.section_heading.clone(),
+            baseline_excerpt: item.baseline_excerpt.clone(),
+            conflicting_instruction: item.conflicting_instruction.clone(),
+            proposed_markdown: item.proposed_markdown.clone(),
+            rationale: item.rationale.clone(),
+            topic_key: item.topic_key.clone(),
+            target_path: target_path.clone(),
+            created_at: now,
+        };
+
+        let qp = runtime.create_operator_question_prompt_with_options(
+            QuestionPromptSource::AnvilAgent,
+            format!("{title_prefix}: {}", item.title),
+            Some(format!(
+                "[{}] `{}` update to `{target_path}`{target_hint}: {}",
+                item.change_kind.as_str(),
+                item.mode.as_str(),
+                item.rationale
+            )),
+            Some(project_id.to_string()),
+            Some(item.topic_key.clone()),
+            Some(card.clone()),
+            vec![q],
+        )?;
+
+        card.prompt_id = qp.prompt_id.clone();
+        // Stamp the final admitted prompt_id inside the persisted QuestionPromptDto metadata as well.
+        let mut final_qp = qp;
+        final_qp.product_spec_change = Some(card.clone());
+        let _ = runtime.daemon_store().upsert_question_prompt(&final_qp, None);
+        let _ = runtime.emit_event(anvil_protocol::DaemonEvent::QuestionPromptUpdated {
+            destination: final_qp
+                .destination
+                .clone()
+                .unwrap_or_else(|| "local_chat".to_string()),
+            prompt: final_qp.clone(),
+        });
+
+        runtime
+            .attached_tools()
+            .save_pending_spec_amendment(PendingProductSpecAmendment {
+                prompt_id: final_qp.prompt_id.clone(),
+                project_id: project_id.to_string(),
+                entity_id: entity_id.to_string(),
+                change_kind: item.change_kind,
+                title: item.title,
+                rationale: item.rationale,
+                mode: item.mode.as_str().to_string(),
+                section_heading: item.section_heading,
+                baseline_excerpt: item.baseline_excerpt,
+                conflicting_instruction: item.conflicting_instruction,
+                proposed_markdown: item.proposed_markdown,
+                topic_key: item.topic_key,
+                target_path: target_path.clone(),
+                created_at: now,
+            });
+
+        staged.push((card, final_qp));
+    }
+
+    Ok(staged)
+}
+
+/// Outcome returned by [`resolve_product_spec_change`].
+#[derive(Debug, Clone)]
+pub struct ResolvedProductSpecChangeOutcome {
+    pub action: ProductSpecChangeResolutionAction,
+    pub applied: bool,
+    pub prompt: QuestionPromptDto,
+    pub spec: anvil_projects::ResolvedProductSpec,
+    pub sections: Vec<anvil_protocol::ProductSpecSectionDto>,
+    pub pending_changes: Vec<ProductSpecChangeCardDto>,
+}
+
+/// Operator-only direct resolution (`approve`, `edit_and_approve`, `reject`) for a single pending
+/// Product Spec change or conflict Question Card.
+///
+/// Updates `docs/PRODUCT_SPEC.md` atomically via [`anvil_projects::mutate_project_product_spec`]
+/// (mirroring KB `product-spec` and refreshing active builder contracts) while leaving all other
+/// concurrently pending Product Spec cards for the same project untouched.
+pub async fn resolve_product_spec_change(
+    runtime: &AnvilRuntime,
+    request: ResolveProductSpecChangeRequestDto,
+    caller_is_admin: bool,
+) -> crate::error::Result<ResolvedProductSpecChangeOutcome> {
+    if !caller_is_admin {
+        return Err(crate::error::RuntimeError::Unauthorized(
+            "resolving a Product Spec change or conflict card requires 'admin' scope".to_string(),
+        ));
+    }
+
+    let prompt_id = request.prompt_id.trim();
+    if prompt_id.is_empty() {
+        return Err(crate::error::RuntimeError::InvalidArgument(
+            "prompt_id must not be empty".to_string(),
+        ));
+    }
+    let project_id = request.project_id.trim();
+    if project_id.is_empty() {
+        return Err(crate::error::RuntimeError::InvalidArgument(
+            "project_id must not be empty".to_string(),
+        ));
+    }
+
+    let mut prompt = runtime
+        .daemon_store()
+        .get_question_prompt(prompt_id)?
+        .ok_or_else(|| {
+            crate::error::RuntimeError::NotFound(format!("question prompt '{prompt_id}' not found"))
+        })?;
+    if !prompt.status.is_open() {
+        return Err(crate::error::RuntimeError::InvalidArgument(format!(
+            "question prompt '{prompt_id}' is already {}",
+            prompt.status.as_str()
+        )));
+    }
+    let proposal = runtime
+        .attached_tools()
+        .get_pending_spec_amendment(prompt_id)
+        .ok_or_else(|| {
+            crate::error::RuntimeError::NotFound(format!(
+                "no pending Product Spec change found for prompt '{prompt_id}'"
+            ))
+        })?;
+    if !proposal.project_id.eq_ignore_ascii_case(project_id) {
+        return Err(crate::error::RuntimeError::InvalidArgument(format!(
+            "prompt '{prompt_id}' belongs to project '{}', not '{project_id}'",
+            proposal.project_id
+        )));
+    }
+
+    let pid = ProjectId::new(&proposal.project_id);
+    let project = runtime
+        .registry()
+        .get_project(&pid)
+        .await
+        .map_err(|e| crate::error::RuntimeError::Storage(e.to_string()))?
+        .ok_or_else(|| {
+            crate::error::RuntimeError::NotFound(format!("project '{}' not found", proposal.project_id))
+        })?;
+    if let Some(root) = project.local_repo_path()
+        && let Err(msg) = runtime.enforce_sandbox_path_if_enabled(&root.to_string_lossy())
+    {
+        return Err(crate::error::RuntimeError::Unauthorized(msg));
+    }
+
+    let (applied, saved_spec, answer_label, answer_note) = match request.action {
+        ProductSpecChangeResolutionAction::Approve => {
+            let proj_name = project.name.clone();
+            let proj_summary = project.summary.clone();
+            let mode = proposal.mode.clone();
+            let heading = proposal.section_heading.clone();
+            let markdown = proposal.proposed_markdown.clone();
+            let (saved, _) = anvil_projects::mutate_project_product_spec(
+                &project,
+                runtime.registry().kb().as_ref(),
+                move |current| {
+                    Ok(Some(anvil_projects::apply_approved_spec_amendment(
+                        &current.content,
+                        &proj_name,
+                        &proj_summary,
+                        &mode,
+                        heading.as_deref(),
+                        &markdown,
+                    )))
+                },
+            )
+            .await
+            .map_err(crate::error::RuntimeError::InvalidArgument)?;
+            (
+                true,
+                saved,
+                PRODUCT_SPEC_APPROVE_OPTION_LABEL.to_string(),
+                request.note.clone(),
+            )
+        }
+        ProductSpecChangeResolutionAction::EditAndApprove => {
+            let edited = request
+                .edited_markdown
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    crate::error::RuntimeError::InvalidArgument(
+                        "edit_and_approve requires non-empty `edited_markdown`".to_string(),
+                    )
+                })?
+                .to_string();
+            if edited.chars().count() > anvil_projects::MAX_PRODUCT_SPEC_WRITE_CHARS {
+                return Err(crate::error::RuntimeError::InvalidArgument(format!(
+                    "edited_markdown exceeds maximum Product Spec size of {} characters",
+                    anvil_projects::MAX_PRODUCT_SPEC_WRITE_CHARS
+                )));
+            }
+            let mode = request
+                .edited_mode
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_else(|| proposal.mode.clone());
+            let heading = request
+                .edited_section_heading
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| proposal.section_heading.clone());
+            let proj_name = project.name.clone();
+            let proj_summary = project.summary.clone();
+            let edited_for_write = edited.clone();
+            let (saved, _) = anvil_projects::mutate_project_product_spec(
+                &project,
+                runtime.registry().kb().as_ref(),
+                move |current| {
+                    Ok(Some(anvil_projects::apply_approved_spec_amendment(
+                        &current.content,
+                        &proj_name,
+                        &proj_summary,
+                        &mode,
+                        heading.as_deref(),
+                        &edited_for_write,
+                    )))
+                },
+            )
+            .await
+            .map_err(crate::error::RuntimeError::InvalidArgument)?;
+            if let Some(ref mut card) = prompt.product_spec_change {
+                card.proposed_markdown = edited.clone();
+                if let Some(m) = request.edited_mode {
+                    card.mode = m;
+                }
+                if let Some(h) = request
+                    .edited_section_heading
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    card.section_heading = Some(h.to_string());
+                }
+            }
+            (
+                true,
+                saved,
+                PRODUCT_SPEC_EDIT_APPROVE_OPTION_LABEL.to_string(),
+                request.note.clone().or(Some(edited)),
+            )
+        }
+        ProductSpecChangeResolutionAction::Reject => {
+            let current = anvil_projects::resolve_project_product_spec(
+                &project,
+                runtime.registry().kb().as_ref(),
+            )
+            .await;
+            (
+                false,
+                current,
+                PRODUCT_SPEC_REJECT_OPTION_LABEL.to_string(),
+                request.note.clone(),
+            )
+        }
+    };
+
+    // Remove ONLY this card's pending amendment — sibling pending cards remain completely intact.
+    let _ = runtime
+        .attached_tools()
+        .remove_pending_spec_amendment(prompt_id);
+
+    if applied {
+        anvil_project_manager::sync_all_projects_stack_contracts(
+            &runtime.registry(),
+            &runtime.workers(),
+        )
+        .await;
+    }
+
+    let dest = prompt
+        .destination
+        .clone()
+        .unwrap_or_else(|| "local_chat".to_string());
+    prompt.status = QuestionPromptStatus::Answered;
+    prompt.answers = vec![QuestionAnswerDto {
+        question_id: PRODUCT_SPEC_AMENDMENT_QUESTION_ID.to_string(),
+        selected: vec![answer_label],
+        other_text: answer_note,
+    }];
+    prompt.resolved_by = Some("user".to_string());
+    prompt.resolved_at = Some(Utc::now());
+    runtime.daemon_store().upsert_question_prompt(&prompt, None)?;
+
+    if let Ok(Some(msg_id)) = runtime.daemon_store().find_message_id_for_prompt(prompt_id)
+        && let Ok(Some(pending_dest)) = runtime.daemon_store().resolve_pending_reply(&msg_id)
+    {
+        let resolved_by = runtime.head_cursor().seq + 1;
+        let _ = runtime.emit_event(anvil_protocol::DaemonEvent::PendingReplyResolved {
+            message_id: msg_id,
+            destination: pending_dest,
+            resolved_by_seq: resolved_by,
+        });
+    }
+    let _ = runtime.emit_event(anvil_protocol::DaemonEvent::QuestionPromptUpdated {
+        destination: dest,
+        prompt: prompt.clone(),
+    });
+    runtime.mark_user_activity();
+
+    let sections = anvil_projects::parse_product_spec_sections(&saved_spec.content);
+    let pending_changes = list_open_product_spec_change_cards(runtime, &proposal.project_id);
+    Ok(ResolvedProductSpecChangeOutcome {
+        action: request.action,
+        applied,
+        prompt,
+        spec: saved_spec,
+        sections,
+        pending_changes,
+    })
+}
+
 async fn execute_manage_product_spec(
     runtime: &AnvilRuntime,
     entity_id: &str,
@@ -1339,6 +2123,9 @@ async fn execute_manage_product_spec(
                 runtime.registry().kb().as_ref(),
             )
             .await;
+            let sections = anvil_projects::parse_product_spec_sections(&spec.content);
+            let pending_changes =
+                list_open_product_spec_change_cards(runtime, project_id.as_str());
             let starter = if spec.exists {
                 None
             } else {
@@ -1352,6 +2139,8 @@ async fn execute_manage_product_spec(
                 "action": "read",
                 "canonical_rel_path": anvil_projects::CANONICAL_PRODUCT_SPEC_REL_PATH,
                 "spec": spec,
+                "sections": sections,
+                "pending_changes": pending_changes,
                 "starter_template": starter,
             });
             Ok(serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string()))
@@ -1415,43 +2204,42 @@ async fn execute_manage_product_spec(
                 .as_str()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or(prompt.title.as_str());
+                .unwrap_or(prompt.title.as_str())
+                .to_string();
             let decided_date = prompt
                 .resolved_at
                 .unwrap_or_else(Utc::now)
                 .format("%Y-%m-%d")
                 .to_string();
 
-            let current = anvil_projects::resolve_project_product_spec(
+            let proj_name = project.name.clone();
+            let proj_summary = project.summary.clone();
+            let pid_str = prompt_id.to_string();
+            let dec_str = decision.to_string();
+            let (saved, added) = anvil_projects::mutate_project_product_spec(
                 &project,
                 runtime.registry().kb().as_ref(),
+                move |current| {
+                    let (updated_md, added) = anvil_projects::append_settled_decision_markdown(
+                        &current.content,
+                        &proj_name,
+                        &proj_summary,
+                        &pid_str,
+                        &title,
+                        &dec_str,
+                        &decided_date,
+                    );
+                    Ok(if added { Some(updated_md) } else { None })
+                },
             )
-            .await;
-            let (updated_md, added) = anvil_projects::append_settled_decision_markdown(
-                &current.content,
-                &project.name,
-                &project.summary,
-                prompt_id,
-                title,
-                decision,
-                &decided_date,
-            );
-            let saved = if added {
-                let s = anvil_projects::write_project_product_spec(
-                    &project,
-                    runtime.registry().kb().as_ref(),
-                    &updated_md,
-                )
-                .await?;
+            .await?;
+            if added {
                 anvil_project_manager::sync_all_projects_stack_contracts(
                     &runtime.registry(),
                     &runtime.workers(),
                 )
                 .await;
-                s
-            } else {
-                current
-            };
+            }
             let payload = json!({
                 "ok": true,
                 "action": "record_settled_decision",
@@ -1468,118 +2256,111 @@ async fn execute_manage_product_spec(
             });
             Ok(serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string()))
         }
-        "propose_amendment" => {
-            let title = args["title"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| "propose_amendment requires a non-empty `title`".to_string())?;
-            let proposed_markdown = args["proposed_markdown"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    "propose_amendment requires non-empty `proposed_markdown`".to_string()
-                })?;
-            if proposed_markdown.chars().count() > anvil_projects::MAX_PRODUCT_SPEC_WRITE_CHARS {
-                return Err(format!(
-                    "proposed_markdown exceeds maximum Product Spec size of {} characters",
-                    anvil_projects::MAX_PRODUCT_SPEC_WRITE_CHARS
-                ));
-            }
-            let mode = args["mode"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("append_section")
-                .to_ascii_lowercase();
-            if mode != "append_section" && mode != "replace_full" {
-                return Err("mode must be 'append_section' or 'replace_full'".to_string());
-            }
-            let section_heading = args["section_heading"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
-            let rationale = args["rationale"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("Proposed spec anchor update for operator approval.")
-                .to_string();
-
-            let preview: String = proposed_markdown.chars().take(1_200).collect();
-            let target_hint = section_heading
-                .as_deref()
-                .map(|h| format!(" under `{h}`"))
-                .unwrap_or_default();
-            let q = StructuredQuestionDto {
-                id: PRODUCT_SPEC_AMENDMENT_QUESTION_ID.to_string(),
-                header: Some("Product Spec Proposal".to_string()),
-                question: format!(
-                    "Approve writing this Product Spec update (`{mode}`{target_hint}) to `{}` for `{}`?\n\nRationale: {rationale}\n\n```markdown\n{preview}\n```",
-                    anvil_projects::CANONICAL_PRODUCT_SPEC_REL_PATH,
-                    project.name
-                ),
-                options: vec![
-                    QuestionOptionDto {
-                        label: PRODUCT_SPEC_APPROVE_OPTION_LABEL.to_string(),
-                        description: Some(
-                            "Apply this update directly to the repo's docs/PRODUCT_SPEC.md (and refresh active agents)."
-                                .to_string(),
-                        ),
-                        recommended: true,
-                    },
-                    QuestionOptionDto {
-                        label: "Reject (keep current spec)".to_string(),
-                        description: Some("Leave docs/PRODUCT_SPEC.md unchanged.".to_string()),
-                        recommended: false,
-                    },
-                ],
-                multi_select: false,
-                allow_other: true,
-                is_secret: false,
+        "propose_amendment" | "propose_conflict" => {
+            let default_kind = if action == "propose_conflict" {
+                ProductSpecChangeKind::Conflict
+            } else {
+                ProductSpecChangeKind::Amendment
             };
 
-            let qp = runtime
-                .create_operator_question_prompt(
-                    QuestionPromptSource::AnvilAgent,
-                    format!("Product Spec Proposal ({}): {title}", project.name),
-                    Some(format!(
-                        "Proposed `{mode}` update to `{}`{target_hint}: {rationale}",
-                        anvil_projects::CANONICAL_PRODUCT_SPEC_REL_PATH
-                    )),
-                    Some(project_id.to_string()),
-                    vec![q],
-                )
-                .map_err(|e| format!("failed to publish Product Spec proposal prompt: {e}"))?;
-
-            runtime
-                .attached_tools()
-                .save_pending_spec_amendment(PendingProductSpecAmendment {
-                    prompt_id: qp.prompt_id.clone(),
-                    project_id: project_id.to_string(),
-                    entity_id: entity_id.to_string(),
-                    title: title.to_string(),
+            let parse_change_obj = |obj: &Value| -> Result<StageProductSpecChangeRequestDto, String> {
+                let change_kind = match obj["change_kind"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(raw) => ProductSpecChangeKind::parse(raw).ok_or_else(|| {
+                        format!("invalid change_kind '{raw}' (expected initial_spec|amendment|conflict)")
+                    })?,
+                    None => default_kind,
+                };
+                let mode = match obj["mode"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(raw) => Some(ProductSpecApplyMode::parse(raw).ok_or_else(|| {
+                        format!("mode must be 'append_section', 'replace_section', or 'replace_full' (got '{raw}')")
+                    })?),
+                    None => None,
+                };
+                let title = obj["title"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| format!("{action} requires a non-empty `title`"))?
+                    .to_string();
+                let proposed_markdown = obj["proposed_markdown"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| format!("{action} requires non-empty `proposed_markdown`"))?
+                    .to_string();
+                let rationale = obj["rationale"]
+                    .as_str()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                Ok(StageProductSpecChangeRequestDto {
+                    change_kind,
+                    title,
                     rationale,
                     mode,
-                    section_heading,
-                    proposed_markdown: proposed_markdown.to_string(),
-                    created_at: Utc::now(),
-                });
+                    section_heading: obj["section_heading"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string),
+                    baseline_excerpt: obj["baseline_excerpt"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string),
+                    conflicting_instruction: obj["conflicting_instruction"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string),
+                    proposed_markdown,
+                    topic_key: obj["topic_key"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string),
+                })
+            };
 
+            let items: Vec<StageProductSpecChangeRequestDto> =
+                if let Some(arr) = args["changes"].as_array() {
+                    if arr.is_empty() {
+                        return Err(format!("{action} `changes` array must not be empty"));
+                    }
+                    let mut parsed = Vec::with_capacity(arr.len());
+                    for entry in arr {
+                        parsed.push(parse_change_obj(entry)?);
+                    }
+                    parsed
+                } else {
+                    vec![parse_change_obj(&args)?]
+                };
+
+            let staged = stage_product_spec_changes(runtime, entity_id, project_id, items)
+                .await
+                .map_err(|e| e.to_string())?;
+
+            let prompt_ids: Vec<String> = staged.iter().map(|(c, _)| c.prompt_id.clone()).collect();
+            let cards: Vec<&ProductSpecChangeCardDto> = staged.iter().map(|(c, _)| c).collect();
+            let first_prompt_id = prompt_ids.first().cloned().unwrap_or_default();
             let payload = json!({
                 "ok": true,
-                "action": "propose_amendment",
+                "action": action,
                 "status": "awaiting_operator_approval",
-                "prompt_id": qp.prompt_id,
+                "prompt_id": first_prompt_id,
+                "prompt_ids": prompt_ids,
+                "staged_count": staged.len(),
+                "cards": cards,
                 "target_path": anvil_projects::CANONICAL_PRODUCT_SPEC_REL_PATH,
-                "message": "Published Product Spec amendment proposal to the Execution Inbox. Once the operator approves it, Anvil will automatically write it to docs/PRODUCT_SPEC.md and refresh active builder contracts."
+                "message": format!(
+                    "Published {} focused Product Spec Question Card(s) to the Execution Inbox. Approving, editing, or rejecting any individual card updates docs/PRODUCT_SPEC.md cleanly without clobbering sibling pending cards.",
+                    staged.len()
+                )
             });
             Ok(serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string()))
         }
         other => Err(format!(
-            "unknown manage_product_spec action '{other}' (expected read|record_settled_decision|propose_amendment)"
+            "unknown manage_product_spec action '{other}' (expected read|record_settled_decision|propose_amendment|propose_conflict)"
         )),
     }
 }
@@ -1587,10 +2368,11 @@ async fn execute_manage_product_spec(
 /// Hook called by `AnvilRuntime::answer_question_prompt` after the operator answers a Question Card.
 ///
 /// If the answered prompt corresponds to a pending [`PendingProductSpecAmendment`] and the operator
-/// explicitly selected the exact approval option label, applies the amendment directly to
+/// explicitly selected either the exact approval option label or the exact edit-and-apply option
+/// label (with non-empty `other_text`), applies the amendment atomically to
 /// `<repo>/docs/PRODUCT_SPEC.md` (mirroring KB `product-spec`) and refreshes active builder
-/// `stack-contract.md` files automatically. Retains the pending amendment if writing fails so a
-/// transient I/O error never loses an approved proposal.
+/// `stack-contract.md` files automatically without clobbering sibling pending cards. Retains the
+/// pending amendment if writing fails so a transient I/O error never loses an approved proposal.
 pub async fn maybe_apply_approved_spec_amendment(
     runtime: &AnvilRuntime,
     prompt: &QuestionPromptDto,
@@ -1600,16 +2382,36 @@ pub async fn maybe_apply_approved_spec_amendment(
         .attached_tools()
         .get_pending_spec_amendment(&prompt.prompt_id)?;
 
-    // H6: Match strictly on the exact approval option label inside `selected` — NEVER substring
+    // H6: Match strictly on exact approval option labels inside `selected` — NEVER substring
     // match flattened `other_text` so negated free-text replies like `"Do NOT write to
     // docs/PRODUCT_SPEC.md"` can never auto-approve.
-    let approved = answers.iter().any(|a| {
-        (a.question_id == PRODUCT_SPEC_AMENDMENT_QUESTION_ID || answers.len() == 1)
-            && a.selected
-                .iter()
-                .any(|opt| opt.trim().eq_ignore_ascii_case(PRODUCT_SPEC_APPROVE_OPTION_LABEL))
-    });
-    if !approved {
+    let mut selected_markdown: Option<String> = None;
+    for a in answers {
+        if !(a.question_id == PRODUCT_SPEC_AMENDMENT_QUESTION_ID || answers.len() == 1) {
+            continue;
+        }
+        if a.selected
+            .iter()
+            .any(|opt| opt.trim().eq_ignore_ascii_case(PRODUCT_SPEC_APPROVE_OPTION_LABEL))
+        {
+            selected_markdown = Some(proposal.proposed_markdown.clone());
+            break;
+        }
+        if a.selected
+            .iter()
+            .any(|opt| opt.trim().eq_ignore_ascii_case(PRODUCT_SPEC_EDIT_APPROVE_OPTION_LABEL))
+            && let Some(edited) = a
+                .other_text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            selected_markdown = Some(edited.to_string());
+            break;
+        }
+    }
+
+    let Some(markdown_to_apply) = selected_markdown else {
         let _ = runtime
             .attached_tools()
             .remove_pending_spec_amendment(&prompt.prompt_id);
@@ -1619,7 +2421,7 @@ pub async fn maybe_apply_approved_spec_amendment(
             "operator rejected Product Spec amendment proposal"
         );
         return None;
-    }
+    };
 
     let pid = ProjectId::new(&proposal.project_id);
     let Ok(Some(project)) = runtime.registry().get_project(&pid).await else {
@@ -1637,28 +2439,28 @@ pub async fn maybe_apply_approved_spec_amendment(
         );
         return None;
     }
-    let current = anvil_projects::resolve_project_product_spec(
-        &project,
-        runtime.registry().kb().as_ref(),
-    )
-    .await;
-    let next_md = anvil_projects::apply_approved_spec_amendment(
-        &current.content,
-        &project.name,
-        &project.summary,
-        &proposal.mode,
-        proposal.section_heading.as_deref(),
-        &proposal.proposed_markdown,
-    );
 
-    match anvil_projects::write_project_product_spec(
+    let proj_name = project.name.clone();
+    let proj_summary = project.summary.clone();
+    let mode = proposal.mode.clone();
+    let heading = proposal.section_heading.clone();
+    match anvil_projects::mutate_project_product_spec(
         &project,
         runtime.registry().kb().as_ref(),
-        &next_md,
+        move |current| {
+            Ok(Some(anvil_projects::apply_approved_spec_amendment(
+                &current.content,
+                &proj_name,
+                &proj_summary,
+                &mode,
+                heading.as_deref(),
+                &markdown_to_apply,
+            )))
+        },
     )
     .await
     {
-        Ok(saved) => {
+        Ok((saved, _)) => {
             let _ = runtime
                 .attached_tools()
                 .remove_pending_spec_amendment(&prompt.prompt_id);
@@ -4115,5 +4917,221 @@ mod tests {
         );
 
         runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn wi54_per_change_and_conflict_cards_split_dedupe_and_apply_without_clobbering() {
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-wi54-spec-cards-{}",
+            Uuid::new_v4().simple()
+        ));
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let cfg = AnvilRuntimeConfig {
+            data_dir: Some(dir.join("data")),
+            enable_live_llm: false,
+            ..AnvilRuntimeConfig::default()
+        };
+        let runtime = AnvilRuntime::start(cfg).await.expect("start runtime");
+        let pid = ProjectId::new("atlas-spec");
+        let mut proj = anvil_projects::Project::new(pid.clone(), "Atlas Spec")
+            .with_summary("Product spec governance test")
+            .with_workspace(anvil_projects::WorkspaceBinding::local(
+                repo.display().to_string(),
+            ));
+        proj.properties.git_repo = anvil_projects::PropertyState::Acquired(
+            anvil_projects::WorkspaceBinding::local(repo.display().to_string()),
+        );
+        runtime.registry().register_project(proj.clone()).await.unwrap();
+
+        let base_spec = anvil_projects::starter_product_spec_template(
+            "Atlas Spec",
+            "Product spec governance test",
+        );
+        anvil_projects::write_project_product_spec(
+            &proj,
+            runtime.registry().kb().as_ref(),
+            &base_spec,
+        )
+        .await
+        .unwrap();
+
+        // 1. Multi-change tool call MUST split into 2 distinct Question Cards (never bundled).
+        let raw_multi = execute_manage_product_spec(
+            &runtime,
+            "project_manager:atlas-spec",
+            &pid,
+            json!({
+                "action": "propose_amendment",
+                "changes": [
+                    {
+                        "change_kind": "amendment",
+                        "title": "OAuth sign-out keeps IdP SSO",
+                        "section_heading": "## 3. Product Invariants & Non-Negotiables",
+                        "mode": "append_section",
+                        "rationale": "Clarify logout scope",
+                        "proposed_markdown": "- Sign-out clears local session only."
+                    },
+                    {
+                        "change_kind": "amendment",
+                        "title": "Audit logs retained 90 days",
+                        "section_heading": "## 3. Product Invariants & Non-Negotiables",
+                        "mode": "append_section",
+                        "rationale": "Define audit retention floor",
+                        "proposed_markdown": "- Retain security audit logs for 90 days."
+                    }
+                ]
+            }),
+        )
+        .await
+        .expect("multi-change propose_amendment");
+        let parsed_multi: Value = serde_json::from_str(&raw_multi).unwrap();
+        assert_eq!(parsed_multi["staged_count"], 2);
+        let pid_a = parsed_multi["prompt_ids"][0].as_str().unwrap().to_string();
+        let pid_b = parsed_multi["prompt_ids"][1].as_str().unwrap().to_string();
+        assert_ne!(pid_a, pid_b, "each distinct change must emit its own prompt_id");
+
+        // 2. Conflict card without `conflicting_instruction` MUST fail validation.
+        let bad_conflict = execute_manage_product_spec(
+            &runtime,
+            "project_manager:atlas-spec",
+            &pid,
+            json!({
+                "action": "propose_conflict",
+                "title": "Drop local-first mode",
+                "section_heading": "## 4. Boundaries & Non-Goals",
+                "proposed_markdown": "- Allow cloud-only storage."
+            }),
+        )
+        .await;
+        assert!(bad_conflict.is_err(), "conflict card without conflicting_instruction must fail");
+
+        // 3. Valid conflict card emits a 3rd independent card and auto-extracts baseline_excerpt.
+        let raw_conflict = execute_manage_product_spec(
+            &runtime,
+            "project_manager:atlas-spec",
+            &pid,
+            json!({
+                "action": "propose_conflict",
+                "title": "Allow external telemetry",
+                "section_heading": "## 4. Boundaries & Non-Goals",
+                "mode": "append_section",
+                "conflicting_instruction": "Send anonymous crash metrics to external analytics",
+                "rationale": "Conflicts with local-only boundary",
+                "proposed_markdown": "- Opt-in anonymous crash telemetry."
+            }),
+        )
+        .await
+        .expect("propose_conflict");
+        let parsed_conflict: Value = serde_json::from_str(&raw_conflict).unwrap();
+        let pid_c = parsed_conflict["prompt_id"].as_str().unwrap().to_string();
+        assert_eq!(parsed_conflict["cards"][0]["change_kind"], "conflict");
+        assert!(
+            parsed_conflict["cards"][0]["baseline_excerpt"]
+                .as_str()
+                .is_some_and(|s| s.contains("Boundaries & Non-Goals")),
+            "baseline_excerpt should auto-extract from docs/PRODUCT_SPEC.md"
+        );
+
+        // 4. Re-proposing the exact same change updates in-place idempotently (still strictly 3 cards!).
+        let raw_dup = execute_manage_product_spec(
+            &runtime,
+            "project_manager:atlas-spec",
+            &pid,
+            json!({
+                "action": "propose_amendment",
+                "title": "OAuth sign-out keeps IdP SSO",
+                "section_heading": "## 3. Product Invariants & Non-Negotiables",
+                "mode": "append_section",
+                "rationale": "Updated rationale",
+                "proposed_markdown": "- Sign-out clears local session only (rev 2)."
+            }),
+        )
+        .await
+        .expect("idempotent re-proposal");
+        let parsed_dup: Value = serde_json::from_str(&raw_dup).unwrap();
+        assert_eq!(parsed_dup["prompt_id"].as_str().unwrap(), pid_a);
+
+        let open_cards = list_open_product_spec_change_cards(&runtime, "atlas-spec");
+        assert_eq!(open_cards.len(), 3, "must have strictly 3 independent pending spec cards");
+
+        // Verify Inbox Steward treats every spec change card as protected critical (never bundled/snoozed).
+        let inbox = runtime.get_execution_inbox().await.unwrap();
+        let spec_entries: Vec<_> = inbox
+            .entries
+            .iter()
+            .filter(|e| e.metadata.get("product_spec_change").is_some_and(|v| !v.is_null()))
+            .collect();
+        assert_eq!(spec_entries.len(), 3);
+        for entry in &spec_entries {
+            assert!(
+                crate::inbox_steward::is_protected_critical_entry(entry),
+                "spec change card must be protected from Inbox Steward bundling/snoozing"
+            );
+        }
+
+        // 5. Approve Card A via AnswerQuestion -> writes Card A, leaves Card B & Card C open!
+        runtime
+            .answer_question_prompt(
+                &pid_a,
+                vec![QuestionAnswerDto {
+                    question_id: PRODUCT_SPEC_AMENDMENT_QUESTION_ID.into(),
+                    selected: vec![PRODUCT_SPEC_APPROVE_OPTION_LABEL.into()],
+                    other_text: None,
+                }],
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            list_open_product_spec_change_cards(&runtime, "atlas-spec").len(),
+            2,
+            "approving Card A must NEVER clobber pending Cards B & C"
+        );
+
+        // 6. Edit & apply Card B via AnswerQuestion (`Edit & apply` option + other_text).
+        runtime
+            .answer_question_prompt(
+                &pid_b,
+                vec![QuestionAnswerDto {
+                    question_id: PRODUCT_SPEC_AMENDMENT_QUESTION_ID.into(),
+                    selected: vec![PRODUCT_SPEC_EDIT_APPROVE_OPTION_LABEL.into()],
+                    other_text: Some("- Retain security audit logs for 180 days (edited).".into()),
+                }],
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            list_open_product_spec_change_cards(&runtime, "atlas-spec").len(),
+            1
+        );
+
+        // 7. Reject Card C via `resolve_product_spec_change`.
+        let rej = resolve_product_spec_change(
+            &runtime,
+            ResolveProductSpecChangeRequestDto {
+                project_id: "atlas-spec".into(),
+                prompt_id: pid_c.clone(),
+                action: ProductSpecChangeResolutionAction::Reject,
+                edited_markdown: None,
+                edited_section_heading: None,
+                edited_mode: None,
+                note: Some("Keep local-only guarantee".into()),
+            },
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(!rej.applied);
+        assert!(rej.pending_changes.is_empty());
+
+        let final_disk = std::fs::read_to_string(repo.join("docs/PRODUCT_SPEC.md")).unwrap();
+        assert!(final_disk.contains("Sign-out clears local session only (rev 2)."));
+        assert!(final_disk.contains("Retain security audit logs for 180 days (edited)."));
+        assert!(!final_disk.contains("Opt-in anonymous crash telemetry."));
+
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
