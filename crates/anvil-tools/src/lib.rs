@@ -1252,7 +1252,7 @@ pub enum QuotaStrategistTool {
         row = 3,
         col = 1,
         mutates_stack = true,
-        desc = "Update ANY project's coding builder preferred harness & model (e.g. lateral frontier swap codex/master -> pi + google-ai-ultra/gemini-4-neon or agy + claude-opus-5-5-high). Runtime hard-blocks blind downgrades to non-frontier/weak models unless operator_approved=true."
+        desc = "Update ANY project's coding builder preferred harness & model (e.g. lateral frontier swap codex/master -> pi + google-ai-ultra/gemini-4-neon or agy + claude-opus-5-6-high). Runtime hard-blocks blind downgrades to non-frontier/weak models unless operator_approved=true."
     )]
     UpdateProjectBuilderModel,
     #[tool(

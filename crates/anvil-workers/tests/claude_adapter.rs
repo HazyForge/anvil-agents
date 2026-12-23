@@ -13,9 +13,9 @@ use anvil_workers::{
 use serde_json::json;
 
 #[test]
-fn claude_model_normalization_defaults_to_claude_opus_5_5() {
-    assert_eq!(DEFAULT_CLAUDE_MODEL, "claude-opus-5-5");
-    assert_eq!(HarnessKind::Claude.default_model(), "claude-opus-5-5");
+fn claude_model_normalization_defaults_to_claude_opus_5_6_with_legacy_5_5_aliases() {
+    assert_eq!(DEFAULT_CLAUDE_MODEL, "claude-opus-5-6");
+    assert_eq!(HarnessKind::Claude.default_model(), "claude-opus-5-6");
     assert_eq!(HarnessKind::parse_loose("claude"), Some(HarnessKind::Claude));
     assert_eq!(
         HarnessKind::parse_loose("claude-code"),
@@ -27,8 +27,16 @@ fn claude_model_normalization_defaults_to_claude_opus_5_5() {
     );
     assert_eq!(HarnessKind::parse_loose("opus"), Some(HarnessKind::Claude));
 
-    assert_eq!(normalize_claude_model(""), "claude-opus-5-5");
-    assert_eq!(normalize_claude_model("opus"), "claude-opus-5-5");
+    assert_eq!(normalize_claude_model(""), "claude-opus-5-6");
+    assert_eq!(normalize_claude_model("opus"), "claude-opus-5-6");
+    assert_eq!(normalize_claude_model("opus 5.6"), "claude-opus-5-6");
+    assert_eq!(normalize_claude_model("claude opus 5.6"), "claude-opus-5-6");
+    assert_eq!(normalize_claude_model("claude-opus-5.6"), "claude-opus-5-6");
+    assert_eq!(
+        normalize_claude_model("anthropic/claude-opus-5-6"),
+        "claude-opus-5-6"
+    );
+    // Explicit legacy 5.5 references continue to resolve cleanly.
     assert_eq!(normalize_claude_model("opus 5.5"), "claude-opus-5-5");
     assert_eq!(normalize_claude_model("claude opus 5.5"), "claude-opus-5-5");
     assert_eq!(normalize_claude_model("claude-opus-5.5"), "claude-opus-5-5");
@@ -461,7 +469,7 @@ for raw in sys.stdin:
 }
 
 #[tokio::test]
-async fn worker_registry_defaults_include_claude_opus_5_5() {
+async fn worker_registry_defaults_include_claude_opus_5_6() {
     let tmp = std::env::temp_dir().join(format!("anvil-claude-reg-{}", uuid::Uuid::new_v4()));
     let reg = WorkerRegistry::with_local_defaults(tmp.clone()).await;
 
@@ -470,7 +478,7 @@ async fn worker_registry_defaults_include_claude_opus_5_5() {
         .iter()
         .find(|c| c.harness_kind == HarnessKind::Claude)
         .expect("claude adapter must be registered in local defaults");
-    assert_eq!(claude.default_model, "claude-opus-5-5");
+    assert_eq!(claude.default_model, "claude-opus-5-6");
     assert_eq!(claude.transport, "claude-stream-json");
     assert_eq!(
         claude.contract_injection,

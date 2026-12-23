@@ -268,7 +268,7 @@ async fn worker_registry_defaults_register_both_pi_and_codex_with_distinct_capab
     assert!(agy_cap.native_plan_stream);
 
     assert_eq!(claude_cap.transport, "claude-stream-json");
-    assert_eq!(claude_cap.default_model, "claude-opus-5-5");
+    assert_eq!(claude_cap.default_model, "claude-opus-5-6");
     assert!(!claude_cap.native_follow_up_queue);
     assert!(claude_cap.native_plan_stream);
 

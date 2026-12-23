@@ -35,7 +35,7 @@ use crate::workspace::{
     verify_local_workspace,
 };
 
-pub const DEFAULT_CLAUDE_MODEL: &str = "claude-opus-5-5";
+pub const DEFAULT_CLAUDE_MODEL: &str = anvil_projects::DEFAULT_CLAUDE_MODEL;
 const DEFAULT_CLAUDE_PERMISSION_MODE: &str = "auto";
 /// Non-plan permission mode for headless read-only runs (Human Trier QA, ephemeral specialists,
 /// side consultations, and read-only builder leases): executes `--allowedTools` without prompting
@@ -129,7 +129,7 @@ fn claude_user_turn_json(content: &str) -> Value {
 /// builder harness adapter for `worker_id = "local"`.
 ///
 /// Mirrors `PiLocalAdapter` and `CodexLocalAdapter` behind [`WorkerHarnessAdapter`]:
-/// - Defaults to `claude-opus-5-5` (ideal for UI visual design, frontend polish, and video editing).
+/// - Defaults to `claude-opus-5-6` (ideal for UI visual design, frontend polish, and video editing).
 /// - Injects `stack-contract.md` via `--append-system-prompt` on startup and KV-cache-friendly
 ///   turn-prefix contract deltas whenever the Outside Stack changes mid-session (zero extra tools).
 /// - Streams live tool calls (`Edit`, `Write`, `Bash`, `TodoWrite`, MCP tools) into canonical
@@ -2123,7 +2123,7 @@ fn spawn_claude_stdout_reader(
     })
 }
 
-/// Split a Claude model string (e.g. `claude-opus-5-5:xhigh`, `haiku 5.5`) into
+/// Split a Claude model string (e.g. `claude-opus-5-6:xhigh`, `haiku 5.5`) into
 /// `(exact_claude_model_id, optional_cli_effort)`.
 pub fn normalize_claude_model_and_effort(raw: &str) -> (String, Option<String>) {
     anvil_projects::normalize_claude_model_and_effort(raw)
@@ -2138,8 +2138,8 @@ fn claude_reported_model_matches(requested_base: &str, reported: &str) -> bool {
     rep == req || rep.starts_with(&format!("{req}-")) || req.starts_with(&format!("{rep}-"))
 }
 
-/// Normalize a Claude model string into the exact CLI model ID (defaults to `claude-opus-5-5`),
-/// preserving any explicit `:<effort>` suffix (e.g. `claude-opus-5-5:xhigh`).
+/// Normalize a Claude model string into the exact CLI model ID (defaults to `claude-opus-5-6`),
+/// preserving any explicit `:<effort>` suffix (e.g. `claude-opus-5-6:xhigh`).
 pub fn normalize_claude_model(raw: &str) -> String {
     let (base, effort) = normalize_claude_model_and_effort(raw);
     match effort {

@@ -1587,10 +1587,10 @@ pub enum ModelIntelligenceTier {
     /// Solid balanced reasoning model (e.g. `gemini-4-hydrogen`, `claude-sonnet-5-5-high`, `gpt-6.3-astra:medium`).
     /// Suitable for Quota Strategist, Goal Director, Human Trier, Inbox Steward, and lightweight PMs.
     Balanced,
-    /// Flagship frontier model at high reasoning (e.g. `gemini-4-neon`, `gemini-4-neon-high`, `claude-opus-5-5-high`, `gpt-6.3-astra`).
+    /// Flagship frontier model at high reasoning (e.g. `gemini-4-neon`, `gemini-4-neon-high`, `claude-opus-5-6-high`, `gpt-6.3-astra`).
     /// Required floor for Project Managers, System Ops, and deep Agent Hall specialists.
     FrontierHigh,
-    /// Peak frontier model at extra-high reasoning (e.g. `gpt-6.3-astra:xhigh`, `gemini-4-neon-xhigh`, `pi/google-ai-ultra/gemini-4-neon:xhigh`, `claude-opus-5-5-high`).
+    /// Peak frontier model at extra-high reasoning (e.g. `gpt-6.3-astra:xhigh`, `gemini-4-neon-xhigh`, `pi/google-ai-ultra/gemini-4-neon:xhigh`, `claude-opus-5-6-high`).
     /// Operator's preferred tier for Coding Builders and complex architectural/engineering passes.
     FrontierXhigh,
 }
@@ -1728,7 +1728,7 @@ pub fn infer_model_intelligence_tier(model_spec: &str) -> ModelIntelligenceTier 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelExpertiseEntryDto {
     /// Canonical model spec usable in `BuildingModelRegistry`, builders, or Agent Hall
-    /// (e.g. `"pi/google-ai-ultra/gemini-4-neon"`, `"agy/claude-opus-5-5-high"`, `"decisions/gemini-decision-1"`).
+    /// (e.g. `"pi/google-ai-ultra/gemini-4-neon"`, `"agy/claude-opus-5-6-high"`, `"decisions/gemini-decision-1"`).
     pub model_id: String,
     /// Quota pool billed when running this model (e.g. `"google-ai-ultra-external"`, `"antigravity-3p"`, `"openai-codex"`).
     pub provider_pool: String,
@@ -1985,7 +1985,7 @@ impl ModelExpertiseKbDto {
 pub fn default_model_expertise_kb(now: DateTime<Utc>) -> ModelExpertiseKbDto {
     ModelExpertiseKbDto {
         operator_philosophy: "Prove before promoting: Quota Strategist has full authority to update models across buildings, builders, and Agent Hall profiles ONLY after gathering real empirical proof (direct single-provider probe, shadow comparison against the incumbent, or verified production telemetry) showing the candidate model works reliably for that exact role. Prefer the best frontier models at extra high (xhigh) for coding builders, complex Project Managers, and deep architectural reasoning. NEVER blindly put weak/dumb models into builders or critical reasoning slots. Always ask the operator via Chat/Inbox before lowering intelligence below any slot's floor, attaching your empirical proof numbers.".to_string(),
-        playbook_markdown: "## Live Model Operations Playbook\n- **Coding Builders (`project_builder:*`):** Frontier floor (`frontier_high` / `frontier_xhigh`). Safe lateral swaps: `pi` + `google-ai-ultra/gemini-4-neon` (unmetered monthly external pool, ~92% cached), `agy` + `gemini-4-neon-xhigh` (Gemini weekly pool), `agy` + `claude-opus-5-5-high` (Antigravity 3P weekly pool), `codex` + `gpt-6.3-astra:xhigh` (Codex 7-day pool). Reserve `master` multi-agent driver strictly for explicit flagship passes so it does not silently drain Codex.\n- **Project Managers & System Ops (`project_manager`, `system_ops`):** Keep at `frontier_high`+ (e.g. `pi/google-ai-ultra/gemini-4-neon`, `agy/claude-opus-5-5-high`, `agy/claude-sonnet-5-5-high`, or cached `codex/gpt-6.3-astra`). Never downgrade to `gpt-6-luna` or `flash-lite` without operator sign-off.\n- **Control-Plane Strategists (`quota_strategist`, `goal_director`, `human_trier`, `lane_q`):** `balanced`+ tier works reliably (`pi/google-ai-ultra/gemini-4-neon`, `pi/google-ai-ultra/gemini-4-hydrogen`, `agy/claude-sonnet-5-5-high`). Moving these off Codex eliminates tens of millions of uncached weekly Codex tokens.\n- **Router & Curators (`categorizer`, `inbox_steward`, `outbound_composer`, `lane_unsure`):** Ideal candidates for System One zero-output-token primitives (`openai-decisions/gpt-6-luna` with `OPENAI_API_KEY`, `decisions/gemini-decision-2` / `decisions/gemini-decision-1` with `GEMINI_API_KEY`, `jev/jev-latest` with `TYPESAFE_API_KEY`) on `categorizer` and Inbox Steward pre-triage, or fast low-overhead `pi/google-ai-ultra/gemini-4-hydrogen` / `agy/claude-sonnet-5-5-low`.".to_string(),
+        playbook_markdown: "## Live Model Operations Playbook\n- **Coding Builders (`project_builder:*`):** Frontier floor (`frontier_high` / `frontier_xhigh`). Safe lateral swaps: `pi` + `google-ai-ultra/gemini-4-neon` (unmetered monthly external pool, ~92% cached), `agy` + `gemini-4-neon-xhigh` (Gemini weekly pool), `agy` + `claude-opus-5-6-high` (Antigravity 3P weekly pool), `codex` + `gpt-6.3-astra:xhigh` (Codex 7-day pool). Reserve `master` multi-agent driver strictly for explicit flagship passes so it does not silently drain Codex.\n- **Project Managers & System Ops (`project_manager`, `system_ops`):** Keep at `frontier_high`+ (e.g. `pi/google-ai-ultra/gemini-4-neon`, `agy/claude-opus-5-6-high`, `agy/claude-sonnet-5-5-high`, or cached `codex/gpt-6.3-astra`). Never downgrade to `gpt-6-luna` or `flash-lite` without operator sign-off.\n- **Control-Plane Strategists (`quota_strategist`, `goal_director`, `human_trier`, `lane_q`):** `balanced`+ tier works reliably (`pi/google-ai-ultra/gemini-4-neon`, `pi/google-ai-ultra/gemini-4-hydrogen`, `agy/claude-sonnet-5-5-high`). Moving these off Codex eliminates tens of millions of uncached weekly Codex tokens.\n- **Router & Curators (`categorizer`, `inbox_steward`, `outbound_composer`, `lane_unsure`):** Ideal candidates for System One zero-output-token primitives (`openai-decisions/gpt-6-luna` with `OPENAI_API_KEY`, `decisions/gemini-decision-2` / `decisions/gemini-decision-1` with `GEMINI_API_KEY`, `jev/jev-latest` with `TYPESAFE_API_KEY`) on `categorizer` and Inbox Steward pre-triage, or fast low-overhead `pi/google-ai-ultra/gemini-4-hydrogen` / `agy/claude-sonnet-5-5-low`.".to_string(),
         models: vec![
             ModelExpertiseEntryDto {
                 model_id: "codex/gpt-6.3-astra:xhigh".to_string(),
@@ -2053,7 +2053,7 @@ pub fn default_model_expertise_kb(now: DateTime<Utc>) -> ModelExpertiseKbDto {
                 updated_at: now,
             },
             ModelExpertiseEntryDto {
-                model_id: "agy/claude-opus-5-5-high".to_string(),
+                model_id: "agy/claude-opus-5-6-high".to_string(),
                 provider_pool: "antigravity-3p".to_string(),
                 harness: "agy".to_string(),
                 intelligence_tier: ModelIntelligenceTier::FrontierXhigh,
@@ -2151,7 +2151,7 @@ pub fn default_model_expertise_kb(now: DateTime<Utc>) -> ModelExpertiseKbDto {
                 min_intelligence_tier: ModelIntelligenceTier::FrontierHigh,
                 autonomous_lateral_swap_allowed: true,
                 downgrade_requires_operator_approval: true,
-                notes: "Prefer frontier_xhigh (gpt-6.3-astra:xhigh, gemini-4-neon:xhigh, claude-opus-5-5-high) or frontier_high (pi/gemini-4-neon). NEVER blindly put weak/dumb models on builders.".to_string(),
+                notes: "Prefer frontier_xhigh (gpt-6.3-astra:xhigh, gemini-4-neon:xhigh, claude-opus-5-6-high) or frontier_high (pi/gemini-4-neon). NEVER blindly put weak/dumb models on builders.".to_string(),
             },
             SlotIntelligencePolicyDto {
                 slot_key: "project_manager".to_string(),
@@ -2695,8 +2695,30 @@ mod tests {
             ModelIntelligenceTier::FrontierHigh
         );
         assert_eq!(
+            infer_model_intelligence_tier("agy/claude-opus-5-6-high"),
+            ModelIntelligenceTier::FrontierXhigh
+        );
+        assert_eq!(
+            infer_model_intelligence_tier("claude/claude-opus-5-6"),
+            ModelIntelligenceTier::FrontierXhigh
+        );
+        // Legacy 5.5 aliases continue to infer the same frontier intelligence tier cleanly.
+        assert_eq!(
             infer_model_intelligence_tier("agy/claude-opus-5-5-high"),
             ModelIntelligenceTier::FrontierXhigh
+        );
+        assert_eq!(
+            infer_model_intelligence_tier("claude/claude-opus-5-5"),
+            ModelIntelligenceTier::FrontierXhigh
+        );
+        let kb = default_model_expertise_kb(Utc::now());
+        assert!(
+            kb.models.iter().any(|m| m.model_id == "agy/claude-opus-5-6-high"),
+            "default KB must advertise canonical agy/claude-opus-5-6-high"
+        );
+        assert!(
+            !kb.models.iter().any(|m| m.model_id.contains("claude-opus-5-5")),
+            "default KB must not advertise stale claude-opus-5-5 entries"
         );
         assert_eq!(
             infer_model_intelligence_tier("decisions/gemini-decision-1"),

@@ -1400,6 +1400,15 @@ mod tests {
             ("claude-sonnet-5-5-low".to_string(), Some("low".to_string()))
         );
         assert_eq!(
+            normalize_agy_model_and_effort("claude-opus-5-6-low:high"),
+            ("claude-opus-5-6-high".to_string(), Some("high".to_string()))
+        );
+        assert_eq!(
+            normalize_agy_model_and_effort("opus"),
+            ("claude-opus-5-6-high".to_string(), Some("high".to_string()))
+        );
+        // Legacy explicit 5.5 aliases still normalize cleanly for persisted configs.
+        assert_eq!(
             normalize_agy_model_and_effort("claude-opus-5-5-low:high"),
             ("claude-opus-5-5-high".to_string(), Some("high".to_string()))
         );
@@ -1409,6 +1418,10 @@ mod tests {
         );
         assert_eq!(
             normalize_claude_model_and_effort("claude:opus:xhigh"),
+            ("claude-opus-5-6".to_string(), Some("xhigh".to_string()))
+        );
+        assert_eq!(
+            normalize_claude_model_and_effort("claude:opus-5-5:xhigh"),
             ("claude-opus-5-5".to_string(), Some("xhigh".to_string()))
         );
         assert_eq!(

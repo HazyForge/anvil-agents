@@ -6188,7 +6188,7 @@ pub(crate) fn normalize_harness_key(raw: &str) -> String {
 
 pub(crate) fn default_model_for_harness(harness: &str) -> String {
     match harness.trim().to_ascii_lowercase().as_str() {
-        "claude" => "claude-opus-5-5".to_string(),
+        "claude" => "claude-opus-5-6".to_string(),
         "codex" => "gpt-6.3-astra".to_string(),
         "agy" => "gemini-4-neon-high".to_string(),
         "master" => "agy:gemini-4-neon-high -> codex:gpt-6.3-astra".to_string(),

@@ -2782,7 +2782,7 @@ where
                         "prompt": { "type": "string", "description": "Complete self-contained directive for the target builder harness (referencing completed work history/files)" },
                         "priority": { "type": ["integer", "null"], "description": "Optional integer priority (default 0)" },
                         "target_harness": { "type": ["string", "null"], "enum": ["pi", "codex", "claude", "agy", "master", null], "description": "Required or recommended coding builder harness (e.g. 'master', 'agy', 'codex', 'claude')" },
-                        "required_model": { "type": ["string", "null"], "description": "Optional specific model that the Project Manager MUST oblige when dispatching (e.g. 'gemini-4-neon-high', 'claude-opus-5-5', 'gpt-6.2-sol')" },
+                        "required_model": { "type": ["string", "null"], "description": "Optional specific model that the Project Manager MUST oblige when dispatching (e.g. 'gemini-4-neon-high', 'claude-opus-5-6', 'gpt-6.2-sol')" },
                         "access": { "type": ["string", "null"], "enum": ["read_write", "read_only", null], "description": "Recommended lease access ('read_only' for reviews/grilling, 'read_write' for code changes)" },
                         "skills": { "type": ["array", "null"], "items": { "type": "string" }, "description": "Explicit skill names to compose onto the target builder (e.g. ['grill-me'])" },
                         "owned_paths": { "type": ["array", "null"], "items": { "type": "string" }, "description": "Optional owned_paths when access is read_write" },

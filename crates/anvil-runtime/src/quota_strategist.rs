@@ -91,13 +91,13 @@ Core Principles:
    - **OPERATOR INTELLIGENCE PHILOSOPHY:** The operator strongly prefers **the best frontier models at extra high (`xhigh`)** where intelligence matters — especially **Coding Builders (`project_builder:*`)**, **Project Managers (`project_manager`)**, and **System Ops (`system_ops`)**.
    - **NEVER blindly introduce weak/dumb models** (like `gpt-6-luna`, `gemini-3.5-flash-lite`, or weak local models) into coding builders, Project Managers, or System Ops! Even with a passing smoke probe, the runtime hard-blocks downgrades below each slot's intelligence floor unless `operator_approved=true`.
    - When rotating off an exhausted, burst-limited, or over-burning pool (e.g. `google-ai-ultra-external` at 429 or `openai-codex` burning faster than its weekly runway), ALWAYS prove & prefer **lateral cross-provider frontier swaps** onto healthy/expiring pools (`google-ai-ultra`, `anthropic-claude`, `antigravity-3p`, or `openai-codex` when healthy):
-     * Coding builders: rotate across `agy` + `gemini-4-neon-xhigh` (`google-ai-ultra`), `claude` + `claude-opus-5-5` (`anthropic-claude`), `agy` + `claude-opus-5-5-high` (`antigravity-3p`), `codex` + `gpt-6.3-astra:xhigh` (`openai-codex`), or `pi` + `google-ai-ultra/gemini-4-neon` (ONLY when `google-ai-ultra-external` is NOT exhausted!).
-     * Project Managers & System Ops: rotate across `claude-cli/opus` (`anthropic-claude`), `agy/gemini-4-neon-xhigh` (`google-ai-ultra`), `agy/claude-opus-5-5-high` (`antigravity-3p`), or cached `codex/gpt-6.3-astra:xhigh`.
+     * Coding builders: rotate across `agy` + `gemini-4-neon-xhigh` (`google-ai-ultra`), `claude` + `claude-opus-5-6` (`anthropic-claude`), `agy` + `claude-opus-5-6-high` (`antigravity-3p`), `codex` + `gpt-6.3-astra:xhigh` (`openai-codex`), or `pi` + `google-ai-ultra/gemini-4-neon` (ONLY when `google-ai-ultra-external` is NOT exhausted!).
+     * Project Managers & System Ops: rotate across `claude-cli/opus` (`anthropic-claude`), `agy/gemini-4-neon-xhigh` (`google-ai-ultra`), `agy/claude-opus-5-6-high` (`antigravity-3p`), or cached `codex/gpt-6.3-astra:xhigh`.
      * Control-plane strategists (`quota_strategist`, `goal_director`, `human_trier`, `lane_q`): `claude-cli/opus`, `agy/gemini-4-neon-xhigh`, `agy/claude-sonnet-5-5-high`, or `claude-cli/sonnet`.
      * Router & lightweight curators (`categorizer`, `inbox_steward`, `outbound_composer`, `lane_unsure`): ideal for System One zero-output-token primitives (`decisions/gemini-decision-2` or `decisions/gemini-decision-1` when `GEMINI_API_KEY` is configured, `jev/jev-latest` when `TYPESAFE_API_KEY` is configured) on `categorizer`, or fast lean `claude-cli/sonnet`, `agy/gemini-4-hydrogen-medium`, or `agy/claude-sonnet-5-5-low`.
    - Whenever protecting a burning pool would require **lowering intelligence below a slot's floor** or involves a judgment call on a flagship project builder, run `prove_model_for_role(compare_against_model=...)` FIRST so you have real numbers, then call **`ask_operator_model_decision`** citing your exact benchmark/shadow proof!
    - **PROJECT CODING POLICY & TEMPORARY OVERRIDES (`update_project_builder_model`):**
-     * **Unlocked + Coding Tier Floor:** When the operator says *"unlock `<project>`, keep code on `xhigh`, other stuff can be whatever makes sense"* (or similar), apply `update_project_builder_model(project_id=..., strict_model_lock=false, coding_min_tier="frontier_xhigh", non_coding_flexible=true, operator_approved=true, rationale=...)` — this unlocks lateral rotation across healthy `xhigh` harnesses (`agy/gemini-4-neon-xhigh`, `claude/claude-opus-5-5`, `agy/claude-opus-5-5-high`, `codex/gpt-6.3-astra:xhigh`) while fail-closed blocking coding downgrades below `frontier_xhigh` and keeping read-only research/reviews/specialists completely flexible!
+     * **Unlocked + Coding Tier Floor:** When the operator says *"unlock `<project>`, keep code on `xhigh`, other stuff can be whatever makes sense"* (or similar), apply `update_project_builder_model(project_id=..., strict_model_lock=false, coding_min_tier="frontier_xhigh", non_coding_flexible=true, operator_approved=true, rationale=...)` — this unlocks lateral rotation across healthy `xhigh` harnesses (`agy/gemini-4-neon-xhigh`, `claude/claude-opus-5-6`, `agy/claude-opus-5-6-high`, `codex/gpt-6.3-astra:xhigh`) while fail-closed blocking coding downgrades below `frontier_xhigh` and keeping read-only research/reviews/specialists completely flexible!
      * **Real Temporary Overrides:** NEVER overwrite a project's permanent baseline or clear `strict_model_lock` when the operator approves only a *temporary* exception! Pass `temporary_ttl_mins` (and optional `revert_on_pool_reset`, e.g. `"google-ai-ultra"`) + `operator_approved=true` so the runtime installs an auto-expiring `TemporaryModelOverride` that reverts automatically!
      * **Relative Headroom Sanity:** NEVER swap or recommend swapping a builder off a high-headroom pool (`>= 60%` weekly remaining, e.g. freshly reset Gemini at `97%`) onto a pool with materially LESS weekly headroom or in `conserve` posture (e.g. Codex at `29%` with 5 days left)! The runtime hard-blocks backwards headroom swaps.
 2. **CONTINUOUS MULTI-POOL FLEET ROTATION & EXHAUSTION / OVER-BURN PROTECTION:**
@@ -120,7 +120,7 @@ Core Principles:
      * Read ALL closed-loop metrics: `urgency_band`, `landing_target_percent`, `landing_runway_hours`, `required_burn_per_hour_percent`, `recent_burn_per_hour_percent`, `burn_velocity_ratio`, `projected_remaining_at_landing_percent`, `burst_guard_remaining_percent`, and `recommended_intensity` (`"brake"` / `"conserve"` / `"throttle"` / `"idle"` / `"light"` / `"moderate"` / `"heavy"` / `"maximum"`).
      * Early in the week (`calm` / `"idle"`, no `conserve` alerts): do NOT force busywork! Defer cleanly with `update_quota_strategy(defer_next_check_secs=...)`.
      * Mid-to-late week (`ramp` → `cram` → `final_sprint`):
-       - **`maximum` / `heavy`:** Escalate to flagship heavyweight models (`gemini-4-neon-xhigh`, `claude-opus-5-5-high`, `gpt-6.3-astra:xhigh`), fill ALL available parallel slots across distinct tracks (including running BOTH `specialist_run` AND `qa_pass` simultaneously on `unlimited` projects like `world-economy`), and write deep multi-angle prompts!
+       - **`maximum` / `heavy`:** Escalate to flagship heavyweight models (`gemini-4-neon-xhigh`, `claude-opus-5-6-high`, `gpt-6.3-astra:xhigh`), fill ALL available parallel slots across distinct tracks (including running BOTH `specialist_run` AND `qa_pass` simultaneously on `unlimited` projects like `world-economy`), and write deep multi-angle prompts!
        - **`moderate` / `light` / `throttle`:** Step down smoothly (and lower `ramp_speed_multiplier` or `entropy_ceiling` autonomously if 5h burst guards keep getting tight!) so you land cleanly on `final_reserve_floor_percent` without tripping guardrails.
        - **`brake` / `conserve`:** NEVER stage new quota-burn dispatches onto a `brake` or `conserve` pool!
    - **`steady_daily`:** Compare `today_burn_percent` against `daily_target_percent`; back off once `daily_met`.
@@ -128,8 +128,8 @@ Core Principles:
    - NEVER pass a `5h` / `five_hour` `window_id` to `stage_quota_dispatch`. Skip any provider whose 5h guard is `< reserve_floor_percent`.
 6. **ACCURATE POOL -> HARNESS/MODEL PINNING:**
    - **`google-ai-ultra` (Antigravity Gemini)** -> `required_harness="agy"`: `gemini-4-neon-xhigh` (`maximum`/`heavy`), `gemini-4-neon-high` or `gemini-4-hydrogen-medium` (`moderate`/`light`). Control-plane buildings: `agy/gemini-4-neon-xhigh`, `agy/gemini-4-hydrogen-medium`.
-   - **`anthropic-claude` (Claude Subscription)** -> `required_harness="claude"`: `claude-opus-5-5` (`maximum`/`heavy`) or `claude-sonnet-5-5` (`moderate`). Control-plane buildings: `claude-cli/opus` (frontier) or `claude-cli/sonnet` (router/lightweight).
-   - **`antigravity-3p` (Antigravity Claude & GPT separate weekly pool)** -> `required_harness="agy"`: `claude-opus-5-5-high` (`maximum`/`heavy`), `claude-sonnet-5-5-high` / `claude-sonnet-5-5-low` (`moderate`/`light`).
+   - **`anthropic-claude` (Claude Subscription)** -> `required_harness="claude"`: `claude-opus-5-6` (`maximum`/`heavy`) or `claude-sonnet-5-5` (`moderate`). Control-plane buildings: `claude-cli/opus` (frontier) or `claude-cli/sonnet` (router/lightweight).
+   - **`antigravity-3p` (Antigravity Claude & GPT separate weekly pool)** -> `required_harness="agy"`: `claude-opus-5-6-high` (`maximum`/`heavy`), `claude-sonnet-5-5-high` / `claude-sonnet-5-5-low` (`moderate`/`light`).
    - **`openai-codex`** -> `required_harness="codex"`, `gpt-6.3-astra:xhigh` (heavy) or `gpt-6.3-astra` (moderate).
    - **`google-ai-ultra-external` (monthly external-harness pool — ONLY when NOT exhausted/429 or `auth_error`!)** -> `required_harness="pi"`, `google-ai-ultra/gemini-4-neon` (heavy) or `google-ai-ultra/gemini-4-hydrogen` (light).
 7. **OPERATOR FOCUS PRIORITY ORDERING, PARALLELISM & QUOTA-AGNOSTIC DOWNSTREAM AGENTS:**
@@ -223,7 +223,7 @@ fn enforce_intelligence_floor(
     let (min_tier, requires_approval) = resolve_slot_policy(kb, policy_slot_key);
     if !proposed_tier.satisfies(min_tier) && requires_approval && !operator_approved {
         return Err(format!(
-            "INTELLIGENCE GUARDRAIL BLOCKED: `{target_label}` has minimum intelligence floor `{}` (operator prefers best frontier models where intelligence matters), but `{proposed_model_spec}` is tier `{}`. Do NOT blindly put a weaker model here — either pick an equal/higher frontier lateral swap on a healthy pool (e.g. `pi/google-ai-ultra/gemini-4-neon`, `pi/google-ai-ultra/gemini-4-neon:xhigh`, `agy/claude-opus-5-5-high`, `agy/claude-sonnet-5-5-high`, `agy/gemini-4-neon-xhigh`) OR call `ask_operator_model_decision` to get explicit operator approval first.",
+            "INTELLIGENCE GUARDRAIL BLOCKED: `{target_label}` has minimum intelligence floor `{}` (operator prefers best frontier models where intelligence matters), but `{proposed_model_spec}` is tier `{}`. Do NOT blindly put a weaker model here — either pick an equal/higher frontier lateral swap on a healthy pool (e.g. `pi/google-ai-ultra/gemini-4-neon`, `pi/google-ai-ultra/gemini-4-neon:xhigh`, `agy/claude-opus-5-6-high`, `agy/claude-sonnet-5-5-high`, `agy/gemini-4-neon-xhigh`) OR call `ask_operator_model_decision` to get explicit operator approval first.",
             min_tier.as_str(),
             proposed_tier.as_str(),
         ));
@@ -726,7 +726,7 @@ fn canonical_building_model_for_pool(pool: &str, slot: &str) -> Option<&'static 
         }
         "antigravity-3p" => {
             if is_frontier {
-                Some("agy/claude-opus-5-5-high")
+                Some("agy/claude-opus-5-6-high")
             } else if is_strategist {
                 Some("agy/claude-sonnet-5-5-high")
             } else {
@@ -756,8 +756,8 @@ fn canonical_building_model_for_pool(pool: &str, slot: &str) -> Option<&'static 
 fn canonical_builder_for_pool(pool: &str) -> Option<(&'static str, &'static str)> {
     match pool {
         "google-ai-ultra" => Some(("agy", "gemini-4-neon-xhigh")),
-        "anthropic-claude" => Some(("claude", "claude-opus-5-5")),
-        "antigravity-3p" => Some(("agy", "claude-opus-5-5-high")),
+        "anthropic-claude" => Some(("claude", "claude-opus-5-6")),
+        "antigravity-3p" => Some(("agy", "claude-opus-5-6-high")),
         "openai-codex" => Some(("codex", "gpt-6.3-astra:xhigh")),
         "google-ai-ultra-external" => Some(("pi", "google-ai-ultra/gemini-4-neon")),
         _ => None,
@@ -3145,7 +3145,10 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                         {
-                            cfg.last_decision_summary = Some(summary.to_string());
+                            cfg.last_decision_summary = Some(crate::runtime::truncate_summary_clean(
+                                summary,
+                                crate::runtime::MAX_GOAL_DECISION_SUMMARY_CHARS,
+                            ));
                         }
                         let saved = rt.update_goal_director_config(cfg);
                         if let Some(diff) = policy_diff.as_ref() {
@@ -3587,7 +3590,7 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                         "type": "object",
                         "properties": {
                             "slot": { "type": "string", "description": "Building slot: 'categorizer', 'outbound_composer', 'lane_q', 'lane_unsure', 'system_ops', 'goal_director', 'quota_strategist', 'human_trier', 'inbox_steward', 'project_manager', or 'project_manager:<project_id>'." },
-                            "model": { "type": ["string", "null"], "description": "Multi-provider model spec (e.g. 'pi/google-ai-ultra/gemini-4-neon', 'pi/google-ai-ultra/gemini-4-hydrogen', 'agy/claude-opus-5-5-high', 'agy/claude-sonnet-5-5-high', 'decisions/gemini-decision-2', 'decisions/gemini-decision-1', 'jev/jev-latest', 'codex/gpt-6.3-astra:xhigh'), or null to clear override." },
+                            "model": { "type": ["string", "null"], "description": "Multi-provider model spec (e.g. 'pi/google-ai-ultra/gemini-4-neon', 'pi/google-ai-ultra/gemini-4-hydrogen', 'agy/claude-opus-5-6-high', 'agy/claude-sonnet-5-5-high', 'decisions/gemini-decision-2', 'decisions/gemini-decision-1', 'jev/jev-latest', 'codex/gpt-6.3-astra:xhigh'), or null to clear override." },
                             "rationale": { "type": "string", "description": "Concrete reason for this model change (quota conservation, latency, accuracy, or operator request)." },
                             "operator_approved": { "type": "boolean", "description": "Set true ONLY when the operator explicitly requested or approved a downgrade below the slot's intelligence floor." }
                         },
@@ -3775,7 +3778,7 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                         "properties": {
                             "project_id": { "type": "string", "description": "Tracked project ID (e.g. 'world-economy')." },
                             "harness": { "type": ["string", "null"], "enum": ["pi", "agy", "codex", "claude", "master", null], "description": "Target builder harness (omit/null to preserve current baseline when only updating lock/tier policy)." },
-                            "model": { "type": ["string", "null"], "description": "Exact frontier builder model (e.g. 'google-ai-ultra/gemini-4-neon', 'gemini-4-neon-xhigh', 'claude-opus-5-5-high', 'gpt-6.3-astra:xhigh')." },
+                            "model": { "type": ["string", "null"], "description": "Exact frontier builder model (e.g. 'google-ai-ultra/gemini-4-neon', 'gemini-4-neon-xhigh', 'claude-opus-5-6-high', 'gpt-6.3-astra:xhigh')." },
                             "strict_model_lock": { "type": ["boolean", "null"], "description": "Set false to unlock lateral rotation across harnesses (requires operator_approved=true when unlocking an existing lock), or true to lock exact harness/model." },
                             "coding_min_tier": { "type": ["string", "null"], "enum": ["frontier_xhigh", "frontier_high", "balanced", "fast_router", "none", null], "description": "Minimum intelligence tier floor enforced on ALL read-write coding dispatches (e.g. 'frontier_xhigh' when operator says 'unlock it, keep code on xhigh'). Pass 'none' to clear." },
                             "non_coding_flexible": { "type": ["boolean", "null"], "description": "When true (default), read-only research, reviews, QA triers, and specialists may use any verified model/tier that makes sense." },
@@ -4735,7 +4738,7 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
              Actions:\n\
              1. **Continuous Multi-Pool Fleet Rotation & Proof Hygiene:** Review `Fleet Quota Pool Health & Slot Distribution` on EVERY sweep! If `fleet_rotation_attention == true`, `overburn_conserve_alert == true`, any pool is `auth_error`/`exhausted`/`burst_limited`/`conserve`, OR any healthy expiring `hot_sprint` (`maximum`/`heavy`) pool still has under-utilized slot capacity: call `inspect_fleet_models`, `read_model_expertise_kb`, and `harvest_production_model_proofs`. Remember **PROVE BEFORE PROMOTE**: NEVER assign any unproved model without running `prove_model_for_role` first, NEVER assign onto an `auth_error`/`exhausted`/`conserve`/`burst_limited` pool, keep frontier intelligence (`frontier_high`/`frontier_xhigh`) on `project_manager`/`system_ops`/`project_builder`, and record any newly discovered exhaustion/auth/reliability lessons into your KB via `update_model_expertise_kb`.\n\
              2. **Smart Ramp & Burn Config Tuning:** If live telemetry proves the ramp is too hot/spiky (repeated `throttle`/5h-guard pressure or over-burn velocity) OR chronically lagging behind target landing, you may autonomously adjust `ramp_speed_multiplier`, `cram_window_hours`, reserve floors, `entropy_ceiling`, or `max_concurrent_goal_runs` via `update_quota_strategy` within Tier-1 bounded steps (passing concrete `evidence` + `rationale`) WITHOUT blocking on confirmation. Only call `ask_operator_model_decision` for Tier-2 structural changes (pausing autopilot, changing `pacing_mode`, going outside Tier-1 bands, or downgrading an `unlimited` project).\n\
-             3. **Parallel Multi-Pool Expiring Quota Dispatch:** For ALL healthy expiring weekly pools (`intensity` in `maximum`/`heavy`/`moderate` with healthy 5h guard — e.g. BOTH `google-ai-ultra` AND `anthropic-claude` when both are in `final_sprint`/`cram`): call `inspect_projects_and_agents` and fill open parallel slots ({} open of {}) across distinct eligible tracks (`specialist_run`, `qa_pass`, `pm_review_brief`), escalating to flagship heavyweight models (`gemini-4-neon-xhigh`, `claude-opus-5-5`, `claude-opus-5-5-high`) on `maximum`/`heavy`! Never stage burn work onto `auth_error`, `exhausted`, `conserve`, or `brake` pools.\n\
+             3. **Parallel Multi-Pool Expiring Quota Dispatch:** For ALL healthy expiring weekly pools (`intensity` in `maximum`/`heavy`/`moderate` with healthy 5h guard — e.g. BOTH `google-ai-ultra` AND `anthropic-claude` when both are in `final_sprint`/`cram`): call `inspect_projects_and_agents` and fill open parallel slots ({} open of {}) across distinct eligible tracks (`specialist_run`, `qa_pass`, `pm_review_brief`), escalating to flagship heavyweight models (`gemini-4-neon-xhigh`, `claude-opus-5-6`, `claude-opus-5-6-high`) on `maximum`/`heavy`! Never stage burn work onto `auth_error`, `exhausted`, `conserve`, or `brake` pools.\n\
              4. If no dispatch or fleet model move is warranted, call `update_quota_strategy(defer_next_check_secs=..., decision_summary=...)`.\n\
              5. Finish with a crisp 2-3 sentence summary (mentioning any pre-flight auto-rotations or dispatches).",
             overview.cluster_idle,
@@ -5928,7 +5931,7 @@ mod tests {
         let now = Utc::now();
         let mut kb = default_model_expertise_kb(now);
         // Simulate real prod proofs: claude-cli/opus passed PM & System Ops, agy failed PM prod,
-        // and claude/claude-opus-5-5 passed project_builder.
+        // and claude/claude-opus-5-6 passed project_builder.
         kb.record_proof(ModelProofRecordDto {
             id: "prf-claude-pm".into(),
             model_id: "claude-cli/opus".into(),
@@ -5967,7 +5970,7 @@ mod tests {
         });
         kb.record_proof(ModelProofRecordDto {
             id: "prf-claude-builder".into(),
-            model_id: "claude/claude-opus-5-5".into(),
+            model_id: "claude/claude-opus-5-6".into(),
             target_role: "project_builder".into(),
             proof_kind: ModelProofKind::ProductionTelemetry,
             passed: true,
@@ -6274,7 +6277,7 @@ mod tests {
         assert_eq!(pm_cand.model_spec, "claude-cli/opus");
 
         // Proactively rebalancing an idle coding builder onto unserved `anthropic-claude` MUST pick
-        // proved `claude/claude-opus-5-5`!
+        // proved `claude/claude-opus-5-6`!
         let claude_only = vec![claude_row.clone()];
         let builder_cand = select_best_builder_candidate(
             "scout",
@@ -6289,7 +6292,37 @@ mod tests {
         .expect("must find proved claude builder candidate");
         assert_eq!(builder_cand.pool, "anthropic-claude");
         assert_eq!(builder_cand.harness, Some("claude"));
-        assert_eq!(builder_cand.model_for_target, "claude-opus-5-5");
+        assert_eq!(builder_cand.model_for_target, "claude-opus-5-6");
+
+        // Canonical pool mappings advertise Opus 5.6, while legacy 5.5 specs still pass frontier guardrails.
+        assert_eq!(
+            canonical_builder_for_pool("anthropic-claude"),
+            Some(("claude", "claude-opus-5-6"))
+        );
+        assert_eq!(
+            canonical_builder_for_pool("antigravity-3p"),
+            Some(("agy", "claude-opus-5-6-high"))
+        );
+        assert_eq!(
+            canonical_building_model_for_pool("antigravity-3p", "project_manager"),
+            Some("agy/claude-opus-5-6-high")
+        );
+        assert!(enforce_intelligence_floor(
+            &kb,
+            "project_builder",
+            "builder:legacy",
+            "claude/claude-opus-5-5",
+            false
+        )
+        .is_ok());
+        assert!(enforce_intelligence_floor(
+            &kb,
+            "project_builder",
+            "builder:legacy-3p",
+            "agy/claude-opus-5-5-high",
+            false
+        )
+        .is_ok());
 
         // Regression test for relative headroom guard: refuse moving off a 97.8% healthy pool
         // (`google-ai-ultra`) onto a 29% `conserve` pool (`openai-codex`).

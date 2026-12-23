@@ -271,7 +271,7 @@ pub fn detect_available_building_providers() -> Vec<AvailableProviderInfo> {
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "agy CLI not found".to_string()),
             example_models: vec![
-                "agy/claude-opus-5-5-high".into(),
+                "agy/claude-opus-5-6-high".into(),
                 "agy/claude-sonnet-5-5-high".into(),
                 "agy/claude-sonnet-5-5-low".into(),
                 "agy/gemini-4-neon-xhigh".into(),
@@ -3603,6 +3603,10 @@ mod tests {
             Some("google-ai-ultra")
         );
         assert_eq!(
+            pool_for_model_spec("agy/claude-opus-5-6-high"),
+            Some("antigravity-3p")
+        );
+        assert_eq!(
             pool_for_model_spec("agy/claude-opus-5-5-high"),
             Some("antigravity-3p")
         );
@@ -3625,6 +3629,10 @@ mod tests {
         assert_eq!(
             pool_for_harness_and_model("agy", Some("gemini-4-neon-xhigh")),
             Some("google-ai-ultra")
+        );
+        assert_eq!(
+            pool_for_harness_and_model("claude", Some("claude-opus-5-6")),
+            Some("anthropic-claude")
         );
         assert_eq!(
             pool_for_harness_and_model("claude", Some("claude-opus-5-5")),

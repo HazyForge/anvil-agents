@@ -951,7 +951,7 @@ fn build_cross_provider_fallback_tiers(
         let model = if lightweight {
             "agy/claude-sonnet-5-5-low"
         } else {
-            "agy/claude-opus-5-5-high"
+            "agy/claude-opus-5-6-high"
         };
         let exhausted = crate::providers::get_provider_quota_exhausted("antigravity-3p").is_some();
         candidates.push(("antigravity-3p", exhausted, build_agy_cli_tier(model)));
@@ -1378,6 +1378,7 @@ mod tests {
         assert!(!is_lightweight_model_spec("pi/google-ai-ultra/gemini-4-neon"));
         assert!(!is_lightweight_model_spec("pi/google-ai-ultra/gemini-4-neon:xhigh"));
         assert!(!is_lightweight_model_spec("agy/gemini-4-neon-xhigh"));
+        assert!(!is_lightweight_model_spec("agy/claude-opus-5-6-high"));
         assert!(!is_lightweight_model_spec("agy/claude-opus-5-5-high"));
         assert!(!is_lightweight_model_spec("claude-cli/opus"));
     }

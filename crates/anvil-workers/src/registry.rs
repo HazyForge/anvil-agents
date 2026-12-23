@@ -186,7 +186,7 @@ impl WorkerRegistry {
     }
 
     /// Build a default local registry pre-wired with [`PiLocalAdapter`] (`pi`),
-    /// [`CodexLocalAdapter`] (`codex`), [`ClaudeLocalAdapter`] (`claude`, default `claude-opus-5-5`),
+    /// [`CodexLocalAdapter`] (`codex`), [`ClaudeLocalAdapter`] (`claude`, default `claude-opus-5-6`),
     /// AND [`AgyLocalAdapter`] (`agy`, default `gemini-4-neon-high`) on `worker_id = "local"`, so
     /// projects can run or switch seamlessly across coding harnesses behind the identical
     /// [`WorkerHarnessAdapter`] contract.

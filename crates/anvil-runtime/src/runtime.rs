@@ -5824,7 +5824,7 @@ impl AnvilRuntime {
             }
             let route_hint = match sub.provider.as_str() {
                 "google-ai-ultra" => "agy: gemini-4-neon/hydrogen",
-                "antigravity-3p" => "agy: claude-sonnet-5-5-low / claude-opus-5-5-high",
+                "antigravity-3p" => "agy: claude-sonnet-5-5-low / claude-opus-5-6-high",
                 "google-ai-ultra-external" => "pi: google-ai-ultra/gemini-3.5-flash-lite or gemini-4-hydrogen (separate monthly pool)",
                 "openai-codex" => "codex / pi: openai-codex/*",
                 "anthropic-claude" => "claude: claude-haiku-5-5 / sonnet / opus",
@@ -8879,8 +8879,10 @@ impl AnvilRuntime {
                         Some(now + chrono::Duration::seconds(delay_secs as i64));
                 }
                 if !out.content.trim().is_empty() {
-                    updated_cfg.last_decision_summary =
-                        Some(truncate_summary_clean(out.content.trim(), 600));
+                    updated_cfg.last_decision_summary = Some(truncate_summary_clean(
+                        out.content.trim(),
+                        MAX_GOAL_DECISION_SUMMARY_CHARS,
+                    ));
                 }
                 let _ = self.update_goal_director_config(updated_cfg);
 
@@ -26514,18 +26516,24 @@ pub(crate) fn blocker_covered_by_handoffs(
     })
 }
 
+/// Upper bound for persisted Goal Director / Quota Strategist `last_decision_summary` text.
+/// Preserves full multi-paragraph rationales for Studio's expandable `Show full` control while
+/// keeping `cluster_meta` storage safely bounded.
+pub(crate) const MAX_GOAL_DECISION_SUMMARY_CHARS: usize = 2_400;
+
 /// Truncate a summary string cleanly at a word boundary (up to `max_chars` Unicode scalar values),
 /// appending `…` when clipped so UI cards never end mid-word.
-fn truncate_summary_clean(text: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_summary_clean(text: &str, max_chars: usize) -> String {
     let trimmed = text.trim();
     if trimmed.chars().count() <= max_chars {
         return trimmed.to_string();
     }
     let slice: String = trimmed.chars().take(max_chars).collect();
     if let Some(pos) = slice.rfind(|c: char| c.is_whitespace())
-        && pos > max_chars / 2
+        && pos > slice.len() / 2
     {
-        let clean = slice[..pos].trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':'));
+        let clean = slice[..pos]
+            .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':'));
         return format!("{clean}…");
     }
     format!("{}…", slice.trim_end())
@@ -34776,6 +34784,43 @@ mod builder_error_tests {
 
         rt2.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wi62_truncate_summary_clean_preserves_long_decisions_up_to_cap_and_clips_cleanly() {
+        assert_eq!(MAX_GOAL_DECISION_SUMMARY_CHARS, 2_400);
+
+        // Multi-paragraph 1,100-char decision summaries (which previously clipped at 600 chars)
+        // must survive intact for Studio's expandable "Show full" control.
+        let medium_decision = "Evaluated all five subscription pools across active projects and preserved reserve headroom. ".repeat(12);
+        assert!(medium_decision.chars().count() > 600);
+        assert!(medium_decision.chars().count() < MAX_GOAL_DECISION_SUMMARY_CHARS);
+        assert_eq!(
+            truncate_summary_clean(&medium_decision, MAX_GOAL_DECISION_SUMMARY_CHARS),
+            medium_decision.trim()
+        );
+
+        // Over-cap summaries clip cleanly at a word boundary without trailing punctuation noise.
+        let over_cap = format!(
+            "{} trailing_word_that_must_not_split",
+            "Pool headroom balanced across active projects, ".repeat(65)
+        );
+        assert!(over_cap.chars().count() > MAX_GOAL_DECISION_SUMMARY_CHARS);
+        let clipped = truncate_summary_clean(&over_cap, MAX_GOAL_DECISION_SUMMARY_CHARS);
+        assert!(clipped.ends_with('…'));
+        assert!(clipped.chars().count() <= MAX_GOAL_DECISION_SUMMARY_CHARS + 1);
+        assert!(!clipped.ends_with(",…"));
+        assert!(!clipped.contains("trailing_word_that_must_not_split"));
+
+        // Multibyte UTF-8 strings clip safely on char boundaries.
+        let utf8_text = "✦ Quota pacing · résumé check — ".repeat(120);
+        let clipped_utf8 = truncate_summary_clean(&utf8_text, 120);
+        assert!(clipped_utf8.ends_with('…'));
+        assert!(clipped_utf8.chars().count() <= 121);
+
+        // Single unspaced token falls back to exact scalar-value slice + ellipsis.
+        let token = "x".repeat(50);
+        assert_eq!(truncate_summary_clean(&token, 20), format!("{}…", "x".repeat(20)));
     }
 }
 

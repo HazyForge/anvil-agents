@@ -8,7 +8,7 @@ use super::id::{ProjectId, WorkItemId};
 
 pub const LOCAL_WORKER_ID: &str = "local";
 pub const DEFAULT_BUILDER_MODEL: &str = "google-ai-ultra/gemini-4-neon";
-pub const DEFAULT_CLAUDE_MODEL: &str = "claude-opus-5-5";
+pub const DEFAULT_CLAUDE_MODEL: &str = "claude-opus-5-6";
 pub const DEFAULT_AGY_MODEL: &str = "gemini-4-neon-high";
 pub const DEFAULT_MASTER_PAIR_SPEC: &str = "agy:gemini-4-neon-high -> codex:gpt-6.3-astra";
 pub const DEFAULT_DESIRED_WORKTREE_LIMIT: u8 = 3;
@@ -117,7 +117,7 @@ impl HarnessKind {
         match self {
             Self::Pi => DEFAULT_BUILDER_MODEL,
             Self::Codex => "gpt-6.3-astra",
-            Self::Claude => "claude-opus-5-5",
+            Self::Claude => DEFAULT_CLAUDE_MODEL,
             Self::Agy => "gemini-4-neon-high",
             Self::OpenCode => "gpt-6.3-astra",
             Self::Master => DEFAULT_MASTER_PAIR_SPEC,
@@ -201,15 +201,15 @@ pub const BUILTIN_MASTER_PAIR_PRESETS: &[MasterPairPreset] = &[
     },
     MasterPairPreset {
         id: "opus-astra",
-        label: "Claude Opus 5.5 → GPT-6.3 Astra",
-        spec: "claude:claude-opus-5-5 -> codex:gpt-6.3-astra",
-        description: "Claude Opus 5.5 driving GPT-6.3 Astra in Codex (Edit/Write structurally blocked on Master)",
+        label: "Claude Opus 5.6 → GPT-6.3 Astra",
+        spec: "claude:claude-opus-5-6 -> codex:gpt-6.3-astra",
+        description: "Claude Opus 5.6 driving GPT-6.3 Astra in Codex (Edit/Write structurally blocked on Master)",
     },
     MasterPairPreset {
         id: "neon-opus",
-        label: "Neon (Agy) → Claude Opus 5.5",
-        spec: "agy:gemini-4-neon-high -> claude:claude-opus-5-5",
-        description: "Gemini 4 Neon High driving Claude Opus 5.5 for UI/UX craft and holistic refactors",
+        label: "Neon (Agy) → Claude Opus 5.6",
+        spec: "agy:gemini-4-neon-high -> claude:claude-opus-5-6",
+        description: "Gemini 4 Neon High driving Claude Opus 5.6 for UI/UX craft and holistic refactors",
     },
 ];
 
@@ -318,7 +318,7 @@ impl MasterHarnessSpec {
             "opus->astra" | "claude->astra" => {
                 return Ok(Self {
                     master_harness: HarnessKind::Claude,
-                    master_model: "claude-opus-5-5".to_string(),
+                    master_model: DEFAULT_CLAUDE_MODEL.to_string(),
                     subordinate_harness: HarnessKind::Codex,
                     subordinate_model: "gpt-6.3-astra".to_string(),
                     master_access: access_mode,
@@ -329,7 +329,7 @@ impl MasterHarnessSpec {
                     master_harness: HarnessKind::Agy,
                     master_model: "gemini-4-neon-high".to_string(),
                     subordinate_harness: HarnessKind::Claude,
-                    subordinate_model: "claude-opus-5-5".to_string(),
+                    subordinate_model: DEFAULT_CLAUDE_MODEL.to_string(),
                     master_access: access_mode,
                 });
             }
@@ -472,7 +472,7 @@ fn parse_pair_endpoint(raw: &str, is_master: bool) -> std::result::Result<(Harne
     }
     if lower == "opus" || lower.starts_with("claude-") {
         let model = if lower == "opus" {
-            "claude-opus-5-5".to_string()
+            DEFAULT_CLAUDE_MODEL.to_string()
         } else {
             trimmed.to_string()
         };
@@ -528,7 +528,7 @@ pub fn split_model_and_effort(raw: &str) -> (String, Option<String>) {
     (trimmed.to_string(), None)
 }
 
-/// Split a Claude model string (e.g. `claude-cli/claude-opus-5-5:xhigh`, `haiku 5.5`) into
+/// Split a Claude model string (e.g. `claude-cli/claude-opus-5-6:xhigh`, `haiku 5.5`) into
 /// `(exact_claude_model_id, optional_cli_effort)`.
 pub fn normalize_claude_model_and_effort(raw: &str) -> (String, Option<String>) {
     let (without_effort, explicit_effort) = split_model_and_effort(raw);
@@ -549,11 +549,15 @@ pub fn normalize_claude_model_and_effort(raw: &str) -> (String, Option<String>) 
         .unwrap_or(trimmed);
     let lower = bare.to_ascii_lowercase();
     let normalized = match lower.as_str() {
-        "opus" | "claude-opus" | "opus-5-5" | "opus 5.5" | "claude opus 5.5" | "claude-opus-5.5" => {
-            DEFAULT_CLAUDE_MODEL.to_string()
-        }
-        "opus-5-6" | "opus 5.6" | "claude opus 5.6" | "claude-opus-5.6" | "claude-opus-5-6" => {
-            "claude-opus-5-6".to_string()
+        "opus"
+        | "claude-opus"
+        | "opus-5-6"
+        | "opus 5.6"
+        | "claude opus 5.6"
+        | "claude-opus-5.6"
+        | "claude-opus-5-6" => DEFAULT_CLAUDE_MODEL.to_string(),
+        "opus-5-5" | "opus 5.5" | "claude opus 5.5" | "claude-opus-5.5" | "claude-opus-5-5" => {
+            "claude-opus-5-5".to_string()
         }
         "sonnet"
         | "claude-sonnet"
@@ -655,13 +659,23 @@ pub fn normalize_agy_model_and_effort(raw: &str) -> (String, Option<String>) {
         ("claude-sonnet-5-5" | "claude sonnet 5.5" | "sonnet", _) => {
             "claude-sonnet-5-5-high".to_string()
         }
-        ("claude-opus-5-5" | "claude opus 5.5" | "opus", Some("low")) => {
+        ("claude-opus-5-6" | "claude opus 5.6" | "opus-5-6" | "opus 5.6" | "opus", Some("low")) => {
+            "claude-opus-5-6-low".to_string()
+        }
+        (
+            "claude-opus-5-6" | "claude opus 5.6" | "opus-5-6" | "opus 5.6" | "opus",
+            Some("medium"),
+        ) => "claude-opus-5-6-medium".to_string(),
+        ("claude-opus-5-6" | "claude opus 5.6" | "opus-5-6" | "opus 5.6" | "opus", _) => {
+            "claude-opus-5-6-high".to_string()
+        }
+        ("claude-opus-5-5" | "claude opus 5.5" | "opus-5-5" | "opus 5.5", Some("low")) => {
             "claude-opus-5-5-low".to_string()
         }
-        ("claude-opus-5-5" | "claude opus 5.5" | "opus", Some("medium")) => {
+        ("claude-opus-5-5" | "claude opus 5.5" | "opus-5-5" | "opus 5.5", Some("medium")) => {
             "claude-opus-5-5-medium".to_string()
         }
-        ("claude-opus-5-5" | "claude opus 5.5" | "opus", _) => {
+        ("claude-opus-5-5" | "claude opus 5.5" | "opus-5-5" | "opus 5.5", _) => {
             "claude-opus-5-5-high".to_string()
         }
         _ => bare.to_string(),
@@ -1136,7 +1150,7 @@ pub struct ProjectProperties {
     /// project (e.g. `"frontier_xhigh"`, `"frontier_high"`, `"balanced"`).
     /// When `strict_model_lock` is `false` and `coding_min_tier` is `"frontier_xhigh"`, coding
     /// builders may rotate across harnesses/providers (e.g. `agy/gemini-4-neon-xhigh` <->
-    /// `codex/gpt-6.3-astra:xhigh` <-> `claude/claude-opus-5-5:xhigh`) while fail-closed blocking
+    /// `codex/gpt-6.3-astra:xhigh` <-> `claude/claude-opus-5-6:xhigh`) while fail-closed blocking
     /// any coding downgrade below `frontier_xhigh`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coding_min_tier: Option<String>,

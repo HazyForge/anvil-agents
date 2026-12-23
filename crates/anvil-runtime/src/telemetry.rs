@@ -360,6 +360,7 @@ fn parse_agy_group_models(description: Option<&str>) -> BTreeMap<String, bool> {
             "orchestrator (neon)" => "gemini-pro-orchestrator-neon".to_string(),
             "orchestrator (carbon)" => "gemini-pro-orchestrator".to_string(),
             "orchestrator (argon)" => "gemini-pro-orchestrator-argon".to_string(),
+            "claude opus 5.6" => "claude-opus-5-6".to_string(),
             "claude opus 5.5" => "claude-opus-5-5".to_string(),
             "claude sonnet 5.5" => "claude-sonnet-5-5".to_string(),
             _ => slugify_group_name(item),
@@ -404,7 +405,7 @@ fn classify_agy_group(
             "antigravity-3p".to_string(),
             "Antigravity · Claude & GPT Models".to_string(),
             vec!["agy".to_string()],
-            Some("Separate Antigravity 3P Claude/GPT quota pool — run via `agy --model claude-sonnet-5-5-low` (search/research) or `claude-opus-5-5-high`.".to_string()),
+            Some("Separate Antigravity 3P Claude/GPT quota pool — run via `agy --model claude-sonnet-5-5-low` (search/research) or `claude-opus-5-6-high`.".to_string()),
         )
     } else if has_ext_id || lower.contains("external") || lower.contains("harness") {
         (
@@ -2257,6 +2258,23 @@ mod tests {
         assert_eq!(agy_3p.windows[1].remaining_percent, 99.5);
         assert_eq!(agy_3p.model_availability.get("claude-opus-5-5"), Some(&true));
         assert_eq!(agy_3p.model_availability.get("claude-sonnet-5-5"), Some(&true));
+
+        let agy_56_raw = r#"{
+            "status":"SUCCESS",
+            "command":{
+                "name":"usage",
+                "data":{
+                    "groups":[{
+                        "name":"Claude and GPT models",
+                        "description":"Models within this group: Claude Opus 5.6, Claude Opus 5.5, Claude Sonnet 5.5",
+                        "buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":0.9}]
+                    }]
+                }
+            }
+        }"#;
+        let pools_56 = parse_agy_usage_json(agy_56_raw, "ubuntu-wsl", now);
+        assert_eq!(pools_56[0].model_availability.get("claude-opus-5-6"), Some(&true));
+        assert_eq!(pools_56[0].model_availability.get("claude-opus-5-5"), Some(&true));
 
         let ext = build_google_ai_ultra_external_quota(
             Some(r#"{"google-ai-ultra":{"type":"oauth","access":"redacted","refresh":"redacted"}}"#),
