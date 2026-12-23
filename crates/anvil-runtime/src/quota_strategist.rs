@@ -5055,6 +5055,21 @@ async fn reconcile_fleet_quota_rotation_with_inputs(
         .filter(|p| p.properties.strict_model_lock)
         .map(|p| p.id.as_str().to_string())
         .collect();
+    // wi-59: Track projects with an active `TemporaryModelOverride` so Phase 1/2 permanent-baseline
+    // evacuation & rebalancing never overwrite the preserved baseline underneath an active override,
+    // and count builder pool occupancy using each project's effective coding builder.
+    let active_temp_override_project_ids: std::collections::HashSet<String> = all_projects_post
+        .iter()
+        .filter(|p| p.properties.active_temporary_override(now).is_some())
+        .map(|p| p.id.as_str().to_string())
+        .collect();
+    let effective_builder_by_project: BTreeMap<String, (String, String)> = all_projects_post
+        .iter()
+        .map(|p| {
+            let (h, m) = p.properties.effective_coding_builder(now);
+            (p.id.as_str().to_string(), (h.as_str().to_string(), m.to_string()))
+        })
+        .collect();
     let project_min_tiers: BTreeMap<String, ModelIntelligenceTier> = all_projects_post
         .iter()
         .filter_map(|p| {
@@ -5068,16 +5083,23 @@ async fn reconcile_fleet_quota_rotation_with_inputs(
     let projects = runtime.list_project_overviews().await.unwrap_or_default();
     let mut builder_pool_counts: BTreeMap<String, usize> = BTreeMap::new();
     for p in &projects {
+        let (eff_h, eff_m) = effective_builder_by_project
+            .get(&p.project_id)
+            .map(|(h, m)| (h.as_str(), m.as_str()))
+            .unwrap_or((p.preferred_harness.as_str(), p.preferred_model.as_str()));
         if let Some(pool) = pool_for_harness_and_model(
-            &p.preferred_harness,
-            (!p.preferred_model.trim().is_empty()).then_some(p.preferred_model.as_str()),
+            eff_h,
+            (!eff_m.trim().is_empty()).then_some(eff_m),
         ) {
             *builder_pool_counts.entry(pool.to_string()).or_default() += 1;
         }
     }
     let mut evacuated_projects: Vec<String> = Vec::new();
     for p in &projects {
-        if p.active_work_title.is_some() || locked_project_ids.contains(&p.project_id) {
+        if p.active_work_title.is_some()
+            || locked_project_ids.contains(&p.project_id)
+            || active_temp_override_project_ids.contains(&p.project_id)
+        {
             continue;
         }
         let Some(cur_pool) = pool_for_harness_and_model(
@@ -5184,6 +5206,7 @@ async fn reconcile_fleet_quota_rotation_with_inputs(
                     || p.queued_count > 0
                     || p.builder_paused
                     || locked_project_ids.contains(&p.project_id)
+                    || active_temp_override_project_ids.contains(&p.project_id)
                     || evacuated_projects.contains(&p.project_id)
                     || slot_rotated_recently(
                         &kb,
@@ -7292,6 +7315,221 @@ mod tests {
             rt.effective_building_model_name(SLOT_LANE_Q).as_deref(),
             Some("codex/gpt-6.3-astra"),
             "EmergencyOnly mode should not churn soft-conserve slots"
+        );
+
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn wi59_permanent_coding_floor_enforced_and_temp_override_baseline_preserved_during_rescue() {
+        use anvil_projects::{HarnessKind, Project, ProjectId, TemporaryModelOverride};
+        use anvil_protocol::{QuotaWindowDto, SubscriptionQuotaDto};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "anvil-wi59-policy-rescue-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let rt = AnvilRuntime::start(crate::AnvilRuntimeConfig {
+            data_dir: Some(tmp.clone()),
+            enable_live_llm: false,
+            checkpoint_interval_secs: 0,
+            ..Default::default()
+        })
+        .await
+        .expect("start wi59 runtime");
+
+        let now = Utc::now();
+
+        // 1. Permanent baseline change MUST enforce `coding_min_tier` floor (not only temporary overrides).
+        let mut proj_floor = Project::new("wi59-floor", "WI-59 Floor")
+            .with_preferred_harness(HarnessKind::Agy, "gemini-4-neon-xhigh");
+        proj_floor.properties.coding_min_tier = Some("frontier_xhigh".into());
+        rt.registry().register_project(proj_floor).await.unwrap();
+
+        let subfloor_perm = rt
+            .set_project_builder_policy_direct(
+                "wi59-floor",
+                Some("pi"),
+                Some("google-ai-ultra/gemini-3.5-flash-lite"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                "operator",
+            )
+            .await;
+        assert!(
+            subfloor_perm
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("CODING TIER FLOOR VIOLATION")),
+            "permanent sub-floor baseline update must fail closed when coding_min_tier is set: {subfloor_perm:?}"
+        );
+
+        // Simultaneously clearing `coding_min_tier="none"` allows the downgrade cleanly.
+        let cleared_ok = rt
+            .set_project_builder_policy_direct(
+                "wi59-floor",
+                Some("pi"),
+                Some("google-ai-ultra/gemini-3.5-flash-lite"),
+                None,
+                Some("none"),
+                None,
+                None,
+                None,
+                None,
+                false,
+                "operator",
+            )
+            .await;
+        assert!(cleared_ok.is_ok(), "clearing coding_min_tier must allow baseline update: {cleared_ok:?}");
+
+        // 2. Active `TemporaryModelOverride` MUST prevent Phase 1 emergency rescue from clobbering
+        //    the preserved permanent baseline even when the permanent baseline's pool is exhausted!
+        let pid_temp = ProjectId::new("wi59-temp");
+        let mut proj_temp = Project::new("wi59-temp", "WI-59 Temp")
+            .with_preferred_harness(HarnessKind::Pi, "google-ai-ultra/gemini-4-neon");
+        proj_temp.properties.strict_model_lock = false;
+        proj_temp.properties.temporary_model_override = Some(TemporaryModelOverride {
+            harness: HarnessKind::Agy,
+            model: "gemini-4-neon-xhigh".into(),
+            reason: "Temporary move while Pi pool recovers".into(),
+            created_at: now - chrono::Duration::minutes(10),
+            expires_at: now + chrono::Duration::hours(2),
+            revert_on_pool_reset: Some("google-ai-ultra-external".into()),
+            approved_by: "operator".into(),
+        });
+        rt.registry().register_project(proj_temp).await.unwrap();
+
+        let quotas = SubscriptionQuotasSnapshot {
+            subscriptions: vec![
+                SubscriptionQuotaDto {
+                    provider: "google-ai-ultra-external".into(),
+                    display_name: "Google AI Ultra (External)".into(),
+                    harnesses: vec!["pi".into()],
+                    plan: Some("Ultra".into()),
+                    account: None,
+                    source_node: "local".into(),
+                    status: "ok".into(),
+                    windows: vec![QuotaWindowDto {
+                        id: "weekly".into(),
+                        label: "Weekly".into(),
+                        window: "weekly".into(),
+                        remaining_percent: 0.0,
+                        used_percent: 100.0,
+                        metered: true,
+                        resets_at: None,
+                        reset_after_secs: Some(3600),
+                        limit_dollars: None,
+                        used_dollars: None,
+                        remaining_dollars: None,
+                        note: None,
+                    }],
+                    credits_balance: None,
+                    model_availability: BTreeMap::new(),
+                    pool_note: None,
+                    error: None,
+                    fetched_at: now.to_rfc3339(),
+                },
+                SubscriptionQuotaDto {
+                    provider: "google-ai-ultra".into(),
+                    display_name: "Google AI Ultra".into(),
+                    harnesses: vec!["agy".into()],
+                    plan: Some("Ultra".into()),
+                    account: None,
+                    source_node: "local".into(),
+                    status: "ok".into(),
+                    windows: vec![QuotaWindowDto {
+                        id: "weekly".into(),
+                        label: "Weekly".into(),
+                        window: "weekly".into(),
+                        remaining_percent: 95.0,
+                        used_percent: 5.0,
+                        metered: true,
+                        resets_at: None,
+                        reset_after_secs: Some(72 * 3600),
+                        limit_dollars: None,
+                        used_dollars: None,
+                        remaining_dollars: None,
+                        note: None,
+                    }],
+                    credits_balance: None,
+                    model_availability: BTreeMap::new(),
+                    pool_note: None,
+                    error: None,
+                    fetched_at: now.to_rfc3339(),
+                },
+            ],
+            fetched_at: now.to_rfc3339(),
+            cached: false,
+        };
+        let analytics = DailyUsageAnalyticsDto {
+            days: 3,
+            provider_daily: Vec::new(),
+            model_daily: Vec::new(),
+            pace_insights: Vec::new(),
+            generated_at: now,
+        };
+        let providers = vec![
+            AvailableProviderInfo {
+                provider_prefix: "agy/".into(),
+                quota_pool: "google-ai-ultra".into(),
+                configured: true,
+                source: "agy".into(),
+                example_models: vec![],
+            },
+            AvailableProviderInfo {
+                provider_prefix: "pi/".into(),
+                quota_pool: "google-ai-ultra-external".into(),
+                configured: true,
+                source: "pi".into(),
+                example_models: vec![],
+            },
+        ];
+        let latches = vec![ProviderExhaustionRecord {
+            pool: "google-ai-ultra-external".into(),
+            severity: ExhaustionSeverity::HardQuota,
+            reason: "monthly allowance exhausted".into(),
+            observed_at_epoch_secs: 1000,
+            cooldown_until_epoch_secs: 1000 + 6 * 3600,
+            credential_stamp: None,
+        }];
+        let cfg = GoalDirectorConfigDto::default();
+
+        let _report = reconcile_fleet_quota_rotation_with_inputs(
+            &rt,
+            FleetRescueMode::EmergencyOnly,
+            &cfg,
+            &quotas,
+            &analytics,
+            &providers,
+            &latches,
+            now,
+        )
+        .await;
+
+        let after_temp = rt
+            .registry()
+            .get_project(&pid_temp)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            after_temp.properties.preferred_harness,
+            HarnessKind::Pi,
+            "Phase 1 rescue must NOT overwrite permanent baseline while TemporaryModelOverride is active"
+        );
+        assert_eq!(
+            after_temp.properties.preferred_model,
+            "google-ai-ultra/gemini-4-neon"
+        );
+        assert!(
+            after_temp.properties.active_temporary_override(now).is_some(),
+            "active TemporaryModelOverride must remain intact until expiry or pool recovery"
         );
 
         rt.shutdown().await;

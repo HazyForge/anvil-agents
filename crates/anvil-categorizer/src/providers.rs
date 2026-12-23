@@ -865,8 +865,10 @@ impl Model for CachingOpenAiResponsesModel {
             let snippet = sanitize_error_snippet(&bytes);
             let combined = format!("HTTP {}: {snippet}", status.as_u16());
             if let Some(sev) = classify_quota_exhaustion_error(&combined).or_else(|| {
-                if status == StatusCode::TOO_MANY_REQUESTS {
+                if status == StatusCode::TOO_MANY_REQUESTS || status.as_u16() == 529 {
                     Some(ExhaustionSeverity::TransientRateLimit)
+                } else if status == StatusCode::PAYMENT_REQUIRED {
+                    Some(ExhaustionSeverity::HardQuota)
                 } else if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
                     Some(ExhaustionSeverity::AuthError)
                 } else {

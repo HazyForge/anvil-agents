@@ -81,6 +81,41 @@ pub fn now_epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Match an HTTP status code token (`401`, `402`, `403`, `429`, `529`) only on non-digit
+/// boundaries so unrelated numbers like `port: 4010` or `line: 4290` never trigger false positives.
+fn contains_http_status_code(lower: &str, code: &str) -> bool {
+    if lower == code {
+        return true;
+    }
+    let bytes = lower.as_bytes();
+    let needle = code.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = lower[start..].find(code) {
+        let idx = start + rel;
+        let end = idx + needle.len();
+        let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_digit();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_digit();
+        if before_ok && after_ok {
+            let prefix = &lower[..idx];
+            let has_http_context = idx == 0
+                || prefix.ends_with("http ")
+                || prefix.ends_with("status ")
+                || prefix.ends_with("status: ")
+                || prefix.ends_with("code ")
+                || prefix.ends_with("code: ")
+                || prefix.ends_with("error: ")
+                || prefix.ends_with("error ")
+                || prefix.ends_with(": ")
+                || (prefix.ends_with(' ') && lower[end..].starts_with(' '));
+            if has_http_context {
+                return true;
+            }
+        }
+        start = idx + 1;
+    }
+    false
+}
+
 /// Classify whether a provider error message indicates an authentication, OAuth refresh,
 /// revoked/expired credential, or sign-in/login error.
 pub fn classify_provider_auth_error(message: &str) -> bool {
@@ -125,20 +160,13 @@ pub fn classify_provider_auth_error(message: &str) -> bool {
         "incorrect api key",
         "invalid x-api-key",
         "invalid bearer token",
-        "http 401",
-        "status 401",
-        "code 401",
-        "error: 401",
-        ": 401",
         "401 unauthorized",
-        "http 403",
-        "status 403",
         "403 forbidden",
         "unauthorized",
         "unauthenticated",
     ];
-    lower.starts_with("401 ")
-        || lower == "401"
+    contains_http_status_code(&lower, "401")
+        || contains_http_status_code(&lower, "403")
         || AUTH_PATTERNS.iter().any(|pat| lower.contains(pat))
 }
 
@@ -146,6 +174,22 @@ pub fn classify_provider_auth_error(message: &str) -> bool {
 /// authentication/login failure.
 pub fn classify_quota_exhaustion_error(message: &str) -> Option<ExhaustionSeverity> {
     let lower = message.to_ascii_lowercase();
+    // Check explicit short-window burst patterns before generic `"usage limit"` so messages like
+    // `"You've hit your 5-hour usage limit"` latch a 15-minute BurstLimit instead of 6-hour HardQuota.
+    const EXPLICIT_SHORT_BURST_PATTERNS: &[&str] = &[
+        "5-hour limit",
+        "five-hour limit",
+        "5-hour usage limit",
+        "five-hour usage limit",
+        "hit your 5-hour",
+        "session limit",
+    ];
+    if EXPLICIT_SHORT_BURST_PATTERNS
+        .iter()
+        .any(|pat| lower.contains(pat))
+    {
+        return Some(ExhaustionSeverity::BurstLimit);
+    }
     const HARD_QUOTA_PATTERNS: &[&str] = &[
         "reached your monthly",
         "monthly allowance",
@@ -156,6 +200,8 @@ pub fn classify_quota_exhaustion_error(message: &str) -> Option<ExhaustionSeveri
         "quota_exceeded",
         "usage limit",
         "out of quota",
+        "out of credits",
+        "payment required",
         "exhausted your",
         "credit balance",
         "billing hard limit",
@@ -163,30 +209,19 @@ pub fn classify_quota_exhaustion_error(message: &str) -> Option<ExhaustionSeveri
         "weekly limit",
         "exceeded your current quota",
     ];
-    if HARD_QUOTA_PATTERNS.iter().any(|pat| lower.contains(pat)) {
+    if contains_http_status_code(&lower, "402")
+        || HARD_QUOTA_PATTERNS.iter().any(|pat| lower.contains(pat))
+    {
         return Some(ExhaustionSeverity::HardQuota);
     }
     if classify_provider_auth_error(message) {
         return Some(ExhaustionSeverity::AuthError);
     }
-    const BURST_LIMIT_PATTERNS: &[&str] = &[
-        "5-hour limit",
-        "five-hour limit",
-        "hit your 5-hour",
-        "hit your limit",
-        "session limit",
-        "usage cap",
-    ];
+    const BURST_LIMIT_PATTERNS: &[&str] = &["hit your limit", "usage cap"];
     if BURST_LIMIT_PATTERNS.iter().any(|pat| lower.contains(pat)) {
         return Some(ExhaustionSeverity::BurstLimit);
     }
     const TRANSIENT_PATTERNS: &[&str] = &[
-        "http 429",
-        "status 429",
-        "code 429",
-        "error: 429",
-        ": 429",
-        " 429 ",
         "429 too many",
         "too many requests",
         "rate limit",
@@ -195,8 +230,8 @@ pub fn classify_quota_exhaustion_error(message: &str) -> Option<ExhaustionSeveri
         "overloaded_error",
         "overloaded",
     ];
-    if lower.starts_with("429 ")
-        || lower == "429"
+    if contains_http_status_code(&lower, "429")
+        || contains_http_status_code(&lower, "529")
         || TRANSIENT_PATTERNS.iter().any(|pat| lower.contains(pat))
     {
         return Some(ExhaustionSeverity::TransientRateLimit);
@@ -753,5 +788,48 @@ mod tests {
         assert!(loaded.contains_key("claude-code"));
         assert!(dir.join("provider-exhaustion.json.lock").is_file());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wi59_error_classifier_bounds_status_codes_and_distinguishes_5h_burst_402_and_529() {
+        // Bounded HTTP status codes MUST NOT false-positive on larger numbers (e.g. ports/lines).
+        assert_eq!(
+            classify_quota_exhaustion_error("failed to bind local listener on port: 4010"),
+            None
+        );
+        assert_eq!(
+            classify_quota_exhaustion_error("syntax error at line: 4290 col 12"),
+            None
+        );
+        assert!(!classify_provider_auth_error("connect refused at 127.0.0.1: 4032"));
+
+        // Real HTTP status codes classify accurately.
+        assert_eq!(
+            classify_quota_exhaustion_error("HTTP 401: invalid bearer"),
+            Some(ExhaustionSeverity::AuthError)
+        );
+        assert_eq!(
+            classify_quota_exhaustion_error("HTTP 402: "),
+            Some(ExhaustionSeverity::HardQuota)
+        );
+        assert_eq!(
+            classify_quota_exhaustion_error("Anthropic returned HTTP 529: "),
+            Some(ExhaustionSeverity::TransientRateLimit)
+        );
+        assert_eq!(
+            classify_quota_exhaustion_error("provider returned status 429"),
+            Some(ExhaustionSeverity::TransientRateLimit)
+        );
+
+        // 5-hour session cap must map to BurstLimit (15m), NOT 6-hour HardQuota, even when
+        // phrased as `"5-hour usage limit"`.
+        assert_eq!(
+            classify_quota_exhaustion_error("You've hit your 5-hour usage limit; try again later"),
+            Some(ExhaustionSeverity::BurstLimit)
+        );
+        assert_eq!(
+            classify_quota_exhaustion_error("You have reached your monthly usage limit"),
+            Some(ExhaustionSeverity::HardQuota)
+        );
     }
 }

@@ -2130,6 +2130,21 @@ impl AnvilRuntime {
             let resolved_model = normalized_explicit_model
                 .clone()
                 .or_else(|| parsed_kind.map(|k| k.default_model().to_string()));
+            // wi-59: Enforce `coding_min_tier` on permanent baseline harness/model updates too so
+            // callers cannot silently persist a sub-floor baseline that would immediately fail at
+            // dispatch time (policy-only updates omitting harness & model remain permitted).
+            if parsed_kind.is_some() || normalized_explicit_model.is_some() {
+                let candidate_model = resolved_model
+                    .as_deref()
+                    .unwrap_or(prev.properties.preferred_model.as_str());
+                anvil_protocol::validate_coding_model_against_min_tier(
+                    pid.as_str(),
+                    target_kind.as_str(),
+                    candidate_model,
+                    resulting_floor,
+                )
+                .map_err(RuntimeError::InvalidArgument)?;
+            }
             update.harness = parsed_kind;
             update.model = resolved_model.clone();
             let same_baseline = parsed_kind

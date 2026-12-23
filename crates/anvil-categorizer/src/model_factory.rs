@@ -378,6 +378,8 @@ enum ProviderModelRoute {
     /// evaluated directly by `HarnessCategorizer`; when resolved as a generative fallback model,
     /// routes cleanly to a fast non-Codex generative tier (Pi Hydrogen if available, else default).
     SystemOneFallback,
+    /// Explicit provider prefix with missing/empty model name (e.g. `"codex/"`, `"agy/"`, `"claude/"`).
+    Invalid(String),
 }
 
 fn classify_model_override(model_override: Option<&str>) -> ProviderModelRoute {
@@ -393,36 +395,76 @@ fn classify_model_override(model_override: Option<&str>) -> ProviderModelRoute {
         .or_else(|| lower.strip_prefix("ollama/"))
     {
         let tail = raw[raw.len() - rest.len()..].trim();
-        if !tail.is_empty() {
-            return ProviderModelRoute::Local(tail.to_string());
+        if tail.is_empty() {
+            return ProviderModelRoute::Invalid(format!(
+                "invalid model spec '{raw}': missing local model name after prefix"
+            ));
         }
+        return ProviderModelRoute::Local(tail.to_string());
     }
-    if lower.starts_with("pi/") || lower.starts_with("google-ai-ultra/") {
+    if let Some(rest) = lower
+        .strip_prefix("pi/")
+        .or_else(|| lower.strip_prefix("google-ai-ultra/"))
+    {
+        if raw[raw.len() - rest.len()..].trim().is_empty() {
+            return ProviderModelRoute::Invalid(format!(
+                "invalid model spec '{raw}': missing model name after Pi prefix"
+            ));
+        }
         return ProviderModelRoute::Pi(raw.to_string());
     }
-    if lower.starts_with("agy/") {
+    if let Some(rest) = lower.strip_prefix("agy/") {
+        if raw[raw.len() - rest.len()..].trim().is_empty() {
+            return ProviderModelRoute::Invalid(format!(
+                "invalid model spec '{raw}': missing model name after 'agy/' prefix"
+            ));
+        }
         return ProviderModelRoute::Agy(raw.to_string());
     }
-    if lower.starts_with("claude-cli/") {
+    if let Some(rest) = lower
+        .strip_prefix("claude-cli/")
+        .or_else(|| lower.strip_prefix("claude/"))
+    {
+        if raw[raw.len() - rest.len()..].trim().is_empty() {
+            return ProviderModelRoute::Invalid(format!(
+                "invalid model spec '{raw}': missing model name after Claude CLI prefix"
+            ));
+        }
         return ProviderModelRoute::ClaudeCli(raw.to_string());
     }
-    if lower.starts_with("gemini/") {
+    if let Some(rest) = lower.strip_prefix("gemini/") {
+        if raw[raw.len() - rest.len()..].trim().is_empty() {
+            return ProviderModelRoute::Invalid(format!(
+                "invalid model spec '{raw}': missing model name after 'gemini/' prefix"
+            ));
+        }
         return ProviderModelRoute::GeminiHttp(raw.to_string());
     }
-    if lower.starts_with("anthropic/") {
+    if let Some(rest) = lower.strip_prefix("anthropic/") {
+        if raw[raw.len() - rest.len()..].trim().is_empty() {
+            return ProviderModelRoute::Invalid(format!(
+                "invalid model spec '{raw}': missing model name after 'anthropic/' prefix"
+            ));
+        }
         return ProviderModelRoute::AnthropicHttp(raw.to_string());
     }
     if let Some(rest) = lower.strip_prefix("codex/") {
         let tail = raw[raw.len() - rest.len()..].trim();
-        if !tail.is_empty() {
-            return ProviderModelRoute::Codex(tail.to_string());
+        if tail.is_empty() {
+            return ProviderModelRoute::Invalid(format!(
+                "invalid model spec '{raw}': missing model name after 'codex/' prefix"
+            ));
         }
+        return ProviderModelRoute::Codex(tail.to_string());
     }
     if let Some(rest) = lower.strip_prefix("openai/") {
         let tail = raw[raw.len() - rest.len()..].trim();
-        if !tail.is_empty() {
-            return ProviderModelRoute::OpenAiApiKey(tail.to_string());
+        if tail.is_empty() {
+            return ProviderModelRoute::Invalid(format!(
+                "invalid model spec '{raw}': missing model name after 'openai/' prefix"
+            ));
         }
+        return ProviderModelRoute::OpenAiApiKey(tail.to_string());
     }
     ProviderModelRoute::DefaultChain(Some(raw.to_string()))
 }
@@ -569,6 +611,7 @@ pub fn build_direct_single_provider_model(model_spec: &str) -> Result<(DynamicMo
         ProviderModelRoute::SystemOneFallback => Err(CategorizerError::NotConfigured(
             "System One models (decisions/* or jev/*) must be probed via try_route_burst_with_decisions on role 'categorizer'".into(),
         )),
+        ProviderModelRoute::Invalid(msg) => Err(CategorizerError::NotConfigured(msg)),
     }
 }
 
@@ -590,6 +633,9 @@ pub fn build_live_openai_model_with_override(
     let secrets_path = default_secrets_env_path();
     let secrets_exists = secrets_path.as_deref().is_some_and(Path::is_file);
     let route = classify_model_override(model_override);
+    if let ProviderModelRoute::Invalid(msg) = route {
+        return Err(CategorizerError::NotConfigured(msg));
+    }
 
     let (prefer_local_override, force_api_key, force_codex, openai_override) = match &route {
         ProviderModelRoute::Local(m) => (true, false, false, Some(m.as_str())),
@@ -840,6 +886,8 @@ fn build_claude_cli_tier(spec: &str) -> (FallbackTier, String, String, String) {
     let spec_owned = spec.trim().to_string();
     let display = if spec_owned.starts_with("claude-cli/") {
         spec_owned.clone()
+    } else if let Some(rest) = spec_owned.strip_prefix("claude/") {
+        format!("claude-cli/{}", rest.trim())
     } else {
         format!("claude-cli/{spec_owned}")
     };
@@ -1168,9 +1216,11 @@ fn discover_local_ollama_model(chat_endpoint: &str) -> Option<String> {
         .unwrap_or(base)
         .split('/')
         .next()?;
-    let addr: std::net::SocketAddr = host_port.parse().ok()?;
-    let mut stream =
-        std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(250)).ok()?;
+    use std::net::ToSocketAddrs;
+    let mut stream = host_port
+        .to_socket_addrs()
+        .ok()?
+        .find_map(|addr| std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(250)).ok())?;
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
     use std::io::{Read, Write};
@@ -1330,5 +1380,75 @@ mod tests {
         assert!(!is_lightweight_model_spec("agy/gemini-4-neon-xhigh"));
         assert!(!is_lightweight_model_spec("agy/claude-opus-5-5-high"));
         assert!(!is_lightweight_model_spec("claude-cli/opus"));
+    }
+
+    #[test]
+    fn wi59_classify_model_override_handles_claude_alias_and_rejects_empty_prefix_tails() {
+        // `claude/<model>` must route to ClaudeCli just like `claude-cli/<model>` (never Codex).
+        assert_eq!(
+            classify_model_override(Some("claude/opus")),
+            ProviderModelRoute::ClaudeCli("claude/opus".into())
+        );
+        assert_eq!(
+            classify_model_override(Some("claude-cli/sonnet")),
+            ProviderModelRoute::ClaudeCli("claude-cli/sonnet".into())
+        );
+
+        // Empty-tail explicit provider prefixes must return `Invalid` and fail fast instead of
+        // falling through to `DefaultChain` and sending literal `"codex/"` as a model ID.
+        for bad in [
+            "codex/",
+            "codex/   ",
+            "openai/",
+            "local/",
+            "ollama/",
+            "agy/",
+            "pi/",
+            "google-ai-ultra/",
+            "claude/",
+            "claude-cli/",
+            "gemini/",
+            "anthropic/",
+        ] {
+            assert!(
+                matches!(classify_model_override(Some(bad)), ProviderModelRoute::Invalid(_)),
+                "expected Invalid route for malformed spec `{bad}`"
+            );
+            assert!(
+                build_direct_single_provider_model(bad).is_err(),
+                "build_direct_single_provider_model must reject `{bad}`"
+            );
+            assert!(
+                build_live_openai_model_with_override(Some(bad)).is_err(),
+                "build_live_openai_model_with_override must reject `{bad}`"
+            );
+        }
+    }
+
+    #[test]
+    fn wi59_discover_local_ollama_model_resolves_localhost_hostname() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"models":[{"name":"qwen2.5-coder:7b"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let endpoint = format!("http://localhost:{port}/v1/chat/completions");
+        let found = discover_local_ollama_model(&endpoint);
+        let _ = handle.join();
+        assert_eq!(found.as_deref(), Some("qwen2.5-coder:7b"));
     }
 }
