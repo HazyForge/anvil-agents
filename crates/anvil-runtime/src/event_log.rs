@@ -6747,12 +6747,7 @@ impl DaemonStore {
             .fingerprint
             .clone()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| {
-                crate::inbox_ingress::compute_question_fingerprint(
-                    &candidate.title,
-                    &candidate.questions,
-                )
-            });
+            .unwrap_or_else(|| crate::inbox_ingress::compute_prompt_fingerprint(&candidate));
         candidate.topic_key = Some(topic_key.clone());
         candidate.fingerprint = Some(fingerprint.clone());
         let norm_pid = candidate
@@ -6795,6 +6790,10 @@ impl DaemonStore {
                         }
                         if !candidate.questions.is_empty() {
                             existing.questions = candidate.questions.clone();
+                        }
+                        if let Some(mut spec_card) = candidate.product_spec_change.clone() {
+                            spec_card.prompt_id = existing.prompt_id.clone();
+                            existing.product_spec_change = Some(spec_card);
                         }
                         existing.topic_key = Some(topic_key.clone());
                         existing.fingerprint = Some(fingerprint.clone());
@@ -6854,18 +6853,27 @@ impl DaemonStore {
                         .clone()
                         .filter(|s| !s.trim().is_empty())
                         .unwrap_or_else(|| {
-                            crate::inbox_ingress::compute_question_fingerprint(
-                                &existing.title,
-                                &existing.questions,
-                            )
+                            crate::inbox_ingress::compute_prompt_fingerprint(&existing)
                         });
-                    if existing_tk == topic_key || existing_fp == fingerprint {
+                    // wi-58: Never fold two distinct open Product Spec cards that already carry
+                    // different `topic_key`s via fallback fingerprint matching (Step 1a handles
+                    // exact `topic_key` idempotency cleanly without clobbering sibling proposals).
+                    let distinct_spec_cards = existing.product_spec_change.is_some()
+                        && candidate.product_spec_change.is_some()
+                        && existing_tk != topic_key;
+                    if existing_tk == topic_key
+                        || (!distinct_spec_cards && existing_fp == fingerprint)
+                    {
                         existing.title = candidate.title.clone();
                         if candidate.summary.is_some() {
                             existing.summary = candidate.summary.clone();
                         }
                         if !candidate.questions.is_empty() {
                             existing.questions = candidate.questions.clone();
+                        }
+                        if let Some(mut spec_card) = candidate.product_spec_change.clone() {
+                            spec_card.prompt_id = existing.prompt_id.clone();
+                            existing.product_spec_change = Some(spec_card);
                         }
                         existing.topic_key = Some(topic_key.clone());
                         existing.fingerprint = Some(fingerprint.clone());

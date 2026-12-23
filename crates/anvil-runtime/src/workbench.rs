@@ -4102,9 +4102,7 @@ impl AnvilRuntime {
                 .fingerprint
                 .clone()
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| {
-                    crate::inbox_ingress::compute_question_fingerprint(&q.title, &q.questions)
-                });
+                .unwrap_or_else(|| crate::inbox_ingress::compute_prompt_fingerprint(&q));
             entries.push(InboxEntryDto {
                 id: format!("question:{}", q.prompt_id),
                 category: InboxCategory::QuestionAwaitingAnswer,

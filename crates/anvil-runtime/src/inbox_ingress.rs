@@ -31,9 +31,13 @@ pub enum QuestionAdmissionResult {
     },
 }
 
-/// Normalize free text into a compact lowercase kebab slug (`a-z0-9-`, max 64 chars).
-pub fn normalize_topic_slug(raw: &str) -> String {
-    let mut out = String::new();
+/// Normalize free text into a lossless lowercase ASCII kebab string (`a-z0-9-`, collapsing
+/// non-alphanumeric runs to `-`, trimmed) with NO length truncation.
+///
+/// Used for content fingerprints and collision-free hashing so long titles or shared preambles
+/// (such as `Product Spec Proposal (<project>): ...`) never collide after 64 characters (`wi-58`).
+pub fn normalize_fingerprint_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(256));
     let mut prev_dash = false;
     for ch in raw.trim().to_ascii_lowercase().chars() {
         if ch.is_ascii_alphanumeric() {
@@ -43,15 +47,32 @@ pub fn normalize_topic_slug(raw: &str) -> String {
             out.push('-');
             prev_dash = true;
         }
-        if out.len() >= 64 {
-            break;
-        }
     }
     let trimmed = out.trim_matches('-').to_string();
     if trimmed.is_empty() {
         "general".to_string()
     } else {
         trimmed
+    }
+}
+
+/// Normalize free text into a compact lowercase kebab slug (`a-z0-9-`, max 64 chars).
+///
+/// Short inputs (`<= 64` normalized chars) are returned verbatim; inputs longer than 64 chars
+/// preserve a 55-char readable prefix plus a deterministic 8-hex-char SHA-256 suffix of the full
+/// normalized text so distinct long titles sharing a 64+ char prefix never collide (`wi-58`).
+pub fn normalize_topic_slug(raw: &str) -> String {
+    let full = normalize_fingerprint_text(raw);
+    if full.len() <= 64 {
+        return full;
+    }
+    let digest = Sha256::digest(full.as_bytes());
+    let suffix = hex_prefix(&digest, 4);
+    let prefix = full[..55].trim_end_matches('-');
+    if prefix.is_empty() {
+        suffix
+    } else {
+        format!("{prefix}-{suffix}")
     }
 }
 
@@ -136,22 +157,23 @@ pub fn derive_question_topic_key(
 
 /// Deterministic SHA-256 content fingerprint (16 hex chars) for a structured question prompt.
 ///
-/// Insensitive to cosmetic capitalization or whitespace differences while changing whenever the
-/// substantive question text or offered choices change.
+/// Insensitive to cosmetic capitalization or whitespace differences while hashing the FULL
+/// untruncated title, question body, and offered choices so distinct prompts sharing a long
+/// prefix (e.g. `Product Spec Proposal (<project>): ...`) never collide (`wi-58`).
 pub fn compute_question_fingerprint(
     title: &str,
     questions: &[StructuredQuestionDto],
 ) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(normalize_topic_slug(title).as_bytes());
+    hasher.update(normalize_fingerprint_text(title).as_bytes());
     hasher.update(b"\n");
     for q in questions {
-        hasher.update(normalize_topic_slug(&q.question).as_bytes());
+        hasher.update(normalize_fingerprint_text(&q.question).as_bytes());
         hasher.update(b"|");
         let mut opts: Vec<String> = q
             .options
             .iter()
-            .map(|o| normalize_topic_slug(&o.label))
+            .map(|o| normalize_fingerprint_text(&o.label))
             .collect();
         opts.sort();
         for opt in opts {
@@ -160,6 +182,41 @@ pub fn compute_question_fingerprint(
         }
         hasher.update(b"\n");
     }
+    let digest = hasher.finalize();
+    hex_prefix(&digest, 8)
+}
+
+/// Deterministic SHA-256 content fingerprint (16 hex chars) for a full [`QuestionPromptDto`],
+/// incorporating untruncated `product_spec_change` metadata (change kind, mode, title, target
+/// section, conflicting instruction, rationale, and full `proposed_markdown`) when present so
+/// distinct Product Spec cards never collide even when their question preview is truncated (`wi-58`).
+pub fn compute_prompt_fingerprint(prompt: &QuestionPromptDto) -> String {
+    let Some(ref card) = prompt.product_spec_change else {
+        return compute_question_fingerprint(&prompt.title, &prompt.questions);
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(b"product_spec_change\n");
+    hasher.update(normalize_fingerprint_text(&prompt.title).as_bytes());
+    hasher.update(b"\n");
+    hasher.update(card.change_kind.as_str().as_bytes());
+    hasher.update(b"|");
+    hasher.update(card.mode.as_str().as_bytes());
+    hasher.update(b"|");
+    hasher.update(normalize_fingerprint_text(&card.title).as_bytes());
+    hasher.update(b"|");
+    if let Some(ref sec) = card.section_heading {
+        hasher.update(normalize_fingerprint_text(sec).as_bytes());
+    }
+    hasher.update(b"|");
+    if let Some(ref conflict) = card.conflicting_instruction {
+        hasher.update(normalize_fingerprint_text(conflict).as_bytes());
+    }
+    hasher.update(b"|");
+    hasher.update(normalize_fingerprint_text(&card.proposed_markdown).as_bytes());
+    hasher.update(b"|");
+    hasher.update(normalize_fingerprint_text(&card.rationale).as_bytes());
+    hasher.update(b"|");
+    hasher.update(card.target_path.trim().as_bytes());
     let digest = hasher.finalize();
     hex_prefix(&digest, 8)
 }
@@ -654,5 +711,97 @@ mod tests {
             fp1, fp2,
             "minor quota/resource percentage fluctuations must not trigger redundant Inbox Steward sweeps"
         );
+    }
+
+    #[test]
+    fn wi58_long_titles_and_question_prefixes_never_collide_on_slug_or_fingerprint() {
+        // 1. Short slugs remain verbatim (<= 64 chars); long slugs sharing a 64+ char prefix
+        //    stay bounded (<= 64 chars), deterministic, and distinct.
+        assert_eq!(normalize_topic_slug("OAuth sign-out keeps IdP SSO"), "oauth-sign-out-keeps-idp-sso");
+        let long_a = "Clarify Section 3 Multi-Node Consensus & Failover Architecture: require Raft quorum";
+        let long_b = "Clarify Section 3 Multi-Node Consensus & Failover Architecture: allow single-node";
+        let slug_a = normalize_topic_slug(long_a);
+        let slug_b = normalize_topic_slug(long_b);
+        assert!(slug_a.len() <= 64 && slug_b.len() <= 64);
+        assert_eq!(slug_a, normalize_topic_slug(long_a));
+        assert_ne!(slug_a, slug_b, "long titles sharing a 64+ char prefix must produce distinct slugs");
+
+        // 2. Two prompts sharing a >64-char title prefix and >64-char question boilerplate
+        //    MUST produce distinct fingerprints.
+        let shared_body_prefix = "Approve writing this Product Spec update (`replace_section` under `## 3. Core Architecture & Invariants`) to `docs/PRODUCT_SPEC.md` for `Anvil Enterprise Platform`?\n\nProposed spec Markdown:\n```markdown\n";
+        let p_a = sample_prompt(
+            "qp-wi58-a",
+            "anvil-enterprise",
+            "Product Spec Proposal (Anvil Enterprise Platform): Update Section 3 auth passkeys",
+            &format!("{shared_body_prefix}- Require WebAuthn passkeys.\n```"),
+            &["Approve & apply to Product Spec", "Edit & apply", "Keep baseline / Reject"],
+            Some("product_spec:anvil-enterprise:amendment:sec3:auth-passkeys"),
+        );
+        let p_b = sample_prompt(
+            "qp-wi58-b",
+            "anvil-enterprise",
+            "Product Spec Proposal (Anvil Enterprise Platform): Update Section 3 auth sessions",
+            &format!("{shared_body_prefix}- Revoke inactive sessions after 7 days.\n```"),
+            &["Approve & apply to Product Spec", "Edit & apply", "Keep baseline / Reject"],
+            Some("product_spec:anvil-enterprise:amendment:sec3:auth-sessions"),
+        );
+        assert_ne!(
+            compute_question_fingerprint(&p_a.title, &p_a.questions),
+            compute_question_fingerprint(&p_b.title, &p_b.questions),
+            "distinct questions sharing long title/body prefixes must never collide on fingerprint"
+        );
+
+        // 3. Even when `proposed_markdown` matches for the first 1,500 chars (beyond 1,200-char preview),
+        //    `compute_prompt_fingerprint` distinguishes them cleanly.
+        let padding = "a".repeat(1_500);
+        let mut spec_a = p_a.clone();
+        spec_a.product_spec_change = Some(anvil_protocol::ProductSpecChangeCardDto {
+            prompt_id: "qp-wi58-a".into(),
+            project_id: "anvil-enterprise".into(),
+            change_kind: anvil_protocol::ProductSpecChangeKind::Amendment,
+            mode: anvil_protocol::ProductSpecApplyMode::AppendSection,
+            title: "Update Section 3 auth passkeys".into(),
+            section_heading: Some("## 3. Core Architecture".into()),
+            baseline_excerpt: None,
+            conflicting_instruction: None,
+            proposed_markdown: format!("{padding}- tail-one"),
+            rationale: "Keep auth strict".into(),
+            topic_key: "product_spec:anvil-enterprise:amendment:sec3:auth-passkeys".into(),
+            target_path: "docs/PRODUCT_SPEC.md".into(),
+            created_at: Utc::now(),
+        });
+        let mut spec_b = spec_a.clone();
+        spec_b.prompt_id = "qp-wi58-b".into();
+        spec_b.topic_key = Some("product_spec:anvil-enterprise:amendment:sec3:auth-sessions".into());
+        spec_b.product_spec_change.as_mut().unwrap().proposed_markdown = format!("{padding}- tail-two");
+        assert_ne!(
+            compute_prompt_fingerprint(&spec_a),
+            compute_prompt_fingerprint(&spec_b),
+            "full proposed_markdown differences past 1,200 chars must yield distinct fingerprints"
+        );
+
+        // 4. Admitting both open cards keeps BOTH open; re-admitting exact same topic_key updates in-place.
+        let dir = TestTempDir::new();
+        let store = DaemonStore::open(&dir.path().join("daemon.db")).expect("open store");
+        let now = Utc::now();
+        assert!(matches!(
+            admit_question_prompt(&store, spec_a.clone(), 12, now).unwrap(),
+            QuestionAdmissionResult::AdmittedNew(_)
+        ));
+        assert!(matches!(
+            admit_question_prompt(&store, spec_b.clone(), 12, now).unwrap(),
+            QuestionAdmissionResult::AdmittedNew(_)
+        ));
+        assert_eq!(store.list_question_prompts(None, false).unwrap().len(), 2);
+
+        let mut dup_a = spec_a.clone();
+        dup_a.prompt_id = "qp-wi58-a-retry".into();
+        match admit_question_prompt(&store, dup_a, 12, now).unwrap() {
+            QuestionAdmissionResult::UpdatedExisting(updated) => {
+                assert_eq!(updated.prompt_id, "qp-wi58-a");
+            }
+            other => panic!("expected UpdatedExisting for identical topic_key, got {other:?}"),
+        }
+        assert_eq!(store.list_question_prompts(None, false).unwrap().len(), 2);
     }
 }

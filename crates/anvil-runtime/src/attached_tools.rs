@@ -468,11 +468,12 @@ impl PendingProductSpecAmendment {
     pub fn to_card_dto(&self) -> ProductSpecChangeCardDto {
         let mode = ProductSpecApplyMode::parse(&self.mode).unwrap_or(ProductSpecApplyMode::AppendSection);
         let topic_key = if self.topic_key.trim().is_empty() {
-            derive_product_spec_topic_key(
+            derive_product_spec_topic_key_with_conflict(
                 &self.project_id,
                 self.change_kind,
                 self.section_heading.as_deref(),
                 &self.title,
+                self.conflicting_instruction.as_deref(),
                 None,
             )
         } else {
@@ -511,6 +512,27 @@ pub fn derive_product_spec_topic_key(
     title: &str,
     explicit_topic_key: Option<&str>,
 ) -> String {
+    derive_product_spec_topic_key_with_conflict(
+        project_id,
+        change_kind,
+        section_heading,
+        title,
+        None,
+        explicit_topic_key,
+    )
+}
+
+/// Same as [`derive_product_spec_topic_key`], additionally disambiguating distinct `Conflict`
+/// cards that share a generic title/section by hashing their normalized `conflicting_instruction`
+/// quote when no explicit `topic_key` was supplied (`wi-58`).
+pub fn derive_product_spec_topic_key_with_conflict(
+    project_id: &str,
+    change_kind: ProductSpecChangeKind,
+    section_heading: Option<&str>,
+    title: &str,
+    conflicting_instruction: Option<&str>,
+    explicit_topic_key: Option<&str>,
+) -> String {
     let pid_slug = crate::inbox_ingress::normalize_topic_slug(project_id);
     let prefix = format!("product_spec:{pid_slug}");
     if let Some(raw) = explicit_topic_key.map(str::trim).filter(|s| !s.is_empty())
@@ -522,16 +544,27 @@ pub fn derive_product_spec_topic_key(
         return format!("{prefix}:{}:{}", change_kind.as_str(), norm);
     }
     let title_slug = crate::inbox_ingress::normalize_topic_slug(title);
-    if let Some(sec) = section_heading.map(str::trim).filter(|s| !s.is_empty()) {
+    let base = if let Some(sec) = section_heading.map(str::trim).filter(|s| !s.is_empty()) {
         let sec_slug = crate::inbox_ingress::normalize_topic_slug(sec);
         if sec_slug != title_slug {
-            return format!(
-                "{prefix}:{}:{sec_slug}:{title_slug}",
-                change_kind.as_str()
-            );
+            format!("{prefix}:{}:{sec_slug}:{title_slug}", change_kind.as_str())
+        } else {
+            format!("{prefix}:{}:{title_slug}", change_kind.as_str())
         }
+    } else {
+        format!("{prefix}:{}:{title_slug}", change_kind.as_str())
+    };
+    if change_kind == ProductSpecChangeKind::Conflict
+        && let Some(conflict) = conflicting_instruction
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        use sha2::{Digest, Sha256};
+        let norm_conflict = crate::inbox_ingress::normalize_fingerprint_text(conflict);
+        let d = Sha256::digest(norm_conflict.as_bytes());
+        return format!("{base}:{:02x}{:02x}{:02x}{:02x}", d[0], d[1], d[2], d[3]);
     }
-    format!("{prefix}:{}:{title_slug}", change_kind.as_str())
+    base
 }
 
 /// Durable pending receipt persisted immediately before triggering a detached self-update restart.
@@ -1658,11 +1691,12 @@ pub async fn stage_product_spec_changes(
             }
         };
 
-        let mut topic_key = derive_product_spec_topic_key(
+        let mut topic_key = derive_product_spec_topic_key_with_conflict(
             project_id.as_str(),
             change_kind,
             section_heading.as_deref(),
             &title,
+            conflicting_instruction.as_deref(),
             item.topic_key.as_deref(),
         );
         if !batch_topic_keys.insert(topic_key.clone()) {
@@ -5130,6 +5164,289 @@ mod tests {
         assert!(final_disk.contains("Sign-out clears local session only (rev 2)."));
         assert!(final_disk.contains("Retain security audit logs for 180 days (edited)."));
         assert!(!final_disk.contains("Opt-in anonymous crash telemetry."));
+
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wi58_agent_product_spec_cards_with_matching_title_prefixes_stay_distinct_and_resolve_independently() {
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-wi58-spec-prefix-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let runtime = AnvilRuntime::start(AnvilRuntimeConfig {
+            data_dir: Some(dir.clone()),
+            enable_live_llm: false,
+            checkpoint_interval_secs: 0,
+            ..AnvilRuntimeConfig::default()
+        })
+        .await
+        .expect("start runtime");
+
+        let pid = ProjectId::new("anvil-enterprise");
+        let mut proj = Project::new("anvil-enterprise", "Anvil Enterprise Platform");
+        proj.properties.git_repo = anvil_projects::PropertyState::Acquired(
+            anvil_projects::WorkspaceBinding::local(repo.display().to_string()),
+        );
+        runtime.registry().register_project(proj.clone()).await.unwrap();
+
+        let base_spec = anvil_projects::starter_product_spec_template(
+            "Anvil Enterprise Platform",
+            "Local-first multi-node agent platform.",
+        );
+        anvil_projects::write_project_product_spec(
+            &proj,
+            runtime.registry().kb().as_ref(),
+            &base_spec,
+        )
+        .await
+        .unwrap();
+
+        // A. Two separate agent calls with LONG titles sharing an identical 64+ char prefix.
+        let r1: Value = serde_json::from_str(
+            &execute_manage_product_spec(
+                &runtime,
+                "project_manager:anvil-enterprise",
+                &pid,
+                json!({
+                    "action": "propose_amendment",
+                    "title": "Clarify Section 3 Authentication & Security Architecture: require WebAuthn passkeys",
+                    "section_heading": "## 3. Product Invariants & Non-Negotiables",
+                    "mode": "append_section",
+                    "rationale": "Enforce phishing-resistant login",
+                    "proposed_markdown": "- Require WebAuthn passkeys for remote devices."
+                }),
+            )
+            .await
+            .expect("stage long prefix card 1"),
+        )
+        .unwrap();
+        let r2: Value = serde_json::from_str(
+            &execute_manage_product_spec(
+                &runtime,
+                "project_manager:anvil-enterprise",
+                &pid,
+                json!({
+                    "action": "propose_amendment",
+                    "title": "Clarify Section 3 Authentication & Security Architecture: require hardware mTLS",
+                    "section_heading": "## 3. Product Invariants & Non-Negotiables",
+                    "mode": "append_section",
+                    "rationale": "Require mTLS for peer mesh",
+                    "proposed_markdown": "- Require hardware-backed mTLS certificates on cluster mesh."
+                }),
+            )
+            .await
+            .expect("stage long prefix card 2"),
+        )
+        .unwrap();
+
+        // B. Two separate agent calls with SHORT titles sharing a 24+ char prefix (the exact
+        //    wi-55 collision where `"Product Spec Proposal (Anvil Enterprise Platform): "` + title
+        //    exceeded the old 64-char truncation wall).
+        let r3: Value = serde_json::from_str(
+            &execute_manage_product_spec(
+                &runtime,
+                "project_manager:anvil-enterprise",
+                &pid,
+                json!({
+                    "action": "propose_amendment",
+                    "title": "Update Auth token expiry policy",
+                    "section_heading": "## 3. Product Invariants & Non-Negotiables",
+                    "mode": "append_section",
+                    "rationale": "Bound bearer token TTL",
+                    "proposed_markdown": "- Rotate device bearer tokens every 30 days."
+                }),
+            )
+            .await
+            .expect("stage short prefix card 3"),
+        )
+        .unwrap();
+        let r4: Value = serde_json::from_str(
+            &execute_manage_product_spec(
+                &runtime,
+                "project_manager:anvil-enterprise",
+                &pid,
+                json!({
+                    "action": "propose_amendment",
+                    "title": "Update Auth token revocation audit",
+                    "section_heading": "## 3. Product Invariants & Non-Negotiables",
+                    "mode": "append_section",
+                    "rationale": "Log every token revocation",
+                    "proposed_markdown": "- Log every revoked token event durably."
+                }),
+            )
+            .await
+            .expect("stage short prefix card 4"),
+        )
+        .unwrap();
+
+        // C. Two separate `propose_conflict` calls sharing the EXACT SAME generic title & section
+        //    but quoting two DIFFERENT conflicting instructions.
+        let r5: Value = serde_json::from_str(
+            &execute_manage_product_spec(
+                &runtime,
+                "project_manager:anvil-enterprise",
+                &pid,
+                json!({
+                    "action": "propose_conflict",
+                    "title": "Conflict with Boundaries & Non-Goals",
+                    "section_heading": "## 4. Boundaries & Non-Goals",
+                    "mode": "append_section",
+                    "conflicting_instruction": "Upload workspace snapshots to third-party cloud",
+                    "rationale": "Conflicts with local-first storage invariant",
+                    "proposed_markdown": "- Optional encrypted remote snapshot export."
+                }),
+            )
+            .await
+            .expect("stage conflict card 5"),
+        )
+        .unwrap();
+        let r6: Value = serde_json::from_str(
+            &execute_manage_product_spec(
+                &runtime,
+                "project_manager:anvil-enterprise",
+                &pid,
+                json!({
+                    "action": "propose_conflict",
+                    "title": "Conflict with Boundaries & Non-Goals",
+                    "section_heading": "## 4. Boundaries & Non-Goals",
+                    "mode": "append_section",
+                    "conflicting_instruction": "Disable authentication for LAN clients",
+                    "rationale": "Conflicts with strict auth invariant",
+                    "proposed_markdown": "- Allow opt-in unauthenticated LAN preview mode."
+                }),
+            )
+            .await
+            .expect("stage conflict card 6"),
+        )
+        .unwrap();
+
+        let ids: Vec<String> = [&r1, &r2, &r3, &r4, &r5, &r6]
+            .iter()
+            .map(|v| v["prompt_id"].as_str().unwrap().to_string())
+            .collect();
+        let unique_ids: HashSet<&String> = ids.iter().collect();
+        assert_eq!(
+            unique_ids.len(),
+            6,
+            "all 6 distinct Product Spec cards with shared prefixes must receive distinct prompt_ids: {ids:?}"
+        );
+
+        let open_cards = list_open_product_spec_change_cards(&runtime, "anvil-enterprise");
+        assert_eq!(open_cards.len(), 6, "all 6 cards must remain open simultaneously");
+        let proposals: HashSet<&str> = open_cards
+            .iter()
+            .map(|c| c.proposed_markdown.as_str())
+            .collect();
+        assert!(proposals.contains("- Require WebAuthn passkeys for remote devices."));
+        assert!(proposals.contains("- Require hardware-backed mTLS certificates on cluster mesh."));
+        assert!(proposals.contains("- Rotate device bearer tokens every 30 days."));
+        assert!(proposals.contains("- Log every revoked token event durably."));
+        assert!(proposals.contains("- Optional encrypted remote snapshot export."));
+        assert!(proposals.contains("- Allow opt-in unauthenticated LAN preview mode."));
+
+        // D. Genuine idempotency MUST still hold: re-proposing Card 1 (exact same title/section)
+        //    or Card 5 (exact same conflict instruction) updates in-place instead of duplicating.
+        let r1_dup: Value = serde_json::from_str(
+            &execute_manage_product_spec(
+                &runtime,
+                "project_manager:anvil-enterprise",
+                &pid,
+                json!({
+                    "action": "propose_amendment",
+                    "title": "Clarify Section 3 Authentication & Security Architecture: require WebAuthn passkeys",
+                    "section_heading": "## 3. Product Invariants & Non-Negotiables",
+                    "mode": "append_section",
+                    "rationale": "Enforce phishing-resistant login (rev 2)",
+                    "proposed_markdown": "- Require WebAuthn passkeys for remote devices (rev 2)."
+                }),
+            )
+            .await
+            .expect("idempotent retry card 1"),
+        )
+        .unwrap();
+        assert_eq!(r1_dup["prompt_id"].as_str().unwrap(), ids[0]);
+
+        let r5_dup: Value = serde_json::from_str(
+            &execute_manage_product_spec(
+                &runtime,
+                "project_manager:anvil-enterprise",
+                &pid,
+                json!({
+                    "action": "propose_conflict",
+                    "title": "Conflict with Boundaries & Non-Goals",
+                    "section_heading": "## 4. Boundaries & Non-Goals",
+                    "mode": "append_section",
+                    "conflicting_instruction": "Upload workspace snapshots to third-party cloud",
+                    "rationale": "Updated conflict rationale",
+                    "proposed_markdown": "- Optional encrypted remote snapshot export (rev 2)."
+                }),
+            )
+            .await
+            .expect("idempotent retry conflict card 5"),
+        )
+        .unwrap();
+        assert_eq!(r5_dup["prompt_id"].as_str().unwrap(), ids[4]);
+        assert_eq!(
+            list_open_product_spec_change_cards(&runtime, "anvil-enterprise").len(),
+            6,
+            "idempotent retries must not inflate open card count"
+        );
+
+        // E. Resolve Card 1 (Approve) and Card 3 (Reject) independently; 4 sibling cards remain intact!
+        let app1 = resolve_product_spec_change(
+            &runtime,
+            ResolveProductSpecChangeRequestDto {
+                project_id: "anvil-enterprise".into(),
+                prompt_id: ids[0].clone(),
+                action: ProductSpecChangeResolutionAction::Approve,
+                edited_markdown: None,
+                edited_section_heading: None,
+                edited_mode: None,
+                note: None,
+            },
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(app1.applied);
+        assert_eq!(app1.pending_changes.len(), 5);
+
+        let rej3 = resolve_product_spec_change(
+            &runtime,
+            ResolveProductSpecChangeRequestDto {
+                project_id: "anvil-enterprise".into(),
+                prompt_id: ids[2].clone(),
+                action: ProductSpecChangeResolutionAction::Reject,
+                edited_markdown: None,
+                edited_section_heading: None,
+                edited_mode: None,
+                note: Some("Keep current TTL".into()),
+            },
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(!rej3.applied);
+        assert_eq!(rej3.pending_changes.len(), 4);
+
+        let remaining_ids: HashSet<String> = rej3
+            .pending_changes
+            .iter()
+            .map(|c| c.prompt_id.clone())
+            .collect();
+        assert!(remaining_ids.contains(&ids[1]));
+        assert!(remaining_ids.contains(&ids[3]));
+        assert!(remaining_ids.contains(&ids[4]));
+        assert!(remaining_ids.contains(&ids[5]));
+
+        let final_disk = std::fs::read_to_string(repo.join("docs/PRODUCT_SPEC.md")).unwrap();
+        assert!(final_disk.contains("Require WebAuthn passkeys for remote devices (rev 2)."));
+        assert!(!final_disk.contains("Rotate device bearer tokens every 30 days."));
 
         runtime.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
