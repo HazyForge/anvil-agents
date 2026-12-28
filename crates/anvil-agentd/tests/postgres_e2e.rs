@@ -123,7 +123,20 @@ async fn postgres_stores_and_sqlite_migration_roundtrip_end_to_end() {
         let nid = NodeId::new("node-leader");
         sq_daemon.save_election_state(42, Some(&nid)).unwrap();
         sq_daemon
-            .append_event(42, &nid, DaemonEvent::ProfilesCatalogChanged)
+            .append_event(
+                42,
+                &nid,
+                DaemonEvent::BuilderTokenUsage {
+                    project_id: "migration".into(),
+                    thread_id: "thread".into(),
+                    worker_id: "local".into(),
+                    harness: "codex".into(),
+                    model: "offline".into(),
+                    input_tokens: 31,
+                    output_tokens: 7,
+                    cached_input_tokens: 10,
+                },
+            )
             .unwrap();
         let now = Utc::now();
         sq_daemon
@@ -168,7 +181,7 @@ async fn postgres_stores_and_sqlite_migration_roundtrip_end_to_end() {
             .unwrap();
     }
 
-    // 2. Run the 41-table verified migration into PostgreSQL.
+    // 2. Run the 42-table verified migration into PostgreSQL.
     let report = run_sqlite_to_postgres_migration(MigrateToPostgresOptions {
         data_dir: data_dir.clone(),
         database_url: db_url.clone(),
@@ -177,8 +190,8 @@ async fn postgres_stores_and_sqlite_migration_roundtrip_end_to_end() {
         allow_live: true,
     })
     .await
-    .expect("SQLite -> PostgreSQL migration must succeed and verify all 41 tables");
-    assert_eq!(report.tables.len(), 41);
+    .expect("SQLite -> PostgreSQL migration must succeed and verify all 42 tables");
+    assert_eq!(report.tables.len(), 42);
     assert_eq!(report.total_sqlite_rows, report.total_postgres_rows);
     assert!(report.total_postgres_rows >= 8);
 
@@ -245,6 +258,10 @@ async fn postgres_stores_and_sqlite_migration_roundtrip_end_to_end() {
 
     // 5. Verify concurrent DaemonStore::open_postgres event appends produce gapless monotonic seqs.
     let pg_daemon = DaemonStore::open_postgres(&db_url).unwrap();
+    assert_eq!(
+        pg_daemon.query_project_usage_summary(2).unwrap()["migration"],
+        (1, 38)
+    );
     let (term, voted) = pg_daemon.load_election_state().unwrap();
     assert_eq!(term, 42);
     assert_eq!(voted.as_ref().map(|n| n.as_str()), Some("node-leader"));
@@ -317,14 +334,14 @@ async fn phase3_postgres_h1_h2_h3_m4_fault_rollback_pairing_race_lock_order_and_
         return;
     }
 
-    // 0. Ensure clean initialized schema and verify M4 41-table schema parity.
+    // 0. Ensure clean initialized schema and verify M4 42-table schema parity.
     let pg_pool = anvil_messages::store::postgres::build_pg_pool(&db_url, 16).unwrap();
     let _pg_hist = PostgresHistoryStore::from_pool(pg_pool.clone()).await.unwrap();
     let pg_proj = PostgresProjectStore::from_pool(pg_pool.clone()).await.unwrap();
     let pg_daemon = DaemonStore::open_postgres(&db_url).unwrap();
     anvil_agentd::pg_migrate::verify_postgres_schema_parity(&pg_pool)
         .await
-        .expect("M4: all 41 tables & columns must exist in PostgreSQL");
+        .expect("M4: all 42 tables & columns must exist in PostgreSQL");
 
     // 1. H2: Concurrent claim_pairing_code race on PostgreSQL -> exact 1 winner, N-1 rejected!
     let code = pg_daemon

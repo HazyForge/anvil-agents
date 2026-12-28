@@ -158,7 +158,7 @@ fn print_subcommand_help(cmd: &str, sub: Option<&str>) {
             "Usage:\n  anvil-agentd update <status|rollout|rollback|policy|stage> [options] [conn-opts]\n  anvil-agentd update status [--json] [conn-opts]\n  anvil-agentd update rollout [--node HOST] [--force] [--allow-downgrade] [conn-opts]\n  anvil-agentd update rollback --node HOST [--force] [conn-opts]\n  anvil-agentd update policy [--auto on|off] [--drain-timeout SECS] [--verify-timeout SECS] [--cooldown SECS] [conn-opts]\n  anvil-agentd update stage <BINARY_PATH> --target <TRIPLE> [--data-dir PATH] [--version V] [--git-sha SHA]"
         ),
         ("migrate-to-postgres", _) => println!(
-            "Usage:\n  anvil-agentd migrate-to-postgres [--data-dir PATH] [--database-url URL] [--truncate] [--batch-size N] [--allow-live]\n\nImports all 41 SQLite tables (messages.db, projects.db, daemon.db) into PostgreSQL in read-only mode,\nsynchronizes PostgreSQL sequences, verifies exact per-table row counts, and preserves the original SQLite files as backups."
+            "Usage:\n  anvil-agentd migrate-to-postgres [--data-dir PATH] [--database-url URL] [--truncate] [--batch-size N] [--allow-live]\n\nImports all 42 SQLite tables (messages.db, projects.db, daemon.db) into PostgreSQL in read-only mode,\nsynchronizes PostgreSQL sequences, verifies exact per-table row counts, and preserves the original SQLite files as backups."
         ),
         _ => print_help(),
     }
@@ -186,7 +186,7 @@ DAEMON COMMANDS:
   resources [--node NAME]   Show live CPU, load, RAM, disk, and active builders per cluster node
   systemd-unit [options]    Print a ready-to-install systemd --user unit file
   migrate-to-postgres [options]
-                            Migrate existing SQLite DBs (41 tables) to PostgreSQL with row-count verification
+                            Migrate existing SQLite DBs (42 tables) to PostgreSQL with row-count verification
 
 MESSAGE & CLIENT COMMANDS:
   send "<msg>" [--node HOST] [--wait]

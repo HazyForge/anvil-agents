@@ -191,6 +191,7 @@ async fn handle_uds_connection(stream: UnixStream, mesh: PeerMeshManager) {
         }
 
         tokio::select! {
+            _ = out_tx.closed() => break,
             // `AsyncReadExt::read_buf` is cancel-safe, preventing partial-frame corruption when
             // subscribed `sub_rx` events arrive mid-frame.
             read_res = read_half.read_buf(&mut pending_bytes) => {
@@ -263,8 +264,8 @@ async fn handle_uds_connection(stream: UnixStream, mesh: PeerMeshManager) {
                             .await
                             {
                                 Ok(new_seq) => sub.min_seq = new_seq,
-                                Err(()) => {
-                                    warn!("disconnecting slow UDS subscriber during lagged backfill");
+                                Err(err) => {
+                                    warn!(?err, "disconnecting UDS subscriber after incomplete backfill");
                                     break;
                                 }
                             }
@@ -277,7 +278,7 @@ async fn handle_uds_connection(stream: UnixStream, mesh: PeerMeshManager) {
     }
 
     drop(out_tx);
-    let _ = writer_task.await;
+    finish_writer(writer_task).await;
 }
 
 async fn send_bounded_wire(
@@ -393,161 +394,226 @@ async fn process_uds_raw_line(
     }
 }
 
-/// Canonical paginated replay streamer shared by UDS and WebSocket transports (`ANV-08`, `H11`).
-///
-/// Offloads each 500-event SQLite/Postgres page read onto `spawn_blocking` so Tokio async workers
-/// and Raft timers never stall, and applies bounded backpressure with slow-consumer disconnect.
+/// The writer may be blocked on a dead socket, even after its channel closes.
+pub(crate) async fn finish_writer(mut writer: JoinHandle<()>) {
+    if tokio::time::timeout(SLOW_CONSUMER_SEND_TIMEOUT, &mut writer)
+        .await
+        .is_err()
+    {
+        writer.abort();
+        let _ = writer.await;
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ReplayError {
+    Storage,
+    Join,
+    NoProgress,
+    PageBudget,
+    Closed,
+}
+
+/// Both transports subscribe before starting replay. The receiver retains the
+/// live tail while we read the durable pages, including any lag notification.
+/// A partial read must never become the starting cursor for live delivery.
 pub(crate) async fn stream_paginated_replay(
     runtime: &anvil_runtime::AnvilRuntime,
     topics: &[SubscriptionTopic],
     destination: Option<&str>,
     after_seq: u64,
     out_tx: &mpsc::Sender<DaemonWireFrame>,
-) -> std::result::Result<u64, ()> {
-    const PAGE_SIZE: usize = 500;
-    const MAX_PAGES: usize = 10_000;
-    let mut cursor_seq = after_seq;
-    let mut last_replayed = after_seq;
-    let mut replayed_count = 0u64;
-    let mut total_to_replay: Option<u64> = None;
-    let mut final_head = runtime.head_cursor();
-    let mut complete = false;
-    let store = std::sync::Arc::clone(runtime.store());
-    let topics_owned = topics.to_vec();
-    let dest_owned = destination.map(ToString::to_string);
-
-    for _ in 0..MAX_PAGES {
-        let store_c = std::sync::Arc::clone(&store);
-        let topics_c = topics_owned.clone();
-        let dest_c = dest_owned.clone();
-        let page_res = tokio::task::spawn_blocking(move || {
-            store_c.events_after_paginated(cursor_seq, &topics_c, dest_c.as_deref(), PAGE_SIZE)
-        })
-        .await;
-        let Ok(Ok(page)) = page_res else {
-            break;
-        };
-        if total_to_replay.is_none() {
-            total_to_replay = Some(page.total_matching);
-        }
-        final_head = page.head_cursor;
-        for env in page.events {
-            last_replayed = last_replayed.max(env.cursor.seq);
-            replayed_count = replayed_count.saturating_add(1);
-            if !send_bounded_wire(out_tx, DaemonWireFrame::Event { envelope: env }).await {
-                return Err(());
-            }
-        }
-        if page.has_more {
-            let total = total_to_replay.unwrap_or(replayed_count).max(replayed_count);
-            if !send_bounded_wire(
-                out_tx,
-                DaemonWireFrame::ReplayProgress {
-                    replayed_count,
-                    total_to_replay: total,
-                    last_replayed_seq: last_replayed,
-                    head_cursor: final_head,
-                },
-            )
-            .await
-            {
-                return Err(());
-            }
-            if page.next_after_seq <= cursor_seq {
-                complete = true;
-                break;
-            }
-            cursor_seq = page.next_after_seq;
-            continue;
-        }
-        // Check if additional durable events arrived while streaming earlier pages.
-        let latest_head = runtime.head_cursor();
-        final_head = latest_head;
-        if latest_head.seq > cursor_seq && latest_head.seq > last_replayed {
-            cursor_seq = last_replayed;
-            let store_c = std::sync::Arc::clone(&store);
-            let topics_c = topics_owned.clone();
-            let dest_c = dest_owned.clone();
-            let tail_res = tokio::task::spawn_blocking(move || {
-                store_c.events_after_paginated(cursor_seq, &topics_c, dest_c.as_deref(), PAGE_SIZE)
-            })
-            .await;
-            let Ok(Ok(tail_check)) = tail_res else {
-                break;
-            };
-            if !tail_check.events.is_empty() {
-                for env in tail_check.events {
-                    last_replayed = last_replayed.max(env.cursor.seq);
-                    replayed_count = replayed_count.saturating_add(1);
-                    if !send_bounded_wire(out_tx, DaemonWireFrame::Event { envelope: env }).await {
-                        return Err(());
-                    }
-                }
-                if tail_check.has_more && tail_check.next_after_seq > cursor_seq {
-                    cursor_seq = tail_check.next_after_seq;
-                    continue;
-                }
-            }
-        }
-        complete = true;
-        break;
-    }
-
-    if !send_bounded_wire(
-        out_tx,
-        DaemonWireFrame::ReplayComplete {
-            subscribed_topics: topics_owned,
-            head_cursor: final_head,
-            replayed_count,
-            last_replayed_seq: last_replayed,
-            complete,
-        },
-    )
-    .await
-    {
-        return Err(());
-    }
-    Ok(last_replayed)
+) -> Result<u64, ReplayError> {
+    read_history(runtime, topics, destination, after_seq, out_tx, true).await
 }
 
-/// Automatically recover durable events dropped when the in-memory broadcast channel lagged (`ANV-08`, `H11`).
 pub(crate) async fn backfill_lagged_events(
     runtime: &anvil_runtime::AnvilRuntime,
     topics: &[SubscriptionTopic],
     destination: Option<&str>,
     after_seq: u64,
     out_tx: &mpsc::Sender<DaemonWireFrame>,
-) -> std::result::Result<u64, ()> {
-    const PAGE_SIZE: usize = 500;
-    let mut cursor_seq = after_seq;
-    let mut last_delivered = after_seq;
-    let store = std::sync::Arc::clone(runtime.store());
-    let topics_owned = topics.to_vec();
-    let dest_owned = destination.map(ToString::to_string);
-    for _ in 0..10_000 {
-        let store_c = std::sync::Arc::clone(&store);
-        let topics_c = topics_owned.clone();
-        let dest_c = dest_owned.clone();
-        let page_res = tokio::task::spawn_blocking(move || {
-            store_c.events_after_paginated(cursor_seq, &topics_c, dest_c.as_deref(), PAGE_SIZE)
-        })
-        .await;
-        let Ok(Ok(page)) = page_res else {
-            break;
+) -> Result<u64, ReplayError> {
+    read_history(runtime, topics, destination, after_seq, out_tx, false).await
+}
+
+async fn read_history(
+    runtime: &anvil_runtime::AnvilRuntime,
+    topics: &[SubscriptionTopic],
+    destination: Option<&str>,
+    after_seq: u64,
+    out_tx: &mpsc::Sender<DaemonWireFrame>,
+    initial: bool,
+) -> Result<u64, ReplayError> {
+    let store = runtime.store().clone();
+    let filter = topics.to_vec();
+    let dest = destination.map(str::to_owned);
+    stream_pages(topics, after_seq, out_tx, initial, 10_000, move |cursor| {
+        store
+            .events_after_paginated(cursor, &filter, dest.as_deref(), 500)
+            .map_err(|err| err.to_string())
+    })
+    .await
+}
+
+async fn stream_pages<F>(
+    topics: &[SubscriptionTopic],
+    after_seq: u64,
+    out_tx: &mpsc::Sender<DaemonWireFrame>,
+    initial: bool,
+    max_pages: usize,
+    read: F,
+) -> Result<u64, ReplayError>
+where
+    F: Fn(u64) -> Result<anvil_runtime::event_log::EventsPageResult, String>
+        + Send
+        + Sync
+        + 'static,
+{
+    let read = std::sync::Arc::new(read);
+    let mut last = after_seq;
+    let mut replayed = 0u64;
+    let mut total = 0;
+    for _ in 0..max_pages {
+        let reader = read.clone();
+        let cursor = last;
+        let page = tokio::select! {
+            _ = out_tx.closed() => return Err(ReplayError::Closed),
+            result = tokio::task::spawn_blocking(move || reader(cursor)) => result
+                .map_err(|err| {
+                    warn!(%err, cursor, "history reader stopped");
+                    ReplayError::Join
+                })?
+                .map_err(|err| {
+                    warn!(%err, cursor, "history query failed");
+                    ReplayError::Storage
+                })?,
         };
-        if page.events.is_empty() {
-            break;
-        }
+        total = total.max(replayed.saturating_add(page.total_matching));
         for env in page.events {
-            last_delivered = last_delivered.max(env.cursor.seq);
+            let seq = env.cursor.seq;
+            if seq <= last {
+                return Err(ReplayError::NoProgress);
+            }
             if !send_bounded_wire(out_tx, DaemonWireFrame::Event { envelope: env }).await {
-                return Err(());
+                return Err(ReplayError::Closed);
+            }
+            last = seq;
+            replayed += 1;
+        }
+        if page.has_more && (last <= cursor || page.next_after_seq != last) {
+            return Err(ReplayError::NoProgress);
+        }
+        if initial {
+            let frame = if page.has_more {
+                DaemonWireFrame::ReplayProgress {
+                    replayed_count: replayed,
+                    total_to_replay: total.max(replayed),
+                    last_replayed_seq: last,
+                    head_cursor: page.head_cursor,
+                }
+            } else {
+                DaemonWireFrame::ReplayComplete {
+                    subscribed_topics: topics.to_vec(),
+                    head_cursor: page.head_cursor,
+                    replayed_count: replayed,
+                    last_replayed_seq: last,
+                    complete: true,
+                }
+            };
+            if !send_bounded_wire(out_tx, frame).await {
+                return Err(ReplayError::Closed);
             }
         }
-        if !page.has_more || page.next_after_seq <= cursor_seq {
-            break;
+        if !page.has_more {
+            return Ok(last);
         }
-        cursor_seq = page.next_after_seq;
     }
-    Ok(last_delivered)
+    Err(ReplayError::PageBudget)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anvil_protocol::{DaemonEvent, DaemonEventEnvelope, EventCursor, NodeId};
+    use anvil_runtime::event_log::EventsPageResult;
+
+    fn page(seq: u64) -> EventsPageResult {
+        let event = DaemonEvent::RuntimeReset;
+        EventsPageResult {
+            events: vec![DaemonEventEnvelope {
+                cursor: EventCursor::new(1, seq),
+                origin_node: NodeId::new("offline"),
+                timestamp: chrono::Utc::now(),
+                topic: event.topic(),
+                destination: None,
+                event,
+            }],
+            next_after_seq: seq,
+            has_more: true,
+            total_matching: 3,
+            head_cursor: EventCursor::new(1, 3),
+        }
+    }
+
+    #[tokio::test]
+    async fn wi70_t16_lag_and_initial_replay_fail_closed_on_second_page_or_join_failure() {
+        for initial in [false, true] {
+            for expected in [
+                ReplayError::Storage,
+                ReplayError::Join,
+                ReplayError::NoProgress,
+                ReplayError::PageBudget,
+            ] {
+                let (live, mut rx) = broadcast::channel(1);
+                for seq in 1..=3 {
+                    live.send(seq).unwrap();
+                }
+                assert!(matches!(
+                    rx.recv().await,
+                    Err(broadcast::error::RecvError::Lagged(2))
+                ));
+                let (tx, mut delivered) = mpsc::channel(8);
+                let budget = if expected == ReplayError::PageBudget {
+                    1
+                } else {
+                    3
+                };
+                let crash = expected == ReplayError::Join;
+                let stuck = expected == ReplayError::NoProgress;
+                let result = stream_pages(&[], 0, &tx, initial, budget, move |cursor| {
+                    if cursor == 0 {
+                        return Ok(page(1));
+                    }
+                    assert_eq!(cursor, 1);
+                    if crash {
+                        panic!("injected blocking reader panic");
+                    }
+                    if stuck {
+                        return Ok(EventsPageResult {
+                            events: vec![],
+                            ..page(1)
+                        });
+                    }
+                    Err("injected database error".to_string())
+                })
+                .await;
+                assert_eq!(result, Err(expected));
+                drop(tx);
+                let mut seqs = Vec::new();
+                while let Some(frame) = delivered.recv().await {
+                    match frame {
+                        DaemonWireFrame::Event { envelope } => seqs.push(envelope.cursor.seq),
+                        DaemonWireFrame::ReplayProgress {
+                            last_replayed_seq: 1,
+                            ..
+                        } if initial => {}
+                        _ => panic!("must not signal success or skip a cursor"),
+                    }
+                }
+                assert_eq!(seqs, vec![1]);
+                assert_eq!(rx.recv().await.unwrap(), 3);
+            }
+        }
+    }
 }

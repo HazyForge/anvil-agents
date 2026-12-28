@@ -1,6 +1,6 @@
 //! Verified SQLite -> PostgreSQL migration tool (`anvil-agentd migrate-to-postgres`).
 //!
-//! Reads all 41 persisted tables from `messages.db` (2), `projects.db` (11), and `daemon.db` (28)
+//! Reads all 42 persisted tables from `messages.db` (2), `projects.db` (11), and `daemon.db` (29)
 //! in read-only mode (leaving the original SQLite files untouched as backups), streams them into
 //! PostgreSQL in batched transactions, synchronizes PostgreSQL identity sequences, and verifies
 //! exact per-table row counts across every single table.
@@ -49,8 +49,8 @@ struct TableSpec {
     columns: &'static [&'static str],
 }
 
-/// Canonical manifest of all 41 Anvil control-plane tables across `messages.db` (2),
-/// `projects.db` (11), and `daemon.db` (28).
+/// Canonical manifest of all 42 Anvil control-plane tables across `messages.db` (2),
+/// `projects.db` (11), and `daemon.db` (29).
 const ALL_TABLES: &[TableSpec] = &[
     // --- messages.db (2) ---
     TableSpec {
@@ -216,7 +216,7 @@ const ALL_TABLES: &[TableSpec] = &[
             "purged_at",
         ],
     },
-    // --- daemon.db (28) ---
+    // --- daemon.db (29) ---
     TableSpec {
         source_db: "daemon.db",
         table: "cluster_meta",
@@ -385,6 +385,18 @@ const ALL_TABLES: &[TableSpec] = &[
             "output_tokens",
             "cached_input_tokens",
             "updated_at",
+        ],
+    },
+    TableSpec {
+        source_db: "daemon.db",
+        table: "usage_event_sources",
+        columns: &[
+            "seq",
+            "term",
+            "usage_key",
+            "date_utc",
+            "counted",
+            "contribution_json",
         ],
     },
     TableSpec {
@@ -715,7 +727,7 @@ fn check_daemon_not_running(data_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Run the full 41-table SQLite -> PostgreSQL migration and verify row counts.
+/// Run the full 42-table SQLite -> PostgreSQL migration and verify row counts.
 pub async fn run_sqlite_to_postgres_migration(
     opts: MigrateToPostgresOptions,
 ) -> Result<MigrationReport, String> {
@@ -731,7 +743,7 @@ pub async fn run_sqlite_to_postgres_migration(
         safe_url
     );
 
-    // 1. Initialize all 41 tables & indexes via the canonical store constructors.
+    // 1. Initialize all 42 tables & indexes via the canonical store constructors.
     let pg_pool = anvil_messages::store::postgres::build_pg_pool(&opts.database_url, 8)
         .map_err(|e| format!("connect postgres pool: {e}"))?;
     let history_pg = PostgresHistoryStore::from_pool(pg_pool.clone())
@@ -743,10 +755,10 @@ pub async fn run_sqlite_to_postgres_migration(
     let daemon_pg = DaemonStore::open_postgres(&opts.database_url)
         .map_err(|e| format!("init postgres daemon schema: {e}"))?;
 
-    // 1b. Verify PostgreSQL schema parity across all 41 tables & columns BEFORE migrating (`M4`).
+    // 1b. Verify PostgreSQL schema parity across all 42 tables & columns BEFORE migrating (`M4`).
     verify_postgres_schema_parity(&pg_pool).await?;
 
-    // 2 & 3. Run optional `--truncate` AND all 41-table inserts inside ONE PostgreSQL transaction
+    // 2 & 3. Run optional `--truncate` AND all 42-table inserts inside ONE PostgreSQL transaction
     //        (`M9`) so any mid-migration failure rolls back cleanly without wiping target data.
     //        Also read each SQLite DB inside a `BEGIN DEFERRED` read snapshot for point-in-time parity.
     let mut pg_client = pg_pool
@@ -848,7 +860,7 @@ pub async fn run_sqlite_to_postgres_migration(
         .sync_postgres_sequences()
         .map_err(|e| format!("sync daemon_store sequences: {e}"))?;
 
-    // 5. Final strict verification pass across all 41 tables (`M4`: eliminate false-positive
+    // 5. Final strict verification pass across all 42 tables (`M4`: eliminate false-positive
     //    checks where pre-existing rows or silent ON CONFLICT drops masked missing rows).
     let mut mismatches = Vec::new();
     for r in &reports {
@@ -1178,10 +1190,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn manifest_covers_all_41_control_plane_tables_uniquely() {
-        assert_eq!(ALL_TABLES.len(), 41);
+    fn manifest_covers_all_42_control_plane_tables_uniquely() {
+        assert_eq!(ALL_TABLES.len(), 42);
+        assert!(
+            ALL_TABLES
+                .iter()
+                .any(|spec| spec.table == "usage_event_sources")
+        );
         let names: HashSet<&str> = ALL_TABLES.iter().map(|t| t.table).collect();
-        assert_eq!(names.len(), 41, "all 41 table names must be globally unique");
+        assert_eq!(
+            names.len(),
+            42,
+            "all 42 table names must be globally unique"
+        );
     }
 
     #[test]

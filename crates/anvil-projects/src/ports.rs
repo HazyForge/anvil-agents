@@ -104,6 +104,17 @@ pub trait ProjectStore: Send + Sync {
     /// Insert or update a durable [`ScheduledTask`] on the Global Scheduler.
     async fn upsert_scheduled_task(&self, task: &ScheduledTask) -> Result<()>;
 
+    /// Commit only against the enumerated revision. Recheck admission after waiting
+    /// for the database lock and before commit. Unsupported stores fail closed.
+    async fn advance_scheduled_task(
+        &self,
+        _expected: &ScheduledTask,
+        _next: &ScheduledTask,
+        _admitted: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Fetch one [`ScheduledTask`] by ID.
     async fn get_scheduled_task(&self, task_id: &str) -> Result<Option<ScheduledTask>>;
 

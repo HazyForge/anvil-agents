@@ -11,7 +11,7 @@ use anvil_protocol::{
     ClientIdentity, ClientRequest, ClientRequestFrame, ClientSurface, DaemonWireFrame,
     FailoverPolicy, MeshProviderKind,
 };
-use futures_util::SinkExt;
+use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_tungstenite::tungstenite::Message as TungMessage;
 use uuid::Uuid;
@@ -631,4 +631,160 @@ async fn phase_d_l1_peer_events_consistent_snapshot_and_l4_nonblocking_refresh()
 
     daemon.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn subscribe_frame() -> String {
+    serde_json::to_string(&ClientRequestFrame {
+        request_id: "wi70-sub".into(),
+        idempotency_key: None,
+        request: ClientRequest::Subscribe {
+            topics: Vec::new(),
+            since: None,
+            destination: None,
+        },
+    })
+    .unwrap()
+}
+
+#[tokio::test]
+async fn wi70_t16_ws_and_uds_disconnect_on_corrupt_second_page() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let _guard = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = temp_dir("replay-gap");
+    let port = free_port();
+    let daemon = DaemonServer::start(standalone_cfg(dir.clone(), "replay", port, "offline"))
+        .await
+        .unwrap();
+    let store = daemon.runtime.store();
+    // Seed >1 page cheaply without broadcasting to the live receiver.
+    let db = rusqlite::Connection::open(dir.join("daemon.db")).unwrap();
+    let start = daemon.runtime.head_cursor().seq;
+    let head = start + 503;
+    let rows: Vec<_> = (start + 1..=head)
+        .map(|seq| {
+            let event = anvil_protocol::DaemonEvent::RuntimeReset;
+            anvil_protocol::DaemonEventEnvelope {
+                cursor: anvil_protocol::EventCursor::new(1, seq),
+                origin_node: anvil_protocol::NodeId::new("offline"),
+                timestamp: chrono::Utc::now(),
+                topic: event.topic(),
+                destination: None,
+                event,
+            }
+        })
+        .collect();
+    store.insert_replicated_events_batch(&rows).unwrap();
+    db.execute(
+        "UPDATE daemon_events SET envelope_json = 'bad' WHERE seq = ?1",
+        [head - 1],
+    )
+    .unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/v1/ws"))
+        .await
+        .unwrap();
+    ws.send(TungMessage::Text(subscribe_frame().into()))
+        .await
+        .unwrap();
+    let mut uds = tokio::net::UnixStream::connect(dir.join("daemon.sock"))
+        .await
+        .unwrap();
+    uds.write_all(format!("{}\n", subscribe_frame()).as_bytes())
+        .await
+        .unwrap();
+    let mut lines = BufReader::new(uds).lines();
+    tokio::time::timeout(Duration::from_secs(12), async {
+        for websocket in [true, false] {
+            let mut seen = 0;
+            loop {
+                let raw = if websocket {
+                    match ws.next().await {
+                        Some(Ok(TungMessage::Text(text))) => text.to_string(),
+                        Some(Ok(TungMessage::Close(_))) | None | Some(Err(_)) => break,
+                        _ => continue,
+                    }
+                } else {
+                    let Some(line) = lines.next_line().await.unwrap() else {
+                        break;
+                    };
+                    line
+                };
+                match serde_json::from_str::<DaemonWireFrame>(&raw).unwrap() {
+                    DaemonWireFrame::Event { envelope } => {
+                        assert!(envelope.cursor.seq < head - 1);
+                        seen += 1;
+                    }
+                    DaemonWireFrame::ReplayProgress { .. } => {}
+                    other => panic!("unexpected replay frame {other:?}"),
+                }
+            }
+            assert_eq!(seen, 500, "second page failed, websocket={websocket}");
+        }
+    })
+    .await
+    .unwrap();
+    daemon.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn wi70_t20_ws_writer_timeout_unregisters_idle_reader() {
+    let _guard = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = temp_dir("idle-writer");
+    let port = free_port();
+    let daemon = DaemonServer::start(standalone_cfg(dir.clone(), "idle", port, "offline"))
+        .await
+        .unwrap();
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(4096).unwrap();
+    let stream = socket.connect(([127, 0, 0, 1], port).into()).await.unwrap();
+    let (mut ws, _) =
+        tokio_tungstenite::client_async(format!("ws://127.0.0.1:{port}/v1/ws"), stream)
+            .await
+            .unwrap();
+    ws.send(TungMessage::Text(subscribe_frame().into()))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while let Some(Ok(TungMessage::Text(text))) = ws.next().await {
+            if matches!(
+                serde_json::from_str(&text),
+                Ok(DaemonWireFrame::ReplayComplete { complete: true, .. })
+            ) {
+                return;
+            }
+        }
+        panic!("subscription failed");
+    })
+    .await
+    .unwrap();
+    assert_eq!(daemon.runtime.list_active_sessions().len(), 1);
+    // ONE frame larger than the loopback send buffer: no queue overflow,
+    // inbound traffic, further broadcasts or client close to wake the reader.
+    daemon
+        .runtime
+        .emit_event(anvil_protocol::DaemonEvent::ProjectUpserted {
+            project_id: "large".into(),
+            name: "large".into(),
+            summary: "w".repeat(12 * 1024 * 1024),
+            aliases: vec![],
+            workspace_host: None,
+            workspace_path: None,
+            host_status: anvil_protocol::WorkspaceHostStatus::Unbound,
+            preferred_harness: "codex".into(),
+            preferred_model: "offline".into(),
+            builder_paused: true,
+            stack_revision: 1,
+            properties_json: None,
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(16), async {
+        while !daemon.runtime.list_active_sessions().is_empty() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("writer timeout must unregister a session even with an idle reader");
+    drop(ws);
+    daemon.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
 }

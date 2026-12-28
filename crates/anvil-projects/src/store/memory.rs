@@ -138,6 +138,17 @@ impl ProjectStore for InMemoryProjectStore {
         self.inner.upsert_scheduled_task(task).await
     }
 
+    async fn advance_scheduled_task(
+        &self,
+        expected: &ScheduledTask,
+        next: &ScheduledTask,
+        admitted: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<bool> {
+        self.inner
+            .advance_scheduled_task(expected, next, admitted)
+            .await
+    }
+
     async fn get_scheduled_task(&self, task_id: &str) -> Result<Option<ScheduledTask>> {
         self.inner.get_scheduled_task(task_id).await
     }

@@ -41,7 +41,7 @@ use uuid::Uuid;
 
 use crate::error::{Result, RuntimeError};
 use crate::inbox_ingress::{compute_inbox_state_fingerprint, format_prompt_answer_summary};
-use crate::runtime::AnvilRuntime;
+use crate::runtime::{AnvilRuntime, BackgroundFence};
 
 const INBOX_STEWARD_MAX_TURNS: usize = 12;
 
@@ -215,7 +215,7 @@ impl InboxStewardCoordinator {
         let rt = runtime.clone();
         let (reply_tx, reply_rx) = oneshot::channel();
         runtime.spawn_tracked_control_plane_task(async move {
-            let res = run_inbox_steward_pass(&rt, "manual_curate", force, true, None).await;
+            let res = run_steward_pass(&rt, "manual_curate", force, true, None, true).await;
             let _ = reply_tx.send(res);
         });
         reply_rx.await.unwrap_or_else(|_| {
@@ -1383,6 +1383,67 @@ pub struct InboxStewardPassOutput {
     pub mutations_applied: usize,
 }
 
+#[derive(Clone, Copy)]
+struct StewardFence {
+    generation: BackgroundFence,
+    manual: bool,
+}
+
+impl StewardFence {
+    fn valid(self, rt: &AnvilRuntime) -> bool {
+        self.generation.valid(rt) && (self.manual || !rt.is_globally_paused())
+    }
+
+    fn gate(self, rt: &AnvilRuntime) -> impl Fn(u64) -> bool + '_ {
+        move |epoch| {
+            self.generation.valid_at(rt, epoch) && (self.manual || !rt.is_globally_paused())
+        }
+    }
+
+    fn update_prompt(
+        self,
+        rt: &AnvilRuntime,
+        prompt: &QuestionPromptDto,
+    ) -> std::result::Result<(), HarnessError> {
+        rt.store()
+            .update_steward_prompt(prompt, &self.gate(rt))
+            .map_err(|e| HarnessError::custom(std::io::Error::other(e.to_string())))
+    }
+
+    fn resolve_reply(
+        self,
+        rt: &AnvilRuntime,
+        id: &str,
+    ) -> std::result::Result<Option<String>, HarnessError> {
+        rt.store()
+            .resolve_reply_if(id, Some(&self.gate(rt)))
+            .map_err(|e| HarnessError::custom(std::io::Error::other(e.to_string())))
+    }
+
+    fn curate(self, rt: &AnvilRuntime, record: &InboxCurationRecordDto) -> Result<()> {
+        rt.store().upsert_curation_if(record, Some(&self.gate(rt)))
+    }
+
+    fn check_tool(self, rt: &AnvilRuntime) -> std::result::Result<(), HarnessError> {
+        self.valid(rt).then_some(()).ok_or_else(|| {
+            HarnessError::custom(std::io::Error::other(
+                "Inbox Steward pass lost write admission",
+            ))
+        })
+    }
+
+    fn check_pass(self, rt: &AnvilRuntime) -> Result<()> {
+        if self.valid(rt) {
+            return Ok(());
+        }
+        rt.inbox_steward().mark_running(false, None);
+        Err(RuntimeError::Internal(
+            "inbox steward pass discarded because runtime state epoch, leadership or pause changed"
+                .to_string(),
+        ))
+    }
+}
+
 /// Execute one complete Inbox Steward curation pass (0-LLM pre-gate + optional LLM pass).
 ///
 /// Accepts an optional explicit `model_override` so unit/integration tests can inject a
@@ -1394,11 +1455,29 @@ pub async fn run_inbox_steward_pass(
     urgent_answer: bool,
     model_override: Option<Arc<dyn Model>>,
 ) -> Result<InboxStewardStatusDto> {
+    run_steward_pass(
+        runtime,
+        trigger_reason,
+        force,
+        urgent_answer,
+        model_override,
+        false,
+    )
+    .await
+}
+
+async fn run_steward_pass(
+    runtime: &AnvilRuntime,
+    trigger_reason: &str,
+    force: bool,
+    urgent_answer: bool,
+    model_override: Option<Arc<dyn Model>>,
+    manual: bool,
+) -> Result<InboxStewardStatusDto> {
+    let generation = BackgroundFence::capture(runtime);
     let coordinator = runtime.inbox_steward();
     // M11: Serialize concurrent steward passes across loop ticks and manual invocations.
     let _pass_guard = coordinator.lock_pass().await;
-    let start_epoch = runtime.state_epoch();
-    let start_term = runtime.leadership().current_term();
     let cfg = coordinator.config();
     let now = Utc::now();
 
@@ -1407,14 +1486,17 @@ pub async fn run_inbox_steward_pass(
         .map(|m| m.name().to_string())
         .or_else(|| runtime.effective_building_model_name(SLOT_INBOX_STEWARD));
 
-    if !runtime.leadership().is_writable_leader() {
+    let Some(fence) = generation
+        .map(|generation| StewardFence { generation, manual })
+        .filter(|f| f.valid(runtime))
+    else {
         let active_count = runtime
             .store()
             .list_active_inbox_curations(now)
             .map(|v| v.len())
             .unwrap_or(0);
         return Ok(coordinator.status(active_count, resolved_model_name));
-    }
+    };
 
     if !cfg.enabled && !force {
         let active_count = runtime
@@ -1558,8 +1640,10 @@ pub async fn run_inbox_steward_pass(
         (HashMap::new(), 0, None)
     };
 
+    fence.check_pass(runtime)?;
     let res = run_steward_harness(
         runtime,
+        fence,
         model,
         &cfg,
         &raw_entries,
@@ -1578,16 +1662,7 @@ pub async fn run_inbox_steward_pass(
 
     // M11: Abort post-turn status/event writes if runtime reset, profile switch, or leadership
     // demotion occurred while the LLM pass was in flight.
-    if runtime.state_epoch() != start_epoch
-        || !runtime.leadership().is_writable_leader()
-        || runtime.leadership().current_term() != start_term
-    {
-        coordinator.mark_running(false, None);
-        return Err(RuntimeError::Internal(
-            "inbox steward pass discarded because runtime state epoch or leadership changed"
-                .to_string(),
-        ));
-    }
+    fence.check_pass(runtime)?;
 
     match res {
         Ok((pass_out, recorded_tools, prompt_preview)) => {
@@ -1610,6 +1685,7 @@ pub async fn run_inbox_steward_pass(
             } else {
                 state_fp
             };
+            fence.check_pass(runtime)?;
             coordinator.record_completed(
                 effective_fp,
                 pass_out.model.clone(),
@@ -1668,9 +1744,12 @@ pub async fn run_inbox_steward_pass(
                 failure_detail: None,
                 db_changes: Vec::new(),
             };
+            fence.check_pass(runtime)?;
             let _ = runtime.store().upsert_execution_span(&span);
+            fence.check_pass(runtime)?;
             let _ = runtime.emit_event(DaemonEvent::ExecutionSpanRecorded { span });
             if pass_out.input_tokens > 0 || pass_out.output_tokens > 0 {
+                fence.check_pass(runtime)?;
                 let _ = runtime.emit_event(DaemonEvent::LlmUsageRecorded {
                     call_id: span_id.clone(),
                     lane: "inbox_steward".to_string(),
@@ -1683,6 +1762,7 @@ pub async fn run_inbox_steward_pass(
                 });
             }
             if pass_out.mutations_applied > 0 || force {
+                fence.check_pass(runtime)?;
                 let _ = runtime.emit_event(DaemonEvent::InboxCurationUpdated {
                     active_curations: active_count,
                     last_run_at: finished_at,
@@ -1693,6 +1773,7 @@ pub async fn run_inbox_steward_pass(
         }
         Err(err) => {
             let err_msg = err.to_string();
+            fence.check_pass(runtime)?;
             coordinator.record_failed(err_msg.clone(), finished_at);
             let span = ExecutionSpanDto {
                 span_id,
@@ -1725,7 +1806,9 @@ pub async fn run_inbox_steward_pass(
                 failure_detail: Some(err_msg),
                 db_changes: Vec::new(),
             };
+            fence.check_pass(runtime)?;
             let _ = runtime.store().upsert_execution_span(&span);
+            fence.check_pass(runtime)?;
             let _ = runtime.emit_event(DaemonEvent::ExecutionSpanRecorded { span });
             Err(err)
         }
@@ -1860,6 +1943,7 @@ async fn run_system_one_inbox_pre_triage(
 #[allow(clippy::too_many_arguments)]
 async fn run_steward_harness(
     runtime: &AnvilRuntime,
+    fence: StewardFence,
     model: DynamicModel,
     cfg: &InboxStewardConfigDto,
     raw_entries: &[InboxEntryDto],
@@ -1964,6 +2048,7 @@ async fn run_steward_harness(
                 let rt = rt.clone();
                 let tname = tool_name.clone();
                 async move {
+                    fence.check_tool(&rt)?;
                     match rt
                         .invoke_attached_tool_for_entity("inbox_steward", None, &tname, args)
                         .await
@@ -2199,16 +2284,18 @@ async fn run_steward_harness(
                             qp.superseded_by = Some(keep_ref.clone());
                             qp.resolved_by = Some("inbox_steward".to_string());
                             qp.resolved_at = Some(now);
-                            let _ = rt.store().upsert_question_prompt(&qp, None);
+                            fence.update_prompt(&rt, &qp)?;
                             if let Ok(Some(mid)) = rt.store().find_message_id_for_prompt(pid)
-                                && let Ok(Some(pdest)) = rt.store().resolve_pending_reply(&mid)
+                                && let Some(pdest) = fence.resolve_reply(&rt, &mid)?
                             {
+                                fence.check_tool(&rt)?;
                                 let _ = rt.emit_event(DaemonEvent::PendingReplyResolved {
                                     message_id: mid,
                                     destination: pdest,
                                     resolved_by_seq: rt.head_cursor().seq + 1,
                                 });
                             }
+                            fence.check_tool(&rt)?;
                             let _ = rt.emit_event(DaemonEvent::QuestionPromptUpdated {
                                 destination: qp
                                     .destination
@@ -2217,7 +2304,8 @@ async fn run_steward_harness(
                                 prompt: qp,
                             });
                         } else if let Some(mid) = did.strip_prefix("pending_reply:") {
-                            if let Ok(Some(pdest)) = rt.store().resolve_pending_reply(mid) {
+                            if let Some(pdest) = fence.resolve_reply(&rt, mid)? {
+                                fence.check_tool(&rt)?;
                                 let _ = rt.emit_event(DaemonEvent::PendingReplyResolved {
                                     message_id: mid.to_string(),
                                     destination: pdest,
@@ -2232,7 +2320,8 @@ async fn run_steward_harness(
                                 qp.superseded_by = Some(keep_ref);
                                 qp.resolved_by = Some("inbox_steward".to_string());
                                 qp.resolved_at = Some(now);
-                                let _ = rt.store().upsert_question_prompt(&qp, None);
+                                fence.update_prompt(&rt, &qp)?;
+                                fence.check_tool(&rt)?;
                                 let _ = rt.emit_event(DaemonEvent::QuestionPromptUpdated {
                                     destination: qp
                                         .destination
@@ -2264,7 +2353,7 @@ async fn run_steward_harness(
                             created_at: now,
                             updated_at: now,
                         };
-                        if rt.store().upsert_inbox_curation(&rec).is_ok() {
+                        if fence.curate(&rt, &rec).is_ok() {
                             dropped_ok.push(did.clone());
                             muts.fetch_add(1, Ordering::SeqCst);
                         }
@@ -2306,7 +2395,7 @@ async fn run_steward_harness(
                             created_at: now,
                             updated_at: now,
                         };
-                        let _ = rt.store().upsert_inbox_curation(&keep_rec);
+                        let _ = fence.curate(&rt, &keep_rec);
                     }
 
                     Ok(ToolOutput::text(format!(
@@ -2401,16 +2490,18 @@ async fn run_steward_harness(
                         qp.superseded_by = Some(answer_ref.clone());
                         qp.resolved_by = Some("inbox_steward".to_string());
                         qp.resolved_at = Some(now);
-                        let _ = rt.store().upsert_question_prompt(&qp, None);
+                        fence.update_prompt(&rt, &qp)?;
                         if let Ok(Some(mid)) = rt.store().find_message_id_for_prompt(pid)
-                            && let Ok(Some(pdest)) = rt.store().resolve_pending_reply(&mid)
+                            && let Some(pdest) = fence.resolve_reply(&rt, &mid)?
                         {
+                            fence.check_tool(&rt)?;
                             let _ = rt.emit_event(DaemonEvent::PendingReplyResolved {
                                 message_id: mid,
                                 destination: pdest,
                                 resolved_by_seq: rt.head_cursor().seq + 1,
                             });
                         }
+                        fence.check_tool(&rt)?;
                         let _ = rt.emit_event(DaemonEvent::QuestionPromptUpdated {
                             destination: resolved_dest.clone(),
                             prompt: qp,
@@ -2424,13 +2515,14 @@ async fn run_steward_harness(
                         let paired_already_closed = paired_prompt
                             .as_ref()
                             .is_some_and(|qp| !qp.status.is_open());
-                        if let Ok(Some(dest)) = rt.store().resolve_pending_reply(mid) {
+                        if let Some(dest) = fence.resolve_reply(&rt, mid)? {
                             resolved_dest = dest.clone();
                             // Only treat as freshly closing an open prompt when no paired
                             // QuestionPrompt was already closed (avoids double-waking PM).
                             if !paired_already_closed {
                                 closed_open_prompt = true;
                             }
+                            fence.check_tool(&rt)?;
                             let _ = rt.emit_event(DaemonEvent::PendingReplyResolved {
                                 message_id: mid.to_string(),
                                 destination: dest,
@@ -2450,7 +2542,8 @@ async fn run_steward_harness(
                             qp.superseded_by = Some(answer_ref.clone());
                             qp.resolved_by = Some("inbox_steward".to_string());
                             qp.resolved_at = Some(now);
-                            let _ = rt.store().upsert_question_prompt(&qp, None);
+                            fence.update_prompt(&rt, &qp)?;
+                            fence.check_tool(&rt)?;
                             let _ = rt.emit_event(DaemonEvent::QuestionPromptUpdated {
                                 destination: resolved_dest.clone(),
                                 prompt: qp,
@@ -2472,6 +2565,7 @@ async fn run_steward_harness(
                     {
                         forwarded_to_pm = forward_auto_resolved_answer_to_pm(
                             &rt,
+                            fence,
                             pid_str,
                             &resolved_dest,
                             &resolved_title,
@@ -2502,8 +2596,7 @@ async fn run_steward_harness(
                         created_at: now,
                         updated_at: now,
                     };
-                    rt.store()
-                        .upsert_inbox_curation(&rec)
+                    fence.curate(&rt, &rec)
                         .map_err(|e| HarnessError::custom(std::io::Error::other(e.to_string())))?;
                     muts.fetch_add(1, Ordering::SeqCst);
                     Ok(ToolOutput::text(if forwarded_to_pm {
@@ -2647,7 +2740,7 @@ async fn run_steward_harness(
                             created_at: now,
                             updated_at: now,
                         };
-                        if let Err(error) = rt.store().upsert_inbox_curation(&rec) {
+                        if let Err(error) = fence.curate(&rt, &rec) {
                             return Ok(ToolOutput::error(format!("Could not bundle {}: {error}", entry.id)));
                         }
                         muts.fetch_add(1, Ordering::SeqCst);
@@ -2735,8 +2828,7 @@ async fn run_steward_harness(
                         created_at: now,
                         updated_at: now,
                     };
-                    rt.store()
-                        .upsert_inbox_curation(&rec)
+                    fence.curate(&rt, &rec)
                         .map_err(|e| HarnessError::custom(std::io::Error::other(e.to_string())))?;
                     muts.fetch_add(1, Ordering::SeqCst);
                     Ok(ToolOutput::text(format!("Updated presentation for {eid}.")))
@@ -2823,8 +2915,7 @@ async fn run_steward_harness(
                         created_at: now,
                         updated_at: now,
                     };
-                    rt.store()
-                        .upsert_inbox_curation(&rec)
+                    fence.curate(&rt, &rec)
                         .map_err(|e| HarnessError::custom(std::io::Error::other(e.to_string())))?;
                     muts.fetch_add(1, Ordering::SeqCst);
                     Ok(ToolOutput::text(format!("Snoozed/curated {eid}.")))
@@ -2880,11 +2971,12 @@ async fn run_steward_harness(
                             "GUARDRAIL BLOCKED: {pid}/{wid} has 0 verification evidence items — cannot auto-approve"
                         )));
                     }
-                    rt.acknowledge_work_review(
+                    fence.check_tool(&rt)?;
+                    rt.approve_work_review_if(
                         &pid,
                         &wid,
-                        true,
                         Some(format!("Auto-approved by Inbox Steward: {reason}")),
+                        || fence.valid(&rt),
                     )
                     .await
                     .map_err(|e| HarnessError::custom(std::io::Error::other(e.to_string())))?;
@@ -3161,7 +3253,8 @@ async fn run_steward_harness(
                         qp.status = QuestionPromptStatus::Superseded;
                         qp.resolved_by = Some("inbox_steward".to_string());
                         qp.resolved_at = Some(now);
-                        let _ = rt.store().upsert_question_prompt(&qp, None);
+                        fence.update_prompt(&rt, &qp)?;
+                        fence.check_tool(&rt)?;
                         let _ = rt.emit_event(DaemonEvent::QuestionPromptUpdated {
                             destination: qp
                                 .destination
@@ -3170,8 +3263,9 @@ async fn run_steward_harness(
                             prompt: qp,
                         });
                     } else if let Some(mid) = eid.strip_prefix("pending_reply:")
-                        && let Ok(Some(dest)) = rt.store().resolve_pending_reply(mid)
+                        && let Some(dest) = fence.resolve_reply(&rt, mid)?
                     {
+                        fence.check_tool(&rt)?;
                         let _ = rt.emit_event(DaemonEvent::PendingReplyResolved {
                             message_id: mid.to_string(),
                             destination: dest,
@@ -3200,8 +3294,7 @@ async fn run_steward_harness(
                         created_at: now,
                         updated_at: now,
                     };
-                    rt.store()
-                        .upsert_inbox_curation(&rec)
+                    fence.curate(&rt, &rec)
                         .map_err(|e| HarnessError::custom(std::io::Error::other(e.to_string())))?;
                     muts.fetch_add(1, Ordering::SeqCst);
                     Ok(ToolOutput::text(format!(
@@ -3316,8 +3409,7 @@ async fn run_steward_harness(
                         created_at: now,
                         updated_at: now,
                     };
-                    rt.store()
-                        .upsert_inbox_curation(&rec)
+                    fence.curate(&rt, &rec)
                         .map_err(|e| HarnessError::custom(std::io::Error::other(e.to_string())))?;
                     muts.fetch_add(1, Ordering::SeqCst);
                     Ok(ToolOutput::text(format!(
@@ -3432,13 +3524,25 @@ pub fn spawn_inbox_steward_loop(runtime: AnvilRuntime) -> tokio::task::JoinHandl
                 continue;
             }
 
-            let res =
-                run_inbox_steward_pass(&runtime, &reason, force, urgent_answer, None).await;
+            let res = run_steward_pass(
+                &runtime,
+                &reason,
+                force,
+                urgent_answer,
+                None,
+                !manual_waiters.is_empty(),
+            )
+            .await;
             // Steward curation just completed (or fast-skipped); evaluate mobile push alerts
             // against the clean, deduplicated Execution Inbox.
-            runtime
-                .inbox_push()
-                .notify_inbox_changed(format!("post_steward:{reason}"), true);
+            if res.is_ok()
+                && runtime.leadership().is_writable_leader()
+                && !runtime.is_globally_paused()
+            {
+                runtime
+                    .inbox_push()
+                    .notify_inbox_changed(format!("post_steward:{reason}"), true);
+            }
             for waiter in manual_waiters {
                 match &res {
                     Ok(st) => {
@@ -3477,6 +3581,7 @@ pub(crate) fn should_forward_auto_resolved_answer(
 
 async fn forward_auto_resolved_answer_to_pm(
     rt: &AnvilRuntime,
+    fence: StewardFence,
     project_id: &str,
     dest: &str,
     resolved_title: &str,
@@ -3540,6 +3645,9 @@ async fn forward_auto_resolved_answer_to_pm(
         global_context,
         project_context,
     };
+    if !fence.valid(rt) || rt.is_globally_paused() {
+        return false;
+    }
     rt.floor_tx()
         .send(ProjectFloorTrigger::UserDirective(Box::new(organize_req)))
         .is_ok()
@@ -3585,6 +3693,145 @@ mod tests {
             origin_voice_call_id: None,
             origin_voice_excerpt: None,
             product_spec_change: None,
+        }
+    }
+
+    #[test]
+    fn wi70_t17_admission_lost_during_write_rolls_back_before_commit() {
+        let store = crate::DaemonStore::open_in_memory().unwrap();
+        let original = make_prompt(QuestionPromptStatus::Pending, None);
+        store.upsert_question_prompt(&original, None).unwrap();
+        let mut changed = original.clone();
+        changed.status = QuestionPromptStatus::Superseded;
+        let calls = AtomicUsize::new(0);
+        let gate = |_: u64| calls.fetch_add(1, Ordering::SeqCst) == 0;
+        assert!(store.update_steward_prompt(&changed, &gate).is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let saved = store
+            .get_question_prompt(&original.prompt_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.status, QuestionPromptStatus::Pending);
+    }
+
+    struct BlockedSteward {
+        barrier: Arc<tokio::sync::Barrier>,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Model for BlockedSteward {
+        fn name(&self) -> &str {
+            "offline-steward"
+        }
+        async fn complete(
+            &self,
+            _: ModelRequest,
+            _: &RunContext,
+        ) -> harness::Result<ModelResponse> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.barrier.wait().await;
+                self.barrier.wait().await;
+                Ok(ModelResponse::tool_calls(
+                    "",
+                    vec![ToolCall::new(
+                        "dedup",
+                        "supersede_entries",
+                        json!({
+                            "keep_id": "question:keep", "drop_ids": ["question:drop"],
+                            "reason": "duplicate questions",
+                        }),
+                    )],
+                ))
+            } else {
+                Ok(ModelResponse::text("done"))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn wi70_t17_stale_steward_tools_cannot_mutate_inbox() {
+        for change in ["pause", "epoch", "term", "manual"] {
+            let dir = std::env::temp_dir().join(format!("steward-{}", Uuid::new_v4()));
+            let rt = AnvilRuntime::start(crate::AnvilRuntimeConfig {
+                data_dir: Some(dir.clone()),
+                enable_live_llm: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            for id in ["keep", "drop"] {
+                let mut prompt = make_prompt(QuestionPromptStatus::Pending, None);
+                prompt.prompt_id = id.into();
+                prompt.project_id = None;
+                prompt.answers.clear();
+                prompt.resolved_by = None;
+                prompt.topic_key = Some(format!("topic-{id}"));
+                rt.store()
+                    .upsert_question_prompt(&prompt, (id == "drop").then_some("linked"))
+                    .unwrap();
+            }
+            rt.store()
+                .upsert_pending_reply(&anvil_protocol::PendingReplyItem {
+                    seq: 1,
+                    message_id: "linked".into(),
+                    destination: "local_chat".into(),
+                    project_id: None,
+                    kind: "question".into(),
+                    title: None,
+                    content: "duplicate".into(),
+                    question: Some("duplicate?".into()),
+                    choices: vec![],
+                    question_prompt: rt.store().get_question_prompt("drop").unwrap(),
+                    created_at: Utc::now(),
+                    resolved: false,
+                })
+                .unwrap();
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+            let model = Arc::new(BlockedSteward {
+                barrier: barrier.clone(),
+                calls: AtomicUsize::new(0),
+            });
+            let worker = rt.clone();
+            let pass = tokio::spawn(async move {
+                run_steward_pass(&worker, "test", true, true, Some(model), change == "manual").await
+            });
+            tokio::time::timeout(Duration::from_secs(5), barrier.wait())
+                .await
+                .unwrap();
+            match change {
+                "term" => {
+                    rt.leadership().begin_election(rt.head_cursor());
+                }
+                "epoch" => {
+                    rt.store()
+                        .set_meta("runtime:state_epoch", &(rt.state_epoch() + 1).to_string())
+                        .unwrap();
+                }
+                _ => {
+                    rt.pause_all(None, None, false).await.unwrap();
+                }
+            }
+            barrier.wait().await;
+            let result = pass.await.unwrap();
+            let allowed = change == "manual";
+            assert_eq!(result.is_ok(), allowed, "{change}: {result:?}");
+            let prompt = rt.store().get_question_prompt("drop").unwrap().unwrap();
+            assert_eq!(
+                prompt.status == QuestionPromptStatus::Pending,
+                !allowed,
+                "{change}"
+            );
+            assert_eq!(
+                rt.store().list_pending_replies(None).unwrap().is_empty(),
+                allowed
+            );
+            assert_eq!(
+                rt.store().list_all_inbox_curations().unwrap().is_empty(),
+                !allowed
+            );
+            rt.shutdown().await;
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
 

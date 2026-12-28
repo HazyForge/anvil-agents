@@ -1275,6 +1275,55 @@ impl ProjectStore for SqliteProjectStore {
         .await
     }
 
+    async fn advance_scheduled_task(
+        &self,
+        expected: &ScheduledTask,
+        next: &ScheduledTask,
+        admitted: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<bool> {
+        let expected = expected.clone();
+        let next = next.clone();
+        self.with_conn(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
+            let raw: Option<String> = tx
+                .query_row(
+                    "SELECT task_json FROM scheduled_tasks WHERE id = ?1",
+                    [&expected.id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            let Some(raw) = raw else {
+                return Ok(false);
+            };
+            if expected.id != next.id
+                || expected.project_id != next.project_id
+                || deserialize_scheduled_task_json(&raw)? != expected
+                || !admitted()
+            {
+                return Ok(false);
+            }
+            let updated = tx
+                .execute(
+                    "UPDATE scheduled_tasks SET task_json = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![
+                        serde_json::to_string(&next)?,
+                        format_ts(&next.updated_at),
+                        &next.id
+                    ],
+                )
+                .map_err(sqlite_err)?;
+            if updated != 1 || !admitted() {
+                return Ok(false);
+            }
+            tx.commit().map_err(sqlite_err)?;
+            Ok(true)
+        })
+        .await
+    }
+
     async fn get_scheduled_task(&self, task_id: &str) -> Result<Option<ScheduledTask>> {
         let tid = task_id.to_string();
         self.with_conn(move |conn| {
@@ -3497,5 +3546,89 @@ mod tests {
             err.to_string().contains("corrupt projects.properties_json"),
             "M8: upsert_lease_returning_displaced must fail closed on corrupt properties_json, got: {err}"
         );
+    }
+}
+
+#[cfg(test)]
+pub(super) mod schedule_tests {
+    use super::*;
+    use crate::ScheduleTarget;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    pub(crate) fn schedules() -> [ScheduledTask; 2] {
+        let target = ScheduleTarget::RunSystemOps { target_node: None };
+        [
+            ScheduledTask::new_interval("*", "interval", "test", 60, target.clone()),
+            ScheduledTask::new_one_shot("*", "one-shot", "test", 60, target),
+        ]
+    }
+
+    // Exercise the same storage failure, late admission veto, success and
+    // stale revision scenarios against both real database engines.
+    pub(crate) async fn check(store: &dyn ProjectStore, task: &ScheduledTask, fault: bool) {
+        let mut next = task.clone();
+        next.advance_after_fire(Utc::now());
+        let side_effects = AtomicUsize::new(0);
+        let dispatch = |result: Result<bool>| {
+            if matches!(result, Ok(true)) {
+                side_effects.fetch_add(1, Ordering::SeqCst);
+            }
+            result
+        };
+        if fault {
+            store.upsert_scheduled_task(task).await.unwrap();
+            assert!(
+                dispatch(
+                    store
+                        .advance_scheduled_task(task, &next, Arc::new(|| true))
+                        .await
+                )
+                .is_err()
+            );
+        } else {
+            let checks = AtomicUsize::new(0);
+            let admit = Arc::new(move || checks.fetch_add(1, Ordering::SeqCst) == 0);
+            assert!(!dispatch(store.advance_scheduled_task(task, &next, admit).await).unwrap());
+        }
+        assert_eq!(side_effects.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            store.get_scheduled_task(&task.id).await.unwrap().as_ref(),
+            Some(task)
+        );
+        if !fault {
+            for expected in [true, false] {
+                assert_eq!(
+                    dispatch(
+                        store
+                            .advance_scheduled_task(task, &next, Arc::new(|| true))
+                            .await
+                    )
+                    .unwrap(),
+                    expected
+                );
+            }
+            assert_eq!(side_effects.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn wi70_t11_sqlite_advancement_fault_and_restart() {
+        let path = std::env::temp_dir().join(format!("schedule-{}.db", uuid::Uuid::new_v4()));
+        let tasks = schedules();
+        let store = SqliteProjectStore::open(&path).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TRIGGER deny BEFORE UPDATE ON scheduled_tasks BEGIN SELECT RAISE(ABORT, 'blocked'); END;").unwrap();
+        for task in &tasks {
+            check(&store, task, true).await;
+        }
+        drop(store);
+        conn.execute_batch("DROP TRIGGER deny").unwrap();
+        drop(conn);
+        let store = SqliteProjectStore::open(&path).unwrap();
+        for task in &tasks {
+            check(&store, task, false).await;
+        }
+        drop(store);
+        std::fs::remove_file(path).unwrap();
     }
 }

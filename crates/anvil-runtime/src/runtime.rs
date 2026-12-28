@@ -350,6 +350,46 @@ impl Drop for InFlightIdemGuard {
     }
 }
 
+/// A pass must retain its original term and runtime generation across awaits.
+/// Reading a missing epoch on a new store means generation zero. A failed or
+/// malformed read is never permission to write.
+#[derive(Clone, Copy)]
+pub(crate) struct BackgroundFence {
+    term: u64,
+    epoch: u64,
+}
+
+impl BackgroundFence {
+    pub(crate) fn capture(rt: &AnvilRuntime) -> Option<Self> {
+        let term = rt.leadership.current_term();
+        let epoch = Self::epoch(rt)?;
+        rt.leadership
+            .is_writable_leader()
+            .then_some(Self { term, epoch })
+    }
+
+    fn epoch(rt: &AnvilRuntime) -> Option<u64> {
+        match rt.daemon_store.get_meta("runtime:state_epoch").ok()? {
+            Some(value) => value.parse().ok(),
+            None => Some(0),
+        }
+    }
+
+    pub(crate) fn valid(self, rt: &AnvilRuntime) -> bool {
+        Self::epoch(rt).is_some_and(|epoch| self.valid_at(rt, epoch))
+    }
+
+    pub(crate) fn valid_at(self, rt: &AnvilRuntime, epoch: u64) -> bool {
+        self.epoch == epoch
+            && rt.leadership.is_writable_leader()
+            && rt.leadership.current_term() == self.term
+    }
+
+    fn admits_schedule(self, rt: &AnvilRuntime) -> bool {
+        self.valid(rt) && !rt.is_globally_paused() && !rt.is_draining_for_update()
+    }
+}
+
 /// Ref-counted single-flight tracker for scheduled tasks with RAII `Drop` release so early
 /// `continue` branches (`!is_writable_leader`, `HostOffline`, `builder_paused`) or task panics
 /// never permanently leak an in-flight schedule key, while preserving durable `OneShot`
@@ -357,21 +397,39 @@ impl Drop for InFlightIdemGuard {
 #[derive(Clone, Default)]
 struct ScheduleInFlightTracker {
     counts: Arc<std::sync::Mutex<HashMap<String, usize>>>,
-    daemon_store: Option<Arc<DaemonStore>>,
-    registry: Arc<std::sync::RwLock<Option<ProjectRegistry>>>,
+    pending: Arc<std::sync::Mutex<HashMap<String, ScheduleTicket>>>,
+}
+
+#[derive(Clone)]
+struct ScheduleTicket {
+    fence: BackgroundFence,
+    since: Option<chrono::DateTime<Utc>>,
+    failed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ScheduleTicket {
+    fn new(fence: BackgroundFence, task: &ScheduledTask) -> Self {
+        Self {
+            fence,
+            since: task.in_flight_since,
+            failed: Default::default(),
+        }
+    }
 }
 
 impl ScheduleInFlightTracker {
-    fn with_store(store: Arc<DaemonStore>) -> Self {
-        Self {
-            counts: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            daemon_store: Some(store),
-            registry: Arc::new(std::sync::RwLock::new(None)),
-        }
+    fn enqueue(&self, id: &str, ticket: &ScheduleTicket) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.into(), ticket.clone());
     }
 
-    fn set_registry(&self, registry: ProjectRegistry) {
-        *self.registry.write().unwrap_or_else(|e| e.into_inner()) = Some(registry);
+    fn dequeue(&self, id: &str) -> Option<ScheduleTicket> {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id)
     }
 
     fn enter(&self, key: &str) {
@@ -379,42 +437,16 @@ impl ScheduleInFlightTracker {
         *guard.entry(key.to_string()).or_insert(0) += 1;
     }
 
-    fn leave_with_durable_clear(&self, key: &str, clear_durable: bool) {
-        let drained_task_id = {
-            let mut guard = self.counts.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(count) = guard.get_mut(key) {
-                if *count <= 1 {
-                    guard.remove(key);
-                } else {
-                    *count -= 1;
-                }
-            }
-            if clear_durable {
-                key.split_once("::").and_then(|(task_id, _)| {
-                    let prefix = format!("{task_id}::");
-                    let still_running = guard.keys().any(|k| k.starts_with(&prefix));
-                    (!still_running).then(|| task_id.to_string())
-                })
-            } else {
-                None
-            }
-        };
-        if let Some(task_id) = drained_task_id {
-            if let Some(store) = self.daemon_store.as_ref() {
-                clear_in_flight_one_shot_marker(store, &task_id);
-            }
-            if let Some(reg) = self
-                .registry
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-                && let Ok(handle) = tokio::runtime::Handle::try_current()
-            {
-                handle.spawn(async move {
-                    clear_replicated_one_shot_in_flight(&reg, &task_id).await;
-                });
-            }
+    fn leave(&self, key: &str) -> Option<String> {
+        let mut guard = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        let count = guard.get_mut(key)?;
+        *count -= 1;
+        if *count == 0 {
+            guard.remove(key);
         }
+        let (id, _) = key.split_once("::")?;
+        let prefix = format!("{id}::");
+        (!guard.keys().any(|k| k.starts_with(&prefix))).then(|| id.to_string())
     }
 
     fn contains(&self, key: &str) -> bool {
@@ -434,6 +466,10 @@ impl ScheduleInFlightTracker {
     }
 
     fn clear(&self) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.counts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -444,6 +480,7 @@ impl ScheduleInFlightTracker {
         self.enter(&key);
         ScheduleInFlightGuard {
             tracker: self.clone(),
+            completion: None,
             key,
             clear_durable_on_drop: true,
         }
@@ -456,6 +493,7 @@ impl ScheduleInFlightTracker {
     fn adopt(&self, key: String) -> ScheduleInFlightGuard {
         ScheduleInFlightGuard {
             tracker: self.clone(),
+            completion: None,
             key,
             clear_durable_on_drop: false,
         }
@@ -464,11 +502,24 @@ impl ScheduleInFlightTracker {
 
 struct ScheduleInFlightGuard {
     tracker: ScheduleInFlightTracker,
+    completion: Option<(AnvilRuntime, ScheduleTicket)>,
     key: String,
     clear_durable_on_drop: bool,
 }
 
 impl ScheduleInFlightGuard {
+    fn bind(mut self, rt: &AnvilRuntime, ticket: ScheduleTicket) -> Self {
+        self.completion = Some((rt.clone(), ticket));
+        self.clear_durable_on_drop = false;
+        self
+    }
+
+    fn admitted(&self) -> bool {
+        self.completion
+            .as_ref()
+            .is_some_and(|(rt, ticket)| ticket.fence.admits_schedule(rt))
+    }
+
     fn mark_executed(&mut self) {
         self.clear_durable_on_drop = true;
     }
@@ -476,8 +527,25 @@ impl ScheduleInFlightGuard {
 
 impl Drop for ScheduleInFlightGuard {
     fn drop(&mut self) {
-        self.tracker
-            .leave_with_durable_clear(&self.key, self.clear_durable_on_drop);
+        // A sibling that returns early must veto cleanup even when the last
+        // sibling finishes successfully.
+        if !self.clear_durable_on_drop
+            && let Some((_, ticket)) = &self.completion
+        {
+            ticket
+                .failed
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(id) = self.tracker.leave(&self.key)
+            && let Some((rt, ticket)) = self.completion.take()
+            && ticket.since.is_some()
+            && !ticket.failed.load(std::sync::atomic::Ordering::Acquire)
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(async move {
+                rt.complete_one_shot(&id, &ticket).await;
+            });
+        }
     }
 }
 
@@ -622,6 +690,8 @@ pub struct AnvilRuntime {
     /// Fast-path flag avoiding 1s SQLite scans across all projects when 0 Agent Hall profiles use legacy `AgentTrigger::Timer`.
     has_timer_profiles: Arc<std::sync::atomic::AtomicBool>,
     in_flight_schedules: ScheduleInFlightTracker,
+    #[cfg(test)]
+    before_scheduled_ops: Option<Arc<tokio::sync::Barrier>>,
     /// Local in-memory set of `GoalDispatch` IDs currently executing on this node (`C5`).
     in_flight_goal_dispatches: Arc<std::sync::Mutex<HashSet<String>>>,
     in_flight_specialist_deliveries:
@@ -1137,11 +1207,9 @@ impl AnvilRuntime {
                 &daemon_store,
             ))),
             has_timer_profiles: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            in_flight_schedules: {
-                let tracker = ScheduleInFlightTracker::with_store(Arc::clone(&daemon_store));
-                tracker.set_registry(registry.clone());
-                tracker
-            },
+            in_flight_schedules: ScheduleInFlightTracker::default(),
+            #[cfg(test)]
+            before_scheduled_ops: None,
             in_flight_goal_dispatches: Arc::new(std::sync::Mutex::new(HashSet::new())),
             in_flight_specialist_deliveries: Arc::new(std::sync::Mutex::new(HashMap::new())),
             chat_activity_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
@@ -3345,7 +3413,6 @@ impl AnvilRuntime {
                         g.floor_tx = ftx;
                         g.agent_wake_tx = atx;
                     }
-                    self.in_flight_schedules.set_registry(fallback_reg);
                     self.spawn_background_loops(
                         rb_burst_rx,
                         frx,
@@ -3371,7 +3438,6 @@ impl AnvilRuntime {
             g.floor_tx = floor_tx;
             g.agent_wake_tx = agent_wake_tx;
         }
-        self.in_flight_schedules.set_registry(registry);
 
         {
             self.review_drains.clear().await;
@@ -4378,7 +4444,6 @@ impl AnvilRuntime {
             g.burst_config = next_burst.clone();
             g.checkpoint_interval_secs = next_chk;
         }
-        self.in_flight_schedules.set_registry(registry);
 
         self.review_drains.clear().await;
         self.stack_drained_watermarks.lock().await.clear();
@@ -14533,6 +14598,10 @@ impl AnvilRuntime {
         if !self.leadership.is_leader_for_takeover_reconciliation() {
             return 0;
         }
+        let Some(epoch) = BackgroundFence::epoch(self) else {
+            return 0;
+        };
+        let term = self.leadership.current_term();
         let takeover_cutoff = self
             .leadership
             .elected_at()
@@ -14557,7 +14626,6 @@ impl AnvilRuntime {
             if fired_at > takeover_cutoff || self.in_flight_schedules.has_task_in_flight(&task_id) {
                 continue;
             }
-            clear_in_flight_one_shot_marker(&self.daemon_store, &task_id);
             if !candidate_tasks.contains_key(&task_id)
                 && let Ok(Some(task)) = self.registry().get_scheduled_task(&task_id).await
                 && matches!(task.schedule, ScheduleKind::OneShot { .. })
@@ -14569,16 +14637,22 @@ impl AnvilRuntime {
 
         let mut recovered = 0usize;
         for (_, mut task) in candidate_tasks {
-            clear_in_flight_one_shot_marker(&self.daemon_store, &task.id);
+            let expected = task.clone();
             task.enabled = true;
             task.in_flight_since = None;
             task.updated_at = Utc::now();
+            let rt = self.clone();
             if self
                 .registry()
-                .upsert_scheduled_task_with_action(task, "recovered_restart")
+                .advance_scheduled_task(&expected, &task, "recovered_restart", move || {
+                    BackgroundFence::epoch(&rt) == Some(epoch)
+                        && rt.leadership.is_leader_for_takeover_reconciliation()
+                        && rt.leadership.current_term() == term
+                })
                 .await
                 .is_ok()
             {
+                clear_in_flight_one_shot_marker(&self.daemon_store, &task.id);
                 recovered += 1;
             }
         }
@@ -23007,12 +23081,14 @@ impl AnvilRuntime {
             let ev_tx = floor_events_tx.clone();
             tasks.push(tokio::spawn(async move {
                 while let Some(wake_req) = agent_wake_rx.recv().await {
-                    let mut _sched_guard = (wake_req.source_kind == "scheduler").then(|| {
-                        rt.in_flight_schedules.adopt(schedule_in_flight_key(
-                            &wake_req.source_id,
-                            &wake_req.project_id,
-                        ))
-                    });
+                    let ticket = rt.in_flight_schedules.dequeue(&wake_req.wake_id);
+                    let mut _sched_guard = if wake_req.source_kind == "scheduler" {
+                        let guard = rt.in_flight_schedules.adopt(schedule_in_flight_key(&wake_req.source_id, &wake_req.project_id));
+                        let Some(ticket) = ticket.clone() else { continue; };
+                        Some(guard.bind(&rt, ticket))
+                    } else { None };
+                    let wake_fence = ticket.map(|t| t.fence);
+                    if wake_fence.is_some_and(|f| !f.admits_schedule(&rt)) { continue; }
                     let _goal_dispatch_guard = (wake_req.source_kind
                         == ProjectSignalSourceKind::QuotaStrategist.as_str())
                     .then(|| rt.adopt_local_goal_dispatch_in_flight(wake_req.source_id.clone()));
@@ -23134,8 +23210,10 @@ impl AnvilRuntime {
                                     history_tail: Vec::new(),
                                     global_context: scoped_context,
                                 };
+                                if wake_fence.is_some_and(|f| !f.admits_schedule(&rt)) { return; }
                                 match trier_agent.handle(req, Some(&ev_tx)).await {
                                     Ok(out) => {
+                                        if let Some(guard) = _sched_guard.as_mut() && guard.admitted() { guard.mark_executed(); }
                                         let summary_for_quota = out.content.clone();
                                         if let Some(ref did) = quota_dispatch_id {
                                             let qa_succeeded =
@@ -23285,6 +23363,7 @@ impl AnvilRuntime {
                                 model_override: explicit_m,
                                 delivery_mode: "async_packet".to_string(),
                             };
+                            if wake_fence.is_some_and(|f| !f.admits_schedule(&rt)) { return; }
                             match crate::artifact_producer::run_artifact_producer_once(
                                 rt.clone(),
                                 rt.ai_components.building_models.clone(),
@@ -23297,6 +23376,7 @@ impl AnvilRuntime {
                             .await
                             {
                                 Ok(rep) => {
+                                    if let Some(guard) = _sched_guard.as_mut() && guard.admitted() { guard.mark_executed(); }
                                     if let Some(ref did) = quota_dispatch_id {
                                         let ok = rep.status == "delivered";
                                         let label = if ok {
@@ -23347,9 +23427,11 @@ impl AnvilRuntime {
                         let wake_id_for_err = wake_req.wake_id.clone();
                         let profile_id_for_err = wake_req.profile_id.clone();
                         let source_label_for_err = wake_req.source_label.clone();
+                        if wake_fence.is_some_and(|f| !f.admits_schedule(&rt)) { return; }
                         let outcome = org
                             .wake_shared_agent_outcome(wake_req, &rt.registry(), &ev_tx)
                             .await;
+                        let succeeded = outcome.is_ok();
                         match outcome {
                             Ok(anvil_categorizer::WakeOutcome::Packet(mut agent_msg)) => {
                                 agent_msg.signal_id = agent_msg.signal_id.trim().to_owned();
@@ -23450,6 +23532,7 @@ impl AnvilRuntime {
                         }
                         if rt.leadership.is_writable_leader()
                             && rt.leadership.current_term() == wake_term
+                            && succeeded
                             && let Some(guard) = _sched_guard.as_mut()
                         {
                             guard.mark_executed();
@@ -23481,10 +23564,10 @@ impl AnvilRuntime {
                         ProjectFloorTrigger::InternalSignal { signal, .. }
                             if signal.source_kind == ProjectSignalSourceKind::Scheduler =>
                         {
-                            Some(
-                                rt.in_flight_schedules
-                                    .adopt(schedule_in_flight_key(&signal.source_id, &pid)),
-                            )
+                            let guard = rt.in_flight_schedules.adopt(schedule_in_flight_key(&signal.source_id, &pid));
+                            let Some(ticket) = rt.in_flight_schedules.dequeue(&signal.signal_id) else { continue; };
+                            if !ticket.fence.admits_schedule(&rt) { continue; }
+                            Some(guard.bind(&rt, ticket))
                         }
                         _ => None,
                     };
@@ -23709,11 +23792,13 @@ impl AnvilRuntime {
                         let mut _sched_guard = _sched_guard;
                         let _goal_dispatch_guard = _goal_dispatch_guard;
                         let _specialist_guard = specialist_guard;
+                        if _sched_guard.as_ref().is_some_and(|g| !g.admitted()) { return; }
                         let outcome = org_clone
                             .handle_trigger(trigger, &reg_clone, &ev_tx_clone)
                             .await;
                         if rt_after.leadership.is_writable_leader()
                             && rt_after.leadership.current_term() == turn_term
+                            && outcome.is_ok()
                             && let Some(guard) = _sched_guard.as_mut()
                         {
                             guard.mark_executed();
@@ -25190,12 +25275,15 @@ impl AnvilRuntime {
                     {
                         continue;
                     }
+                    let Some(fence) = BackgroundFence::capture(&rt) else { continue; };
                     let now_utc = Utc::now();
                     if let Ok(scheduled) = rt.registry().list_scheduled_tasks(None).await {
                         for mut task in scheduled {
                             if !task.is_due(now_utc) {
                                 continue;
                             }
+                            if !fence.admits_schedule(&rt) { break; }
+                            let expected = task.clone();
                             let Ok(_admission) = rt.workers().try_admit_local_workload(
                                 anvil_workers::AdmittedWorkloadCategory::ScheduledTask,
                             ) else {
@@ -25211,49 +25299,28 @@ impl AnvilRuntime {
                                     && rt.in_flight_schedules.contains(&ops_key)
                                 {
                                     task.advance_after_skip(now_utc);
-                                    let _ = rt
-                                        .registry()
-                                        .upsert_scheduled_task_with_action(
-                                            task,
-                                            "skipped_in_flight",
-                                        )
-                                        .await;
+                                    rt.advance_schedule(&expected, &task, "skipped_in_flight", fence).await.ok();
                                     continue;
                                 }
-                                let reason = match task.schedule {
-                                    ScheduleKind::OneShot { .. } => {
-                                        task.in_flight_since = Some(now_utc);
-                                        record_in_flight_one_shot_marker(
-                                            &rt.daemon_store,
-                                            &task.id,
-                                            now_utc,
-                                        );
-                                        "scheduled_one_shot".to_string()
+                                let reason = schedule_fire_reason(&task);
+                                if rt.fire_schedule(&expected, &mut task, now_utc, fence).await.is_ok() {
+                                    if let Err(err) = rt.dispatch_scheduled_system_ops_task(&task, &reason, fence).await {
+                                        tracing::warn!(%err, task_id = %task.id, "scheduled ops admission lost");
                                     }
-                                    ScheduleKind::Interval { interval_secs, .. } => {
-                                        format!("scheduled_interval:{interval_secs}s")
-                                    }
-                                };
-                                task.advance_after_fire(now_utc);
-                                let _ = rt.registry().upsert_scheduled_task(task.clone()).await;
-                                let _ = rt
-                                    .dispatch_scheduled_system_ops_task(&task, &reason)
-                                    .await;
+                                }
                                 continue;
                             }
                             let target_projects = rt.resolve_schedule_target_projects(&task).await;
                             if target_projects.is_empty() {
                                 if is_interval && task.is_global() {
                                     task.advance_after_skip(now_utc);
-                                    let _ = rt
-                                        .registry()
-                                        .upsert_scheduled_task_with_action(task, "skipped_unchanged")
-                                        .await;
+                                    rt.advance_schedule(&expected, &task, "skipped_unchanged", fence).await.ok();
                                 }
                                 continue;
                             }
 
                             let mut to_dispatch: Vec<ProjectId> = Vec::new();
+                            let mut fingerprints = Vec::new();
                             let mut any_in_flight = false;
                             for target_pid in target_projects {
                                 if is_interval {
@@ -25276,7 +25343,7 @@ impl AnvilRuntime {
                                         {
                                             continue;
                                         }
-                                        task.set_fingerprint_for(target_pid.as_str(), fp);
+                                        fingerprints.push((target_pid.clone(), fp));
                                     }
                                 }
                                 to_dispatch.push(target_pid);
@@ -25290,54 +25357,26 @@ impl AnvilRuntime {
                                     } else {
                                         "skipped_unchanged"
                                     };
-                                    let _ = rt
-                                        .registry()
-                                        .upsert_scheduled_task_with_action(task, skip_action)
-                                        .await;
+                                    rt.advance_schedule(&expected, &task, skip_action, fence).await.ok();
                                 }
                                 continue;
                             }
 
-                            let is_one_shot_async = matches!(task.schedule, ScheduleKind::OneShot { .. })
-                                && !matches!(task.target, ScheduleTarget::AskProjectQuestion { .. });
-                            let reason = match task.schedule {
-                                ScheduleKind::OneShot { .. } => "scheduled_one_shot".to_string(),
-                                ScheduleKind::Interval { interval_secs, .. } => {
-                                    format!("scheduled_interval:{interval_secs}s")
-                                }
-                            };
-                            if is_one_shot_async {
-                                task.in_flight_since = Some(now_utc);
-                                record_in_flight_one_shot_marker(
-                                    &rt.daemon_store,
-                                    &task.id,
-                                    now_utc,
-                                );
+                            let reason = schedule_fire_reason(&task);
+                            if rt.fire_schedule(&expected, &mut task, now_utc, fence).await.is_err() {
+                                continue;
                             }
-                            task.advance_after_fire(now_utc);
-                            let _ = rt.registry().upsert_scheduled_task(task.clone()).await;
-                            // M5: Pre-enter ALL target keys before multi-project fanout so an
-                            // early project finishing cannot prematurely clear the shared
-                            // `OneShot` in-flight marker before sibling targets are enqueued.
-                            let pre_enter_keys = matches!(
-                                task.target,
-                                ScheduleTarget::RunAgent { .. } | ScheduleTarget::PingProject
-                            );
-                            if pre_enter_keys {
-                                for target_pid in &to_dispatch {
-                                    let key = schedule_in_flight_key(&task.id, target_pid);
-                                    rt.in_flight_schedules.enter(&key);
-                                }
+                            if let Err(err) = rt.dispatch_scheduled_projects(&task, &to_dispatch, &reason, fence).await {
+                                tracing::warn!(%err, task_id = %task.id, "scheduled dispatch incomplete");
+                                continue;
                             }
-                            for target_pid in to_dispatch {
-                                let _ = rt
-                                    .dispatch_scheduled_task_for_project_inner(
-                                        &task,
-                                        &target_pid,
-                                        &reason,
-                                        pre_enter_keys,
-                                    )
-                                    .await;
+                            // A failed send must not suppress the next retry as unchanged.
+                            if !fingerprints.is_empty() {
+                                let mut fired = task.clone();
+                                for (pid, fp) in fingerprints {
+                                    fired.set_fingerprint_for(pid.as_str(), fp);
+                                }
+                                let _ = rt.advance_schedule(&task, &fired, "upserted", fence).await;
                             }
                         }
                     }
@@ -25354,7 +25393,6 @@ impl AnvilRuntime {
                         continue;
                     };
                     let mut saw_any_timer = false;
-                    let mut timer_map_changed = false;
                     for proj in projects {
                         if proj.properties.builder_paused {
                             continue;
@@ -25368,25 +25406,21 @@ impl AnvilRuntime {
                             };
                             saw_any_timer = true;
                             let key = (proj.id.clone(), profile.id.clone());
-                            let due = {
-                                let mut map = rt.timer_last_fired.lock().await;
-                                match map.get(&key) {
-                                    None => {
-                                        map.insert(key.clone(), now_utc);
-                                        timer_map_changed = true;
-                                        false
-                                    }
-                                    Some(prev)
-                                        if now_utc.signed_duration_since(*prev).num_seconds()
-                                            >= interval_secs as i64 =>
-                                    {
-                                        map.insert(key.clone(), now_utc);
-                                        timer_map_changed = true;
-                                        true
-                                    }
-                                    Some(_) => false,
-                                }
-                            };
+                            let mut map = rt.timer_last_fired.lock().await;
+                            let previous = map.get(&key).copied();
+                            if previous.is_some_and(|prev| now_utc.signed_duration_since(prev).num_seconds() < interval_secs as i64) {
+                                continue;
+                            }
+                            let due = previous.is_some();
+                            if !fence.admits_schedule(&rt) { break; }
+                            let mut next = map.clone();
+                            next.insert(key.clone(), now_utc);
+                            if let Err(err) = save_persisted_agent_timer_last_fired(&rt.daemon_store, &next) {
+                                tracing::warn!(%err, "failed to advance agent timer");
+                                continue;
+                            }
+                            *map = next;
+                            drop(map);
                             if !due {
                                 continue;
                             }
@@ -25398,11 +25432,12 @@ impl AnvilRuntime {
                                 .into_iter()
                                 .map(|w| w.id.to_string())
                                 .collect();
-                            let _ = rt.agent_wake_tx().send(AgentWakeRequest {
-                                wake_id: format!(
-                                    "wake-tmr-{}",
-                                    &uuid::Uuid::new_v4().simple().to_string()[..8]
-                                ),
+                            if !fence.admits_schedule(&rt) { break; }
+                            let wake_id = format!("wake-tmr-{}", uuid::Uuid::new_v4().simple());
+                            let ticket = ScheduleTicket { fence, since: None, failed: Default::default() };
+                            rt.in_flight_schedules.enqueue(&wake_id, &ticket);
+                            if rt.agent_wake_tx().send(AgentWakeRequest {
+                                wake_id: wake_id.clone(),
                                 source_kind: "timer".to_string(),
                                 source_id: profile.id.clone(),
                                 source_label: profile.name.clone(),
@@ -25424,12 +25459,11 @@ impl AnvilRuntime {
                                 target_url: None,
                                 launch_hint: None,
                                 target_node: None,
-                            });
+                            }).is_err() {
+                                rt.in_flight_schedules.dequeue(&wake_id);
+                                tracing::warn!("scheduled timer queue closed");
+                            }
                         }
-                    }
-                    if timer_map_changed {
-                        let snapshot = rt.timer_last_fired.lock().await.clone();
-                        save_persisted_agent_timer_last_fired(&rt.daemon_store, &snapshot);
                     }
                     if !saw_any_timer {
                         rt.has_timer_profiles
@@ -27353,7 +27387,9 @@ impl AnvilRuntime {
                 "daemon is globally paused; resume all before firing scheduled tasks".to_string(),
             );
         }
-        let _admission = self.workers()
+        let fence = BackgroundFence::capture(self).ok_or("scheduler needs a writable leader")?;
+        let _admission = self
+            .workers()
             .try_admit_local_workload(anvil_workers::AdmittedWorkloadCategory::ScheduledTask)
             .map_err(|err| err.to_string())?;
         let Some(mut task) = self
@@ -27364,21 +27400,14 @@ impl AnvilRuntime {
         else {
             return Err(format!("scheduled task `{task_id}` not found"));
         };
+        let expected = task.clone();
         if task.is_system_ops() {
-            let now = Utc::now();
-            if matches!(task.schedule, ScheduleKind::OneShot { .. }) {
-                task.in_flight_since = Some(now);
-                record_in_flight_one_shot_marker(&self.daemon_store, &task.id, now);
-            }
-            task.advance_after_fire(now);
-            let saved = self
-                .registry()
-                .upsert_scheduled_task(task.clone())
-                .await
-                .map_err(|e| e.to_string())?;
+            self.fire_schedule(&expected, &mut task, Utc::now(), fence)
+                .await?;
+            let saved = task;
             let run_id = self
-                .dispatch_scheduled_system_ops_task(&saved, trigger_reason)
-                .await;
+                .dispatch_scheduled_system_ops_task(&saved, trigger_reason, fence)
+                .await?;
             let target_label = match &saved.target {
                 ScheduleTarget::RunSystemOps {
                     target_node: Some(n),
@@ -27395,44 +27424,117 @@ impl AnvilRuntime {
                 format!("target project `{}` is paused or not found", task.project_id)
             });
         }
-        let now = Utc::now();
-        let is_one_shot_async = matches!(task.schedule, ScheduleKind::OneShot { .. })
-            && !matches!(task.target, ScheduleTarget::AskProjectQuestion { .. });
-        if is_one_shot_async {
+        self.fire_schedule(&expected, &mut task, Utc::now(), fence)
+            .await?;
+        let signals = self
+            .dispatch_scheduled_projects(&task, &target_projects, trigger_reason, fence)
+            .await?;
+        Ok((
+            task,
+            target_projects.iter().map(ToString::to_string).collect(),
+            signals,
+        ))
+    }
+
+    async fn advance_schedule(
+        &self,
+        expected: &ScheduledTask,
+        next: &ScheduledTask,
+        action: &str,
+        fence: BackgroundFence,
+    ) -> std::result::Result<(), String> {
+        let rt = self.clone();
+        self.registry()
+            .advance_scheduled_task(expected, next, action, move || fence.admits_schedule(&rt))
+            .await
+            .map_err(|err| {
+                tracing::warn!(%err, task_id = %expected.id, action, "schedule transition refused");
+                err.to_string()
+            })
+    }
+
+    async fn fire_schedule(
+        &self,
+        expected: &ScheduledTask,
+        task: &mut ScheduledTask,
+        now: chrono::DateTime<Utc>,
+        fence: BackgroundFence,
+    ) -> std::result::Result<(), String> {
+        // The replicated row is the recovery record. Never publish a separate
+        // pre-commit marker, including for synchronous question delivery.
+        if matches!(task.schedule, ScheduleKind::OneShot { .. }) {
             task.in_flight_since = Some(now);
-            record_in_flight_one_shot_marker(&self.daemon_store, &task.id, now);
         }
         task.advance_after_fire(now);
-        let saved = self
-            .registry()
-            .upsert_scheduled_task(task.clone())
+        self.advance_schedule(expected, task, "fired", fence).await
+    }
+
+    async fn complete_one_shot(&self, id: &str, ticket: &ScheduleTicket) {
+        if ticket.since.is_none() || !ticket.fence.admits_schedule(self) {
+            return;
+        }
+        let Ok(Some(saved)) = self.registry().get_scheduled_task(id).await else {
+            return;
+        };
+        if saved.in_flight_since != ticket.since {
+            return;
+        }
+        let mut done = saved.clone();
+        done.in_flight_since = None;
+        if self
+            .advance_schedule(&saved, &done, "upserted", ticket.fence)
             .await
-            .map_err(|e| e.to_string())?;
-        let pre_enter_keys = matches!(
-            saved.target,
+            .is_ok()
+        {
+            clear_in_flight_one_shot_marker(self.store(), id);
+        }
+    }
+
+    async fn dispatch_scheduled_projects(
+        &self,
+        task: &ScheduledTask,
+        targets: &[ProjectId],
+        reason: &str,
+        fence: BackgroundFence,
+    ) -> std::result::Result<Vec<String>, String> {
+        let ticket = ScheduleTicket::new(fence, task);
+        let queued = matches!(
+            task.target,
             ScheduleTarget::RunAgent { .. } | ScheduleTarget::PingProject
         );
-        if pre_enter_keys {
-            for target_pid in &target_projects {
-                let key = schedule_in_flight_key(&saved.id, target_pid);
-                self.in_flight_schedules.enter(&key);
+        if queued {
+            for pid in targets {
+                self.in_flight_schedules
+                    .enter(&schedule_in_flight_key(&task.id, pid));
             }
         }
-        let mut signal_ids = Vec::with_capacity(target_projects.len());
-        let mut dispatched_projects = Vec::with_capacity(target_projects.len());
-        for target_pid in target_projects {
-            let sid = self
-                .dispatch_scheduled_task_for_project_inner(
-                    &saved,
-                    &target_pid,
-                    trigger_reason,
-                    pre_enter_keys,
-                )
-                .await;
-            signal_ids.push(sid);
-            dispatched_projects.push(target_pid.to_string());
+        let mut ids = Vec::new();
+        let mut failure = None;
+        for pid in targets {
+            match self
+                .dispatch_scheduled_task_for_project_inner(task, pid, reason, &ticket)
+                .await
+            {
+                Ok(id) => ids.push(id),
+                Err(err) => {
+                    ticket
+                        .failed
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    if queued {
+                        self.in_flight_schedules
+                            .leave(&schedule_in_flight_key(&task.id, pid));
+                    }
+                    failure = Some(err);
+                }
+            }
         }
-        Ok((saved, dispatched_projects, signal_ids))
+        if let Some(err) = failure {
+            return Err(err);
+        }
+        if !queued {
+            self.complete_one_shot(&task.id, &ticket).await;
+        }
+        Ok(ids)
     }
 
     /// Dispatch a due [`ScheduledTask`] cleanly to one concrete `target_pid` according to its target:
@@ -27445,8 +27547,8 @@ impl AnvilRuntime {
         task: &ScheduledTask,
         target_pid: &ProjectId,
         trigger_reason: &str,
-        already_entered: bool,
-    ) -> String {
+        ticket: &ScheduleTicket,
+    ) -> std::result::Result<String, String> {
         let completed_ids: Vec<String> = self
             .registry()
             .completed_work_history(target_pid, 10)
@@ -27455,7 +27557,9 @@ impl AnvilRuntime {
             .into_iter()
             .map(|w| w.id.to_string())
             .collect();
-        let in_flight_key = schedule_in_flight_key(&task.id, target_pid);
+        if !ticket.fence.admits_schedule(self) {
+            return Err("scheduled project admission expired".into());
+        }
         match &task.target {
             ScheduleTarget::RunAgent {
                 profile_id,
@@ -27467,9 +27571,7 @@ impl AnvilRuntime {
                     "wake-sch-{}",
                     &uuid::Uuid::new_v4().simple().to_string()[..8]
                 );
-                if !already_entered {
-                    self.in_flight_schedules.enter(&in_flight_key);
-                }
+                self.in_flight_schedules.enqueue(&wake_id, ticket);
                 if self
                     .agent_wake_tx()
                     .send(AgentWakeRequest {
@@ -27491,10 +27593,10 @@ impl AnvilRuntime {
                     })
                     .is_err()
                 {
-                    self.in_flight_schedules
-                        .leave_with_durable_clear(&in_flight_key, false);
+                    self.in_flight_schedules.dequeue(&wake_id);
+                    return Err("scheduled dispatch queue closed".into());
                 }
-                wake_id
+                Ok(wake_id)
             }
             ScheduleTarget::PingProject => {
                 let mut proposed_work_items = Vec::new();
@@ -27534,9 +27636,7 @@ impl AnvilRuntime {
                     proposed_work_items,
                     created_at: Utc::now(),
                 };
-                if !already_entered {
-                    self.in_flight_schedules.enter(&in_flight_key);
-                }
+                self.in_flight_schedules.enqueue(&signal_id, ticket);
                 if self
                     .floor_tx()
                     .send(ProjectFloorTrigger::InternalSignal {
@@ -27545,10 +27645,10 @@ impl AnvilRuntime {
                     })
                     .is_err()
                 {
-                    self.in_flight_schedules
-                        .leave_with_durable_clear(&in_flight_key, false);
+                    self.in_flight_schedules.dequeue(&signal_id);
+                    return Err("scheduled dispatch queue closed".into());
                 }
-                signal_id
+                Ok(signal_id)
             }
             ScheduleTarget::AskProjectQuestion {
                 question,
@@ -27620,6 +27720,9 @@ impl AnvilRuntime {
                         product_spec_change: None,
                     };
                     let cooldown_h = self.inbox_steward.config().topic_reask_cooldown_hours;
+                    if !ticket.fence.admits_schedule(self) {
+                        return Err("scheduled question admission expired".into());
+                    }
                     match crate::inbox_ingress::admit_question_prompt(
                         &self.daemon_store,
                         candidate_dto,
@@ -27638,23 +27741,28 @@ impl AnvilRuntime {
                                     .unwrap_or_else(|| "local_chat".to_string()),
                                 prompt: dto.clone(),
                             });
-                            return dto.prompt_id;
+                            return Ok(dto.prompt_id);
                         }
                         Ok(crate::inbox_ingress::QuestionAdmissionResult::AlreadyResolved {
                             prompt,
                             ..
                         }) => {
-                            return prompt.prompt_id;
+                            return Ok(prompt.prompt_id);
                         }
-                        Err(_) => {}
+                        Err(err) => return Err(err.to_string()),
                     }
                 }
-                let _ = self.outbound_bus().publish(item).await;
-                q_id
+                if !ticket.fence.admits_schedule(self) {
+                    return Err("scheduled question admission expired".into());
+                }
+                self.outbound_bus()
+                    .publish(item)
+                    .await
+                    .map_err(|err| err.to_string())?;
+                Ok(q_id)
             }
             ScheduleTarget::RunSystemOps { .. } => {
-                self.dispatch_scheduled_system_ops_task(task, trigger_reason)
-                    .await
+                Err("system ops requires global admission".into())
             }
         }
     }
@@ -27665,7 +27773,12 @@ impl AnvilRuntime {
         &self,
         task: &ScheduledTask,
         trigger_reason: &str,
-    ) -> String {
+        fence: BackgroundFence,
+    ) -> std::result::Result<String, String> {
+        if !fence.admits_schedule(self) {
+            return Err("system ops admission expired".into());
+        }
+        let ticket = ScheduleTicket::new(fence, task);
         let run_id = format!(
             "ops-sch-{}",
             &uuid::Uuid::new_v4().simple().to_string()[..8]
@@ -27689,17 +27802,17 @@ impl AnvilRuntime {
             let prompt = task.prompt.clone();
             let reason = trigger_reason.to_string();
             let rid = run_id.clone();
-            let mut _sched_guard = self.in_flight_schedules.acquire(ops_key);
-            _sched_guard.clear_durable_on_drop = false;
-            let ops_term = self.leadership.current_term();
+            let guard = self.in_flight_schedules.acquire(ops_key).bind(self, ticket);
             self.spawn_tracked_control_plane_task(async move {
-                let mut _sched_guard = _sched_guard;
+                let mut guard = guard;
+                if !fence.admits_schedule(&rt) { return; }
                 let (ev_tx, mut ev_rx) = broadcast::channel::<CategorizerEvent>(128);
                 let rt_fwd = rt.clone();
                 let fwd_task = AbortOnDropHandle::new(tokio::spawn(async move {
                     loop {
                         match ev_rx.recv().await {
-                            Ok(ev) => rt_fwd.forward_categorizer_event(ev),
+                            Ok(ev) if fence.admits_schedule(&rt_fwd) => rt_fwd.forward_categorizer_event(ev),
+                            Ok(_) => break,
                             Err(broadcast::error::RecvError::Lagged(skipped)) => {
                                 tracing::warn!(skipped, "system_ops event forwarder lagged; continuing");
                             }
@@ -27751,6 +27864,7 @@ impl AnvilRuntime {
                     }
                 );
 
+                if !fence.admits_schedule(&rt) { return; }
                 let burst_id = anvil_messages::BurstId::generate();
                 let configured_model = ops_agent.resolved_model_name();
                 let _ = ev_tx.send(CategorizerEvent::ResponderStarted {
@@ -27774,7 +27888,15 @@ impl AnvilRuntime {
                     global_context,
                 };
 
-                let (completed_ok, report_text) = match ops_agent.handle(req, Some(&ev_tx)).await {
+                #[cfg(test)]
+                if let Some(barrier) = &rt.before_scheduled_ops {
+                    barrier.wait().await;
+                    barrier.wait().await;
+                }
+                if !fence.admits_schedule(&rt) { return; }
+                let outcome = ops_agent.handle(req, Some(&ev_tx)).await;
+                if !fence.admits_schedule(&rt) { return; }
+                let (completed_ok, report_text) = match outcome {
                     Ok(out) => {
                         let _ = ev_tx.send(CategorizerEvent::ResponderCompleted {
                             call_id: rid.clone(),
@@ -27828,7 +27950,8 @@ impl AnvilRuntime {
                     } else {
                         OutboundItem::blocker(format!("system_ops:schedule:{task_id}"), report_text)
                     };
-                    let _ = rt
+                    if !fence.admits_schedule(&rt) { return; }
+                    if let Err(err) = rt
                         .outbound_bus()
                         .publish(
                             item.with_lane("system_ops")
@@ -27837,24 +27960,24 @@ impl AnvilRuntime {
                                 .with_requires_reply(false)
                                 .with_batchable(false),
                         )
-                        .await;
+                        .await {
+                        tracing::warn!(%err, %task_id, "scheduled result delivery failed");
+                        return;
+                    }
                 }
 
                 drop(ev_tx);
                 fwd_task.finish().await;
-                if rt.leadership.is_writable_leader()
-                    && rt.leadership.current_term() == ops_term
-                {
-                    _sched_guard.mark_executed();
+                if completed_ok && fence.admits_schedule(&rt) {
+                    guard.mark_executed();
                 }
             });
         } else {
             // M5: System Ops agent is absent (e.g. live LLM disabled); clear any persisted
             // `OneShot` in-flight marker immediately so restart recovery never re-fires it in a loop.
-            clear_in_flight_one_shot_marker(&self.daemon_store, &task.id);
-            clear_replicated_one_shot_in_flight(&self.registry(), &task.id).await;
+            self.complete_one_shot(&task.id, &ticket).await;
         }
-        run_id
+        Ok(run_id)
     }
 
     /// Fire any configured `AgentTrigger::OnStackDrained` Event Listeners when a project's
@@ -31290,6 +31413,7 @@ fn load_in_flight_one_shot_markers(store: &DaemonStore) -> HashMap<String, chron
         .unwrap_or_default()
 }
 
+#[cfg(test)]
 fn record_in_flight_one_shot_marker(
     store: &DaemonStore,
     task_id: &str,
@@ -31318,12 +31442,12 @@ fn clear_in_flight_one_shot_marker(store: &DaemonStore, task_id: &str) {
     }
 }
 
-async fn clear_replicated_one_shot_in_flight(registry: &ProjectRegistry, task_id: &str) {
-    if let Ok(Some(mut task)) = registry.get_scheduled_task(task_id).await
-        && task.in_flight_since.is_some()
-    {
-        task.in_flight_since = None;
-        let _ = registry.upsert_scheduled_task(task).await;
+fn schedule_fire_reason(task: &ScheduledTask) -> String {
+    match task.schedule {
+        ScheduleKind::OneShot { .. } => "scheduled_one_shot".to_string(),
+        ScheduleKind::Interval { interval_secs, .. } => {
+            format!("scheduled_interval:{interval_secs}s")
+        }
     }
 }
 
@@ -31351,14 +31475,14 @@ fn load_persisted_agent_timer_last_fired(
 fn save_persisted_agent_timer_last_fired(
     store: &DaemonStore,
     map: &HashMap<(ProjectId, String), chrono::DateTime<Utc>>,
-) {
+) -> Result<()> {
     let serialized: HashMap<String, chrono::DateTime<Utc>> = map
         .iter()
         .map(|((pid, profile_id), ts)| (format!("{}::{profile_id}", pid.as_str()), *ts))
         .collect();
-    if let Ok(raw) = serde_json::to_string(&serialized) {
-        let _ = store.set_meta(META_AGENT_TIMER_LAST_FIRED, &raw);
-    }
+    let raw =
+        serde_json::to_string(&serialized).map_err(|err| RuntimeError::Storage(err.to_string()))?;
+    store.set_meta(META_AGENT_TIMER_LAST_FIRED, &raw)
 }
 
 fn actionable_hint_for_llm_error(err: &str) -> String {
@@ -34875,26 +34999,24 @@ mod builder_error_tests {
         );
 
         // 2. Two distinct runs with identical report text -> BOTH must be delivered to PM!
-        for wake_id in ["wake-identical-1", "wake-identical-2"] {
-            rt.agent_wake_tx()
-                .send(AgentWakeRequest {
-                    wake_id: wake_id.into(),
-                    source_kind: "scheduler".into(),
-                    source_id: "sched-audit".into(),
-                    source_label: "Audit Watch".into(),
-                    project_id: pid.clone(),
-                    profile_id: "code-auditor".into(),
-                    trigger_reason: "scheduled_interval:300s".into(),
-                    context_prompt: "Audit".into(),
-                    completed_work_ids: Vec::new(),
-                    required_harness: None,
-                    required_model: None,
-                    skills: Vec::new(),
-                    target_url: None,
-                    launch_hint: None,
-                    target_node: None,
-                })
-                .expect("send identical wake");
+        let mut task = ScheduledTask::new_interval(
+            pid.clone(),
+            "Audit Watch",
+            "Audit",
+            300,
+            ScheduleTarget::RunAgent {
+                profile_id: "code-auditor".into(),
+                target_url: None,
+                launch_hint: None,
+                target_node: None,
+            },
+        );
+        task.id = "sched-audit".into();
+        let saved = rt.registry().upsert_scheduled_task(task).await.unwrap();
+        for _ in 0..2 {
+            rt.fire_scheduled_task_now(&saved.id, "scheduled_interval:300s")
+                .await
+                .expect("admit and enqueue the specialist through the scheduler");
         }
 
         for _ in 0..40 {
@@ -36982,6 +37104,171 @@ mod builder_error_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    struct CountOps(Arc<std::sync::atomic::AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl SystemOpsAgent for CountOps {
+        fn model_name(&self) -> Option<&str> {
+            Some("offline-ops")
+        }
+
+        async fn handle(
+            &self,
+            _: SystemOpsRequest,
+            _: Option<&broadcast::Sender<CategorizerEvent>>,
+        ) -> anvil_categorizer::Result<anvil_categorizer::SystemOpsOutput> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(anvil_categorizer::SystemOpsOutput {
+                content: String::new(),
+                model: None,
+                input_tokens: 0,
+                output_tokens: 0,
+                cached_input_tokens: 0,
+                tool_calls_executed: 0,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn wi70_t10_ops_revalidates_after_spawn_before_execution() {
+        for change in ["pause", "demote", "new_term", "replace"] {
+            let dir = std::env::temp_dir().join(format!("ops-{}", uuid::Uuid::new_v4()));
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut rt = AnvilRuntime::start_with_overrides(
+                AnvilRuntimeConfig {
+                    data_dir: Some(dir.clone()),
+                    enable_live_llm: false,
+                    ..Default::default()
+                },
+                AnvilRuntimeOverrides {
+                    system_ops: Some(Arc::new(CountOps(calls.clone()))),
+                    local_subscription_quotas: Some(Arc::from([])),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+            rt.before_scheduled_ops = Some(barrier.clone());
+            let task = ScheduledTask::new_one_shot(
+                "*",
+                "offline ops",
+                "test",
+                600,
+                ScheduleTarget::RunSystemOps { target_node: None },
+            );
+            let task = rt.registry().upsert_scheduled_task(task).await.unwrap();
+            let fence = BackgroundFence::capture(&rt).unwrap();
+            rt.fire_scheduled_task_now(&task.id, "test").await.unwrap();
+            tokio::time::timeout(Duration::from_secs(10), barrier.wait())
+                .await
+                .unwrap();
+            match change {
+                "pause" => {
+                    rt.pause_all(None, None, false).await.unwrap();
+                }
+                "replace" => {
+                    rt.bump_state_epoch();
+                }
+                _ => {
+                    let term = rt.leadership.begin_election(rt.head_cursor()).term;
+                    if change == "new_term" {
+                        assert_eq!(
+                            rt.leadership.complete_election(term, 1, 0, term),
+                            Some(term)
+                        );
+                        assert!(rt.leadership.is_writable_leader());
+                    }
+                }
+            }
+            assert!(!fence.admits_schedule(&rt));
+            barrier.wait().await;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while rt.in_flight_schedules.has_task_in_flight(&task.id) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                calls.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "{change}"
+            );
+            let saved = rt
+                .registry()
+                .get_scheduled_task(&task.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                !saved.enabled && saved.in_flight_since.is_some(),
+                "{change}"
+            );
+            assert_eq!(saved.fire_count, 1);
+            rt.shutdown().await;
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn wi70_t11_failed_advancement_never_starts_ops() {
+        let dir = std::env::temp_dir().join(format!("ops-{}", uuid::Uuid::new_v4()));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rt = AnvilRuntime::start_with_overrides(
+            AnvilRuntimeConfig {
+                data_dir: Some(dir.clone()),
+                enable_live_llm: false,
+                ..Default::default()
+            },
+            AnvilRuntimeOverrides {
+                system_ops: Some(Arc::new(CountOps(calls.clone()))),
+                local_subscription_quotas: Some(Arc::from([])),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let db = rusqlite::Connection::open(dir.join("projects.db")).unwrap();
+        let target = ScheduleTarget::RunSystemOps { target_node: None };
+        let tasks = [
+            ScheduledTask::new_interval("*", "interval", "test", 600, target.clone()),
+            ScheduledTask::new_one_shot("*", "once", "test", 600, target),
+        ];
+        db.execute_batch("CREATE TRIGGER deny BEFORE UPDATE ON scheduled_tasks BEGIN SELECT RAISE(ABORT, 'blocked'); END;").unwrap();
+        for task in &tasks {
+            rt.registry()
+                .upsert_scheduled_task(task.clone())
+                .await
+                .unwrap();
+            assert!(rt.fire_scheduled_task_now(&task.id, "test").await.is_err());
+            assert_eq!(
+                rt.registry()
+                    .get_scheduled_task(&task.id)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                Some(task)
+            );
+            assert!(!rt.in_flight_schedules.has_task_in_flight(&task.id));
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        db.execute_batch("DROP TRIGGER deny").unwrap();
+        for task in &tasks {
+            rt.fire_scheduled_task_now(&task.id, "test").await.unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while calls.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn m5_scheduler_early_drop_preserves_one_shot_absent_ops_clears_and_timer_persists() {
         let dir = std::env::temp_dir().join(format!(
@@ -37025,12 +37312,17 @@ mod builder_error_tests {
         // Pre-enter both sibling keys (M5 fanout protection).
         let k1 = schedule_in_flight_key(&saved.id, &p1);
         let k2 = schedule_in_flight_key(&saved.id, &p2);
+        let fence = BackgroundFence::capture(&rt).unwrap();
+        let ticket = ScheduleTicket::new(fence, &saved);
         rt.in_flight_schedules.enter(&k1);
         rt.in_flight_schedules.enter(&k2);
 
         // Sibling 1 completes with `mark_executed()`, but sibling 2 is still in flight -> marker stays!
         {
-            let mut g1 = rt.in_flight_schedules.adopt(k1.clone());
+            let mut g1 = rt
+                .in_flight_schedules
+                .adopt(k1.clone())
+                .bind(&rt, ticket.clone());
             g1.mark_executed();
         }
         assert!(load_in_flight_one_shot_markers(rt.store()).contains_key(&saved.id));
@@ -37038,7 +37330,10 @@ mod builder_error_tests {
         // Sibling 2 drops early (e.g. `!is_writable_leader()` / `HostOffline`) WITHOUT `mark_executed()`
         // -> durable marker MUST be preserved so failover/restart recovers it!
         {
-            let _g2 = rt.in_flight_schedules.adopt(k2.clone());
+            let _g2 = rt
+                .in_flight_schedules
+                .adopt(k2.clone())
+                .bind(&rt, ticket.clone());
         }
         assert!(
             load_in_flight_one_shot_markers(rt.store()).contains_key(&saved.id),
@@ -37057,7 +37352,10 @@ mod builder_error_tests {
         // Now complete normally -> durable marker + replicated `in_flight_since` are both cleared!
         rt.in_flight_schedules.enter(&k2);
         {
-            let mut g2 = rt.in_flight_schedules.adopt(k2);
+            let mut g2 = rt
+                .in_flight_schedules
+                .adopt(k2)
+                .bind(&rt, ScheduleTicket::new(fence, &saved));
             g2.mark_executed();
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -37085,7 +37383,7 @@ mod builder_error_tests {
         let saved_ops = rt.registry().upsert_scheduled_task(ops_task).await.unwrap();
         record_in_flight_one_shot_marker(rt.store(), &saved_ops.id, now);
         let _ = rt
-            .dispatch_scheduled_system_ops_task(&saved_ops, "scheduled_one_shot")
+            .dispatch_scheduled_system_ops_task(&saved_ops, "scheduled_one_shot", fence)
             .await;
         assert!(!load_in_flight_one_shot_markers(rt.store()).contains_key(&saved_ops.id));
         assert!(
@@ -37101,7 +37399,7 @@ mod builder_error_tests {
         // Persisted `AgentTrigger::Timer` timestamps survive restart.
         let mut timer_map = HashMap::new();
         timer_map.insert((p1.clone(), "trier".to_string()), now);
-        save_persisted_agent_timer_last_fired(rt.store(), &timer_map);
+        save_persisted_agent_timer_last_fired(rt.store(), &timer_map).unwrap();
         let reloaded_timers = load_persisted_agent_timer_last_fired(rt.store());
         assert_eq!(reloaded_timers.get(&(p1, "trier".to_string())), Some(&now));
 

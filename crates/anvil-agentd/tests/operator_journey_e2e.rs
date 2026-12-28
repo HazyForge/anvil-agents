@@ -909,6 +909,9 @@ async fn aa018_complete_operator_journey_chat_placement_studio_controls_and_fail
         .enqueue(
             &ProjectId::new("stockroom"),
             NewWorkItem::new("Stockroom durability report", "Verify durability docs")
+                // Only the Codex adapter is mocked. A default harness can try
+                // to launch an external process after briefly claiming the item.
+                .with_required_harness("codex")
                 .with_depends_on(vec![item_ids["stockroom"].clone()]),
         )
         .await
@@ -917,6 +920,15 @@ async fn aa018_complete_operator_journey_chat_placement_studio_controls_and_fail
         &ProjectId::new("stockroom"),
         "WAL concurrency passed: 12 succeeded, 52 expected conflicts across 64 requests.",
     );
+    let received = || {
+        arch_adapter
+            .busy
+            .lock()
+            .unwrap()
+            .get(&ProjectId::new("stockroom"))
+            .copied()
+            .unwrap_or(false)
+    };
     let fu_dl = tokio::time::Instant::now() + Duration::from_secs(3);
     while tokio::time::Instant::now() < fu_dl {
         let f_item = reg
@@ -924,7 +936,7 @@ async fn aa018_complete_operator_journey_chat_placement_studio_controls_and_fail
             .await
             .unwrap()
             .unwrap();
-        if f_item.status == WorkItemStatus::Active {
+        if f_item.status == WorkItemStatus::Active && received() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(40)).await;
@@ -939,6 +951,7 @@ async fn aa018_complete_operator_journey_chat_placement_studio_controls_and_fail
         WorkItemStatus::Active,
         "AA-018/AA-013: Stockroom follow-up must automatically dispatch after item 1 settles"
     );
+    assert!(received(), "offline adapter never received the follow-up");
 
     // 6. Complete Stockroom follow-up with filesystem evidence + untruncated durability caveat & verify receipt!
     let caveat = "Caveat: Stockroom SQLite WAL uses synchronous=NORMAL; power-loss durability requires hardware sync testing.";

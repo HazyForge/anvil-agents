@@ -1426,6 +1426,49 @@ impl ProjectStore for PostgresProjectStore {
         Ok(())
     }
 
+    async fn advance_scheduled_task(
+        &self,
+        expected: &ScheduledTask,
+        next: &ScheduledTask,
+        admitted: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<bool> {
+        let mut client = self.pool.get().await.map_err(pool_err)?;
+        let tx = client.transaction().await.map_err(pg_err)?;
+        let Some(row) = tx
+            .query_opt(
+                "SELECT task_json FROM scheduled_tasks WHERE id = $1 FOR UPDATE",
+                &[&expected.id],
+            )
+            .await
+            .map_err(pg_err)?
+        else {
+            return Ok(false);
+        };
+        if expected.id != next.id
+            || expected.project_id != next.project_id
+            || deserialize_scheduled_task_json(row.get(0))? != *expected
+            || !admitted()
+        {
+            return Ok(false);
+        }
+        let updated = tx
+            .execute(
+                "UPDATE scheduled_tasks SET task_json = $1, updated_at = $2 WHERE id = $3",
+                &[
+                    &serde_json::to_string(next)?,
+                    &format_ts(&next.updated_at),
+                    &next.id,
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+        if updated != 1 || !admitted() {
+            return Ok(false);
+        }
+        tx.commit().await.map_err(pg_err)?;
+        Ok(true)
+    }
+
     async fn get_scheduled_task(&self, task_id: &str) -> Result<Option<ScheduledTask>> {
         let client = self.pool.get().await.map_err(pool_err)?;
         let raw: Option<String> = client
@@ -3083,4 +3126,46 @@ fn pg_err(err: tokio_postgres::Error) -> ProjectError {
 
 fn pool_err(err: deadpool_postgres::PoolError) -> ProjectError {
     ProjectError::Store(err.to_string())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn wi70_t11_t21_postgres_advancement_fault_and_restart() {
+    use super::sqlite::schedule_tests::{check, schedules};
+    let Ok(url) = std::env::var("ANVIL_TEST_WI70_POSTGRES_URL") else {
+        return;
+    };
+    let (client, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let schema = format!("schedules_{}", uuid::Uuid::new_v4().simple());
+    client
+        .batch_execute(&format!(
+            "CREATE SCHEMA {schema}; SET search_path TO {schema}"
+        ))
+        .await
+        .unwrap();
+    let sep = if url.contains('?') { '&' } else { '?' };
+    let dsn = format!("{url}{sep}options=-csearch_path%3D{schema}");
+    let store = PostgresProjectStore::connect(&dsn).await.unwrap();
+    client.batch_execute("CREATE FUNCTION deny_update() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'blocked'; END $$;
+        CREATE TRIGGER deny BEFORE UPDATE ON scheduled_tasks FOR EACH ROW EXECUTE FUNCTION deny_update()").await.unwrap();
+    let tasks = schedules();
+    for task in &tasks {
+        check(&store, task, true).await;
+    }
+    drop(store);
+    client
+        .batch_execute("DROP TRIGGER deny ON scheduled_tasks")
+        .await
+        .unwrap();
+    let store = PostgresProjectStore::connect(&dsn).await.unwrap();
+    for task in &tasks {
+        check(&store, task, false).await;
+    }
+    drop(store);
+    client
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
 }

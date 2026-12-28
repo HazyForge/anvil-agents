@@ -1576,9 +1576,52 @@ async fn global_wildcard_scheduled_task_fans_out_across_active_projects_respecti
 {
     use anvil_projects::{GLOBAL_SCHEDULE_SCOPE, Project, ProjectId, ScheduleTarget, ScheduledTask};
 
-    let rt = AnvilRuntime::start(test_config(None, "node-global-sched"))
-        .await
-        .expect("start runtime");
+    use anvil_categorizer::{
+        CategorizerEvent, ProjectFloorTrigger, ProjectOrganizeRequest, ProjectOrganizerOutput,
+        ProjectStackOrganizer,
+    };
+    use anvil_projects::ProjectRegistry;
+    use tokio::sync::{broadcast, mpsc};
+
+    struct OfflineFloor(mpsc::UnboundedSender<String>);
+
+    #[async_trait::async_trait]
+    impl ProjectStackOrganizer for OfflineFloor {
+        async fn organize(
+            &self,
+            _: ProjectOrganizeRequest,
+            _: &ProjectRegistry,
+            _: &broadcast::Sender<CategorizerEvent>,
+        ) -> anvil_categorizer::Result<ProjectOrganizerOutput> {
+            unreachable!("only internal signals expected")
+        }
+
+        async fn handle_trigger(
+            &self,
+            trigger: ProjectFloorTrigger,
+            _: &ProjectRegistry,
+            _: &broadcast::Sender<CategorizerEvent>,
+        ) -> anvil_categorizer::Result<Option<ProjectOrganizerOutput>> {
+            if let ProjectFloorTrigger::InternalSignal { project_id, signal } = trigger
+                && signal.source_kind == anvil_projects::ProjectSignalSourceKind::Scheduler
+            {
+                self.0.send(project_id.to_string()).unwrap();
+            }
+            Ok(None)
+        }
+    }
+
+    let (tx, mut delivered) = mpsc::unbounded_channel();
+    let rt = AnvilRuntime::start_with_overrides(
+        test_config(None, "node-global-sched"),
+        anvil_runtime::AnvilRuntimeOverrides {
+            organizer: Some(std::sync::Arc::new(OfflineFloor(tx))),
+            local_subscription_quotas: Some(std::sync::Arc::from([])),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("start runtime");
 
     let p_alpha = ProjectId::new("alpha-cleanup");
     let p_beta = ProjectId::new("beta-cleanup");
@@ -1667,10 +1710,49 @@ async fn global_wildcard_scheduled_task_fans_out_across_active_projects_respecti
                 "global (*) schedule must fan out to all active non-excluded projects"
             );
             assert_eq!(val["signal_ids"].as_array().unwrap().len(), 2);
+            let mut received = tokio::time::timeout(Duration::from_secs(5), async {
+                vec![
+                    delivered.recv().await.unwrap(),
+                    delivered.recv().await.unwrap(),
+                ]
+            })
+            .await
+            .expect("both scheduler signals reached the offline organizer");
+            received.sort();
+            assert_eq!(received, dispatched);
         }
         other => panic!("expected ok FireScheduledTask response, got {other:?}"),
     }
 
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn wi70_closed_schedule_queue_preserves_one_shot_for_recovery() {
+    use anvil_projects::{Project, ScheduleTarget, ScheduledTask};
+    let rt = AnvilRuntime::start(test_config(None, "offline-scheduler"))
+        .await
+        .unwrap();
+    rt.registry()
+        .register_project(Project::new("offline", "Offline"))
+        .await
+        .unwrap();
+    let task =
+        ScheduledTask::new_one_shot("offline", "ping", "test", 600, ScheduleTarget::PingProject);
+    let saved = rt.registry().upsert_scheduled_task(task).await.unwrap();
+    let err = rt
+        .fire_scheduled_task_now(&saved.id, "unavailable")
+        .await
+        .unwrap_err();
+    assert!(err.contains("queue closed"), "{err}");
+    let pending = rt
+        .registry()
+        .get_scheduled_task(&saved.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.fire_count, 1);
+    assert!(pending.in_flight_since.is_some() && !pending.enabled);
     rt.shutdown().await;
 }
 

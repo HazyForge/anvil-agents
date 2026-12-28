@@ -6133,22 +6133,34 @@ impl AnvilRuntime {
                 .unwrap_or_else(|| "Completion evidence did not satisfy original request".to_string());
             return self.reopen_work_item(project_id, work_item_id, reason).await;
         }
+        self.approve_work_review_if(project_id, work_item_id, note, || true)
+            .await
+    }
+
+    pub(crate) async fn approve_work_review_if(
+        &self,
+        project_id: &str,
+        work_item_id: &str,
+        note: Option<String>,
+        admitted: impl Fn() -> bool + Send + Sync,
+    ) -> Result<WorkItemDetailDto> {
         let pid = ProjectId::new(project_id);
         let wid = WorkItemId::new(work_item_id);
         let saved = self
             .registry()
-            .set_work_review_status_with_broadcast(
+            .set_work_review_status_if(
                 &pid,
                 &wid,
                 WorkReviewStatus::Approved,
                 note.clone(),
                 "operator",
                 false,
+                &admitted,
             )
             .await
             .map_err(|e| RuntimeError::Storage(e.to_string()))?;
         // Cross-Node #6: Persist durable WorkReviewChanged event synchronously BEFORE returning.
-        if self.leadership().is_writable_leader() {
+        if admitted() && self.leadership().is_writable_leader() {
             let _ = self.emit_event(DaemonEvent::WorkReviewChanged {
                 project_id: pid.to_string(),
                 work_item_id: wid.to_string(),

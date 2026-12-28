@@ -429,6 +429,17 @@ CREATE TABLE IF NOT EXISTS project_daily_usage (
 CREATE INDEX IF NOT EXISTS idx_project_daily_usage_date
     ON project_daily_usage(date_utc DESC);
 
+CREATE TABLE IF NOT EXISTS usage_event_sources (
+    seq BIGINT PRIMARY KEY,
+    term BIGINT NOT NULL,
+    usage_key TEXT NOT NULL,
+    date_utc TEXT NOT NULL,
+    counted BIGINT NOT NULL,
+    contribution_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_usage_event_sources_key ON usage_event_sources(usage_key, seq);
+CREATE INDEX IF NOT EXISTS idx_usage_event_sources_date ON usage_event_sources(date_utc);
+
 CREATE TABLE IF NOT EXISTS recorded_usage_events (
     usage_key TEXT PRIMARY KEY,
     date_utc TEXT NOT NULL
@@ -691,7 +702,7 @@ impl DaemonStore {
         Self::init_sqlite_conn(conn)
     }
 
-    /// Connect to a PostgreSQL database and initialize all 28 daemon ledger tables & indexes.
+    /// Connect to a PostgreSQL database and initialize all 29 daemon ledger tables & indexes.
     pub fn open_postgres(database_url: &str) -> Result<Self> {
         let pool = PgSyncPool::connect(database_url, 16).map_err(sqlite_err)?;
         let store = Self {
@@ -916,6 +927,17 @@ impl DaemonStore {
             );
             CREATE INDEX IF NOT EXISTS idx_project_daily_usage_date
                 ON project_daily_usage(date_utc DESC);
+
+            CREATE TABLE IF NOT EXISTS usage_event_sources (
+                seq INTEGER PRIMARY KEY,
+                term INTEGER NOT NULL,
+                usage_key TEXT NOT NULL,
+                date_utc TEXT NOT NULL,
+                counted INTEGER NOT NULL,
+                contribution_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_usage_event_sources_key ON usage_event_sources(usage_key, seq);
+            CREATE INDEX IF NOT EXISTS idx_usage_event_sources_date ON usage_event_sources(date_utc);
 
             CREATE TABLE IF NOT EXISTS recorded_usage_events (
                 usage_key TEXT PRIMARY KEY,
@@ -1838,23 +1860,8 @@ impl DaemonStore {
         }
 
         for envelope in events {
-            let existing_term: Option<i64> = tx
-                .query_row(
-                    "SELECT term FROM daemon_events WHERE seq = ?1",
-                    params![envelope.cursor.seq as i64],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(sqlite_err)?;
-            if let Some(prev_term) = existing_term {
-                if (prev_term.max(0) as u64) >= envelope.cursor.term {
-                    continue;
-                }
-                tx.execute(
-                    "DELETE FROM daemon_events WHERE seq = ?1",
-                    params![envelope.cursor.seq as i64],
-                )
-                .map_err(sqlite_err)?;
+            if !prepare_replica_slot(tx, envelope)? {
+                continue;
             }
             insert_envelope_tx(tx, envelope, false)?;
         }
@@ -2518,23 +2525,8 @@ impl DaemonStore {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_err)?;
-            let existing_term: Option<i64> = tx
-                .query_row(
-                    "SELECT term FROM daemon_events WHERE seq = ?1",
-                    params![envelope.cursor.seq as i64],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(sqlite_err)?;
-            if let Some(prev_term) = existing_term {
-                if (prev_term.max(0) as u64) >= envelope.cursor.term {
-                    return Ok(false);
-                }
-                tx.execute(
-                    "DELETE FROM daemon_events WHERE seq = ?1",
-                    params![envelope.cursor.seq as i64],
-                )
-                .map_err(sqlite_err)?;
+            if !prepare_replica_slot(&tx, envelope)? {
+                return Ok(false);
             }
             insert_envelope_tx(&tx, envelope, fail_gp_meta)?;
             tx.commit().map_err(sqlite_err)?;
@@ -2558,23 +2550,8 @@ impl DaemonStore {
                 .map_err(sqlite_err)?;
             let mut inserted = Vec::with_capacity(envelopes.len());
             for envelope in envelopes {
-                let existing_term: Option<i64> = tx
-                    .query_row(
-                        "SELECT term FROM daemon_events WHERE seq = ?1",
-                        params![envelope.cursor.seq as i64],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(sqlite_err)?;
-                if let Some(prev_term) = existing_term {
-                    if (prev_term.max(0) as u64) >= envelope.cursor.term {
-                        continue;
-                    }
-                    tx.execute(
-                        "DELETE FROM daemon_events WHERE seq = ?1",
-                        params![envelope.cursor.seq as i64],
-                    )
-                    .map_err(sqlite_err)?;
+                if !prepare_replica_slot(&tx, envelope)? {
+                    continue;
                 }
                 insert_envelope_tx(&tx, envelope, fail_gp_meta)?;
                 inserted.push(envelope.clone());
@@ -2652,10 +2629,16 @@ impl DaemonStore {
                     break;
                 }
                 let seq = seq_i.max(0) as u64;
-                last_seq = seq;
-                if let Ok(env) = serde_json::from_str::<DaemonEventEnvelope>(&raw) {
-                    events.push(env);
+                let env: DaemonEventEnvelope = serde_json::from_str(&raw).map_err(|err| {
+                    RuntimeError::Storage(format!("invalid event at sequence {seq}: {err}"))
+                })?;
+                if env.cursor.seq != seq || seq <= last_seq {
+                    return Err(RuntimeError::Storage(format!(
+                        "invalid replay cursor at sequence {seq}"
+                    )));
                 }
+                last_seq = seq;
+                events.push(env);
             }
             let next_after_seq = if has_more {
                 last_seq
@@ -3224,18 +3207,63 @@ impl DaemonStore {
         })
     }
 
+    /// Check after acquiring the database lock, and again before commit in
+    /// case the write itself blocked. Read the epoch on the same connection.
+    fn inbox_write<T>(
+        &self,
+        gate: Option<&dyn Fn(u64) -> bool>,
+        write: impl FnOnce(&Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        self.with_conn(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
+            let check = || -> Result<()> {
+                let Some(gate) = gate else {
+                    return Ok(());
+                };
+                let epoch = tx
+                    .query_row(
+                        "SELECT value FROM cluster_meta WHERE key = 'runtime:state_epoch'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                    .map_err(sqlite_err)?
+                    .map(|v| v.parse::<u64>())
+                    .transpose()
+                    .map_err(|_| RuntimeError::Storage("invalid runtime epoch".into()))?
+                    .unwrap_or(0);
+                if !gate(epoch) {
+                    return Err(RuntimeError::Conflict("stale Inbox Steward pass".into()));
+                }
+                Ok(())
+            };
+            check()?;
+            let value = write(&tx)?;
+            check()?;
+            tx.commit().map_err(sqlite_err)?;
+            Ok(value)
+        })
+    }
+
     pub fn upsert_question_prompt(
         &self,
         prompt: &QuestionPromptDto,
         message_id: Option<&str>,
     ) -> Result<()> {
-        self.with_conn(|conn| {
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sqlite_err)?;
-            upsert_question_prompt_conn(&tx, prompt, message_id)?;
-            tx.commit().map_err(sqlite_err)?;
-            Ok(())
+        self.inbox_write(None, |tx| {
+            upsert_question_prompt_conn(tx, prompt, message_id)
+        })
+    }
+
+    pub(crate) fn update_steward_prompt(
+        &self,
+        prompt: &QuestionPromptDto,
+        gate: &dyn Fn(u64) -> bool,
+    ) -> Result<()> {
+        self.inbox_write(Some(gate), |tx| {
+            upsert_question_prompt_conn(tx, prompt, None)
         })
     }
 
@@ -3611,10 +3639,15 @@ impl DaemonStore {
     }
 
     pub fn resolve_pending_reply(&self, message_id: &str) -> Result<Option<String>> {
-        self.with_conn(|conn| {
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sqlite_err)?;
+        self.resolve_reply_if(message_id, None)
+    }
+
+    pub(crate) fn resolve_reply_if(
+        &self,
+        message_id: &str,
+        gate: Option<&dyn Fn(u64) -> bool>,
+    ) -> Result<Option<String>> {
+        self.inbox_write(gate, |tx| {
             let dest: Option<String> = tx
                 .query_row(
                     "SELECT destination FROM pending_replies WHERE message_id = ?1 AND resolved = 0",
@@ -3632,7 +3665,6 @@ impl DaemonStore {
                     params![message_id],
                 )
                 .map_err(sqlite_err)?;
-            tx.commit().map_err(sqlite_err)?;
             Ok(if changed > 0 { Some(destination) } else { None })
         })
     }
@@ -5736,6 +5768,11 @@ impl DaemonStore {
             )
             .map_err(sqlite_err)?;
             tx.execute(
+                "DELETE FROM usage_event_sources WHERE date_utc < ?1",
+                params![cutoff_date],
+            )
+            .map_err(sqlite_err)?;
+            tx.execute(
                 "DELETE FROM recorded_usage_events WHERE date_utc < ?1",
                 params![cutoff_date],
             )
@@ -7668,6 +7705,14 @@ impl DaemonStore {
 
     /// Persist an Inbox Steward curation decision (`supersede`, `auto_resolve`, `bundle`, `reprioritize`, `snooze`).
     pub fn upsert_inbox_curation(&self, record: &InboxCurationRecordDto) -> Result<()> {
+        self.upsert_curation_if(record, None)
+    }
+
+    pub(crate) fn upsert_curation_if(
+        &self,
+        record: &InboxCurationRecordDto,
+        gate: Option<&dyn Fn(u64) -> bool>,
+    ) -> Result<()> {
         let eid = record.entry_id.trim();
         if eid.is_empty() {
             return Err(RuntimeError::InvalidArgument(
@@ -7687,7 +7732,7 @@ impl DaemonStore {
             .operator_brief
             .as_ref()
             .and_then(|b| serde_json::to_string(b).ok());
-        self.with_conn(|conn| {
+        self.inbox_write(gate, |conn| {
             conn.execute(
                 "INSERT INTO inbox_curation_decisions (
                     entry_id, fingerprint, decision_kind, canonical_entry_id, group_key,
@@ -8370,6 +8415,12 @@ fn cancel_pending_dispatches_tx(
 fn clear_runtime_tables_on_tx(tx: &Transaction<'_>) -> Result<()> {
     for table in [
         "daemon_events",
+        // Usage belongs to this runtime generation and is replayed with its
+        // events on restore. Provider quota samples are independent observations.
+        "usage_event_sources",
+        "recorded_usage_events",
+        "model_daily_usage",
+        "project_daily_usage",
         "idempotency_keys",
         "pending_replies",
         "question_prompts",
@@ -8484,94 +8535,9 @@ fn insert_envelope_tx(
             )
             .map_err(sqlite_err)?;
         }
-        DaemonEvent::BuilderTokenUsage {
-            project_id,
-            harness,
-            model,
-            input_tokens,
-            output_tokens,
-            cached_input_tokens,
-            ..
-        } if *input_tokens > 0 || *output_tokens > 0 => {
-            let date_utc = envelope.timestamp.format("%Y-%m-%d").to_string();
-            let usage_key = format!("builder:seq:{}", envelope.cursor.seq);
-            if claim_usage_event_key_tx(tx, &usage_key, &date_utc)? {
-                let ts_str = format_ts(&envelope.timestamp);
-                let norm_model = if model.trim().is_empty() {
-                    format!("{harness}:default")
-                } else {
-                    model.trim().to_string()
-                };
-                let provider = infer_provider_from_harness_or_model(harness, &norm_model);
-                record_model_usage_tx(
-                    tx,
-                    &date_utc,
-                    provider,
-                    harness,
-                    &norm_model,
-                    *input_tokens,
-                    *output_tokens,
-                    *cached_input_tokens,
-                    &ts_str,
-                )?;
-                record_project_usage_tx(
-                    tx,
-                    &date_utc,
-                    project_id,
-                    *input_tokens,
-                    *output_tokens,
-                    *cached_input_tokens,
-                    &ts_str,
-                )?;
-            }
-        }
-        DaemonEvent::LlmUsageRecorded {
-            call_id,
-            lane,
-            project_id,
-            model,
-            input_tokens,
-            output_tokens,
-            cached_input_tokens,
-            ..
-        } if *input_tokens > 0 || *output_tokens > 0 => {
-            let date_utc = envelope.timestamp.format("%Y-%m-%d").to_string();
-            let usage_key = if !call_id.trim().is_empty() {
-                format!("llm:call:{}:{}", lane.trim(), call_id.trim())
-            } else {
-                format!("llm:seq:{}", envelope.cursor.seq)
-            };
-            if claim_usage_event_key_tx(tx, &usage_key, &date_utc)? {
-                let ts_str = format_ts(&envelope.timestamp);
-                let norm_model = model
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("control_plane:default")
-                    .to_string();
-                let provider = infer_provider_from_harness_or_model(lane, &norm_model);
-                record_model_usage_tx(
-                    tx,
-                    &date_utc,
-                    provider,
-                    &format!("ctrl:{lane}"),
-                    &norm_model,
-                    *input_tokens,
-                    *output_tokens,
-                    *cached_input_tokens,
-                    &ts_str,
-                )?;
-                if let Some(pid) = project_id.as_deref() {
-                    record_project_usage_tx(
-                        tx,
-                        &date_utc,
-                        pid,
-                        *input_tokens,
-                        *output_tokens,
-                        *cached_input_tokens,
-                        &ts_str,
-                    )?;
-                }
+        DaemonEvent::BuilderTokenUsage { .. } | DaemonEvent::LlmUsageRecorded { .. } => {
+            if let Some(usage) = UsageContribution::from_event(envelope) {
+                usage.insert(tx, envelope.cursor)?;
             }
         }
         DaemonEvent::ExecutionSpanRecorded { span } => {
@@ -8720,14 +8686,299 @@ fn insert_envelope_tx(
     Ok(())
 }
 
-/// Atomically claim a usage aggregation key once per SQLite database so event replays,
-/// snapshot restores, or replicated term replacements NEVER double-count `model_daily_usage`
-/// or `project_daily_usage`.
-fn claim_usage_event_key_tx(
-    tx: &Transaction<'_>,
-    usage_key: &str,
-    date_utc: &str,
-) -> Result<bool> {
+/// A sequence can be replaced, and a logical LLM call can appear at multiple
+/// sequences. Retain the exact contribution and which occurrence was counted
+/// independently of event-log pruning, for the same lifetime as the daily rows.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct UsageContribution {
+    key: String,
+    date: String,
+    timestamp: String,
+    provider: String,
+    harness: String,
+    model: String,
+    project: Option<String>,
+    input: u64,
+    output: u64,
+    cached: u64,
+}
+
+impl UsageContribution {
+    fn from_event(env: &DaemonEventEnvelope) -> Option<Self> {
+        let seq = env.cursor.seq;
+        let (key, lane, harness, model, project, input, output, cached) = match &env.event {
+            DaemonEvent::BuilderTokenUsage {
+                project_id,
+                harness,
+                model,
+                input_tokens,
+                output_tokens,
+                cached_input_tokens,
+                ..
+            } => (
+                format!("builder:seq:{seq}"),
+                harness,
+                harness.clone(),
+                if model.trim().is_empty() {
+                    format!("{harness}:default")
+                } else {
+                    model.trim().to_string()
+                },
+                Some(project_id.as_str()),
+                *input_tokens,
+                *output_tokens,
+                *cached_input_tokens,
+            ),
+            DaemonEvent::LlmUsageRecorded {
+                call_id,
+                lane,
+                project_id,
+                model,
+                input_tokens,
+                output_tokens,
+                cached_input_tokens,
+                ..
+            } => (
+                if call_id.trim().is_empty() {
+                    format!("llm:seq:{seq}")
+                } else {
+                    format!("llm:call:{}:{}", lane.trim(), call_id.trim())
+                },
+                lane,
+                format!("ctrl:{lane}"),
+                model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("control_plane:default")
+                    .to_owned(),
+                project_id.as_deref(),
+                *input_tokens,
+                *output_tokens,
+                *cached_input_tokens,
+            ),
+            _ => return None,
+        };
+        if input == 0 && output == 0 {
+            return None;
+        }
+        Some(Self {
+            key,
+            date: env.timestamp.format("%Y-%m-%d").to_string(),
+            timestamp: format_ts(&env.timestamp),
+            provider: infer_provider_from_harness_or_model(lane, &model).into(),
+            harness,
+            model,
+            project: project
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_ascii_lowercase),
+            input,
+            output,
+            cached,
+        })
+    }
+
+    fn insert(&self, tx: &Transaction<'_>, cursor: EventCursor) -> Result<()> {
+        let counted = claim_usage_event_key_tx(tx, &self.key, &self.date)?;
+        tx.execute(
+            "INSERT INTO usage_event_sources (seq, term, usage_key, date_utc, counted, contribution_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![cursor.seq as i64, cursor.term as i64, &self.key, &self.date, counted as i64, serde_json::to_string(self)?],
+        ).map_err(sqlite_err)?;
+        if counted {
+            self.apply(tx)?;
+        }
+        Ok(())
+    }
+
+    fn apply(&self, tx: &Transaction<'_>) -> Result<()> {
+        record_model_usage_tx(
+            tx,
+            &self.date,
+            &self.provider,
+            &self.harness,
+            &self.model,
+            self.input,
+            self.output,
+            self.cached,
+            &self.timestamp,
+        )?;
+        if let Some(project) = &self.project {
+            record_project_usage_tx(
+                tx,
+                &self.date,
+                project,
+                self.input,
+                self.output,
+                self.cached,
+                &self.timestamp,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn reverse(&self, tx: &Transaction<'_>, replacement: &DaemonEventEnvelope) -> Result<()> {
+        let removed = tx
+            .execute(
+                "DELETE FROM recorded_usage_events WHERE usage_key = ?1 AND date_utc = ?2",
+                params![&self.key, &self.date],
+            )
+            .map_err(sqlite_err)?;
+        if removed == 0 {
+            // Retention already expired this receipt and its aggregates.
+            return Ok(());
+        }
+        let model = tx.execute(
+            "UPDATE model_daily_usage SET runs_count = runs_count - 1, input_tokens = input_tokens - ?1,
+             output_tokens = output_tokens - ?2, cached_input_tokens = cached_input_tokens - ?3
+             WHERE date_utc = ?4 AND provider = ?5 AND harness = ?6 AND model = ?7
+             AND runs_count > 0 AND input_tokens >= ?1 AND output_tokens >= ?2 AND cached_input_tokens >= ?3",
+            params![self.input as i64, self.output as i64, self.cached as i64, &self.date, &self.provider, &self.harness, &self.model],
+        ).map_err(sqlite_err)?;
+        if model != 1 {
+            return Err(RuntimeError::Storage(
+                "inconsistent model usage projection".into(),
+            ));
+        }
+        tx.execute(
+            "DELETE FROM model_daily_usage WHERE date_utc = ?1 AND runs_count = 0",
+            params![&self.date],
+        )
+        .map_err(sqlite_err)?;
+        if let Some(pid) = &self.project {
+            let project = tx.execute(
+                "UPDATE project_daily_usage SET runs_count = runs_count - 1, input_tokens = input_tokens - ?1,
+                 output_tokens = output_tokens - ?2, cached_input_tokens = cached_input_tokens - ?3
+                 WHERE date_utc = ?4 AND project_id = ?5 AND runs_count > 0
+                 AND input_tokens >= ?1 AND output_tokens >= ?2 AND cached_input_tokens >= ?3",
+                params![self.input as i64, self.output as i64, self.cached as i64, &self.date, pid],
+            ).map_err(sqlite_err)?;
+            if project != 1 {
+                return Err(RuntimeError::Storage(
+                    "inconsistent project usage projection".into(),
+                ));
+            }
+            tx.execute(
+                "DELETE FROM project_daily_usage WHERE date_utc = ?1 AND runs_count = 0",
+                params![&self.date],
+            )
+            .map_err(sqlite_err)?;
+        }
+        // A corrected occurrence of the same call has precedence over its
+        // duplicates. The caller inserts it in this transaction.
+        if Self::from_event(replacement).is_some_and(|next| next.key == self.key) {
+            return Ok(());
+        }
+        // If the counted occurrence was superseded, promote a surviving copy
+        // of the same logical call. Never charge both copies.
+        if let Some((seq, raw)) = tx.query_row(
+            "SELECT seq, contribution_json FROM usage_event_sources WHERE usage_key = ?1 ORDER BY seq LIMIT 1",
+            params![&self.key], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        ).optional().map_err(sqlite_err)? {
+            let survivor: Self = serde_json::from_str(&raw)?;
+            if claim_usage_event_key_tx(tx, &survivor.key, &survivor.date)? {
+                survivor.apply(tx)?;
+                tx.execute("UPDATE usage_event_sources SET counted = 1 WHERE seq = ?1", params![seq]).map_err(sqlite_err)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// All callers hold the same write transaction for reversal, replacement and
+/// insertion. Legacy stores can reconstruct the prior debit from the old event.
+fn prepare_replica_slot(tx: &Transaction<'_>, env: &DaemonEventEnvelope) -> Result<bool> {
+    let seq = env.cursor.seq as i64;
+    let previous: Option<i64> = tx
+        .query_row(
+            "SELECT term FROM daemon_events WHERE seq = ?1",
+            params![seq],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sqlite_err)?;
+    if previous.is_some_and(|term| term >= env.cursor.term as i64) {
+        return Ok(false);
+    }
+    let source = tx
+        .query_row(
+            "SELECT term, counted, contribution_json FROM usage_event_sources WHERE seq = ?1",
+            params![seq],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(sqlite_err)?;
+    if let Some((term, counted, raw)) = source {
+        if term >= env.cursor.term as i64 {
+            return Ok(false);
+        }
+        tx.execute(
+            "DELETE FROM usage_event_sources WHERE seq = ?1",
+            params![seq],
+        )
+        .map_err(sqlite_err)?;
+        if counted != 0 {
+            serde_json::from_str::<UsageContribution>(&raw)?.reverse(tx, env)?;
+        }
+    } else if previous.is_some() {
+        let raw: String = tx
+            .query_row(
+                "SELECT envelope_json FROM daemon_events WHERE seq = ?1",
+                params![seq],
+                |r| r.get(0),
+            )
+            .map_err(sqlite_err)?;
+        if let Some(old) = UsageContribution::from_event(&serde_json::from_str(&raw)?) {
+            if old.key.starts_with("llm:call:") {
+                // Before source rows existed, duplicate calls had just one
+                // logical receipt. Reconstruct its retained occurrences once,
+                // in event order, without charging any of them again.
+                let mut first = None;
+                let mut stmt = tx.prepare(
+                    "SELECT seq, envelope_json FROM daemon_events WHERE event_kind = 'llm_usage_recorded' ORDER BY seq"
+                ).map_err(sqlite_err)?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+                    .map_err(sqlite_err)?;
+                for row in rows {
+                    let (id, raw) = row.map_err(sqlite_err)?;
+                    let event: DaemonEventEnvelope = serde_json::from_str(&raw)?;
+                    if let Some(copy) = UsageContribution::from_event(&event)
+                        && copy.key == old.key
+                    {
+                        let owner = *first.get_or_insert(id);
+                        if id != seq {
+                            tx.execute(
+                                "INSERT INTO usage_event_sources (seq, term, usage_key, date_utc, counted, contribution_json)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(seq) DO NOTHING",
+                                params![id, event.cursor.term as i64, &copy.key, &copy.date, (id == owner) as i64, serde_json::to_string(&copy)?],
+                            ).map_err(sqlite_err)?;
+                        }
+                    }
+                }
+                if first == Some(seq) {
+                    old.reverse(tx, env)?;
+                }
+            } else {
+                old.reverse(tx, env)?;
+            }
+        }
+    }
+    if previous.is_some() {
+        tx.execute("DELETE FROM daemon_events WHERE seq = ?1", params![seq])
+            .map_err(sqlite_err)?;
+    }
+    Ok(true)
+}
+
+fn claim_usage_event_key_tx(tx: &Transaction<'_>, usage_key: &str, date_utc: &str) -> Result<bool> {
     let inserted = tx
         .execute(
             "INSERT INTO recorded_usage_events (usage_key, date_utc) VALUES (?1, ?2)
@@ -9099,6 +9350,171 @@ fn compute_recent_burn_per_hour(samples: &[(DateTime<Utc>, f64, Option<String>)]
     let net_burned = (start_rem - end_rem).max(0.0);
     let elapsed_hours = (elapsed_secs as f64 / 3600.0).max(0.25);
     Some(((net_burned / elapsed_hours) * 100.0).round() / 100.0)
+}
+
+#[cfg(test)]
+mod usage_replacement_tests {
+    use super::*;
+
+    fn builder(model: &str, project: &str, tokens: u64) -> DaemonEvent {
+        DaemonEvent::BuilderTokenUsage {
+            project_id: project.into(),
+            thread_id: "thread".into(),
+            worker_id: "worker".into(),
+            harness: "codex".into(),
+            model: model.into(),
+            input_tokens: tokens,
+            output_tokens: tokens + 1,
+            cached_input_tokens: tokens - 1,
+        }
+    }
+
+    fn verify_replacement(open: impl Fn() -> DaemonStore) {
+        let node = NodeId::new("usage");
+        let store = open();
+        let old = store
+            .append_event(1, &node, builder("old", "Alpha", 10))
+            .unwrap();
+        let sibling = store
+            .append_event(1, &node, builder("old", "Alpha", 20))
+            .unwrap();
+        // Simulate a pre-upgrade database with only the legacy seq receipt.
+        store
+            .with_conn(|c| {
+                c.execute("DELETE FROM usage_event_sources WHERE seq = 1", [])
+                    .map_err(sqlite_err)?;
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        let store = open();
+        let mut winner = old.clone();
+        winner.cursor.term = 2;
+        winner.event = builder("new", "Beta", 30);
+        assert!(store.insert_replicated_event(&winner).unwrap());
+        assert!(!store.insert_replicated_event(&old).unwrap());
+        assert!(
+            store
+                .insert_replicated_events_batch(&[winner.clone(), sibling])
+                .unwrap()
+                .is_empty()
+        );
+        drop(store);
+        let store = open();
+        let rows = store.query_daily_model_usage(2).unwrap();
+        assert_eq!(rows.len(), 2);
+        for (model, input) in [("old", 20), ("new", 30)] {
+            let row = rows.iter().find(|r| r.model == model).unwrap();
+            assert_eq!(
+                (
+                    row.runs_count,
+                    row.input_tokens,
+                    row.output_tokens,
+                    row.cached_input_tokens
+                ),
+                (1, input, input + 1, input - 1)
+            );
+        }
+        let projects = store.query_project_usage_summary(2).unwrap();
+        assert_eq!(projects["alpha"], (1, 41));
+        assert_eq!(projects["beta"], (1, 61));
+        winner.cursor.term = 3;
+        winner.event = DaemonEvent::RuntimeReset;
+        winner.topic = winner.event.topic();
+        assert_eq!(
+            store
+                .insert_replicated_events_batch(&[winner.clone(), winner])
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(store.query_daily_model_usage(2).unwrap().len(), 1);
+        assert!(
+            !store
+                .query_project_usage_summary(2)
+                .unwrap()
+                .contains_key("beta")
+        );
+
+        let llm = DaemonEvent::LlmUsageRecorded {
+            call_id: "one-call".into(),
+            lane: "test".into(),
+            project_id: Some("gamma".into()),
+            source_label: "test".into(),
+            model: None,
+            input_tokens: 11,
+            output_tokens: 3,
+            cached_input_tokens: 2,
+        };
+        let mut first = store.append_event(3, &node, llm.clone()).unwrap();
+        let mut second = store.append_event(3, &node, llm).unwrap();
+        first.cursor.term = 4;
+        if let DaemonEvent::LlmUsageRecorded { input_tokens, .. } = &mut first.event {
+            *input_tokens = 101;
+        }
+        assert!(store.insert_replicated_event(&first).unwrap());
+        for (row, tokens) in [(&mut first, 104), (&mut second, 14)] {
+            assert_eq!(
+                store.query_project_usage_summary(2).unwrap()["gamma"],
+                (1, tokens)
+            );
+            row.cursor.term = 5;
+            row.event = DaemonEvent::RuntimeReset;
+            row.topic = row.event.topic();
+            assert!(store.insert_replicated_event(row).unwrap());
+        }
+        assert!(
+            !store
+                .query_project_usage_summary(2)
+                .unwrap()
+                .contains_key("gamma")
+        );
+        store.clear_runtime_tables().unwrap();
+        assert!(store.query_daily_model_usage(2).unwrap().is_empty());
+        assert!(store.query_project_usage_summary(2).unwrap().is_empty());
+        let fresh = store
+            .append_event(1, &node, builder("fresh", "beta", 7))
+            .unwrap();
+        assert_eq!(fresh.cursor.seq, old.cursor.seq);
+        assert_eq!(
+            store.query_project_usage_summary(2).unwrap()["beta"],
+            (1, 15)
+        );
+    }
+
+    #[test]
+    fn wi70_t15_sqlite_usage_winner_restart_and_reset() {
+        let path = std::env::temp_dir().join(format!("usage-{}.db", Uuid::new_v4()));
+        verify_replacement(|| DaemonStore::open(&path).unwrap());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn wi70_t21_postgres_usage_winner_restart_and_reset() {
+        let Ok(url) = std::env::var("ANVIL_TEST_WI70_POSTGRES_URL") else {
+            return;
+        };
+        let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        let schema = format!("usage_{}", Uuid::new_v4().simple());
+        client
+            .batch_execute(&format!("CREATE SCHEMA {schema}"))
+            .await
+            .unwrap();
+        let sep = if url.contains('?') { '&' } else { '?' };
+        let dsn = format!("{url}{sep}options=-csearch_path%3D{schema}");
+        tokio::task::spawn_blocking(move || {
+            verify_replacement(|| DaemonStore::open_postgres(&dsn).unwrap())
+        })
+        .await
+        .unwrap();
+        client
+            .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+            .await
+            .unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -9563,7 +9979,7 @@ mod quota_burn_tests {
             .unwrap();
         assert_eq!(idx_exists, 1, "M4: idx_daemon_events_term_seq must exist on SQLite");
 
-        // Verify all 28 tables in SQLite are declared in POSTGRES_SCHEMA_SQL too.
+        // Verify all 29 tables in SQLite are declared in POSTGRES_SCHEMA_SQL too.
         let sqlite_tables: Vec<String> = store
             .with_conn(|conn| {
                 let mut stmt = conn
@@ -9575,7 +9991,7 @@ mod quota_burn_tests {
                 Ok(rows.filter_map(|r| r.ok()).collect())
             })
             .unwrap();
-        assert_eq!(sqlite_tables.len(), 28);
+        assert_eq!(sqlite_tables.len(), 29);
         for tbl in &sqlite_tables {
             assert!(
                 POSTGRES_SCHEMA_SQL.contains(&format!("CREATE TABLE IF NOT EXISTS {tbl} ")),

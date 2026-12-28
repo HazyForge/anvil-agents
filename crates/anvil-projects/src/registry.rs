@@ -884,6 +884,34 @@ impl ProjectRegistry {
         Ok(task)
     }
 
+    /// Conditional scheduler transition. A stale tick must never recreate a deleted
+    /// task or overwrite a newer operator edit.
+    pub async fn advance_scheduled_task(
+        &self,
+        expected: &ScheduledTask,
+        next: &ScheduledTask,
+        action: &str,
+        admitted: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<()> {
+        let admitted = std::sync::Arc::new(admitted);
+        if !self
+            .store
+            .advance_scheduled_task(expected, next, admitted.clone())
+            .await?
+            || !admitted()
+        {
+            return Err(ProjectError::InvalidTransition(format!(
+                "schedule {} changed or admission expired",
+                expected.id
+            )));
+        }
+        let _ = self.events.send(ProjectEvent::ScheduledTaskChanged {
+            task: next.clone(),
+            action: action.to_string(),
+        });
+        Ok(())
+    }
+
     /// Fetch a single [`ScheduledTask`] by ID.
     pub async fn get_scheduled_task(&self, task_id: &str) -> Result<Option<ScheduledTask>> {
         self.store.get_scheduled_task(task_id).await
@@ -1815,6 +1843,29 @@ impl ProjectRegistry {
         actor: impl Into<String>,
         broadcast: bool,
     ) -> Result<WorkItem> {
+        self.set_work_review_status_if(
+            project_id,
+            id,
+            review_status,
+            note,
+            actor,
+            broadcast,
+            || true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn set_work_review_status_if(
+        &self,
+        project_id: &ProjectId,
+        id: &WorkItemId,
+        review_status: WorkReviewStatus,
+        note: Option<String>,
+        actor: impl Into<String>,
+        broadcast: bool,
+        admitted: impl Fn() -> bool + Send + Sync,
+    ) -> Result<WorkItem> {
         let mut item = self.require_item(project_id, id).await?;
         item.review_status = review_status;
         item.updated_at = Utc::now();
@@ -1828,9 +1879,16 @@ impl ProjectRegistry {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("Review status set to {}", review_status.as_str()));
         item.push_lifecycle(kind, actor, summary, None);
+        if !admitted() {
+            return Err(ProjectError::InvalidTransition(
+                "work review admission expired".into(),
+            ));
+        }
         self.store.update_work_item(&item).await?;
-        let _ = self.store.touch_project(project_id).await;
-        if broadcast {
+        if admitted() {
+            let _ = self.store.touch_project(project_id).await;
+        }
+        if broadcast && admitted() {
             let _ = self.events.send(ProjectEvent::WorkReviewUpdated {
                 project_id: project_id.clone(),
                 work_item_id: item.id.clone(),

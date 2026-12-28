@@ -2009,13 +2009,13 @@ async fn handle_ws(
                 maybe_frame = out_rx.recv() => {
                     match maybe_frame {
                         Some(frame) => {
-                            if let Ok(text) = serde_json::to_string(&frame)
-                                && tokio::time::timeout(
-                                    crate::uds::SLOW_CONSUMER_SEND_TIMEOUT,
-                                    ws_sink.send(Message::Text(text.into())),
-                                )
-                                .await
-                                .map_or(true, |r| r.is_err())
+                            let Ok(text) = serde_json::to_string(&frame) else { break; };
+                            if tokio::time::timeout(
+                                crate::uds::SLOW_CONSUMER_SEND_TIMEOUT,
+                                ws_sink.send(Message::Text(text.into())),
+                            )
+                            .await
+                            .map_or(true, |r| r.is_err())
                             {
                                 break;
                             }
@@ -2056,6 +2056,9 @@ async fn handle_ws(
 
     loop {
         tokio::select! {
+            // A failed writer drops both receivers even if the client keeps
+            // its read side idle forever.
+            _ = out_tx.closed() => break,
             _ = &mut disconnect_rx => {
                 break;
             }
@@ -2106,11 +2109,11 @@ async fn handle_ws(
                             .await
                             {
                                 Ok(new_seq) => sub.min_seq = new_seq,
-                                Err(()) => {
+                                Err(err) => {
                                     tracing::warn!(
-                                        session_id = %session_id,
+                                        ?err, session_id = %session_id,
                                         remote = %remote,
-                                        "disconnecting slow WS subscriber during lagged backfill"
+                                        "disconnecting WS subscriber after incomplete backfill"
                                     );
                                     break;
                                 }
@@ -2275,7 +2278,7 @@ async fn handle_ws(
                                     tracing::warn!(
                                         session_id = %session_id,
                                         remote = %remote,
-                                        "disconnecting slow WS subscriber during replay"
+                                        "disconnecting WS subscriber after incomplete replay"
                                     );
                                     break;
                                 };
@@ -2377,11 +2380,13 @@ async fn handle_ws(
         }
     }
     drop(out_tx);
-    drop(pong_tx);
-    let _ = writer_task.await;
+    // Closing the biased pong branch first would discard already queued replay
+    // pages. Let the writer drain them within the same bounded deadline.
     if session_registered {
         state.mesh.runtime().unregister_active_session(&session_id);
     }
+    crate::uds::finish_writer(writer_task).await;
+    drop(pong_tx);
 }
 
 // --- Symmetric Peer Mesh Routes (`/v1/peer/*`) ---
