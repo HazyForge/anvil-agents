@@ -174,6 +174,10 @@ pub(crate) fn apply_observed_auth_error_to_subscription(
         rec.reason
     );
     sub.status = "error".to_string();
+    for w in &mut sub.windows {
+        w.metered = false;
+        w.note = Some(note.clone());
+    }
     for available in sub.model_availability.values_mut() {
         *available = false;
     }
@@ -2993,5 +2997,33 @@ mod tests {
         assert_eq!(breaches.len(), 1, "only preround-node (<8.0% exact) should breach, not zero-disk-node: {breaches:?}");
         assert_eq!(breaches[0].subject, "preround-node");
         assert_eq!(breaches[0].kind, "disk_low");
+    }
+
+    #[test]
+    fn apply_observed_auth_error_marks_windows_unmetered_and_annotated() {
+        let now = Utc::now();
+        let mut sub = build_google_ai_ultra_external_quota(
+            Some(r#"{"google-ai-ultra":{"type":"oauth","access":"redacted","refresh":"redacted"}}"#),
+            None,
+            true,
+            Some("user@example.com".into()),
+            "test-node",
+            now,
+        );
+        let rec = anvil_categorizer::ProviderExhaustionRecord {
+            pool: "google-ai-ultra-external".to_string(),
+            severity: anvil_categorizer::ExhaustionSeverity::AuthError,
+            reason: "OAuth refresh failed".to_string(),
+            observed_at_epoch_secs: now.timestamp().max(0) as u64,
+            cooldown_until_epoch_secs: now.timestamp().max(0) as u64 + 600,
+            credential_stamp: None,
+        };
+        apply_observed_auth_error_to_subscription(&mut sub, &rec, now);
+        assert_eq!(sub.status, "error");
+        assert!(!sub.windows.is_empty());
+        for w in &sub.windows {
+            assert!(!w.metered, "auth-errored window must be marked unmetered");
+            assert!(w.note.as_deref().is_some_and(|n| n.contains("AUTH ERROR")));
+        }
     }
 }

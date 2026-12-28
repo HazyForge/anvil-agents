@@ -3317,10 +3317,17 @@ async fn cmd_quotas(args: Vec<String>) -> Result<(), String> {
                 .as_deref()
                 .map(|r| format!("  resets {r}"))
                 .unwrap_or_default();
-            println!(
-                "    - {:<28} {:>5.1}% left ({:.1}% used){}",
-                w.label, w.remaining_percent, w.used_percent, reset
-            );
+            if sub.status == "error" && !w.metered {
+                println!(
+                    "    - {:<28} auth required (unavailable){}",
+                    w.label, reset
+                );
+            } else {
+                println!(
+                    "    - {:<28} {:>5.1}% left ({:.1}% used){}",
+                    w.label, w.remaining_percent, w.used_percent, reset
+                );
+            }
         }
         if let Some(bal) = sub.credits_balance {
             println!("    - Credits balance: {:.2}", bal);

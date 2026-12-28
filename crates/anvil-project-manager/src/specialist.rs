@@ -11,13 +11,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anvil_categorizer::{
-    CategorizerEvent, format_archive_search_hits, search_past_chats_tool_spec,
+    CategorizerEvent, ExhaustionSeverity, format_archive_search_hits,
+    get_provider_quota_exhausted, pool_for_harness_and_model, search_past_chats_tool_spec,
 };
 use anvil_messages::HistoryStore;
 use anvil_projects::{
     AgentProfile, HarnessKind, LeaseAccess, ProjectId, ProjectRegistry, ProposedWorkItem,
     ScheduleKind, ScheduleTarget, SpecialistAgentReport, SpecialistCommandOutcome, WorkerId,
-    WorkspaceBinding,
+    WorkspaceBinding, default_specialist_model_for_harness,
 };
 use anvil_workers::{
     EphemeralHarnessRunSpec, WorkerRegistry, render_composed_skills_markdown, resolve_skill_sources,
@@ -1343,12 +1344,43 @@ fn parse_ephemeral_specialist_verdict(raw: &str) -> ParsedEphemeralVerdict {
     }
 }
 
+/// Dynamically pick a healthy online harness for a specialist when the preferred harness's
+/// quota pool carries an active `AuthError` or `HardQuota` latch. Never hardcodes a single
+/// replacement provider: inspects only the harnesses actually online on the executing host(s).
+fn resolve_healthy_specialist_harness(
+    preferred: HarnessKind,
+    requested_model: &str,
+    available_harnesses: &[HarnessKind],
+    pool_blocked: impl Fn(&str) -> Option<String>,
+) -> (HarnessKind, String, Option<String>) {
+    let pref_pool = pool_for_harness_and_model(preferred.as_str(), Some(requested_model));
+    let Some(pref_reason) = pref_pool.and_then(&pool_blocked) else {
+        return (preferred, requested_model.to_string(), None);
+    };
+    for &alt in available_harnesses {
+        if alt == preferred || alt == HarnessKind::Master {
+            continue;
+        }
+        let alt_model = default_specialist_model_for_harness(alt);
+        let alt_pool = pool_for_harness_and_model(alt.as_str(), Some(alt_model));
+        if alt_pool.is_some_and(|p| pool_blocked(p).is_some()) {
+            continue;
+        }
+        let note = format!(
+            "Preferred harness `{preferred}` pool `{}` is unavailable ({pref_reason}); dynamically failed over to online healthy harness `{alt}` (`{alt_model}`)",
+            pref_pool.unwrap_or("unknown")
+        );
+        return (alt, alt_model.to_string(), Some(note));
+    }
+    (preferred, requested_model.to_string(), None)
+}
+
 /// Execute a Specialist [`AgentProfile`] backed by an external worker harness (`claude`, `codex`,
 /// `agy`, `pi`, `master`) in ephemeral, isolated read-only mode so PMs can create agents on ANY
 /// harness and ANY model across all subscription quota pools without colliding with active coding leases.
 #[allow(clippy::too_many_arguments)]
 async fn run_specialist_via_worker_harness(
-    exec_harness: HarnessKind,
+    mut exec_harness: HarnessKind,
     target_project_id: &ProjectId,
     profile: &AgentProfile,
     workspace_path: Option<&Path>,
@@ -1364,8 +1396,49 @@ async fn run_specialist_via_worker_harness(
 ) -> SpecialistAgentReport {
     let span_call_id = uuid::Uuid::new_v4().to_string();
     let effective_access = LeaseAccess::ReadOnly;
-    let requested_model = profile.effective_model_for_harness(exec_harness);
+    let mut requested_model = profile.effective_model_for_harness(exec_harness);
+    let mut failover_note: Option<String> = None;
+    if let Some(workers) = runtime_deps.and_then(|d| d.workers.as_ref()) {
+        let mut online_harnesses: Vec<HarnessKind> = Vec::new();
+        for host in workers.list_worker_hosts().await {
+            if !host.online {
+                continue;
+            }
+            for h in host.harnesses {
+                if !online_harnesses.contains(&h) {
+                    online_harnesses.push(h);
+                }
+            }
+        }
+        let (next_h, next_m, note) = resolve_healthy_specialist_harness(
+            exec_harness,
+            &requested_model,
+            &online_harnesses,
+            |pool| {
+                get_provider_quota_exhausted(pool).and_then(|rec| {
+                    matches!(
+                        rec.severity,
+                        ExhaustionSeverity::AuthError | ExhaustionSeverity::HardQuota
+                    )
+                    .then(|| rec.reason)
+                })
+            },
+        );
+        exec_harness = next_h;
+        requested_model = next_m;
+        failover_note = note;
+    }
     let model_badge = format!("{exec_harness}:{requested_model}");
+    let start_summary = match &failover_note {
+        Some(note) => format!(
+            "Running {} on {} via `{exec_harness}` ({requested_model}) ({trigger}) — {note}",
+            profile.name, target_project_id
+        ),
+        None => format!(
+            "Running {} on {} via `{exec_harness}` ({requested_model}) ({trigger})…",
+            profile.name, target_project_id
+        ),
+    };
     let _ = events_tx.send(CategorizerEvent::SpecialistAgentUpdated {
         call_id: Some(span_call_id.clone()),
         requested_model: Some(requested_model.clone()),
@@ -1377,10 +1450,7 @@ async fn run_specialist_via_worker_harness(
         status: "running".to_string(),
         target_harness: Some(exec_harness.as_str().to_string()),
         skills: loaded_skill_names.to_vec(),
-        summary: format!(
-            "Running {} on {} via `{exec_harness}` ({requested_model}) ({trigger})…",
-            profile.name, target_project_id
-        ),
+        summary: start_summary,
         findings: Vec::new(),
         model: Some(model_badge.clone()),
         input_tokens: 0,
@@ -1816,6 +1886,10 @@ async fn run_specialist_via_worker_harness(
                     parsed.proposed_work_items.len()
                 ),
             });
+            let mut report_findings = parsed.findings;
+            if let Some(note) = failover_note.clone() {
+                report_findings.push(note);
+            }
             SpecialistAgentReport {
                 profile_id: profile.id.clone(),
                 profile_name: profile.name.clone(),
@@ -1825,7 +1899,7 @@ async fn run_specialist_via_worker_harness(
                 target_harness,
                 outcome: parsed.outcome,
                 summary: parsed.summary,
-                findings: parsed.findings,
+                findings: report_findings,
                 suggested_next_step: parsed.suggested_next_step,
                 commands_run: Vec::new(),
                 skills_loaded: loaded_skill_names.to_vec(),
@@ -3619,5 +3693,54 @@ mod tests {
             );
         }
         let _ = std::fs::remove_file(&pid_file);
+    }
+
+    #[test]
+    fn resolve_healthy_specialist_harness_fails_over_dynamically_without_hardcoding() {
+        // Healthy preferred stays untouched.
+        let (h, m, note) = resolve_healthy_specialist_harness(
+            HarnessKind::Pi,
+            "google-ai-ultra/gemini-4-neon",
+            &[HarnessKind::Pi, HarnessKind::Codex, HarnessKind::Agy],
+            |_| None,
+        );
+        assert_eq!(h, HarnessKind::Pi);
+        assert_eq!(m, "google-ai-ultra/gemini-4-neon");
+        assert!(note.is_none());
+
+        // Blocked Pi picks whichever healthy online harness is available (Codex here, skipping Master).
+        let (h2, m2, note2) = resolve_healthy_specialist_harness(
+            HarnessKind::Pi,
+            "google-ai-ultra/gemini-4-neon",
+            &[HarnessKind::Master, HarnessKind::Pi, HarnessKind::Codex],
+            |pool| (pool == "google-ai-ultra-external").then(|| "OAuth expired".to_string()),
+        );
+        assert_eq!(h2, HarnessKind::Codex);
+        assert_eq!(m2, default_specialist_model_for_harness(HarnessKind::Codex));
+        assert!(note2.as_deref().is_some_and(|n| n.contains("dynamically failed over")));
+
+        // Blocked Pi with only Claude healthy picks Claude (never hardcoded to Agy).
+        let (h3, m3, _) = resolve_healthy_specialist_harness(
+            HarnessKind::Pi,
+            "google-ai-ultra/gemini-4-neon",
+            &[HarnessKind::Pi, HarnessKind::Codex, HarnessKind::Claude],
+            |pool| {
+                matches!(pool, "google-ai-ultra-external" | "openai-codex")
+                    .then(|| "unavailable".to_string())
+            },
+        );
+        assert_eq!(h3, HarnessKind::Claude);
+        assert_eq!(m3, default_specialist_model_for_harness(HarnessKind::Claude));
+
+        // All alternates blocked -> keeps preferred cleanly.
+        let (h4, m4, note4) = resolve_healthy_specialist_harness(
+            HarnessKind::Pi,
+            "google-ai-ultra/gemini-4-neon",
+            &[HarnessKind::Pi, HarnessKind::Codex],
+            |_| Some("auth error".to_string()),
+        );
+        assert_eq!(h4, HarnessKind::Pi);
+        assert_eq!(m4, "google-ai-ultra/gemini-4-neon");
+        assert!(note4.is_none());
     }
 }
