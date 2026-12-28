@@ -3988,6 +3988,11 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
                                     ? "Show all project mats"
                                     : `Focus only on "${proj.name}" (hide other mats visually)`
                                 }
+                                aria-label={
+                                  isSolo
+                                    ? "Show all project mats"
+                                    : `Focus only on ${proj.name}`
+                                }
                               >
                                 ◎
                               </button>

@@ -15,7 +15,11 @@ import {
 } from "./inboxQuestions";
 import { renderSpecMarkdown, studioProductSpecApi } from "./ProductSpecPanel";
 import type { InboxFilter, InboxLayout } from "./studioNavigation";
-import { INBOX_CARDS_PAGE_SIZE, paginateItems } from "./studioPolish";
+import {
+  INBOX_CARDS_PAGE_SIZE,
+  inboxActionDisplayLabel,
+  paginateItems,
+} from "./studioPolish";
 import { VoiceCallModal } from "./VoiceCallModal";
 import {
   collectReviewableTargets,
@@ -1039,7 +1043,7 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
                               className="btn-ghost-xs"
                               onClick={() => onOpenWorkItem(mProj, mWid)}
                             >
-                              Technical details
+                              Open work item
                             </button>
                           )}
                         </li>
@@ -1303,7 +1307,7 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
                         : "Working…"
                 : act.kind === "reopen_work" && reopenOpenId === entry.id
                   ? "Confirm Reopen"
-                  : act.label}
+                  : inboxActionDisplayLabel(act)}
             </button>
           ))}
           {entry.iso_node_id && (
@@ -1461,7 +1465,7 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
           </div>
           <button
             type="button"
-            className="btn-ghost-xs"
+            className="btn-ghost-xs wb-steward-inspect-btn"
             onClick={() => onInspectBuilding("inbox_steward", "debug")}
           >
             Inspect Steward

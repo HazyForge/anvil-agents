@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { bridgeApi } from "./client";
 import { ContextBreakdownCard } from "./BuildingDebuggerPanel";
+import { InlineCodeText } from "./InlineCodeText";
 import type {
   ContextCompositionReportDto,
   ProjectSnapshot,
@@ -321,7 +322,7 @@ export const ContextTransparencyView: React.FC<ContextTransparencyViewProps> = (
                       </div>
                       <h3 className="wb-prompt-catalog-title">{entry.title}</h3>
                       <div className="wb-muted" style={{ fontSize: 12 }}>
-                        {entry.summary}
+                        <InlineCodeText text={entry.summary} />
                       </div>
                     </div>
                     <div className="wb-prompt-catalog-actions">

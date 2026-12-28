@@ -121,3 +121,155 @@ export function reconcileDeckSelection(
   }
   return filteredEntityIds[0];
 }
+
+const KNOWN_TOKEN_LANE_LABELS: Readonly<Record<string, string>> = {
+  categorizer: "Categorizer",
+  project_pm: "Project PM",
+  project_manager: "Project PM",
+  ro_pm: "RO·PM Consult",
+  readonly_pm: "RO·PM Consult",
+  specialist: "Specialists",
+  agent_hall: "Agent Hall",
+  human_trier: "Human Trier",
+  artifact_producer: "Artifact Producer",
+  quota_strategist: "Quota Strategist",
+  goal_director: "Goal Director",
+  scheduler: "Scheduler",
+  efficiency_architect: "Efficiency Architect",
+  inbox_steward: "Inbox Steward",
+  system_ops: "System Ops",
+  general_q: "General Q",
+  lane_q: "General Q",
+  lookback: "Lookback ?",
+  lane_unsure: "Lookback ?",
+  discovery: "Discovery",
+  outbound_composer: "Outbound Composer",
+};
+
+/**
+ * Formats any daemon/agent token ledger lane key into a clean, consistent Title Case label,
+ * with graceful fallback for unknown `snake_case` or `kebab-case` lane keys.
+ */
+export function formatTokenLaneLabel(lane: string): string {
+  const trimmed = lane.trim();
+  if (!trimmed) return "Unknown";
+  const lower = trimmed.toLowerCase();
+  if (KNOWN_TOKEN_LANE_LABELS[lower]) {
+    return KNOWN_TOKEN_LANE_LABELS[lower];
+  }
+  if (lower.startsWith("builder:")) {
+    const harness = trimmed.slice("builder:".length).trim();
+    return harness ? `Builder · ${harness.toUpperCase()}` : "Builder";
+  }
+  if (lower.startsWith("agent_hall:") || lower.startsWith("hall:")) {
+    const slug = trimmed.slice(trimmed.indexOf(":") + 1).trim();
+    const label = slug
+      .split(/[_-]+/)
+      .filter(Boolean)
+      .map((part) => part.charAt(0).toUpperCase() + part.slice(1).toLowerCase())
+      .join(" ");
+    return label ? `Agent Hall · ${label}` : "Agent Hall";
+  }
+  return trimmed
+    .split(/[_-]+/)
+    .filter(Boolean)
+    .map((part) => {
+      const pLower = part.toLowerCase();
+      if (pLower === "pm" || pLower === "qa" || pLower === "ai" || pLower === "ui" || pLower === "db") {
+        return pLower.toUpperCase();
+      }
+      return part.charAt(0).toUpperCase() + part.slice(1).toLowerCase();
+    })
+    .join(" ");
+}
+
+const WORK_STATUS_RANK: Readonly<Record<string, number>> = {
+  active: 0,
+  queued: 1,
+  failed: 2,
+  completed: 3,
+  cancelled: 4,
+};
+
+function parseIsoMs(iso?: string | null): number {
+  if (!iso) return 0;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+/**
+ * Orders Work Items so active and recent work across all projects surface first instead of
+ * letting older completed items from a single project bury active work on later pages.
+ */
+export function sortWorkItemsDefault<
+  T extends {
+    status: string;
+    updated_at?: string | null;
+    created_at?: string | null;
+    priority?: number;
+  },
+>(items: readonly T[]): T[] {
+  return [...items].sort((a, b) => {
+    const rankA = WORK_STATUS_RANK[a.status.toLowerCase()] ?? 5;
+    const rankB = WORK_STATUS_RANK[b.status.toLowerCase()] ?? 5;
+    if (rankA !== rankB) return rankA - rankB;
+    const tsA = parseIsoMs(a.updated_at) || parseIsoMs(a.created_at);
+    const tsB = parseIsoMs(b.updated_at) || parseIsoMs(b.created_at);
+    if (tsA !== tsB) return tsB - tsA;
+    return (b.priority ?? 0) - (a.priority ?? 0);
+  });
+}
+
+export interface DeckRosterEntityLike {
+  category: string;
+  entity_id: string;
+  custom_profile_id?: string | null;
+}
+
+/**
+ * Matches an Agent Forge Deck unit against a category filter chip.
+ * `agent_hall` (`HALL`) includes ALL Agent Hall personas (both built-in defaults and
+ * operator/PM-created custom personas) while `custom` (`CUST`) narrows to custom/PM personas.
+ */
+export function matchesDeckRosterFilter(
+  entity: DeckRosterEntityLike,
+  filter: string
+): boolean {
+  if (filter === "all") return true;
+  if (filter === "agent_hall") {
+    return (
+      entity.category === "agent_hall" ||
+      entity.category === "custom" ||
+      entity.entity_id.startsWith("agent_hall:") ||
+      entity.entity_id.startsWith("hall:") ||
+      Boolean(entity.custom_profile_id)
+    );
+  }
+  return entity.category === filter;
+}
+
+/**
+ * Clarifies the provenance badge in Agent Forge Deck so built-in vs custom Agent Hall personas
+ * and the control-plane Human Trier QA runner are clearly distinguishable.
+ */
+export function deckEntityOriginBadge(entity: DeckRosterEntityLike): string | null {
+  if (entity.category === "agent_hall") return "HALL · BUILT-IN";
+  if (entity.category === "custom") return "HALL · CUSTOM";
+  if (entity.category === "control_plane" && entity.entity_id === "human_trier") {
+    return "CTRL ENGINE";
+  }
+  return null;
+}
+
+/** Formats singular/plural worktree counts cleanly (`1 worktree` vs `3 worktrees`). */
+export function formatWorktreeCount(count: number): string {
+  return `${count} ${count === 1 ? "worktree" : "worktrees"}`;
+}
+
+/** Disambiguates Inbox work-item jump actions from the inline `▸ Technical details` disclosure. */
+export function inboxActionDisplayLabel(action: { kind: string; label: string }): string {
+  if (action.kind === "inspect_work" && /^technical details$/i.test(action.label.trim())) {
+    return "Open work item";
+  }
+  return action.label;
+}

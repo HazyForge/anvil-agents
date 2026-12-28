@@ -570,7 +570,7 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
         <div className="agent-hall-card-head">
           <div className="agent-hall-card-main">
             <div className="agent-hall-title-row">
-              <strong className="agent-hall-name">{p.name}</strong>
+              <h4 className="agent-hall-name">{p.name}</h4>
               <code className="agent-hall-slug">{p.id}</code>
               {!p.enabled && (
                 <span className="agent-hall-pill paused">PAUSED</span>

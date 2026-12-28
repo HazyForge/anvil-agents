@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { bridgeApi } from "./client";
+import { InlineCodeText } from "./InlineCodeText";
 import { isShortBurstQuotaWindow, pickCompactQuotaWindow } from "./QuotasResourcesModal";
 import type {
   ClusterCapacityReportDto,
@@ -237,6 +238,8 @@ export const ClusterCapacityView: React.FC<ClusterCapacityViewProps> = ({
                   className="btn-ghost-xs"
                   onClick={() => void loadUpdateStatus()}
                   disabled={updateBusy}
+                  title="Refresh fleet update status"
+                  aria-label="Refresh fleet update status"
                 >
                   ↻
                 </button>
@@ -802,6 +805,12 @@ export const ClusterCapacityView: React.FC<ClusterCapacityViewProps> = ({
                       <button
                         type="button"
                         className="btn-ghost-xs"
+                        aria-expanded={isOpen}
+                        aria-label={
+                          isOpen
+                            ? `Hide candidate nodes for ${pl.chosen_node_label || pl.chosen_node_id || pl.decision_id}`
+                            : `Show ${pl.candidates.length} candidate nodes for ${pl.chosen_node_label || pl.chosen_node_id || pl.decision_id}`
+                        }
                         onClick={() =>
                           setExpandedPlacement(isOpen ? null : pl.decision_id)
                         }
@@ -809,10 +818,14 @@ export const ClusterCapacityView: React.FC<ClusterCapacityViewProps> = ({
                         {isOpen ? "Hide Candidates" : `Candidates (${pl.candidates.length})`}
                       </button>
                     </div>
-                    <div className="wb-placement-summary">{pl.task_summary}</div>
+                    <div className="wb-placement-summary">
+                      <InlineCodeText text={pl.task_summary} />
+                    </div>
                     <ul className="wb-reason-list">
                       {pl.reasons.map((r, i) => (
-                        <li key={i}>{r}</li>
+                        <li key={i}>
+                          <InlineCodeText text={r} />
+                        </li>
                       ))}
                     </ul>
                     {isOpen && pl.candidates.length > 0 && (

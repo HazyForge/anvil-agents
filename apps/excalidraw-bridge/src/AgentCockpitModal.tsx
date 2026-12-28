@@ -1,7 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { bridgeApi } from "./client";
 import { InlineCodeText } from "./InlineCodeText";
-import { formatCompactTokens, reconcileDeckSelection } from "./studioPolish";
+import {
+  deckEntityOriginBadge,
+  formatCompactTokens,
+  matchesDeckRosterFilter,
+  reconcileDeckSelection,
+} from "./studioPolish";
 import type {
   AgentDirectoryDto,
   AgentEntityDescriptorDto,
@@ -462,7 +467,7 @@ export const AgentCockpitModal: React.FC<AgentCockpitModalProps> = ({
     const all = directory?.entities ?? [];
     const q = rosterSearch.trim().toLowerCase();
     return all.filter((e) => {
-      if (rosterFilter !== "all" && e.category !== rosterFilter) return false;
+      if (!matchesDeckRosterFilter(e, rosterFilter)) return false;
       if (!q) return true;
       return (
         e.entity_id.toLowerCase().includes(q) ||
@@ -473,6 +478,33 @@ export const AgentCockpitModal: React.FC<AgentCockpitModalProps> = ({
       );
     });
   }, [directory, rosterSearch, rosterFilter]);
+
+  const filterCounts = useMemo(() => {
+    const all = directory?.entities ?? [];
+    const keys: RosterFilter[] = [
+      "all",
+      "efficiency_architect",
+      "control_plane",
+      "project_manager",
+      "builder",
+      "agent_hall",
+      "custom",
+    ];
+    const counts: Record<RosterFilter, number> = {
+      all: all.length,
+      efficiency_architect: 0,
+      control_plane: 0,
+      project_manager: 0,
+      builder: 0,
+      agent_hall: 0,
+      custom: 0,
+    };
+    for (const key of keys) {
+      if (key === "all") continue;
+      counts[key] = all.filter((e) => matchesDeckRosterFilter(e, key)).length;
+    }
+    return counts;
+  }, [directory]);
 
   // Keep inspected unit synced with the active filter so switching categories never leaves a hidden unit displayed.
   useEffect(() => {
@@ -891,7 +923,7 @@ export const AgentCockpitModal: React.FC<AgentCockpitModalProps> = ({
     >
       <div className="fd-cockpit-chassis">
         {/* TOP TACTICAL HEADER STRIP */}
-        <header className="fd-cockpit-topbar">
+        <div className="fd-cockpit-topbar">
           <div className="fd-cockpit-brand">
             <span className="fd-cockpit-emblem">ANV</span>
             <div>
@@ -935,7 +967,7 @@ export const AgentCockpitModal: React.FC<AgentCockpitModalProps> = ({
               ESC ✕
             </button>
           </div>
-        </header>
+        </div>
 
         {banner && (
           <div className={`fd-banner fd-banner-${banner.kind}`} role="status">
@@ -953,7 +985,7 @@ export const AgentCockpitModal: React.FC<AgentCockpitModalProps> = ({
 
         <div className="fd-cockpit-body">
           {/* LEFT UNIT ROSTER */}
-          <aside className="fd-roster-pane" aria-label="Agent Unit Roster">
+          <div className="fd-roster-pane" role="region" aria-label="Agent Unit Roster">
             <div className="fd-roster-controls">
               <input
                 type="search"
@@ -983,7 +1015,7 @@ export const AgentCockpitModal: React.FC<AgentCockpitModalProps> = ({
                     className={`fd-filter-chip ${rosterFilter === key ? "active" : ""}`}
                     onClick={() => setRosterFilter(key)}
                   >
-                    {label}
+                    {label} ({filterCounts[key]})
                   </button>
                 ))}
               </div>
@@ -997,6 +1029,7 @@ export const AgentCockpitModal: React.FC<AgentCockpitModalProps> = ({
               ) : (
                 filteredEntities.map((unit) => {
                   const isSelected = !forgeMode && unit.entity_id === selectedEntityId;
+                  const originBadge = deckEntityOriginBadge(unit);
                   return (
                     <button
                       key={unit.entity_id}
@@ -1026,6 +1059,19 @@ export const AgentCockpitModal: React.FC<AgentCockpitModalProps> = ({
                             {unit.effective_model ?? unit.harness ?? "default"}
                           </span>
                           <span className="fd-unit-badges">
+                            {originBadge && (
+                              <span
+                                className={`fd-chip ${
+                                  originBadge === "HALL · BUILT-IN"
+                                    ? "fd-chip-mint"
+                                    : originBadge === "CTRL ENGINE"
+                                      ? "fd-chip-amber"
+                                      : "fd-chip-mono"
+                                }`}
+                              >
+                                {originBadge}
+                              </span>
+                            )}
                             {unit.has_prompt_override && (
                               <span className="fd-chip fd-chip-mint">MOD</span>
                             )}
@@ -1055,10 +1101,10 @@ export const AgentCockpitModal: React.FC<AgentCockpitModalProps> = ({
                 + FORGE NEW AGENT ENTITY
               </button>
             </div>
-          </aside>
+          </div>
 
           {/* RIGHT MAIN STAGE */}
-          <main className="fd-stage-pane">
+          <div className="fd-stage-pane">
             {forgeMode ? (
               <section className="fd-stage-scroll fd-forge-stage">
                 <div className="fd-plate fd-forge-hero">
@@ -1261,6 +1307,22 @@ export const AgentCockpitModal: React.FC<AgentCockpitModalProps> = ({
                       <div className="fd-hero-badges">
                         <span className="fd-chip fd-chip-mono">{selectedEntity.entity_id}</span>
                         <span className="fd-chip">{selectedEntity.category.replace("_", " ")}</span>
+                        {(() => {
+                          const heroOrigin = deckEntityOriginBadge(selectedEntity);
+                          return heroOrigin ? (
+                            <span
+                              className={`fd-chip ${
+                                heroOrigin === "HALL · BUILT-IN"
+                                  ? "fd-chip-mint"
+                                  : heroOrigin === "CTRL ENGINE"
+                                    ? "fd-chip-amber"
+                                    : "fd-chip-mono"
+                              }`}
+                            >
+                              {heroOrigin}
+                            </span>
+                          ) : null;
+                        })()}
                         {selectedEntity.backing_project_id && (
                           <span className="fd-chip fd-chip-mint">
                             BACKED BY: {selectedEntity.backing_project_id}
@@ -2558,7 +2620,7 @@ export const AgentCockpitModal: React.FC<AgentCockpitModalProps> = ({
                 </div>
               </>
             )}
-          </main>
+          </div>
         </div>
 
         <datalist id="fd-catalog-models">

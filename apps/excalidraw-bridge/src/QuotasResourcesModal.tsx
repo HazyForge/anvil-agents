@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { bridgeApi } from "./client";
 import { harnessLoginTargetForQuota, isQuotaAuthError } from "./BrowserHandoffPanel";
+import { InlineCodeText } from "./InlineCodeText";
 import type {
   BrowserHandoffSessionDto,
   ClusterResourcesSnapshot,
@@ -191,6 +192,7 @@ export const QuotasResourcesModal: React.FC<QuotasResourcesModalProps> = ({
         style={{ width: "min(620px, 94vw)", maxHeight: "86vh", overflowY: "auto" }}
         onClick={(e) => e.stopPropagation()}
         role="dialog"
+        aria-modal="true"
         aria-label="Subscription Quotas and Cluster Node Resources"
       >
         <div className="token-popover-head">
@@ -209,7 +211,13 @@ export const QuotasResourcesModal: React.FC<QuotasResourcesModalProps> = ({
             >
               {loading ? "Refreshing…" : "↻ Refresh"}
             </button>
-            <button type="button" className="mini-btn" onClick={onClose}>
+            <button
+              type="button"
+              className="mini-btn"
+              aria-label="Close Subscription Quotas and Cluster Node Resources"
+              title="Close (Esc)"
+              onClick={onClose}
+            >
               ✕
             </button>
           </div>
@@ -401,7 +409,7 @@ export const QuotasResourcesModal: React.FC<QuotasResourcesModalProps> = ({
                     <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                       {sub.pool_note && (
                         <div style={{ fontSize: 11, color: "#475569", lineHeight: 1.35 }}>
-                          {sub.pool_note}
+                          <InlineCodeText text={sub.pool_note} />
                         </div>
                       )}
                       {sub.windows.map((w) => {
@@ -469,7 +477,7 @@ export const QuotasResourcesModal: React.FC<QuotasResourcesModalProps> = ({
                             ) : (
                               w.note && (
                                 <div style={{ fontSize: 10.5, color: "#64748b", lineHeight: 1.35 }}>
-                                  {w.note}
+                                  <InlineCodeText text={w.note} />
                                 </div>
                               )
                             )}

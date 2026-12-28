@@ -1,12 +1,14 @@
 import React, { useState } from "react";
 import { bridgeApi } from "./client";
 import { resolveNodeDisplay } from "./studioFormatters";
+import { formatWorktreeCount } from "./studioPolish";
 import type { RuntimeSnapshotDto, TimeTravelStateSnapshot } from "./types";
 
 interface TimeTravelViewProps {
   snapshot: TimeTravelStateSnapshot | null;
   cursor: number;
   totalEvents: number;
+  hydrating?: boolean;
   nodeLabelMap?: Readonly<Record<string, string>>;
   isRecordingReplay?: boolean;
   recordingName?: string | null;
@@ -34,6 +36,7 @@ export const TimeTravelView: React.FC<TimeTravelViewProps> = ({
   snapshot,
   cursor,
   totalEvents,
+  hydrating = false,
   nodeLabelMap = {},
   isRecordingReplay = false,
   recordingName = null,
@@ -109,7 +112,7 @@ export const TimeTravelView: React.FC<TimeTravelViewProps> = ({
         </div>
         <div className="wb-header-stats">
           <span className="wb-pill-blue">
-            Event {cursor} / {totalEvents}
+            {hydrating ? "Hydrating live timeline…" : `Event ${cursor} / ${totalEvents}`}
           </span>
           {onDetach && !isDetached && (
             <button type="button" className="btn-ghost-xs" onClick={onDetach}>
@@ -157,23 +160,28 @@ export const TimeTravelView: React.FC<TimeTravelViewProps> = ({
 
       {/* Historical Branch Form */}
       <form className="wb-branch-bar" onSubmit={(e) => void handleBranch(e)}>
-        <strong>
-          {selectedSnapshotId
-            ? `Branch from snapshot:`
-            : isRecordingReplay
-              ? `Offline recording${recordingName ? ` (${recordingName})` : ""}:`
-              : `Branch at ${resolvedDaemonSeq ? `seq #${resolvedDaemonSeq}` : `cursor #${cursor}`}:`}
+        <strong className="wb-branch-bar-label">
+          {hydrating
+            ? "Loading live cursor…"
+            : selectedSnapshotId
+              ? "Branch from snapshot:"
+              : isRecordingReplay
+                ? `Offline recording${recordingName ? ` (${recordingName})` : ""}:`
+                : `Branch at ${resolvedDaemonSeq ? `seq #${resolvedDaemonSeq}` : `cursor #${cursor}`}:`}
         </strong>
         {savedSnapshots.length > 0 && (
           <select
-            className="wb-select"
-            style={{ maxWidth: 210 }}
+            className="wb-select wb-branch-source-select"
             value={selectedSnapshotId}
             onChange={(e) => setSelectedSnapshotId(e.target.value)}
             aria-label="Branch source"
           >
             <option value="">
-              {isRecordingReplay ? "Pick saved snapshot..." : `Live cursor #${effectiveSeq}`}
+              {hydrating
+                ? "Loading live cursor…"
+                : isRecordingReplay
+                  ? "Pick saved snapshot..."
+                  : `Live cursor #${effectiveSeq}`}
             </option>
             {savedSnapshots.map((sn) => (
               <option key={sn.id} value={sn.id}>
@@ -184,15 +192,17 @@ export const TimeTravelView: React.FC<TimeTravelViewProps> = ({
         )}
         <input
           type="text"
-          className="wb-input"
+          className="wb-input wb-branch-name-input"
+          aria-label="Branch name"
           value={branchName}
           onChange={(e) => setBranchName(e.target.value)}
-          placeholder={`branch-at-${effectiveSeq}`}
-          disabled={isRecordingReplay && !selectedSnapshotId}
+          placeholder={hydrating ? "branch-name" : `branch-at-${effectiveSeq}`}
+          disabled={hydrating || (isRecordingReplay && !selectedSnapshotId)}
         />
         <input
           type="text"
-          className="wb-input"
+          className="wb-input wb-branch-desc-input"
+          aria-label="Branch description"
           value={branchDesc}
           onChange={(e) => setBranchDesc(e.target.value)}
           placeholder={
@@ -200,25 +210,27 @@ export const TimeTravelView: React.FC<TimeTravelViewProps> = ({
               ? "Exit recording replay or pick a snapshot to branch live state"
               : "What alternative path will you test? (optional)"
           }
-          disabled={isRecordingReplay && !selectedSnapshotId}
+          disabled={hydrating || (isRecordingReplay && !selectedSnapshotId)}
         />
         <label className="wb-check-inline">
           <input
             type="checkbox"
             checked={branchSwitch}
             onChange={(e) => setBranchSwitch(e.target.checked)}
-            disabled={isRecordingReplay && !selectedSnapshotId}
+            disabled={hydrating || (isRecordingReplay && !selectedSnapshotId)}
           />
           Switch immediately
         </label>
         <button
           type="submit"
           className="btn-primary-sm"
-          disabled={branching || (isRecordingReplay && !selectedSnapshotId)}
+          disabled={hydrating || branching || (isRecordingReplay && !selectedSnapshotId)}
           title={
-            isRecordingReplay && !selectedSnapshotId
-              ? "Offline saved recordings cannot rewind the live daemon log directly. Exit replay or choose a saved profile snapshot."
-              : "Clone state at this historical point into an isolated profile & git worktree"
+            hydrating
+              ? "Waiting for live timeline snapshot to finish hydrating"
+              : isRecordingReplay && !selectedSnapshotId
+                ? "Offline saved recordings cannot rewind the live daemon log directly. Exit replay or choose a saved profile snapshot."
+                : "Clone state at this historical point into an isolated profile & git worktree"
           }
         >
           {branching ? "Branching…" : "⑂ Branch Execution"}
@@ -231,21 +243,26 @@ export const TimeTravelView: React.FC<TimeTravelViewProps> = ({
           className={`wb-filter-pill ${tab === "projects" ? "active" : ""}`}
           onClick={() => setTab("projects")}
         >
-          Projects <span className="wb-pill-count">{snapshot?.projects.length ?? 0}</span>
+          Projects{" "}
+          <span className="wb-pill-count">{hydrating ? "—" : (snapshot?.projects.length ?? 0)}</span>
         </button>
         <button
           type="button"
           className={`wb-filter-pill ${tab === "agents" ? "active" : ""}`}
           onClick={() => setTab("agents")}
         >
-          Agents <span className="wb-pill-count">{snapshot?.agents.length ?? 0}</span>
+          Agents{" "}
+          <span className="wb-pill-count">{hydrating ? "—" : (snapshot?.agents.length ?? 0)}</span>
         </button>
         <button
           type="button"
           className={`wb-filter-pill ${tab === "kb" ? "active" : ""}`}
           onClick={() => setTab("kb")}
         >
-          KB Contents <span className="wb-pill-count">{snapshot?.kb_documents.length ?? 0}</span>
+          KB Contents{" "}
+          <span className="wb-pill-count">
+            {hydrating ? "—" : (snapshot?.kb_documents.length ?? 0)}
+          </span>
         </button>
         <button
           type="button"
@@ -253,7 +270,9 @@ export const TimeTravelView: React.FC<TimeTravelViewProps> = ({
           onClick={() => setTab("workspace")}
         >
           Workspace Changes{" "}
-          <span className="wb-pill-count">{snapshot?.workspace_changes.length ?? 0}</span>
+          <span className="wb-pill-count">
+            {hydrating ? "—" : (snapshot?.workspace_changes.length ?? 0)}
+          </span>
         </button>
         <button
           type="button"
@@ -261,7 +280,9 @@ export const TimeTravelView: React.FC<TimeTravelViewProps> = ({
           onClick={() => setTab("tasks")}
         >
           Outstanding Tasks{" "}
-          <span className="wb-pill-count">{snapshot?.outstanding_tasks.length ?? 0}</span>
+          <span className="wb-pill-count">
+            {hydrating ? "—" : (snapshot?.outstanding_tasks.length ?? 0)}
+          </span>
         </button>
         <button
           type="button"
@@ -269,7 +290,9 @@ export const TimeTravelView: React.FC<TimeTravelViewProps> = ({
           onClick={() => setTab("instructions")}
         >
           Active Instructions{" "}
-          <span className="wb-pill-count">{snapshot?.active_instructions.length ?? 0}</span>
+          <span className="wb-pill-count">
+            {hydrating ? "—" : (snapshot?.active_instructions.length ?? 0)}
+          </span>
         </button>
         <button
           type="button"
@@ -277,7 +300,9 @@ export const TimeTravelView: React.FC<TimeTravelViewProps> = ({
           onClick={() => setTab("responses")}
         >
           Model Responses{" "}
-          <span className="wb-pill-count">{snapshot?.model_responses.length ?? 0}</span>
+          <span className="wb-pill-count">
+            {hydrating ? "—" : (snapshot?.model_responses.length ?? 0)}
+          </span>
         </button>
         {recordingsNode && (
           <button
@@ -293,6 +318,10 @@ export const TimeTravelView: React.FC<TimeTravelViewProps> = ({
       <div className="wb-view-scroll">
         {tab === "recordings" ? (
           recordingsNode
+        ) : hydrating ? (
+          <div className="wb-empty-card" role="status" data-testid="time-travel-hydrating">
+            Hydrating live timeline &amp; state snapshot…
+          </div>
         ) : !snapshot ? (
           <div className="wb-empty-card">
             Time-travel snapshot not ready yet. Scrub the timeline or load a saved recording.
@@ -322,7 +351,9 @@ export const TimeTravelView: React.FC<TimeTravelViewProps> = ({
                       <span className="wb-pill-blue">{p.active_count} active</span>
                       <span className="wb-pill-muted">{p.queued_count} queued</span>
                       <span className="wb-pill-ok">{p.completed_count} done</span>
-                      <span className="wb-pill-muted">{p.worktrees_count} worktrees</span>
+                      <span className="wb-pill-muted">
+                        {formatWorktreeCount(p.worktrees_count)}
+                      </span>
                     </div>
                   </div>
                 );

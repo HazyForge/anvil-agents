@@ -75,7 +75,7 @@ import {
   type InboxFilter,
   type InboxLayout,
 } from "./studioNavigation";
-import { formatCompactTokens } from "./studioPolish";
+import { formatCompactTokens, formatTokenLaneLabel } from "./studioPolish";
 import { ClusterCapacityView } from "./ClusterCapacityView";
 import { ContextTransparencyView, type ContextViewMode } from "./ContextTransparencyView";
 import { AgentCockpitModal, type CockpitTab } from "./AgentCockpitModal";
@@ -297,37 +297,6 @@ function formatRecordingAge(unixMs: number): string {
 function formatExactTokens(count: number): string {
   if (!Number.isFinite(count) || count <= 0) return "0";
   return Math.round(count).toLocaleString();
-}
-
-function formatTokenLaneLabel(lane: string): string {
-  switch (lane) {
-    case "categorizer":
-      return "Categorizer";
-    case "project_pm":
-      return "Project PM";
-    case "ro_pm":
-      return "RO·PM Consult";
-    case "specialist":
-      return "Specialists";
-    case "general_q":
-      return "General Q";
-    case "lookback":
-      return "Lookback ?";
-    case "system_ops":
-      return "System Ops";
-    case "discovery":
-      return "Discovery";
-    case "outbound_composer":
-      return "Outbound Composer";
-    case "inbox_steward":
-      return "Inbox Steward";
-    default:
-      if (lane.startsWith("builder:")) {
-        const harness = lane.slice("builder:".length);
-        return `Builder · ${harness.toUpperCase()}`;
-      }
-      return lane;
-  }
 }
 
 function formatChatStackLabel(dest: string, title?: string): string {
@@ -2229,6 +2198,17 @@ export default function App() {
   const [archiveSearchLoading, setArchiveSearchLoading] = useState(false);
   const [archiveSearchSubmitted, setArchiveSearchSubmitted] = useState<string | null>(null);
   const [tokenPopoverOpen, setTokenPopoverOpen] = useState(false);
+  useEffect(() => {
+    if (!tokenPopoverOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setTokenPopoverOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [tokenPopoverOpen]);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [agentCockpit, setAgentCockpit] = useState<{
     open: boolean;
@@ -5807,7 +5787,7 @@ export default function App() {
         subtitle: [
           project.id,
           harness ? `harness:${harness}` : null,
-          project.summary ? project.summary.slice(0, 72) : null,
+          project.summary ? truncatePreview(project.summary, 72) : null,
         ]
           .filter(Boolean)
           .join(" · "),
@@ -8267,6 +8247,7 @@ export default function App() {
                 snapshot={timeTravelSnapshot}
                 cursor={timelineCursor}
                 totalEvents={timelineEvents.length}
+                hydrating={!snapshotHydrated && !activeRecording && !showcaseMode}
                 nodeLabelMap={nodeLabelMap}
                 isRecordingReplay={Boolean(activeRecording)}
                 recordingName={activeRecording?.name ?? null}
@@ -8566,6 +8547,7 @@ export default function App() {
                     className="pill-btn"
                     onClick={() => setStudioOpen(false)}
                     title="Collapse dock"
+                    aria-label="Collapse execution dock"
                   >
                     ✕
                   </button>
@@ -9470,15 +9452,18 @@ export default function App() {
                                 </div>
                                 <div className="row" style={{ gap: 4 }}>
                                   <button
+                                    type="button"
                                     className="mini-btn"
                                     style={{ padding: "0 4px" }}
                                     disabled={!connectedToRustServer || projIdx === 0}
                                     onClick={() => moveFocus(projIdx, -1)}
                                     title="Move project up in Focus Order"
+                                    aria-label={`Move ${project.name} up in focus order`}
                                   >
                                     ↑
                                   </button>
                                   <button
+                                    type="button"
                                     className="mini-btn"
                                     style={{ padding: "0 4px" }}
                                     disabled={
@@ -9487,6 +9472,7 @@ export default function App() {
                                     }
                                     onClick={() => moveFocus(projIdx, 1)}
                                     title="Move project down in Focus Order"
+                                    aria-label={`Move ${project.name} down in focus order`}
                                   >
                                     ↓
                                   </button>
@@ -11232,12 +11218,13 @@ export default function App() {
                               const isCurrent = stepNum === timelineCursor;
                               const isFuture = stepNum > timelineCursor;
                               return (
-                                <div
+                                <button
+                                  type="button"
                                   key={`pi-step-${stepNum}-${ev.type}`}
-                                  className={`event-item ${isCurrent ? "current-step" : ""} ${isFuture ? "future-step" : ""}`}
+                                  className={`event-item event-item-btn ${isCurrent ? "current-step" : ""} ${isFuture ? "future-step" : ""}`}
                                   style={{ cursor: "pointer", borderLeftColor: info.color }}
                                   onClick={() => scrubTo(stepNum)}
-                                  title="Click to jump canvas & Pi state to this exact step"
+                                  title="Click to jump canvas & builder state to this exact step"
                                 >
                                   <div className="event-item-head">
                                     <span style={{ color: info.color, fontWeight: 700 }}>
@@ -11246,7 +11233,7 @@ export default function App() {
                                     {isCurrent && <span className="event-now-pill">NOW</span>}
                                   </div>
                                   <div className="event-item-detail">{info.detail}</div>
-                                </div>
+                                </button>
                               );
                             })}
                             {(builderMilestoneWindow.hiddenOlderCount > 0 ||
@@ -11763,19 +11750,24 @@ export default function App() {
               className="token-popover-card"
               onClick={(e) => e.stopPropagation()}
               role="dialog"
+              aria-modal="true"
               aria-label="Run Total Token Breakdown"
             >
               <div className="token-popover-head">
                 <div>
                   <div className="token-popover-kicker">RUN TOKEN LEDGER</div>
-                  <div className="token-popover-total">
-                    {formatExactTokens(grand.total_tokens)}{" "}
-                    <span className="token-popover-unit">tokens</span>
+                  <div className="token-popover-total" title={`${formatExactTokens(grand.total_tokens)} tokens`}>
+                    {formatCompactTokens(grand.total_tokens)}{" "}
+                    <span className="token-popover-unit">
+                      tokens ({formatExactTokens(grand.total_tokens)})
+                    </span>
                   </div>
                 </div>
                 <button
                   type="button"
                   className="mini-btn"
+                  aria-label="Close Run Total Token Breakdown"
+                  title="Close (Esc)"
                   onClick={() => setTokenPopoverOpen(false)}
                 >
                   ✕
@@ -11838,7 +11830,9 @@ export default function App() {
                               <span className="token-call-count">({stats.call_count})</span>
                             </span>
                             <span className="token-lane-nums">
-                              <strong>{formatExactTokens(stats.total_tokens)}</strong>{" "}
+                              <strong title={`${formatExactTokens(stats.total_tokens)} tokens`}>
+                                {formatCompactTokens(stats.total_tokens)}
+                              </strong>{" "}
                               <span className="token-lane-io">
                                 ({formatCompactTokens(stats.input_tokens)} in /{" "}
                                 {formatCompactTokens(stats.output_tokens)} out
@@ -11876,7 +11870,9 @@ export default function App() {
                               <span className="token-call-count">({stats.call_count})</span>
                             </span>
                             <span className="token-lane-nums">
-                              <strong>{formatExactTokens(stats.total_tokens)}</strong>{" "}
+                              <strong title={`${formatExactTokens(stats.total_tokens)} tokens`}>
+                                {formatCompactTokens(stats.total_tokens)}
+                              </strong>{" "}
                               <span className="token-lane-io">
                                 ({formatCompactTokens(stats.input_tokens)} in /{" "}
                                 {formatCompactTokens(stats.output_tokens)} out)
@@ -12729,6 +12725,7 @@ export default function App() {
               snapshot={timeTravelSnapshot}
               cursor={timelineCursor}
               totalEvents={timelineEvents.length}
+              hydrating={!snapshotHydrated && !activeRecording && !showcaseMode}
               nodeLabelMap={nodeLabelMap}
               isRecordingReplay={Boolean(activeRecording)}
               recordingName={activeRecording?.name ?? null}

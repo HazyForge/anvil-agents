@@ -1,9 +1,15 @@
 import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { bridgeApi } from "./client";
 import { ChatMarkdown } from "./ChatMarkdown";
+import { InlineCodeText } from "./InlineCodeText";
 import { resolveFocusRestoreTarget } from "./studioA11y";
 import { buildNodeLabelMap, resolveNodeDisplay } from "./studioFormatters";
-import { pageForItemIndex, paginateItems, WORK_ITEMS_PAGE_SIZE } from "./studioPolish";
+import {
+  pageForItemIndex,
+  paginateItems,
+  sortWorkItemsDefault,
+  WORK_ITEMS_PAGE_SIZE,
+} from "./studioPolish";
 import type {
   CheckpointRecoveryAssessmentDto,
   ExecutionCheckpointDto,
@@ -168,7 +174,7 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
         bridgeApi.listAllWorkItems(),
         bridgeApi.listExecutionCheckpoints(),
       ]);
-      const nextItems = Array.isArray(wiRes?.items) ? wiRes.items : [];
+      const nextItems = sortWorkItemsDefault(Array.isArray(wiRes?.items) ? wiRes.items : []);
       const nextCheckpoints = Array.isArray(cpRes?.checkpoints) ? cpRes.checkpoints : [];
       setItems(nextItems);
       setCheckpoints(nextCheckpoints);
@@ -235,41 +241,57 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
 
   const filteredItems = useMemo(() => {
     const q = deferredSearch.trim().toLowerCase();
-    return items.filter((i) => {
-      if (filterProject !== "all" && i.project_id !== filterProject) return false;
-      if (filterStatus !== "all" && i.status !== filterStatus) return false;
-      if (
-        q &&
-        !i.title.toLowerCase().includes(q) &&
-        !i.work_item_id.toLowerCase().includes(q) &&
-        !i.permanent_uri.toLowerCase().includes(q)
-      ) {
-        return false;
-      }
-      return true;
-    });
+    return sortWorkItemsDefault(
+      items.filter((i) => {
+        if (filterProject !== "all" && i.project_id !== filterProject) return false;
+        if (filterStatus !== "all" && i.status !== filterStatus) return false;
+        if (
+          q &&
+          !i.title.toLowerCase().includes(q) &&
+          !i.work_item_id.toLowerCase().includes(q) &&
+          !i.permanent_uri.toLowerCase().includes(q)
+        ) {
+          return false;
+        }
+        return true;
+      })
+    );
   }, [items, filterProject, filterStatus, deferredSearch]);
 
   useEffect(() => {
     setListPage(1);
   }, [filterProject, filterStatus, deferredSearch]);
 
+  const revealSelectionKeyRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!initialSelection) return;
+    if (!selected) return;
+    const key = `${selected.projectId}:${selected.workItemId}`;
     const idx = filteredItems.findIndex(
-      (row) =>
-        row.project_id === initialSelection.projectId &&
-        row.work_item_id === initialSelection.workItemId
+      (row) => row.project_id === selected.projectId && row.work_item_id === selected.workItemId
     );
-    if (idx >= 0) {
-      setListPage(pageForItemIndex(idx, WORK_ITEMS_PAGE_SIZE));
+    if (idx < 0) return;
+    const targetPage = pageForItemIndex(idx, WORK_ITEMS_PAGE_SIZE);
+    if (revealSelectionKeyRef.current !== key) {
+      revealSelectionKeyRef.current = key;
+      setListPage(targetPage);
     }
-  }, [initialSelection, filteredItems]);
+  }, [selected, filteredItems]);
 
   const pagedItems = useMemo(
     () => paginateItems(filteredItems, listPage, WORK_ITEMS_PAGE_SIZE),
     [filteredItems, listPage]
   );
+
+  useEffect(() => {
+    if (!selected || !masterListRef.current) return;
+    const key = `${selected.projectId}:${selected.workItemId}`;
+    const row = masterListRef.current.querySelector(
+      `[data-work-key="${CSS.escape(key)}"]`
+    );
+    if (row instanceof HTMLElement) {
+      row.scrollIntoView({ block: "nearest" });
+    }
+  }, [selected, pagedItems.page, pagedItems.items.length]);
 
   const goToListPage = useCallback((nextPage: number) => {
     setListPage(nextPage);
@@ -535,6 +557,7 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
             <div className="wb-form-row">
               <select
                 className="wb-select"
+                aria-label="Filter work items by project"
                 value={filterProject}
                 onChange={(e) => setFilterProject(e.target.value)}
               >
@@ -547,6 +570,7 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
               </select>
               <select
                 className="wb-select"
+                aria-label="Filter work items by status"
                 value={filterStatus}
                 onChange={(e) => setFilterStatus(e.target.value)}
               >
@@ -571,6 +595,7 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
               return (
                 <button
                   key={`${row.project_id}:${row.work_item_id}`}
+                  data-work-key={`${row.project_id}:${row.work_item_id}`}
                   type="button"
                   className={`wb-master-row ${isSel ? "selected" : ""}`}
                   onClick={() =>
@@ -903,7 +928,8 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
                   )}
                   {detail.last_reopen_reason && (
                     <div className="wb-alert-warn" style={{ marginTop: 8 }}>
-                      <strong>Last Reopen Reason:</strong> {detail.last_reopen_reason}
+                      <strong>Last Reopen Reason:</strong>{" "}
+                      <InlineCodeText text={detail.last_reopen_reason} />
                     </div>
                   )}
                   {detail.placement_decision && (() => {
@@ -938,7 +964,9 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
                         </strong>
                         <ul className="wb-reason-list" style={{ marginTop: 4 }}>
                           {detail.placement_decision.reasons.map((r, i) => (
-                            <li key={i}>{r}</li>
+                            <li key={i}>
+                              <InlineCodeText text={r} />
+                            </li>
                           ))}
                         </ul>
                       </div>
@@ -1043,6 +1071,7 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
                     <div className="wb-form-row">
                       <select
                         className="wb-select"
+                        aria-label="Evidence kind"
                         value={evKind}
                         onChange={(e) => setEvKind(e.target.value)}
                       >

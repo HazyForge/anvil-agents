@@ -625,6 +625,8 @@ export const BuildingDebuggerPanel: React.FC<BuildingDebuggerPanelProps> = ({
             className="btn-ghost-xs"
             onClick={() => void loadSnapshot()}
             disabled={loading}
+            title="Refresh execution debugger"
+            aria-label="Refresh execution debugger"
           >
             {loading ? "…" : "↻"}
           </button>
@@ -634,6 +636,7 @@ export const BuildingDebuggerPanel: React.FC<BuildingDebuggerPanelProps> = ({
               className="btn-ghost-xs"
               onClick={onDetach}
               title="Detach Execution Debugger into a floating window"
+              aria-label="Detach execution debugger into floating window"
             >
               ⧉
             </button>
