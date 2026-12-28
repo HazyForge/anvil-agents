@@ -37,6 +37,21 @@ pub fn is_loopback_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// Returns `true` when `raw` parses as an HTTP(S) URL targeting a loopback host
+/// (`localhost`, `127.0.0.0/8`, `::1`, or IPv4-mapped IPv6 loopback).
+#[must_use]
+pub fn is_loopback_http_url(raw: &str) -> bool {
+    let Some(origin) = parse_origin_from_url(raw) else {
+        return false;
+    };
+    let host = origin
+        .host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&origin.host);
+    host.eq_ignore_ascii_case("localhost") || host.parse::<IpAddr>().is_ok_and(is_loopback_ip)
+}
+
 /// Strictly parsed HTTP `Origin` (`scheme://host[:port]`) with normalized lowercase scheme and host.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ParsedOrigin {
@@ -260,6 +275,17 @@ mod tests {
             "::ffff:192.168.1.10".parse().unwrap()
         )));
         assert!(!is_loopback_ip(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))));
+    }
+
+    #[test]
+    fn is_loopback_http_url_classifies_loopback_and_routable_urls() {
+        assert!(is_loopback_http_url("http://127.0.0.1:4180"));
+        assert!(is_loopback_http_url("http://localhost:4180/"));
+        assert!(is_loopback_http_url("http://[::1]:4180"));
+        assert!(is_loopback_http_url("https://[::ffff:127.0.0.1]:8443"));
+        assert!(!is_loopback_http_url("http://198.51.100.2:4180"));
+        assert!(!is_loopback_http_url("http://100.64.0.1:4180"));
+        assert!(!is_loopback_http_url("not-a-url"));
     }
 
     #[test]

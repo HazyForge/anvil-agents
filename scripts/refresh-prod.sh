@@ -26,6 +26,7 @@ set -Eeuo pipefail
 #   --fresh-start        Reset runtime state via Leader ResetRuntime RPC after startup
 #   --allow-branch       Allow refreshing from a non-`master` git branch
 #   --bind-host HOST     Bind host for HTTP/WS & Studio (default: 0.0.0.0)
+#   --advertise URL      Explicit leader URL advertised to peers (or ANVIL_ADVERTISE_URL)
 #   --loopback-only      Bind strictly to 127.0.0.1
 #   --detached           Hand off swap+restart to a transient systemd user unit
 #   --no-detach          Force inline swap+restart even inside anvil-agentd.service cgroup
@@ -38,6 +39,7 @@ SKIP_UI=0
 FRESH_START=0
 ALLOW_BRANCH=0
 BIND_HOST="0.0.0.0"
+ADVERTISE_URL="${ANVIL_ADVERTISE_URL:-}"
 DETACH_MODE="auto" # auto | force | never
 DETACH_DELAY=""
 APPLY_ONLY=0
@@ -59,6 +61,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --bind-host)
       BIND_HOST="${2:-0.0.0.0}"
+      shift 2
+      ;;
+    --advertise)
+      ADVERTISE_URL="${2:-}"
       shift 2
       ;;
     --loopback-only)
@@ -529,6 +535,29 @@ fi
 
 stage_binary_for_wsl_peers
 
+resolve_advertise_url() {
+  if [[ -n "$ADVERTISE_URL" ]]; then
+    echo "$ADVERTISE_URL"
+    return 0
+  fi
+  if [[ "$BIND_HOST" == "0.0.0.0" || "$BIND_HOST" == "::" ]]; then
+    local detected_ip=""
+    detected_ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}' || true)"
+    if [[ -z "$detected_ip" ]]; then
+      detected_ip="$(hostname -I 2>/dev/null | tr ' ' '\n' | awk '$1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && $1 !~ /^127\./ {print $1; exit}' || true)"
+    fi
+    if [[ -n "$detected_ip" ]]; then
+      echo "http://${detected_ip}:4180"
+    else
+      echo "http://127.0.0.1:4180"
+    fi
+    return 0
+  fi
+  echo "http://${BIND_HOST}:4180"
+}
+
+ADVERTISE_URL="$(resolve_advertise_url)"
+
 # Resolve reliable toolchain PATH for systemd so builder harnesses & build tools always resolve.
 NODE_BIN_DIR="$(dirname "$(command -v node 2>/dev/null || echo /usr/bin/node)")"
 SERVICE_PATH="$HOME/.local/bin:$HOME/.gemini/bin:$HOME/.cargo/bin:$HOME/.local/share/pnpm:$NODE_BIN_DIR:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -545,7 +574,7 @@ Type=simple
 WorkingDirectory=$DATA_DIR
 Environment=PATH=$SERVICE_PATH
 EnvironmentFile=-$HOME/.config/anvil-agents/secrets.env
-ExecStart=$BIN_DIR/anvil-agentd run --data-dir $DATA_DIR --http-bind ${BIND_HOST}:4180 --advertise http://127.0.0.1:4180 --node-label ubuntu-wsl --mesh static --failover auto --auth-mode paired
+ExecStart=$BIN_DIR/anvil-agentd run --data-dir $DATA_DIR --http-bind ${BIND_HOST}:4180 --advertise ${ADVERTISE_URL} --node-label ubuntu-wsl --mesh static --failover auto --auth-mode paired
 Restart=always
 RestartSec=2
 
@@ -627,7 +656,7 @@ echo "  Leader data:    $DATA_DIR (persisted)"
 echo "  Recordings:     $VIZ_RECORDINGS_DIR (persisted)"
 echo "  Event Archives: $VIZ_ARCHIVES_DIR (persisted)"
 echo "  Studio URL:     http://127.0.0.1:4177/ (bind=${BIND_HOST}:4177, remote auth required)"
-echo "  Daemon HTTP:    http://127.0.0.1:4180 (bind=${BIND_HOST}:4180, auth_mode=paired)"
+echo "  Daemon HTTP:    http://127.0.0.1:4180 (bind=${BIND_HOST}:4180, advertise=${ADVERTISE_URL}, auth_mode=paired)"
 echo ""
 curl -sS http://127.0.0.1:4180/v1/cluster | python3 -m json.tool 2>/dev/null || curl -sS http://127.0.0.1:4180/v1/cluster
 echo ""

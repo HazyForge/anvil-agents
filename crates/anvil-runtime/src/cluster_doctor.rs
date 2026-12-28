@@ -4,7 +4,7 @@ use anvil_protocol::{
     ClusterDoctorReport, ClusterStatus, DoctorCheckDto, DoctorOverallStatus, DoctorSeverity,
     GlobalGoalStatus, GoalDispatchStatus, NodeResourceSnapshot, OperationalProjectDigest,
     OperationalStateSummaryDto, PeerBrowserRpcRequest, PeerBrowserRpcResponse,
-    PeerTelemetryRequest,
+    PeerTelemetryRequest, is_loopback_http_url,
 };
 use chrono::Utc;
 use futures_util::future::join_all;
@@ -711,6 +711,26 @@ fn leadership_check(cluster: &ClusterStatus) -> DoctorCheckDto {
             details.push(format!("{} offline", peer.label));
         }
     }
+    let leader_advertise = cluster
+        .self_advertise_addr
+        .as_deref()
+        .or(cluster.leader_addr.as_deref());
+    if leader_advertise.is_some_and(is_loopback_http_url) {
+        let remote_peers: Vec<&str> = cluster
+            .peers
+            .iter()
+            .filter(|peer| peer.online && !is_loopback_http_url(&peer.advertise_addr))
+            .map(|peer| peer.label.as_str())
+            .collect();
+        if !remote_peers.is_empty() {
+            severity = worst_severity(severity, Warn);
+            details.push(format!(
+                "leader advertises loopback '{}' while remote peer(s) [{}] are online; remote peers cannot download updates/artifacts until leader uses a reachable --advertise URL",
+                leader_advertise.unwrap_or_default(),
+                remote_peers.join(", ")
+            ));
+        }
+    }
     check(
         "cluster_leadership",
         "Cluster leadership",
@@ -955,5 +975,82 @@ mod tests {
         assert!(super::super::request_requires_leader(
             &ClientRequest::GetClusterDoctor
         ));
+    }
+
+    fn test_peer(label: &str, addr: &str, online: bool) -> anvil_protocol::PeerInfo {
+        anvil_protocol::PeerInfo {
+            node_id: anvil_protocol::NodeId::new(format!("node-{label}")),
+            label: label.to_string(),
+            advertise_addr: addr.to_string(),
+            role: "sandbox".to_string(),
+            term: 1,
+            online,
+            last_seen_at: Utc::now(),
+            last_applied_seq: 0,
+            harnesses: Vec::new(),
+            mesh_provider: Some(anvil_protocol::MeshProviderKind::Static),
+            platform: anvil_protocol::NodePlatform {
+                sandbox: true,
+                ..Default::default()
+            },
+            build: None,
+            update_status: None,
+        }
+    }
+
+    fn test_cluster(leader_adv: &str, peers: Vec<anvil_protocol::PeerInfo>) -> ClusterStatus {
+        ClusterStatus {
+            self_node: anvil_protocol::NodeIdentity {
+                node_id: anvil_protocol::NodeId::new("node-leader"),
+                label: "leader".to_string(),
+                created_at: Utc::now(),
+            },
+            role: anvil_protocol::NodeRole::Leader {
+                term: 1,
+                elected_at: Utc::now(),
+            },
+            term: 1,
+            failover_policy: anvil_protocol::FailoverPolicy::Auto,
+            leader_id: Some(anvil_protocol::NodeId::new("node-leader")),
+            leader_addr: Some(leader_adv.to_string()),
+            self_advertise_addr: Some(leader_adv.to_string()),
+            head_cursor: anvil_protocol::EventCursor { term: 1, seq: 1 },
+            mesh: anvil_protocol::MeshLocalEndpoint::default(),
+            self_platform: anvil_protocol::NodePlatform::default(),
+            self_build: None,
+            self_harnesses: Vec::new(),
+            peers,
+            cluster_health: anvil_protocol::ClusterHealthState::Healthy,
+            quorum_size: 1,
+            reachable_voting_nodes: 1,
+            total_voting_nodes: 1,
+            has_quorum: true,
+            writable: true,
+            lease_valid_until: None,
+            degraded_reason: None,
+            pending_reconciliation: None,
+        }
+    }
+
+    #[test]
+    fn leadership_check_warns_when_loopback_leader_has_online_remote_peer() {
+        let report = leadership_check(&test_cluster(
+            "http://127.0.0.1:4180",
+            vec![test_peer("remote-sandbox", "http://198.51.100.10:4182", true)],
+        ));
+        assert_eq!(report.severity, Warn);
+        assert!(report.summary.contains("cannot download updates/artifacts"));
+
+        let routable = leadership_check(&test_cluster(
+            "http://198.51.100.2:4180",
+            vec![test_peer("remote-sandbox", "http://198.51.100.10:4182", true)],
+        ));
+        assert_eq!(routable.severity, Pass);
+
+        let local_only = leadership_check(&test_cluster(
+            "http://127.0.0.1:4180",
+            vec![test_peer("local-peer", "http://127.0.0.1:4181", true)],
+        ));
+        assert_eq!(local_only.severity, Pass);
     }
 }

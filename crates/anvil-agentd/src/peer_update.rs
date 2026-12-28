@@ -26,7 +26,8 @@ use anvil_protocol::{
     ClusterUpdateRolloutResponse, ClusterUpdateStatusDto, NodeBuildInfo, NodeId,
     PeerUpdateApplyRequest, PeerUpdateApplyResponse, PeerUpdateNodeStatus,
     PeerUpdateRollbackRequest, PeerUpdateRollbackResponse, PeerUpdateStateKind,
-    PeerUpdateSummaryDto, StagedReleaseDescriptor, url_matches_origin_and_path,
+    PeerUpdateSummaryDto, StagedReleaseDescriptor, is_loopback_http_url,
+    url_matches_origin_and_path,
 };
 use anvil_runtime::AnvilRuntime;
 use chrono::{DateTime, Utc};
@@ -1264,6 +1265,16 @@ impl PeerUpdateManager {
                 if in_cooldown {
                     continue;
                 }
+            }
+
+            if is_loopback_http_url(&leader_addr) && !is_loopback_http_url(&peer.advertise_addr) {
+                let msg = format!(
+                    "{} (leader advertises loopback '{}' which remote peer '{}' cannot reach; restart leader with a reachable --advertise URL)",
+                    peer.label, leader_addr, peer.advertise_addr
+                );
+                warn!(peer = %peer.label, leader_addr = %leader_addr, peer_addr = %peer.advertise_addr, "skipping peer auto-update rollout because leader advertise URL is loopback");
+                skipped.push(msg);
+                continue;
             }
 
             let download_url = format!(
