@@ -562,8 +562,10 @@ impl ProjectArtifactStore {
             }
         }
 
-        // Enforce per-project unpinned storage bytes & count caps (evict Ephemeral oldest first,
-        // then Retained oldest first).
+        // Enforce per-project unpinned storage bytes & count caps:
+        // Evict already-viewed/reviewed unpinned artifacts BEFORE unreviewed ones (so unreviewed
+        // deliverables are preserved as long as possible), and within each group evict Ephemeral
+        // before Retained, oldest viewed/created first. Pinned/archived artifacts are NEVER purged.
         for (_pid, mut unpinned) in live_by_project {
             let mut total_bytes: u64 = unpinned.iter().map(|a| a.size_bytes).sum();
             let max_bytes = self.retention_config.max_bytes_per_project;
@@ -571,15 +573,21 @@ impl ProjectArtifactStore {
             if total_bytes <= max_bytes && unpinned.len() <= max_items {
                 continue;
             }
-            // Sort eviction candidates: Ephemeral before Retained, oldest created_at first.
             unpinned.sort_by(|a, b| {
+                let viewed_rank = |art: &ProjectArtifact| if art.is_viewed() { 0u8 } else { 1u8 };
                 let tier = |p: ArtifactRetentionPolicy| match p {
                     ArtifactRetentionPolicy::Ephemeral { .. } => 0u8,
                     ArtifactRetentionPolicy::Retained { .. } => 1u8,
                     ArtifactRetentionPolicy::Pinned => 2u8,
                 };
-                tier(a.retention)
-                    .cmp(&tier(b.retention))
+                viewed_rank(a)
+                    .cmp(&viewed_rank(b))
+                    .then_with(|| tier(a.retention).cmp(&tier(b.retention)))
+                    .then_with(|| {
+                        a.viewed_at
+                            .unwrap_or(a.created_at)
+                            .cmp(&b.viewed_at.unwrap_or(b.created_at))
+                    })
                     .then_with(|| a.created_at.cmp(&b.created_at))
             });
             let mut remaining_count = unpinned.len();
@@ -948,6 +956,97 @@ mod tests {
         assert_eq!(summary.purged_expired, 1);
         assert_eq!(summary.pinned_preserved, 1);
         assert!(store.resolve_artifact_path(&pinned_art.storage_rel_path).unwrap().is_file());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn artifact_quota_eviction_reclaims_viewed_before_unviewed_and_preserves_pinned() {
+        let tmp = std::env::temp_dir().join(format!(
+            "anvil-artifact-viewed-evict-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let registry = ProjectRegistry::new(
+            std::sync::Arc::new(anvil_projects::InMemoryProjectStore::new()),
+            std::sync::Arc::new(anvil_projects::InMemoryKnowledgeBase::new()),
+            std::sync::Arc::new(anvil_projects::NoopGitLogReader),
+        );
+        let pid = ProjectId::new("client-dashboard");
+        registry
+            .register_project(anvil_projects::Project::new(pid.clone(), "Client Dashboard"))
+            .await
+            .unwrap();
+
+        let store = ProjectArtifactStore::new(
+            tmp.clone(),
+            ProjectArtifactRetentionConfig {
+                default_ephemeral_ttl_secs: 3600,
+                default_retained_ttl_secs: 86_400,
+                max_bytes_per_project: 220,
+                max_unpinned_items_per_project: 2,
+            },
+        );
+
+        let mk = |title: &str, requested: bool| NewArtifactInput {
+            project_id: pid.clone(),
+            title: title.into(),
+            caption: None,
+            source_kind: ArtifactSourceKind::ArtifactProducer,
+            source_id: Some("videographer".into()),
+            backing_project_id: None,
+            work_item_id: None,
+            requested_by_user: requested,
+            retention_override: None,
+            duration_ms: None,
+        };
+
+        // Older unreviewed artifact
+        let unviewed_old = store
+            .ingest_bytes(&registry, &vec![1u8; 100], "mp4", None, mk("Unreviewed Older", false))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        // Newer artifact that operator opened/viewed (not pinned/archived)
+        let viewed_newer = store
+            .ingest_bytes(&registry, &vec![2u8; 100], "mp4", None, mk("Reviewed Newer", true))
+            .await
+            .unwrap();
+        registry
+            .mark_artifact_viewed(&pid, &viewed_newer.id)
+            .await
+            .unwrap()
+            .expect("viewed");
+        // Viewed AND pinned/archived artifact must NEVER be purged.
+        let viewed_pinned = store
+            .ingest_bytes(&registry, &vec![3u8; 100], "mp4", None, mk("Archived Walkthrough", true))
+            .await
+            .unwrap();
+        store
+            .set_retention(&registry, &pid, &viewed_pinned.id, ArtifactRetentionPolicy::Pinned)
+            .await
+            .unwrap();
+        registry
+            .mark_artifact_viewed(&pid, &viewed_pinned.id)
+            .await
+            .unwrap()
+            .expect("viewed pinned");
+
+        // Adding a third unpinned artifact pushes unpinned size to 300 > 220:
+        // `viewed_newer` (reviewed, unpinned) must be evicted BEFORE `unviewed_old` (older, unreviewed).
+        let newest_unviewed = store
+            .ingest_bytes(&registry, &vec![4u8; 100], "mp4", None, mk("Unreviewed Newest", false))
+            .await
+            .unwrap();
+
+        let viewed_after = registry.get_artifact(&pid, &viewed_newer.id).await.unwrap().unwrap();
+        let unviewed_old_after = registry.get_artifact(&pid, &unviewed_old.id).await.unwrap().unwrap();
+        let newest_after = registry.get_artifact(&pid, &newest_unviewed.id).await.unwrap().unwrap();
+        let pinned_after = registry.get_artifact(&pid, &viewed_pinned.id).await.unwrap().unwrap();
+
+        assert!(viewed_after.is_purged(), "reviewed unpinned artifact should be reclaimed first");
+        assert!(!unviewed_old_after.is_purged(), "older unreviewed artifact must be preserved over reviewed one");
+        assert!(!newest_after.is_purged(), "newest unreviewed artifact must remain live");
+        assert!(!pinned_after.is_purged(), "pinned/archived artifact must NEVER be purged even after viewing");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
