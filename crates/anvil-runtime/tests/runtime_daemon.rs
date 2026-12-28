@@ -2174,6 +2174,7 @@ fn create_preflight_goal(rt: &AnvilRuntime) -> anvil_protocol::GlobalGoalDto {
         preferred_providers: vec!["anthropic-claude".into()],
         preferred_harnesses: vec!["claude".into()],
         autonomy: GoalAutonomyMode::PreFlightVeto,
+        trigger: None,
         cooldown_secs: 600,
         last_dispatched_at: None,
         dispatch_count: 0,
@@ -3358,6 +3359,7 @@ async fn follower_replicates_schedules_models_and_clean_profile_switches_and_rec
         preferred_providers: Vec::new(),
         preferred_harnesses: Vec::new(),
         autonomy: GoalAutonomyMode::PreFlightVeto,
+        trigger: None,
         cooldown_secs: 1800,
         last_dispatched_at: None,
         dispatch_count: 1,
@@ -3398,6 +3400,7 @@ async fn follower_replicates_schedules_models_and_clean_profile_switches_and_rec
         dispatch_mode: anvil_protocol::QuotaDispatchMode::PmReviewBrief,
         target_agent_profile_id: None,
         origin: None,
+        review_commit: None,
         drain_campaign_id: None,
     };
     leader.store().upsert_goal_dispatch(&stalled).unwrap();
@@ -3743,6 +3746,7 @@ async fn anv06_atomic_goal_cancellation_parent_delete_and_duplicate_dispatch_pre
         preferred_providers: Vec::new(),
         preferred_harnesses: Vec::new(),
         autonomy: GoalAutonomyMode::PreFlightVeto,
+        trigger: None,
         cooldown_secs: 600,
         last_dispatched_at: None,
         dispatch_count: 0,
@@ -3782,6 +3786,7 @@ async fn anv06_atomic_goal_cancellation_parent_delete_and_duplicate_dispatch_pre
         dispatch_mode: anvil_protocol::QuotaDispatchMode::PmReviewBrief,
         target_agent_profile_id: None,
         origin: None,
+        review_commit: None,
         drain_campaign_id: None,
     };
 
@@ -5151,6 +5156,7 @@ async fn goal_director_project_quota_shares_track_usage_and_soft_rank_without_st
         preferred_providers: Vec::new(),
         preferred_harnesses: Vec::new(),
         autonomy: GoalAutonomyMode::PreFlightVeto,
+        trigger: None,
         cooldown_secs: 1800,
         last_dispatched_at: None,
         dispatch_count: 1,
@@ -5194,6 +5200,7 @@ async fn goal_director_project_quota_shares_track_usage_and_soft_rank_without_st
             dispatch_mode: anvil_protocol::QuotaDispatchMode::PmReviewBrief,
             target_agent_profile_id: None,
             origin: None,
+            review_commit: None,
             drain_campaign_id: None,
         })
         .unwrap();
@@ -5227,6 +5234,7 @@ async fn goal_director_project_quota_shares_track_usage_and_soft_rank_without_st
             dispatch_mode: anvil_protocol::QuotaDispatchMode::PmReviewBrief,
             target_agent_profile_id: None,
             origin: None,
+            review_commit: None,
             drain_campaign_id: None,
         })
         .unwrap();
@@ -6097,6 +6105,7 @@ async fn quota_strategist_qa_pass_runs_human_trier_docks_at_pm_and_reconciles_wh
             preferred_providers: Vec::new(),
             preferred_harnesses: Vec::new(),
             autonomy: GoalAutonomyMode::Immediate,
+            trigger: None,
             cooldown_secs: 600,
             last_dispatched_at: None,
             dispatch_count: 0,
@@ -6291,7 +6300,7 @@ async fn flag_partition_divergence_never_freezes_leader_and_deduplicates_followe
 }
 
 #[tokio::test]
-async fn phase2_skipped_wake_fails_goal_dispatch_without_incrementing_completed_count() {
+async fn phase2_skipped_wake_releases_goal_dispatch_without_incrementing_completed_count() {
     use anvil_categorizer::{
         AgentWakeRequest, CategorizerEvent, ProjectFloorTrigger, ProjectOrganizeRequest,
         ProjectOrganizerOutput, ProjectStackOrganizer, WakeOutcome,
@@ -6386,6 +6395,7 @@ async fn phase2_skipped_wake_fails_goal_dispatch_without_incrementing_completed_
             preferred_providers: Vec::new(),
             preferred_harnesses: Vec::new(),
             autonomy: GoalAutonomyMode::Immediate,
+            trigger: None,
             cooldown_secs: 60,
             last_dispatched_at: None,
             dispatch_count: 0,
@@ -6427,8 +6437,8 @@ async fn phase2_skipped_wake_fails_goal_dispatch_without_incrementing_completed_
     let final_disp = rt.store().get_goal_dispatch(&disp.id).unwrap().unwrap();
     assert_eq!(
         final_disp.status,
-        GoalDispatchStatus::Failed,
-        "skipped wake MUST mark GoalDispatch Failed, never Completed"
+        GoalDispatchStatus::Skipped,
+        "a skipped wake must release the slot silently without counting as completed"
     );
     assert_eq!(final_disp.pm_outcome.as_deref(), Some("agent_wake_skipped"));
     let updated_goal = rt.get_global_goal(&goal.id).unwrap().unwrap();
@@ -6532,6 +6542,7 @@ async fn phase2_missing_human_trier_fails_goal_dispatch_and_docks_pm_error() {
             preferred_providers: Vec::new(),
             preferred_harnesses: Vec::new(),
             autonomy: GoalAutonomyMode::Immediate,
+            trigger: None,
             cooldown_secs: 60,
             last_dispatched_at: None,
             dispatch_count: 0,
@@ -6704,6 +6715,7 @@ async fn phase2_quota_strategist_specialist_failure_fails_dispatch_and_docks_pm_
             preferred_providers: Vec::new(),
             preferred_harnesses: Vec::new(),
             autonomy: GoalAutonomyMode::Immediate,
+            trigger: None,
             cooldown_secs: 60,
             last_dispatched_at: None,
             dispatch_count: 0,

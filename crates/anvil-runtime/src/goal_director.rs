@@ -116,6 +116,7 @@ impl<M: Model + Clone + 'static> HarnessGoalDirectorAgent<M> {
                             "preferred_providers": { "type": "array", "items": { "type": "string" }, "description": "Optional preferred quota pools." },
                             "preferred_harnesses": { "type": "array", "items": { "type": "string" }, "description": "Optional preferred harnesses: 'claude', 'codex', 'agy', 'pi'." },
                             "autonomy": { "type": "string", "enum": ["pre_flight_veto", "propose_only", "immediate"], "description": "Default 'pre_flight_veto' (announces and waits 5m veto window)." },
+                            "trigger": { "type": "string", "enum": ["on_stack_drained"], "description": "Review new commits when a project reaches zero active and queued work. Timed fallback uses cooldown_secs clamped to 4–6 hours." },
                             "cooldown_secs": { "type": "integer", "description": "Minimum seconds between dispatches for this goal (default 1800)." }
                         },
                         "required": ["title"],
@@ -143,6 +144,7 @@ impl<M: Model + Clone + 'static> HarnessGoalDirectorAgent<M> {
                             preferred_providers: Vec::new(),
                             preferred_harnesses: Vec::new(),
                             autonomy: GoalAutonomyMode::Immediate,
+                            trigger: None,
                             cooldown_secs: 1800,
                             last_dispatched_at: None,
                             dispatch_count: 0,
@@ -218,6 +220,9 @@ impl<M: Model + Clone + 'static> HarnessGoalDirectorAgent<M> {
                             && let Some(parsed) = GoalAutonomyMode::parse_loose(a)
                         {
                             goal.autonomy = parsed;
+                        }
+                        if args.get("trigger").and_then(Value::as_str) == Some("on_stack_drained") {
+                            goal.trigger = Some(anvil_protocol::GlobalGoalTrigger::OnStackDrained);
                         }
                         if let Some(cd) = args.get("cooldown_secs").and_then(|v| v.as_u64()) {
                             goal.cooldown_secs = cd.clamp(60, 86_400 * 7);

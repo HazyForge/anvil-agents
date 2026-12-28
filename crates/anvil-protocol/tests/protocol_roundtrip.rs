@@ -312,7 +312,8 @@ fn global_goals_wire_frames_and_events_roundtrip_without_tag_collisions() {
         preferred_providers: vec!["anthropic-claude".into()],
         preferred_harnesses: vec!["claude".into()],
         autonomy: GoalAutonomyMode::PreFlightVeto,
-        cooldown_secs: 1800,
+        trigger: Some(anvil_protocol::GlobalGoalTrigger::OnStackDrained),
+        cooldown_secs: 14400,
         dispatch_count: 1,
         completed_count: 0,
         vetoed_count: 0,
@@ -378,6 +379,7 @@ fn global_goals_wire_frames_and_events_roundtrip_without_tag_collisions() {
         dispatch_mode: QuotaDispatchMode::QaPass,
         target_agent_profile_id: Some("human-trier".into()),
         origin: None,
+        review_commit: Some("123456789abcdef".into()),
         drain_campaign_id: None,
     };
     for (origin, wire) in [

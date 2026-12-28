@@ -2229,6 +2229,8 @@ fn compact_goals(goals: &[anvil_protocol::GlobalGoalDto]) -> Vec<Value> {
             json!({
                 "id": g.id,
                 "title": g.title,
+                "review_rule": g.on_stack_drained().then_some(crate::idle_review::REVIEW_RULE),
+                "fallback_secs": g.on_stack_drained().then(|| g.review_cooldown_secs()),
                 "status": g.status,
                 "kind": g.kind,
                 "autonomy": g.autonomy,
@@ -2438,6 +2440,13 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                             })
                         };
 
+                        let history = match rt.store().review_history() {
+                            Ok(history) => history,
+                            Err(e) => return Ok(ToolOutput::error(format!("Cannot verify review admission: {e}"))),
+                        };
+                        let review_goals: Vec<_> = rt.list_global_goals().unwrap_or_default().into_iter()
+                            .filter(|g| g.status == anvil_protocol::GlobalGoalStatus::Active && g.on_stack_drained())
+                            .collect();
                         let mut project_rows = Vec::with_capacity(projects.len());
                         for p in &projects {
                             let sandbox_host = is_sandbox_host(p.workspace_host.as_ref());
@@ -2467,7 +2476,18 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                                 && p.active_work_title.is_none()
                                 && p.queued_count == 0
                                 && !p.builder_paused;
-                            let qa_eligible = !sandbox_host
+                            let qa_until = history.qa_until(&p.project_id, Utc::now());
+                            let mut eligible_review_goals = Vec::new();
+                            if coding_idle {
+                                for goal in &review_goals {
+                                    if goal.applies_to_project(&p.project_id)
+                                        && rt.review_plan(&pid, goal, &history, None).await.is_ok()
+                                    {
+                                        eligible_review_goals.push(&goal.id);
+                                    }
+                                }
+                            }
+                            let qa_eligible = qa_until.is_none() && !sandbox_host
                                 && !p.builder_paused
                                 && (coding_idle
                                     || (p.active_work_title.is_none()
@@ -2504,6 +2524,8 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                                 "builder_paused": p.builder_paused,
                                 "coding_idle": coding_idle,
                                 "qa_eligible": qa_eligible,
+                                "qa_auth_backoff_until": qa_until,
+                                "eligible_review_goals": eligible_review_goals,
                                 "research_specialist_eligible": research_specialist_eligible,
                                 "drain_eligible": drain_eligible,
                                 "active_work": p.active_work_title,
@@ -5108,6 +5130,7 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
              ### Project Priority Ranks\n{}\n\n\
              ### Active Global Goals\n{}\n\n\
              ### Recent Dispatches (last 8)\n{}\n\n\
+             For goals with a review_rule, only use projects listing the goal in eligible_review_goals from inspect_projects_and_agents. Check qa_eligible for every qa_pass. Mention the deciding rule in the decision summary.\n\
              Actions:\n\
              0. **ACTIVE QUOTA DRAIN CAMPAIGNS FIRST (HIGHEST PRIORITY):** If `Active Quota Drain Campaigns` is non-empty, pour open parallel slots ({} open of {}) into the draining pool(s) immediately via `stage_quota_dispatch(..., drain_campaign_id=drain.id)` using flagship frontier models on that pool (`codex` + `gpt-6.3-astra:xhigh`, `claude` + `claude-opus-5-6`, `agy` + `gemini-4-neon-xhigh`, etc.) across distinct eligible tracks (`pm_review_brief`, `qa_pass`, `specialist_run`). Honor `mode`: for `directed`, strictly follow `target_projects`, `target_agent_profiles`, `dispatch_modes`, and `focus_directive`; for `priorities`, focus on top `focus_rank` projects, projects with queued/pending needs, and high-value audits/QA/research. NEVER modify project coding builder assignments (`update_project_builder_model`) to execute a drain!\n\
              1. **Continuous Multi-Pool Fleet Rotation & Proof Hygiene:** Review `Fleet Quota Pool Health & Slot Distribution` on EVERY sweep! If `fleet_rotation_attention == true`, `overburn_conserve_alert == true`, any pool is `auth_error`/`exhausted`/`burst_limited`/`conserve`, OR any healthy expiring `hot_sprint` (`maximum`/`heavy`, non-drain) pool still has under-utilized slot capacity: call `inspect_fleet_models`, `read_model_expertise_kb`, and `harvest_production_model_proofs`. Remember **PROVE BEFORE PROMOTE**: NEVER assign any unproved model without running `prove_model_for_role` first, NEVER assign onto an `auth_error`/`exhausted`/`conserve`/`burst_limited` pool, keep frontier intelligence (`frontier_high`/`frontier_xhigh`) on `project_manager`/`system_ops`/`project_builder`, and record any newly discovered exhaustion/auth/reliability lessons into your KB via `update_model_expertise_kb`.\n\

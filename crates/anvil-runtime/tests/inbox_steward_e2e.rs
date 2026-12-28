@@ -187,7 +187,7 @@ async fn layer1_failed_goal_dispatches_fold_into_single_group_entry() {
             resolved_at: Some(now),
             resolution_note: Some(format!("Run #{idx} failed due to timeout")),
             signal_id: None,
-            work_item_id: None,
+            work_item_id: Some(format!("wi-{idx}")),
             remaining_percent_at_plan: None,
             reset_after_secs_at_plan: None,
             pacing_mode: None,
@@ -197,6 +197,7 @@ async fn layer1_failed_goal_dispatches_fold_into_single_group_entry() {
             dispatch_mode: anvil_protocol::QuotaDispatchMode::PmReviewBrief,
             target_agent_profile_id: None,
             origin: None,
+            review_commit: None,
             drain_campaign_id: None,
         };
         rt.store()

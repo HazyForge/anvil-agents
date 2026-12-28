@@ -616,6 +616,7 @@ pub struct AnvilRuntime {
     /// follow-ups) so leadership demotion, shutdown, and runtime reset/replace abort them cleanly (`H15`).
     control_plane_tasks: AgentHallTaskTracker,
     host_status_cache: Arc<Mutex<HashMap<ProjectId, WorkspaceHostStatus>>>,
+    pub(crate) review_drains: Arc<crate::idle_review::ReviewDrains>,
     stack_drained_watermarks: Arc<Mutex<HashMap<(ProjectId, String), String>>>,
     timer_last_fired: Arc<Mutex<HashMap<(ProjectId, String), chrono::DateTime<Utc>>>>,
     /// Fast-path flag avoiding 1s SQLite scans across all projects when 0 Agent Hall profiles use legacy `AgentTrigger::Timer`.
@@ -1130,6 +1131,7 @@ impl AnvilRuntime {
             agent_hall_tasks: AgentHallTaskTracker::default(),
             control_plane_tasks: AgentHallTaskTracker::default(),
             host_status_cache: Arc::new(Mutex::new(HashMap::new())),
+            review_drains: Arc::default(),
             stack_drained_watermarks: Arc::new(Mutex::new(HashMap::new())),
             timer_last_fired: Arc::new(Mutex::new(load_persisted_agent_timer_last_fired(
                 &daemon_store,
@@ -3372,6 +3374,7 @@ impl AnvilRuntime {
         self.in_flight_schedules.set_registry(registry);
 
         {
+            self.review_drains.clear().await;
             self.stack_drained_watermarks.lock().await.clear();
             self.timer_last_fired.lock().await.clear();
             let _ = self.daemon_store.set_meta(META_AGENT_TIMER_LAST_FIRED, "{}");
@@ -4377,6 +4380,7 @@ impl AnvilRuntime {
         }
         self.in_flight_schedules.set_registry(registry);
 
+        self.review_drains.clear().await;
         self.stack_drained_watermarks.lock().await.clear();
         *self.timer_last_fired.lock().await =
             load_persisted_agent_timer_last_fired(&self.daemon_store);
@@ -7011,6 +7015,10 @@ impl AnvilRuntime {
         }
         goal.title = goal.title.trim().to_string();
         goal.description = goal.description.trim().to_string();
+        if goal.on_stack_drained() {
+            goal.trigger = Some(anvil_protocol::GlobalGoalTrigger::OnStackDrained);
+            goal.cooldown_secs = goal.review_cooldown_secs();
+        }
         let saved = self.daemon_store.upsert_global_goal(goal)?;
         // ANV-06: If a Global Goal is paused, achieved, or archived, atomically cancel any pending dispatches.
         if saved.status != GlobalGoalStatus::Active {
@@ -8379,6 +8387,42 @@ impl AnvilRuntime {
             }
         }
 
+        let review = match self
+            .dispatch_admission(&pid, goal_opt.as_ref(), dispatch_mode, None)
+            .await
+        {
+            Ok(plan) => plan,
+            Err(error) => {
+                // Persist a blocked idle-review decision without creating a staged run or notice.
+                if let Some(goal) = goal_opt.as_mut().filter(|g| g.on_stack_drained()) {
+                    let summary = error.to_string();
+                    if !goal
+                        .progress_notes
+                        .last()
+                        .is_some_and(|n| n.summary == summary)
+                    {
+                        goal.push_note(GoalProgressNoteDto {
+                            id: format!("gn-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+                            timestamp: Utc::now(),
+                            kind: "skipped".into(),
+                            project_id: Some(pid.to_string()),
+                            provider: Some(canonical_provider),
+                            harness: Some(required_harness),
+                            model: required_model,
+                            summary,
+                        });
+                        let goal = self.daemon_store.upsert_global_goal(goal.clone())?;
+                        let _ = self.emit_event(DaemonEvent::GlobalGoalUpdated { goal });
+                    }
+                }
+                return Err(error);
+            }
+        };
+        let rationale = match &review {
+            Some(plan) => format!("{}. {}", plan.reason, rationale.trim()),
+            None => rationale,
+        };
+
         // Validate target Agent Hall profile when staging direct `qa_pass` or `specialist_run`.
         let resolved_profile_id: Option<String> = match dispatch_mode {
             QuotaDispatchMode::PmReviewBrief => None,
@@ -8661,6 +8705,7 @@ impl AnvilRuntime {
             dispatch_mode,
             target_agent_profile_id: resolved_profile_id,
             origin: Some(origin),
+            review_commit: review.map(|plan| plan.head),
             drain_campaign_id: linked_drain_id.clone(),
         };
 
@@ -8669,6 +8714,10 @@ impl AnvilRuntime {
             effective_max_concurrent,
             now,
         )?;
+        if let Some(head) = &dispatch.review_commit {
+            // The proposal now carries its trigger through veto, approval and restart.
+            self.review_drains.consume(&pid, head).await;
+        }
         if let Some(ref did) = linked_drain_id {
             self.record_quota_drain_dispatch(did);
         }
@@ -8991,7 +9040,7 @@ impl AnvilRuntime {
                         )
                         .await;
                 }
-                let coding_busy = snap.stack.active.is_some();
+                let coding_busy = !snap.stack.all_active().is_empty();
                 let blocked_by_busy = match latest.dispatch_mode {
                     QuotaDispatchMode::SpecialistRun => {
                         // Read-only research specialists do not touch coding leases or git worktrees,
@@ -9048,6 +9097,17 @@ impl AnvilRuntime {
             }
         }
 
+        // These constraints apply even to manual approvals, expiring pools and delayed vetoes.
+        let parent = self.daemon_store.get_global_goal(&latest.goal_id)?;
+        if let Err(error) = self
+            .dispatch_admission(&pid, parent.as_ref(), latest.dispatch_mode, Some(&latest))
+            .await
+        {
+            return self
+                .mark_goal_dispatch_skipped(latest, error.to_string())
+                .await;
+        }
+
         // 2. IMMEDIATELY BEFORE execution, perform an atomic SQLite CAS that:
         //    - verifies the dispatch is still pending (not vetoed or already dispatched during awaits),
         //    - revalidates parent Global Goal still exists & is Active,
@@ -9081,6 +9141,12 @@ impl AnvilRuntime {
                     "Goal dispatch `{}` aborted: parent Global Goal `{}` was deleted or deactivated",
                     vetoed.id, vetoed.goal_id
                 )));
+            }
+            GoalDispatchClaimOutcome::AdmissionDenied(skipped) => {
+                let _ = self.emit_event(DaemonEvent::GoalDispatchUpdated {
+                    dispatch: skipped.clone(),
+                });
+                return Ok(skipped);
             }
             GoalDispatchClaimOutcome::DuplicateInFlight(skipped) => {
                 let _ = self.emit_event(DaemonEvent::GoalDispatchUpdated {
@@ -9282,25 +9348,53 @@ impl AnvilRuntime {
         mut dispatch: GoalDispatchDto,
         reason: String,
     ) -> Result<GoalDispatchDto> {
-        let now = Utc::now();
-        dispatch.status = GoalDispatchStatus::Skipped;
+        let expected = dispatch.status;
         dispatch.execute_at = None;
+        self.settle_goal_dispatch(dispatch, expected, GoalDispatchStatus::Skipped, &reason)
+    }
+
+    fn settle_goal_dispatch(
+        &self,
+        mut dispatch: GoalDispatchDto,
+        expected: GoalDispatchStatus,
+        status: GoalDispatchStatus,
+        reason: &str,
+    ) -> Result<GoalDispatchDto> {
+        let now = Utc::now();
+        dispatch.status = status;
         dispatch.resolved_at = Some(now);
-        dispatch.resolution_note = Some(reason.clone());
-        self.daemon_store.upsert_goal_dispatch(&dispatch)?;
+        let summary: String = reason.trim().chars().take(280).collect();
+        dispatch.resolution_note = Some(summary.clone());
+        if !self
+            .daemon_store
+            .update_goal_dispatch_if_current(&dispatch, expected)?
+        {
+            return Err(RuntimeError::Conflict(format!(
+                "Dispatch {} changed during settlement",
+                dispatch.id
+            )));
+        }
         let _ = self.emit_event(DaemonEvent::GoalDispatchUpdated {
             dispatch: dispatch.clone(),
         });
         if let Ok(Some(mut goal)) = self.daemon_store.get_global_goal(&dispatch.goal_id) {
+            if status == GoalDispatchStatus::Completed {
+                goal.completed_count = goal.completed_count.saturating_add(1);
+            }
             goal.push_note(GoalProgressNoteDto {
                 id: format!("gn-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
                 timestamp: now,
-                kind: "skipped".to_string(),
+                kind: status.as_str().to_string(),
                 project_id: Some(dispatch.project_id.clone()),
                 provider: Some(dispatch.provider.clone()),
                 harness: Some(dispatch.required_harness.clone()),
                 model: dispatch.required_model.clone(),
-                summary: format!("Skipped `{}`: {reason}", dispatch.title),
+                summary: format!(
+                    "{status:?} [{}] `{}` on `{}`: {summary}",
+                    dispatch.dispatch_mode.as_str(),
+                    dispatch.title,
+                    dispatch.project_id
+                ),
             });
             if let Ok(saved) = self.daemon_store.upsert_global_goal(goal) {
                 let _ = self.emit_event(DaemonEvent::GlobalGoalUpdated { goal: saved });
@@ -9309,100 +9403,70 @@ impl AnvilRuntime {
         Ok(dispatch)
     }
 
-    /// Reconcile a terminal project work item back into any matching `Dispatched` GoalDispatch + GlobalGoal progress log.
-    async fn reconcile_goal_dispatch_from_work_event(
-        &self,
-        project_id: &ProjectId,
-        work_item_id: &str,
-        title: &str,
-        prompt: &str,
-        succeeded: bool,
-        summary: &str,
-    ) {
-        let Ok(dispatches) = self.daemon_store.list_goal_dispatches(100) else {
-            return;
-        };
-        let pid_str = project_id.as_str();
-        let project_dispatched: Vec<GoalDispatchDto> = dispatches
-            .into_iter()
-            .filter(|d| d.status == GoalDispatchStatus::Dispatched && d.project_id == pid_str)
-            .collect();
-        let matched = project_dispatched
-            .iter()
-            .find(|d| {
-                let tag = format!("[goal_dispatch:{}]", d.id);
-                let alt_tag = format!("Dispatch: {}", d.id);
-                prompt.contains(&tag)
-                    || prompt.contains(&alt_tag)
-                    || prompt.contains(&d.id)
-                    || title.eq_ignore_ascii_case(&d.title)
-                    || d.work_item_id.as_deref() == Some(work_item_id)
-            })
-            .cloned()
-            .or_else(|| {
-                // If the PM rephrased the work item title without copying the dispatch tag and
-                // this project only has one active Goal Director dispatch, reconcile it cleanly.
-                if project_dispatched.len() == 1 {
-                    project_dispatched.into_iter().next()
-                } else {
-                    None
-                }
-            });
-        let Some(mut dispatch) = matched else {
-            return;
-        };
-        let now = Utc::now();
-        dispatch.work_item_id = Some(work_item_id.to_string());
-        dispatch.status = if succeeded {
-            GoalDispatchStatus::Completed
-        } else {
-            GoalDispatchStatus::Failed
-        };
-        dispatch.resolved_at = Some(now);
-        let clipped_summary: String = summary.trim().chars().take(280).collect();
-        dispatch.resolution_note = Some(if clipped_summary.is_empty() {
-            if succeeded {
-                format!("Completed `{title}`")
-            } else {
-                format!("Ended without completion (`{title}`)")
+    fn work_dispatch_status(item: &WorkItem) -> GoalDispatchStatus {
+        match item.status {
+            anvil_projects::WorkItemStatus::Completed => GoalDispatchStatus::Completed,
+            anvil_projects::WorkItemStatus::Failed
+                if !item.is_qa_only() && !item.is_human_trier_review() =>
+            {
+                GoalDispatchStatus::Failed
             }
-        } else {
-            clipped_summary.clone()
-        });
-        let _ = self.daemon_store.upsert_goal_dispatch(&dispatch);
-        let _ = self.emit_event(DaemonEvent::GoalDispatchUpdated {
-            dispatch: dispatch.clone(),
-        });
-
-        if let Ok(Some(mut goal)) = self.daemon_store.get_global_goal(&dispatch.goal_id) {
-            if succeeded {
-                goal.completed_count = goal.completed_count.saturating_add(1);
-            }
-            goal.push_note(GoalProgressNoteDto {
-                id: format!("gn-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
-                timestamp: now,
-                kind: if succeeded { "completed" } else { "failed" }.to_string(),
-                project_id: Some(dispatch.project_id.clone()),
-                provider: Some(dispatch.provider.clone()),
-                harness: Some(dispatch.required_harness.clone()),
-                model: dispatch.required_model.clone(),
-                summary: format!(
-                    "{} `{}` on `{}`{}",
-                    if succeeded { "Completed" } else { "Failed" },
-                    dispatch.title,
-                    dispatch.project_id,
-                    if clipped_summary.is_empty() {
-                        String::new()
-                    } else {
-                        format!(": {clipped_summary}")
-                    }
-                ),
-            });
-            if let Ok(saved) = self.daemon_store.upsert_global_goal(goal) {
-                let _ = self.emit_event(DaemonEvent::GlobalGoalUpdated { goal: saved });
-            }
+            _ => GoalDispatchStatus::Skipped,
         }
-        self.schedule_fast_quota_refill_if_cramming().await;
+    }
+
+    fn matches_dispatch(dispatch: &GoalDispatchDto, id: &str, title: &str, prompt: &str) -> bool {
+        if dispatch.dispatch_mode != QuotaDispatchMode::PmReviewBrief {
+            return false;
+        }
+        if let Some(linked) = &dispatch.work_item_id {
+            return linked == id;
+        }
+        // A tagged brief is authoritative even if several briefs share a title.
+        if let Some(tag) = extract_goal_dispatch_tag(prompt) {
+            return tag == dispatch.id;
+        }
+        if prompt.contains("Dispatch: ") {
+            return prompt.contains(&format!("Dispatch: {}", dispatch.id));
+        }
+        prompt
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+            .any(|token| token == dispatch.id)
+            || title.eq_ignore_ascii_case(&dispatch.title)
+    }
+
+    async fn reconcile_goal_dispatch_from_work_event(&self, item: &WorkItem, summary: &str) {
+        let work_item_id = item.id.as_str();
+        let title = &item.title;
+        let prompt = &item.prompt;
+        let project_id = &item.project_id;
+        let Ok(dispatches) = self.daemon_store.active_or_pending_goal_dispatches() else {
+            return;
+        };
+        let Some(mut dispatch) = dispatches.into_iter().find(|d| {
+            d.status == GoalDispatchStatus::Dispatched
+                && d.project_id == project_id.as_str()
+                && Self::matches_dispatch(d, work_item_id, title, prompt)
+        }) else {
+            return;
+        };
+        dispatch.work_item_id = Some(work_item_id.to_string());
+        let note = if summary.trim().is_empty() {
+            format!("{} `{title}`", item.status.as_str())
+        } else {
+            summary.to_string()
+        };
+        if self
+            .settle_goal_dispatch(
+                dispatch,
+                GoalDispatchStatus::Dispatched,
+                Self::work_dispatch_status(item),
+                &note,
+            )
+            .is_ok()
+        {
+            self.schedule_fast_quota_refill_if_cramming().await;
+        }
     }
 
     /// Reconcile a `Dispatched` Quota Strategist `qa_pass` or `specialist_run` directly when the
@@ -9435,59 +9499,42 @@ impl AnvilRuntime {
         if dispatch.status != GoalDispatchStatus::Dispatched {
             return false;
         }
-        let now = Utc::now();
-        dispatch.status = if succeeded {
+        let auth_blocked = dispatch.dispatch_mode == QuotaDispatchMode::QaPass
+            && (pm_outcome == "qa_auth_blocked"
+                || (!succeeded && crate::idle_review::qa_auth_wall(summary, true)));
+        let status = if auth_blocked
+            || matches!(pm_outcome, "qa_blocked" | "pm_error" | "agent_wake_skipped")
+        {
+            GoalDispatchStatus::Skipped
+        } else if succeeded {
             GoalDispatchStatus::Completed
         } else {
+            // Preserve operational errors for diagnosis and explicit retry. Direct passes
+            // are never coding failures and cannot generate failure alerts.
             GoalDispatchStatus::Failed
         };
-        dispatch.resolved_at = Some(now);
-        dispatch.pm_outcome = Some(pm_outcome.to_string());
-        let clipped: String = summary.trim().chars().take(280).collect();
-        dispatch.resolution_note = Some(if clipped.is_empty() {
-            if succeeded {
-                format!("Completed {} and delivered results to PM", dispatch.dispatch_mode.as_str())
+        dispatch.pm_outcome = Some(
+            if auth_blocked {
+                "qa_auth_blocked"
             } else {
-                format!("{} failed before delivering results to PM", dispatch.dispatch_mode.as_str())
+                pm_outcome
             }
+            .into(),
+        );
+        let note = if auth_blocked {
+            format!("QA paused for 4h after an authentication wall. {summary}")
+        } else if summary.trim().is_empty() {
+            format!("{} {pm_outcome}", dispatch.dispatch_mode.as_str())
         } else {
-            clipped.clone()
-        });
-        let _ = self.daemon_store.upsert_goal_dispatch(&dispatch);
-        let _ = self.emit_event(DaemonEvent::GoalDispatchUpdated {
-            dispatch: dispatch.clone(),
-        });
-
-        if let Ok(Some(mut goal)) = self.daemon_store.get_global_goal(&dispatch.goal_id) {
-            if succeeded {
-                goal.completed_count = goal.completed_count.saturating_add(1);
-            }
-            goal.push_note(GoalProgressNoteDto {
-                id: format!("gn-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
-                timestamp: now,
-                kind: if succeeded { "completed" } else { "failed" }.to_string(),
-                project_id: Some(dispatch.project_id.clone()),
-                provider: Some(dispatch.provider.clone()),
-                harness: Some(dispatch.required_harness.clone()),
-                model: dispatch.required_model.clone(),
-                summary: format!(
-                    "{} [{}] `{}` on `{}`{}",
-                    if succeeded { "Completed" } else { "Failed" },
-                    dispatch.dispatch_mode.as_str(),
-                    dispatch.title,
-                    dispatch.project_id,
-                    if clipped.is_empty() {
-                        String::new()
-                    } else {
-                        format!(": {clipped}")
-                    }
-                ),
-            });
-            if let Ok(saved) = self.daemon_store.upsert_global_goal(goal) {
-                let _ = self.emit_event(DaemonEvent::GlobalGoalUpdated { goal: saved });
+            summary.to_owned()
+        };
+        match self.settle_goal_dispatch(dispatch, GoalDispatchStatus::Dispatched, status, &note) {
+            Ok(_) => true,
+            Err(error) => {
+                tracing::warn!(dispatch_id, %error, "Could not settle agent wake");
+                false
             }
         }
-        true
     }
 
     fn persist_specialist_handoff(
@@ -9720,18 +9767,20 @@ impl AnvilRuntime {
         // If a coding builder or work item matching this dispatch is now active/queued, let normal
         // work-item completion reconcile it asynchronously.
         if let Ok(Some(snap)) = self.registry().project_snapshot(project_id).await {
-            let tag = format!("[goal_dispatch:{}]", dispatch.id);
-            let matches_wi = |wi: &WorkItem| {
-                wi.prompt.contains(&tag)
-                    || wi.prompt.contains(&dispatch.id)
-                    || wi.title.eq_ignore_ascii_case(&dispatch.title)
-            };
-            if snap.stack.active.as_ref().is_some_and(&matches_wi)
-                || snap.stack.queued.iter().any(&matches_wi)
+            if let Some(wi) = snap
+                .stack
+                .all_active()
+                .into_iter()
+                .chain(snap.stack.queued.iter())
+                .find(|wi| Self::matches_dispatch(&dispatch, wi.id.as_str(), &wi.title, &wi.prompt))
             {
-                if dispatch.pm_outcome.is_none() {
-                    dispatch.pm_outcome = Some("accepted_builder".to_string());
-                    let _ = self.daemon_store.upsert_goal_dispatch(&dispatch);
+                dispatch.pm_outcome = Some("accepted_builder".to_string());
+                dispatch.work_item_id = Some(wi.id.to_string());
+                if self
+                    .daemon_store
+                    .update_goal_dispatch_if_current(&dispatch, GoalDispatchStatus::Dispatched)
+                    .unwrap_or(false)
+                {
                     let _ = self.emit_event(DaemonEvent::GoalDispatchUpdated { dispatch });
                 }
                 return;
@@ -9779,7 +9828,7 @@ impl AnvilRuntime {
             .await;
         }
     }
-    /// been stalled/blocked with no active builder on the target project (e.g. login/auth blocker
+    /// Reconcile completed work or release dispatches stalled/blocked with no active builder on the target project (e.g. login/auth blocker
     /// rolled the lease back to `Queued`), so a blocked dispatch never deadlocks the autopilot.
     pub async fn reconcile_stale_or_blocked_goal_dispatches(&self) -> usize {
         let mut resolved = self.reconcile_pre_boot_goal_dispatches().await;
@@ -9793,47 +9842,20 @@ impl AnvilRuntime {
             if dispatch.status != GoalDispatchStatus::Dispatched {
                 continue;
             }
-            let terminal = self.goal_dispatch_resolution(&dispatch, now, &active_handoffs).await;
+            let terminal = self
+                .goal_dispatch_resolution(&dispatch, now, &active_handoffs)
+                .await;
             let Some((new_status, work_id, note)) = terminal else {
                 continue;
             };
 
-            let succeeded = new_status == GoalDispatchStatus::Completed;
-            dispatch.status = new_status;
             dispatch.work_item_id = work_id;
-            dispatch.resolved_at = Some(now);
-            let clipped: String = note.trim().chars().take(280).collect();
-            dispatch.resolution_note = Some(clipped.clone());
-            let _ = self.daemon_store.upsert_goal_dispatch(&dispatch);
-            let _ = self.emit_event(DaemonEvent::GoalDispatchUpdated {
-                dispatch: dispatch.clone(),
-            });
-
-            if let Ok(Some(mut goal)) = self.daemon_store.get_global_goal(&dispatch.goal_id) {
-                if succeeded {
-                    goal.completed_count = goal.completed_count.saturating_add(1);
-                }
-                goal.push_note(GoalProgressNoteDto {
-                    id: format!("gn-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
-                    timestamp: now,
-                    kind: if succeeded { "completed" } else { "failed" }.to_string(),
-                    project_id: Some(dispatch.project_id.clone()),
-                    provider: Some(dispatch.provider.clone()),
-                    harness: Some(dispatch.required_harness.clone()),
-                    model: dispatch.required_model.clone(),
-                    summary: format!(
-                        "{} `{}` on `{}`: {}",
-                        if succeeded { "Completed" } else { "Released stalled/blocked" },
-                        dispatch.title,
-                        dispatch.project_id,
-                        clipped
-                    ),
-                });
-                if let Ok(saved) = self.daemon_store.upsert_global_goal(goal) {
-                    let _ = self.emit_event(DaemonEvent::GlobalGoalUpdated { goal: saved });
-                }
+            if self
+                .settle_goal_dispatch(dispatch, GoalDispatchStatus::Dispatched, new_status, &note)
+                .is_ok()
+            {
+                resolved += 1;
             }
-            resolved += 1;
         }
         resolved
     }
@@ -9853,7 +9875,7 @@ impl AnvilRuntime {
         if dispatch.dispatch_mode.is_direct_agent_pass() {
             if elapsed_secs >= HARD_MAX_DISPATCH_SECS {
                 return Some((
-                    GoalDispatchStatus::Failed,
+                    GoalDispatchStatus::Skipped,
                     dispatch.work_item_id.clone(),
                     format!(
                         "Direct {} timed out after {}m without completing",
@@ -9864,12 +9886,12 @@ impl AnvilRuntime {
             }
             if elapsed_secs >= DIRECT_AGENT_PASS_GRACE_SECS {
                 // Only reap if past 30m and no active handoff is waiting for user.
-                let waiting_handoff = active_handoffs.iter().any(|h| {
-                    h.status == anvil_protocol::BrowserHandoffStatus::WaitingForUser
-                });
+                let waiting_handoff = active_handoffs
+                    .iter()
+                    .any(|h| h.status == anvil_protocol::BrowserHandoffStatus::WaitingForUser);
                 if !waiting_handoff {
                     return Some((
-                        GoalDispatchStatus::Failed,
+                        GoalDispatchStatus::Skipped,
                         dispatch.work_item_id.clone(),
                         format!(
                             "Direct {} did not report completion after {}m; releasing Quota Strategist slot",
@@ -9884,15 +9906,8 @@ impl AnvilRuntime {
         let pid = ProjectId::new(dispatch.project_id.clone());
         let snap = self.registry().project_snapshot(&pid).await.ok().flatten();
 
-        let match_item = |wi: &WorkItem| -> bool {
-            let tag = format!("[goal_dispatch:{}]", dispatch.id);
-            let alt_tag = format!("Dispatch: {}", dispatch.id);
-            wi.prompt.contains(&tag)
-                || wi.prompt.contains(&alt_tag)
-                || wi.prompt.contains(&dispatch.id)
-                || wi.title.eq_ignore_ascii_case(&dispatch.title)
-                || dispatch.work_item_id.as_deref() == Some(wi.id.as_str())
-        };
+        let match_item =
+            |wi: &WorkItem| Self::matches_dispatch(dispatch, wi.id.as_str(), &wi.title, &wi.prompt);
 
         let mut terminal: Option<(GoalDispatchStatus, Option<String>, String)> = None;
 
@@ -9904,31 +9919,24 @@ impl AnvilRuntime {
                 .find(|wi| match_item(wi) && wi.updated_at >= started_at)
             {
                 let is_ok = done.status == anvil_projects::WorkItemStatus::Completed;
-                let summary = done
-                    .result_summary
-                    .clone()
-                    .unwrap_or_else(|| {
-                        if is_ok {
-                            format!("Completed `{}`", done.title)
-                        } else {
-                            format!("Ended ({}) `{}`", done.status.as_str(), done.title)
-                        }
-                    });
-                terminal = Some((
+                let summary = done.result_summary.clone().unwrap_or_else(|| {
                     if is_ok {
-                        GoalDispatchStatus::Completed
+                        format!("Completed `{}`", done.title)
                     } else {
-                        GoalDispatchStatus::Failed
-                    },
+                        format!("Ended ({}) `{}`", done.status.as_str(), done.title)
+                    }
+                });
+                terminal = Some((
+                    Self::work_dispatch_status(done),
                     Some(done.id.to_string()),
                     summary,
                 ));
-            } else if snap.stack.active.is_none()
+            } else if snap.stack.all_active().is_empty()
                 && elapsed_secs >= STALLED_NO_BUILDER_GRACE_SECS
             {
-                let waiting_handoff = active_handoffs.iter().find(|h| {
-                    h.status == anvil_protocol::BrowserHandoffStatus::WaitingForUser
-                });
+                let waiting_handoff = active_handoffs
+                    .iter()
+                    .find(|h| h.status == anvil_protocol::BrowserHandoffStatus::WaitingForUser);
                 let reason = if let Some(h) = waiting_handoff {
                     format!(
                         "Blocked awaiting manual browser handoff (`{}`) with no active builder after {}m",
@@ -9949,22 +9957,26 @@ impl AnvilRuntime {
                         elapsed_secs / 60
                     )
                 };
-                terminal = Some((GoalDispatchStatus::Failed, dispatch.work_item_id.clone(), reason));
+                terminal = Some((
+                    GoalDispatchStatus::Skipped,
+                    dispatch.work_item_id.clone(),
+                    reason,
+                ));
             } else if elapsed_secs >= HARD_MAX_DISPATCH_SECS {
                 terminal = Some((
-                    GoalDispatchStatus::Failed,
+                    GoalDispatchStatus::Skipped,
                     dispatch.work_item_id.clone(),
-                    format!(
-                        "Timed out after {}m without completing",
-                        elapsed_secs / 60
-                    ),
+                    format!("Timed out after {}m without completing", elapsed_secs / 60),
                 ));
             }
         } else if elapsed_secs >= STALLED_NO_BUILDER_GRACE_SECS {
             terminal = Some((
-                GoalDispatchStatus::Failed,
+                GoalDispatchStatus::Skipped,
                 dispatch.work_item_id.clone(),
-                format!("Target project `{}` is no longer tracked", dispatch.project_id),
+                format!(
+                    "Target project `{}` is no longer tracked",
+                    dispatch.project_id
+                ),
             ));
         }
         terminal
@@ -10002,6 +10014,28 @@ impl AnvilRuntime {
             .iter()
             .filter(|g| g.status == GlobalGoalStatus::Active)
             .collect();
+
+        if !active_goals.is_empty()
+            && active_goals.iter().all(|g| g.on_stack_drained())
+            && self.active_quota_drains().is_empty()
+            && !self.any_idle_review_due(&active_goals).await?
+        {
+            let reason = format!(
+                "{}. Waiting for a new commit and an eligible review trigger.",
+                crate::idle_review::REVIEW_RULE
+            );
+            if !force && cfg.next_evaluation_at.is_none_or(|at| at <= Utc::now()) {
+                let mut next = self.goal_director_config();
+                next.last_decision_summary = Some(reason.clone());
+                next.last_evaluation_at = Some(Utc::now());
+                next.next_evaluation_at = Some(
+                    Utc::now()
+                        + chrono::Duration::seconds(next.evaluation_interval_secs.min(900) as i64),
+                );
+                self.update_goal_director_config(next);
+            }
+            return Ok(json!({"ran": false, "reason": reason}));
+        }
 
         // Refresh quotas so daily usage history, live reset countdowns, active drains, and cram concurrency are fresh.
         let quotas = self.inspect_subscription_quotas(true).await;
@@ -13522,6 +13556,10 @@ impl AnvilRuntime {
                     self.inbox_steward.notify_event("work_item_terminal", false);
                     self.inbox_push.notify_inbox_changed("work_item_terminal", false);
                 }
+                DaemonEvent::GoalDispatchUpdated { dispatch }
+                    if dispatch.status == GoalDispatchStatus::Skipped
+                        || (dispatch.status == GoalDispatchStatus::Failed
+                            && !dispatch.is_coding_failure()) => {}
                 DaemonEvent::GoalDispatchUpdated { .. }
                 | DaemonEvent::WorkspaceSyncConflictDetected { .. }
                 | DaemonEvent::ComposableContextChanged { .. } => {
@@ -14593,48 +14631,25 @@ impl AnvilRuntime {
 
             if dispatch.dispatch_mode.is_direct_agent_pass() {
                 let note = "Interrupted by daemon restart / leadership failover before direct agent pass completed; releasing Quota Strategist slot".to_string();
-                dispatch.status = GoalDispatchStatus::Failed;
-                dispatch.resolved_at = Some(now);
-                dispatch.resolution_note = Some(note.clone());
-                let _ = self.daemon_store.upsert_goal_dispatch(&dispatch);
-                let _ = self.emit_event(DaemonEvent::GoalDispatchUpdated {
-                    dispatch: dispatch.clone(),
-                });
-                if let Ok(Some(mut goal)) = self.daemon_store.get_global_goal(&dispatch.goal_id) {
-                    goal.push_note(GoalProgressNoteDto {
-                        id: format!("gn-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
-                        timestamp: now,
-                        kind: "failed".to_string(),
-                        project_id: Some(dispatch.project_id.clone()),
-                        provider: Some(dispatch.provider.clone()),
-                        harness: Some(dispatch.required_harness.clone()),
-                        model: dispatch.required_model.clone(),
-                        summary: format!(
-                            "Released interrupted {} `{}` on `{}` after restart/failover",
-                            dispatch.dispatch_mode.as_str(),
-                            dispatch.title,
-                            dispatch.project_id
-                        ),
-                    });
-                    if let Ok(saved) = self.daemon_store.upsert_global_goal(goal) {
-                        let _ = self.emit_event(DaemonEvent::GlobalGoalUpdated { goal: saved });
-                    }
+                if self
+                    .settle_goal_dispatch(
+                        dispatch,
+                        GoalDispatchStatus::Dispatched,
+                        GoalDispatchStatus::Skipped,
+                        &note,
+                    )
+                    .is_ok()
+                {
+                    recovered += 1;
                 }
-                recovered += 1;
                 continue;
             }
 
             // PmReviewBrief: check if PM already queued/completed a matching work item before restart.
             let pid = ProjectId::new(dispatch.project_id.clone());
             let snap = self.registry().project_snapshot(&pid).await.ok().flatten();
-            let match_item = |wi: &WorkItem| -> bool {
-                let tag = format!("[goal_dispatch:{}]", dispatch.id);
-                let alt_tag = format!("Dispatch: {}", dispatch.id);
-                wi.prompt.contains(&tag)
-                    || wi.prompt.contains(&alt_tag)
-                    || wi.prompt.contains(&dispatch.id)
-                    || wi.title.eq_ignore_ascii_case(&dispatch.title)
-                    || dispatch.work_item_id.as_deref() == Some(wi.id.as_str())
+            let match_item = |wi: &WorkItem| {
+                Self::matches_dispatch(&dispatch, wi.id.as_str(), &wi.title, &wi.prompt)
             };
 
             if let Some(ref snap) = snap {
@@ -14644,32 +14659,22 @@ impl AnvilRuntime {
                     .iter()
                     .find(|wi| match_item(wi) && wi.updated_at >= started_at)
                 {
-                    let succeeded = done.status == anvil_projects::WorkItemStatus::Completed;
-                    dispatch.status = if succeeded {
-                        GoalDispatchStatus::Completed
-                    } else {
-                        GoalDispatchStatus::Failed
-                    };
                     dispatch.work_item_id = Some(done.id.to_string());
-                    dispatch.resolved_at = Some(now);
-                    dispatch.resolution_note = Some(
-                        done.result_summary
-                            .clone()
-                            .unwrap_or_else(|| format!("Recovered terminal work item `{}`", done.title)),
-                    );
-                    let _ = self.daemon_store.upsert_goal_dispatch(&dispatch);
-                    let _ = self.emit_event(DaemonEvent::GoalDispatchUpdated {
-                        dispatch: dispatch.clone(),
-                    });
-                    if let Ok(Some(mut goal)) = self.daemon_store.get_global_goal(&dispatch.goal_id) {
-                        if succeeded {
-                            goal.completed_count = goal.completed_count.saturating_add(1);
-                        }
-                        if let Ok(saved) = self.daemon_store.upsert_global_goal(goal) {
-                            let _ = self.emit_event(DaemonEvent::GlobalGoalUpdated { goal: saved });
-                        }
+                    let note = done
+                        .result_summary
+                        .clone()
+                        .unwrap_or_else(|| format!("Recovered terminal work item {}", done.title));
+                    if self
+                        .settle_goal_dispatch(
+                            dispatch,
+                            GoalDispatchStatus::Dispatched,
+                            Self::work_dispatch_status(done),
+                            &note,
+                        )
+                        .is_ok()
+                    {
+                        recovered += 1;
                     }
-                    recovered += 1;
                     continue;
                 }
                 let has_live_or_queued_work = snap
@@ -14690,8 +14695,10 @@ impl AnvilRuntime {
                 .get_global_goal(&dispatch.goal_id)
                 .ok()
                 .flatten()
-                .is_some_and(|g| g.status == GlobalGoalStatus::Active);
+                .is_some_and(|g| g.status == GlobalGoalStatus::Active && !g.on_stack_drained());
+            // Never replay an opportunistic review into a potentially busy stack after failover.
             let can_redeliver = parent_active
+                && dispatch.review_commit.is_none()
                 && self.enable_live_llm
                 && snap
                     .as_ref()
@@ -14754,32 +14761,17 @@ impl AnvilRuntime {
             }
 
             let note = "Interrupted by daemon restart / leadership failover before PM queued work; releasing Goal Director slot".to_string();
-            dispatch.status = GoalDispatchStatus::Failed;
-            dispatch.resolved_at = Some(now);
-            dispatch.resolution_note = Some(note.clone());
-            let _ = self.daemon_store.upsert_goal_dispatch(&dispatch);
-            let _ = self.emit_event(DaemonEvent::GoalDispatchUpdated {
-                dispatch: dispatch.clone(),
-            });
-            if let Ok(Some(mut goal)) = self.daemon_store.get_global_goal(&dispatch.goal_id) {
-                goal.push_note(GoalProgressNoteDto {
-                    id: format!("gn-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
-                    timestamp: now,
-                    kind: "failed".to_string(),
-                    project_id: Some(dispatch.project_id.clone()),
-                    provider: Some(dispatch.provider.clone()),
-                    harness: Some(dispatch.required_harness.clone()),
-                    model: dispatch.required_model.clone(),
-                    summary: format!(
-                        "Released interrupted PM brief `{}` on `{}` after restart/failover",
-                        dispatch.title, dispatch.project_id
-                    ),
-                });
-                if let Ok(saved) = self.daemon_store.upsert_global_goal(goal) {
-                    let _ = self.emit_event(DaemonEvent::GlobalGoalUpdated { goal: saved });
-                }
+            if self
+                .settle_goal_dispatch(
+                    dispatch,
+                    GoalDispatchStatus::Dispatched,
+                    GoalDispatchStatus::Skipped,
+                    &note,
+                )
+                .is_ok()
+            {
+                recovered += 1;
             }
-            recovered += 1;
         }
 
         recovered
@@ -23148,7 +23140,9 @@ impl AnvilRuntime {
                                         if let Some(ref did) = quota_dispatch_id {
                                             let qa_succeeded =
                                                 !out.verdict.eq_ignore_ascii_case("blocked");
-                                            let outcome_label = if qa_succeeded {
+                                            let outcome_label = if crate::idle_review::trier_auth_wall(&out) {
+                                                "qa_auth_blocked"
+                                            } else if qa_succeeded {
                                                 "qa_delivered_to_pm"
                                             } else {
                                                 "qa_blocked"
@@ -25783,7 +25777,10 @@ impl AnvilRuntime {
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 ticker.tick().await;
                 loop {
-                    ticker.tick().await;
+                    let drained = tokio::select! {
+                        _ = ticker.tick() => false,
+                        _ = rt.review_drains.notify.notified() => true,
+                    };
                     if !rt.leadership.is_writable_leader()
                         || rt.is_globally_paused()
                         || rt.is_draining_for_update()
@@ -25827,7 +25824,7 @@ impl AnvilRuntime {
                             None => true,
                         },
                     };
-                    if !due {
+                    if !due && !(drained && cfg.enabled) {
                         continue;
                     }
                     let has_active_goals = rt
@@ -25858,7 +25855,7 @@ impl AnvilRuntime {
                     }
                     let _ = rt
                         .trigger_goal_director_sweep(
-                            "scheduled_idle_quota_check",
+                            if drained { "OnStackDrained" } else { "scheduled_idle_quota_check" },
                             false,
                             Some(&ev_tx),
                         )
@@ -26821,9 +26818,6 @@ impl AnvilRuntime {
                     work_item.assigned_machine = Some(self.identity.node_id.to_string());
                 }
                 let is_completed = work_item.status == anvil_projects::WorkItemStatus::Completed;
-                let wi_id_str = work_item.id.to_string();
-                let wi_title = work_item.title.clone();
-                let wi_prompt = work_item.prompt.clone();
                 let wi_summary = work_item
                     .result_summary
                     .clone()
@@ -26833,27 +26827,20 @@ impl AnvilRuntime {
                 let rev = self.project_revision(&project_id).await;
                 let _ = self.emit_event(DaemonEvent::WorkItemChanged {
                     project_id: project_id.to_string(),
-                    work_item_id: wi_id_str.clone(),
-                    title: work_item.title,
+                    work_item_id: work_item.id.to_string(),
+                    title: work_item.title.clone(),
                     status: work_item.status.as_str().to_string(),
                     priority: work_item.priority,
                     summary: wi_summary.clone(),
                     stack_revision: rev,
-                    prompt: Some(work_item.prompt),
-                    agent_name: work_item.agent_name,
-                    origin: work_item.origin,
+                    prompt: Some(work_item.prompt.clone()),
+                    agent_name: work_item.agent_name.clone(),
+                    origin: work_item.origin.clone(),
                     work_item_json: wi_json,
                 });
                 if is_completed && allow_autonomous_triggers {
-                    self.reconcile_goal_dispatch_from_work_event(
-                        &project_id,
-                        &wi_id_str,
-                        &wi_title,
-                        &wi_prompt,
-                        true,
-                        &wi_summary,
-                    )
-                    .await;
+                    self.reconcile_goal_dispatch_from_work_event(&work_item, &wi_summary)
+                        .await;
                     self.check_stack_drained_listeners(&project_id).await;
                 }
             }
@@ -26862,34 +26849,25 @@ impl AnvilRuntime {
                 work_item,
                 reason,
             } => {
-                let wi_id_str = work_item.id.to_string();
-                let wi_title = work_item.title.clone();
-                let wi_prompt = work_item.prompt.clone();
                 let wi_json = serde_json::to_value(&work_item).ok();
                 let rev = self.project_revision(&project_id).await;
                 let _ = self.emit_event(DaemonEvent::WorkItemChanged {
                     project_id: project_id.to_string(),
-                    work_item_id: wi_id_str.clone(),
-                    title: work_item.title,
+                    work_item_id: work_item.id.to_string(),
+                    title: work_item.title.clone(),
                     status: work_item.status.as_str().to_string(),
                     priority: work_item.priority,
                     summary: reason.clone(),
                     stack_revision: rev,
-                    prompt: Some(work_item.prompt),
-                    agent_name: work_item.agent_name,
-                    origin: work_item.origin,
+                    prompt: Some(work_item.prompt.clone()),
+                    agent_name: work_item.agent_name.clone(),
+                    origin: work_item.origin.clone(),
                     work_item_json: wi_json,
                 });
                 if allow_autonomous_triggers {
-                    self.reconcile_goal_dispatch_from_work_event(
-                        &project_id,
-                        &wi_id_str,
-                        &wi_title,
-                        &wi_prompt,
-                        false,
-                        &reason,
-                    )
-                    .await;
+                    self.reconcile_goal_dispatch_from_work_event(&work_item, &reason)
+                        .await;
+                    self.handle_stack_drain(&project_id, false).await;
                 }
             }
             ProjectEvent::WorkFailed {
@@ -26897,34 +26875,25 @@ impl AnvilRuntime {
                 work_item,
                 error,
             } => {
-                let wi_id_str = work_item.id.to_string();
-                let wi_title = work_item.title.clone();
-                let wi_prompt = work_item.prompt.clone();
                 let wi_json = serde_json::to_value(&work_item).ok();
                 let rev = self.project_revision(&project_id).await;
                 let _ = self.emit_event(DaemonEvent::WorkItemChanged {
                     project_id: project_id.to_string(),
-                    work_item_id: wi_id_str.clone(),
-                    title: work_item.title,
+                    work_item_id: work_item.id.to_string(),
+                    title: work_item.title.clone(),
                     status: work_item.status.as_str().to_string(),
                     priority: work_item.priority,
                     summary: error.clone(),
                     stack_revision: rev,
-                    prompt: Some(work_item.prompt),
-                    agent_name: work_item.agent_name,
-                    origin: work_item.origin,
+                    prompt: Some(work_item.prompt.clone()),
+                    agent_name: work_item.agent_name.clone(),
+                    origin: work_item.origin.clone(),
                     work_item_json: wi_json,
                 });
                 if allow_autonomous_triggers {
-                    self.reconcile_goal_dispatch_from_work_event(
-                        &project_id,
-                        &wi_id_str,
-                        &wi_title,
-                        &wi_prompt,
-                        false,
-                        &error,
-                    )
-                    .await;
+                    self.reconcile_goal_dispatch_from_work_event(&work_item, &error)
+                        .await;
+                    self.handle_stack_drain(&project_id, false).await;
                 }
             }
             ProjectEvent::WorkProgressUpdated {
@@ -27891,6 +27860,10 @@ impl AnvilRuntime {
     /// Fire any configured `AgentTrigger::OnStackDrained` Event Listeners when a project's
     /// active + queued work stack is completely drained AND all open leases are settled/released.
     async fn check_stack_drained_listeners(&self, project_id: &ProjectId) {
+        self.handle_stack_drain(project_id, true).await;
+    }
+
+    async fn handle_stack_drain(&self, project_id: &ProjectId, wake_profiles: bool) {
         if !self.leadership.is_writable_leader()
             || self.is_globally_paused()
             || self.is_draining_for_update()
@@ -27909,12 +27882,16 @@ impl AnvilRuntime {
         if !stack.is_idle() {
             return;
         }
-        let open_leases = self
-            .registry()
-            .list_active_leases(project_id)
-            .await
-            .unwrap_or_default();
+        let Ok(open_leases) = self.registry().list_active_leases(project_id).await else {
+            return;
+        };
         if !open_leases.is_empty() {
+            return;
+        }
+        if self.goal_director_config().enabled {
+            self.queue_drained_review(&proj).await;
+        }
+        if !wake_profiles {
             return;
         }
         let Ok(profiles) = self.registry().list_agent_profiles(project_id).await else {
@@ -31719,6 +31696,7 @@ mod builder_error_tests {
             preferred_providers: Vec::new(),
             preferred_harnesses: Vec::new(),
             autonomy: GoalAutonomyMode::PreFlightVeto,
+            trigger: None,
             cooldown_secs: 600,
             last_dispatched_at: None,
             dispatch_count: 0,
@@ -31729,6 +31707,447 @@ mod builder_error_tests {
             updated_at: Utc::now(),
         })
         .expect("upsert goal")
+    }
+
+    async fn review_fixture(dir: &std::path::Path) -> AnvilRuntime {
+        AnvilRuntime::start_with_overrides(
+            AnvilRuntimeConfig {
+                data_dir: Some(dir.join("data")),
+                enable_live_llm: false,
+                ..Default::default()
+            },
+            AnvilRuntimeOverrides {
+                local_subscription_quotas: Some(Vec::new().into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn review_brief(rt: &AnvilRuntime, goal: &GlobalGoalDto) -> Result<GoalDispatchDto> {
+        rt.stage_goal_dispatch(
+            goal.id.clone(),
+            "docs".into(),
+            "Audit docs".into(),
+            "Review the new commit".into(),
+            "openai-codex".into(),
+            None,
+            "codex".into(),
+            None,
+            "Review".into(),
+            Some(300),
+        )
+        .await
+    }
+
+    fn review_commit(path: &std::path::Path, message: &str) {
+        for args in [
+            vec!["init", "-q"],
+            vec![
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--no-gpg-sign",
+                "-q",
+                "--allow-empty",
+                "-m",
+                message,
+            ],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(path)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_review_drains_once_per_commit_across_restart_and_blocks_queued_qa() {
+        let dir = std::env::temp_dir().join(format!("anvil-review-{}", uuid::Uuid::new_v4()));
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        review_commit(&repo, "start");
+        let rt = review_fixture(&dir).await;
+        let pid = ProjectId::new("docs");
+        rt.registry()
+            .register_project(Project::new(pid.clone(), "Docs").with_repo_path(&repo))
+            .await
+            .unwrap();
+        let mut cfg = rt.goal_director_config();
+        cfg.enabled = true;
+        cfg.allow_busy_projects = true;
+        assert!(cfg.profile_for_project("docs").allow_specialist_when_queued);
+        rt.update_goal_director_config(cfg);
+        let mut goal = weekly_review_goal(&rt);
+        goal.title = "Idle Code, Docs & Architecture Reviews".into();
+        let goal = rt.upsert_global_goal(goal).unwrap();
+        assert_eq!(
+            goal.trigger,
+            Some(anvil_protocol::GlobalGoalTrigger::OnStackDrained)
+        );
+        assert_eq!(goal.cooldown_secs, 14_400);
+        assert!(
+            review_brief(&rt, &goal)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("fallback")
+        );
+
+        rt.check_stack_drained_listeners(&pid).await;
+        tokio::time::timeout(Duration::from_secs(1), rt.review_drains.notify.notified())
+            .await
+            .unwrap();
+        rt.check_stack_drained_listeners(&pid).await;
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(20),
+                rt.review_drains.notify.notified()
+            )
+            .await
+            .is_err()
+        );
+        let first = review_brief(&rt, &goal).await.unwrap();
+        let head = first.review_commit.clone().unwrap();
+        assert!(first.rationale.contains("OnStackDrained"));
+        assert!(!rt.store().review_history().unwrap().reviewed("docs", &head));
+
+        // Work arrives after staging. Both manual approval and the general queued-QA
+        // allowance must respect the goal's empty-stack requirement.
+        let mut ids = Vec::new();
+        for n in 0..10 {
+            ids.push(
+                rt.registry()
+                    .enqueue(
+                        &pid,
+                        anvil_projects::NewWorkItem::new(format!("queued {n}"), "test"),
+                    )
+                    .await
+                    .unwrap()
+                    .id,
+            );
+        }
+        let blocked = rt.execute_goal_dispatch_now(&first.id).await.unwrap();
+        assert_eq!(blocked.status, GoalDispatchStatus::Skipped);
+        assert!(blocked.resolution_note.unwrap().contains("queued=10"));
+        let err = rt
+            .stage_quota_dispatch(
+                goal.id.clone(),
+                "docs".into(),
+                "QA".into(),
+                "test".into(),
+                "openai-codex".into(),
+                None,
+                "codex".into(),
+                None,
+                "Review".into(),
+                None,
+                QuotaDispatchMode::QaPass,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("queued=10"), "{err}");
+        let saved = rt.get_global_goal(&goal.id).unwrap().unwrap();
+        assert!(
+            saved
+                .progress_notes
+                .last()
+                .unwrap()
+                .summary
+                .contains("OnStackDrained")
+        );
+        rt.registry().claim_next(&pid).await.unwrap().unwrap();
+        assert!(
+            review_brief(&rt, &goal)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("active=1")
+        );
+        for id in ids {
+            rt.registry().cancel(&pid, Some(&id), "test").await.unwrap();
+        }
+        // The cancellation event for the final queued item must wake the director without
+        // an interval tick or a manual invocation of check_stack_drained_listeners.
+        tokio::time::timeout(Duration::from_secs(5), rt.review_drains.notify.notified())
+            .await
+            .expect("the real drain event should wake the review sweep");
+        let next = review_brief(&rt, &goal).await.unwrap();
+        assert_eq!(
+            rt.execute_goal_dispatch_now(&next.id).await.unwrap().status,
+            GoalDispatchStatus::Dispatched
+        );
+        assert!(rt.store().review_history().unwrap().reviewed("docs", &head));
+        let replica = crate::event_log::DaemonStore::open_in_memory().unwrap();
+        replica
+            .replace_goal_dispatches(&rt.store().list_all_goal_dispatches().unwrap())
+            .unwrap();
+        assert!(replica.review_history().unwrap().reviewed("docs", &head));
+        rt.shutdown().await;
+        drop(rt);
+
+        let rt = review_fixture(&dir).await;
+        rt.reconcile_pre_boot_goal_dispatches().await;
+        rt.store()
+            .prune_operational_tables(Utc::now() + chrono::Duration::days(31))
+            .unwrap();
+        rt.check_stack_drained_listeners(&pid).await;
+        assert!(
+            review_brief(&rt, &goal)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("Already reviewed")
+        );
+        // Simulate a stale proposal crossing a claim after the other pass settled.
+        let mut stale = next.clone();
+        stale.id = "gd-stale".into();
+        rt.store().upsert_goal_dispatch(&stale).unwrap();
+        let outcome = rt
+            .store()
+            .claim_goal_dispatch_for_execution(&stale.id, Utc::now(), "stale")
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            GoalDispatchClaimOutcome::AdmissionDenied(_)
+        ));
+        review_commit(&repo, "another commit");
+        assert!(
+            review_brief(&rt, &goal)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("fallback")
+        );
+        rt.check_stack_drained_listeners(&pid).await;
+        let fresh = review_brief(&rt, &goal).await.unwrap();
+        assert_ne!(fresh.review_commit.as_deref(), Some(head.as_str()));
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn idle_review_fallback_requires_drained_stack_and_is_bounded() {
+        let dir = std::env::temp_dir().join(format!("anvil-fallback-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        review_commit(&dir, "review");
+        let rt = review_fixture(&dir).await;
+        let mut cfg = rt.goal_director_config();
+        cfg.enabled = false;
+        rt.update_goal_director_config(cfg);
+        let pid = ProjectId::new("docs");
+        rt.registry()
+            .register_project(Project::new(pid.clone(), "Docs").with_repo_path(&dir))
+            .await
+            .unwrap();
+        let mut goal = weekly_review_goal(&rt);
+        goal.trigger = Some(anvil_protocol::GlobalGoalTrigger::OnStackDrained);
+        goal.cooldown_secs = 86_400;
+        goal.created_at = Utc::now() - chrono::Duration::hours(5);
+        let mut goal = rt.upsert_global_goal(goal).unwrap();
+        assert_eq!(goal.cooldown_secs, 21_600);
+        assert!(!rt.any_idle_review_due(&[&goal]).await.unwrap());
+        goal.created_at -= chrono::Duration::hours(1);
+        let goal = rt.upsert_global_goal(goal).unwrap();
+        assert!(rt.any_idle_review_due(&[&goal]).await.unwrap());
+        rt.registry()
+            .enqueue(&pid, anvil_projects::NewWorkItem::new("queued", "test"))
+            .await
+            .unwrap();
+        assert!(!rt.any_idle_review_due(&[&goal]).await.unwrap());
+        assert!(review_brief(&rt, &goal).await.is_err());
+        rt.registry().claim_next(&pid).await.unwrap().unwrap();
+        assert!(!rt.any_idle_review_due(&[&goal]).await.unwrap());
+        rt.registry().cancel(&pid, None, "test").await.unwrap();
+        let staged = review_brief(&rt, &goal).await.unwrap();
+        assert!(staged.rationale.contains("21600s fallback"));
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn idle_review_settlement_only_alerts_for_linked_build_failure() {
+        let dir = std::env::temp_dir().join(format!("anvil-settle-{}", uuid::Uuid::new_v4()));
+        let rt = review_fixture(&dir).await;
+        let pid = ProjectId::new("docs");
+        rt.registry()
+            .register_project(Project::new(pid.clone(), "Docs"))
+            .await
+            .unwrap();
+        let goal = weekly_review_goal(&rt);
+        for reason in [
+            "No active builder or work item after 5m",
+            "Blocked or rolled back to queued",
+        ] {
+            if reason.starts_with("Blocked") {
+                rt.registry()
+                    .enqueue(
+                        &pid,
+                        anvil_projects::NewWorkItem::new("Another item", "test"),
+                    )
+                    .await
+                    .unwrap();
+            }
+            let mut d = review_brief(&rt, &goal).await.unwrap();
+            d.status = GoalDispatchStatus::Dispatched;
+            d.dispatched_at = Some(Utc::now() - chrono::Duration::seconds(305));
+            rt.store().upsert_goal_dispatch(&d).unwrap();
+            rt.mark_local_goal_dispatch_in_flight(&d.id);
+            assert_eq!(rt.reconcile_stale_or_blocked_goal_dispatches().await, 1);
+            rt.clear_local_goal_dispatch_in_flight(&d.id);
+            let settled = rt.store().get_goal_dispatch(&d.id).unwrap().unwrap();
+            assert_eq!(settled.status, GoalDispatchStatus::Skipped);
+            assert!(settled.resolution_note.unwrap().contains(reason));
+            assert_eq!(
+                rt.get_global_goal(&goal.id)
+                    .unwrap()
+                    .unwrap()
+                    .progress_notes
+                    .last()
+                    .unwrap()
+                    .kind,
+                "skipped"
+            );
+        }
+        let mut d = review_brief(&rt, &goal).await.unwrap();
+        d.status = GoalDispatchStatus::Dispatched;
+        rt.store().upsert_goal_dispatch(&d).unwrap();
+        let mut item = rt
+            .registry()
+            .enqueue(
+                &pid,
+                anvil_projects::NewWorkItem::new("Other work", "unrelated"),
+            )
+            .await
+            .unwrap();
+        item.status = anvil_projects::WorkItemStatus::Failed;
+        rt.reconcile_goal_dispatch_from_work_event(&item, "unrelated")
+            .await;
+        assert_eq!(
+            rt.store().get_goal_dispatch(&d.id).unwrap().unwrap().status,
+            GoalDispatchStatus::Dispatched
+        );
+        item.prompt = format!("[goal_dispatch:{}]", d.id);
+        item.delivery_kind = anvil_projects::WorkDeliveryKind::QaOnly;
+        assert_eq!(
+            AnvilRuntime::work_dispatch_status(&item),
+            GoalDispatchStatus::Skipped
+        );
+        item.delivery_kind = anvil_projects::WorkDeliveryKind::Implementation;
+        rt.reconcile_goal_dispatch_from_work_event(&item, "build broke")
+            .await;
+        let failed = rt.store().get_goal_dispatch(&d.id).unwrap().unwrap();
+        assert!(failed.is_coding_failure());
+        assert_eq!(failed.work_item_id.as_deref(), Some(item.id.as_str()));
+        let mut legacy = failed.clone();
+        legacy.id = "legacy".into();
+        legacy.work_item_id = None;
+        rt.store().upsert_goal_dispatch(&legacy).unwrap();
+        let cards: Vec<_> = rt
+            .collect_raw_inbox_entries()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.id.starts_with("goal_failed"))
+            .collect();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].id, format!("goal_failed:{}", d.id));
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn qa_auth_backoff_is_project_scoped_durable_and_expires() {
+        let dir = std::env::temp_dir().join(format!("anvil-login-{}", uuid::Uuid::new_v4()));
+        let rt = review_fixture(&dir).await;
+        let pid = ProjectId::new("docs");
+        rt.registry()
+            .register_project(Project::new(pid.clone(), "Docs"))
+            .await
+            .unwrap();
+        let goal = weekly_review_goal(&rt);
+        let mut qa = review_brief(&rt, &goal).await.unwrap();
+        qa.dispatch_mode = QuotaDispatchMode::QaPass;
+        qa.status = GoalDispatchStatus::Dispatched;
+        rt.store().upsert_goal_dispatch(&qa).unwrap();
+        assert!(rt.record_goal_dispatch_from_agent_wake(
+            &qa.id,
+            false,
+            "qa_blocked",
+            "Charts redirected to SSO login"
+        ));
+        let settled = rt.store().get_goal_dispatch(&qa.id).unwrap().unwrap();
+        assert_eq!(settled.status, GoalDispatchStatus::Skipped);
+        assert_eq!(settled.pm_outcome.as_deref(), Some("qa_auth_blocked"));
+        assert_eq!(
+            rt.get_global_goal(&goal.id)
+                .unwrap()
+                .unwrap()
+                .completed_count,
+            0
+        );
+        let when = settled.resolved_at.unwrap();
+        rt.shutdown().await;
+        drop(rt);
+        let rt = review_fixture(&dir).await;
+        for _ in 0..2 {
+            assert!(
+                rt.dispatch_admission(&pid, Some(&goal), QuotaDispatchMode::QaPass, None)
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(
+            rt.dispatch_admission(&pid, Some(&goal), QuotaDispatchMode::SpecialistRun, None)
+                .await
+                .is_ok()
+        );
+        let history = rt.store().review_history().unwrap();
+        assert!(history.qa_until("other", when).is_none());
+        assert_eq!(
+            history.qa_until("docs", when),
+            Some(when + chrono::Duration::hours(4))
+        );
+        assert!(
+            history
+                .qa_until("docs", when + chrono::Duration::hours(4))
+                .is_none()
+        );
+        qa.id = "late-qa".into();
+        qa.status = GoalDispatchStatus::PendingVeto;
+        rt.store().upsert_goal_dispatch(&qa).unwrap();
+        assert_eq!(
+            rt.execute_goal_dispatch_now(&qa.id).await.unwrap().status,
+            GoalDispatchStatus::Skipped
+        );
+        qa.id = "successful-qa".into();
+        qa.status = GoalDispatchStatus::Dispatched;
+        rt.store().upsert_goal_dispatch(&qa).unwrap();
+        assert!(rt.record_goal_dispatch_from_agent_wake(
+            &qa.id,
+            true,
+            "qa_delivered_to_pm",
+            "Login successful"
+        ));
+        assert!(
+            rt.store()
+                .review_history()
+                .unwrap()
+                .qa_until("docs", Utc::now())
+                .is_none()
+        );
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn review_quota(weekly_rem: f64, five_h_rem: f64) -> SubscriptionQuotasSnapshot {
@@ -32234,6 +32653,7 @@ mod builder_error_tests {
                 preferred_providers: vec!["anthropic-claude".into()],
                 preferred_harnesses: vec!["claude".into()],
                 autonomy: GoalAutonomyMode::PreFlightVeto,
+                trigger: None,
                 cooldown_secs: 600,
                 last_dispatched_at: None,
                 dispatch_count: 0,
@@ -32262,9 +32682,9 @@ mod builder_error_tests {
             execute_at: None,
             dispatched_at: None,
             resolved_at: Some(Utc::now()),
-            resolution_note: Some("temporary host offline".into()),
+            resolution_note: Some("Build failed".into()),
             signal_id: None,
-            work_item_id: None,
+            work_item_id: Some("wi-failed".into()),
             remaining_percent_at_plan: Some(80.0),
             reset_after_secs_at_plan: Some(3600),
             pacing_mode: Some(QuotaPacingMode::ResetRatioRamp),
@@ -32274,6 +32694,7 @@ mod builder_error_tests {
             dispatch_mode: QuotaDispatchMode::PmReviewBrief,
             target_agent_profile_id: None,
             origin: None,
+            review_commit: None,
             drain_campaign_id: None,
         };
         rt.daemon_store.upsert_goal_dispatch(&failed_dispatch).unwrap();
@@ -32746,6 +33167,7 @@ mod builder_error_tests {
                 preferred_providers: Vec::new(),
                 preferred_harnesses: Vec::new(),
                 autonomy: GoalAutonomyMode::PreFlightVeto,
+                trigger: None,
                 cooldown_secs: 600,
                 last_dispatched_at: None,
                 dispatch_count: 0,
@@ -32840,6 +33262,7 @@ mod builder_error_tests {
             dispatch_mode: QuotaDispatchMode::PmReviewBrief,
             target_agent_profile_id: None,
             origin: None,
+            review_commit: None,
             drain_campaign_id: None,
         };
 
@@ -33702,6 +34125,7 @@ mod builder_error_tests {
                 preferred_providers: Vec::new(),
                 preferred_harnesses: Vec::new(),
                 autonomy: Default::default(),
+                trigger: None,
                 cooldown_secs: 1800,
                 last_dispatched_at: None,
                 dispatch_count: 0,
@@ -33726,6 +34150,7 @@ mod builder_error_tests {
                 target_agent_profile_id: Some("code-auditor".into()),
                 goal_title: "Specialist test".into(),
                 origin: None,
+                review_commit: None,
                 drain_campaign_id: None,
                 window_id: None,
                 signal_id: None,
@@ -34036,6 +34461,7 @@ mod builder_error_tests {
                 preferred_providers: Vec::new(),
                 preferred_harnesses: Vec::new(),
                 autonomy: Default::default(),
+                trigger: None,
                 cooldown_secs: 1800,
                 last_dispatched_at: None,
                 dispatch_count: 0,
@@ -34060,6 +34486,7 @@ mod builder_error_tests {
                 target_agent_profile_id: Some("code-auditor".into()),
                 goal_title: "Specialist test".into(),
                 origin: None,
+                review_commit: None,
                 drain_campaign_id: None,
                 window_id: None,
                 signal_id: None,
@@ -34353,6 +34780,7 @@ mod builder_error_tests {
                 preferred_providers: Vec::new(),
                 preferred_harnesses: Vec::new(),
                 autonomy: Default::default(),
+                trigger: None,
                 cooldown_secs: 1800,
                 last_dispatched_at: None,
                 dispatch_count: 0,
@@ -34377,6 +34805,7 @@ mod builder_error_tests {
                 target_agent_profile_id: Some("code-auditor".into()),
                 goal_title: "Specialist test".into(),
                 origin: None,
+                review_commit: None,
                 drain_campaign_id: None,
                 window_id: None,
                 signal_id: None,
@@ -35407,6 +35836,7 @@ mod builder_error_tests {
                 preferred_providers: Vec::new(),
                 preferred_harnesses: Vec::new(),
                 autonomy: anvil_protocol::GoalAutonomyMode::PreFlightVeto,
+                trigger: None,
                 cooldown_secs: 1800,
                 progress_notes: Vec::new(),
                 dispatch_count: 3,
@@ -35432,6 +35862,7 @@ mod builder_error_tests {
             target_agent_profile_id: Some("code-auditor".into()),
             goal_title: "M2 Goal".into(),
             origin: None,
+            review_commit: None,
             drain_campaign_id: None,
             window_id: None,
             signal_id: None,
@@ -35504,7 +35935,7 @@ mod builder_error_tests {
             .unwrap();
         assert_eq!(
             d_direct_dead.status,
-            GoalDispatchStatus::Failed,
+            GoalDispatchStatus::Skipped,
             "M2: pre-boot DirectAgentPass without pending handoff must be released on restart"
         );
         let d_direct_handoff = rt2
@@ -35524,7 +35955,7 @@ mod builder_error_tests {
             .unwrap();
         assert_eq!(
             d_pm_dead.status,
-            GoalDispatchStatus::Failed,
+            GoalDispatchStatus::Skipped,
             "M2: pre-boot PmReviewBrief without persisted work item must be released when live LLM disabled"
         );
 
@@ -36019,6 +36450,7 @@ mod builder_error_tests {
             preferred_providers: vec![],
             preferred_harnesses: vec![],
             autonomy: GoalAutonomyMode::PreFlightVeto,
+            trigger: None,
             cooldown_secs: 600,
             last_dispatched_at: None,
             dispatch_count: 0,
@@ -36059,6 +36491,7 @@ mod builder_error_tests {
             dispatch_mode: anvil_protocol::QuotaDispatchMode::PmReviewBrief,
             target_agent_profile_id: None,
             origin: None,
+            review_commit: None,
             drain_campaign_id: None,
         };
 
@@ -36449,6 +36882,7 @@ mod builder_error_tests {
                 preferred_providers: Vec::new(),
                 preferred_harnesses: Vec::new(),
                 autonomy: anvil_protocol::GoalAutonomyMode::PreFlightVeto,
+                trigger: None,
                 cooldown_secs: 1800,
                 progress_notes: Vec::new(),
                 dispatch_count: 1,
@@ -36470,6 +36904,7 @@ mod builder_error_tests {
             dispatch_mode: QuotaDispatchMode::PmReviewBrief,
             target_agent_profile_id: None,
             origin: Some(GoalDispatchOrigin::GoalDirector),
+            review_commit: None,
             drain_campaign_id: None,
             window_id: None,
             title: "C5 Brief".into(),
@@ -36539,7 +36974,7 @@ mod builder_error_tests {
             .unwrap();
         assert_eq!(
             reloaded_gd.status,
-            GoalDispatchStatus::Failed,
+            GoalDispatchStatus::Skipped,
             "post-boot GoalDispatch from prior leader must be recovered once writable leader"
         );
 
@@ -36802,6 +37237,7 @@ mod builder_error_tests {
             dispatch_mode: QuotaDispatchMode::default(),
             target_agent_profile_id: None,
             origin: Some(GoalDispatchOrigin::GoalDirector),
+            review_commit: None,
             drain_campaign_id: None,
         };
         rt.store().upsert_goal_dispatch(&dispatch).unwrap();

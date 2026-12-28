@@ -98,6 +98,13 @@ pub struct GoalProgressNoteDto {
     pub summary: String,
 }
 
+/// Event-driven goal admission. Older goals without this field retain their existing wire shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GlobalGoalTrigger {
+    OnStackDrained,
+}
+
 /// Cross-project Global Goal that supersedes individual project stacks and guides
 /// idle-time / expiring-quota work selected by the Goal Director.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,6 +136,9 @@ pub struct GlobalGoalDto {
     /// Autonomy mode when the Goal Director picks this goal (default `PreFlightVeto`).
     #[serde(default)]
     pub autonomy: GoalAutonomyMode,
+    /// Optional early wake when a drained project has a new commit to review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<GlobalGoalTrigger>,
     /// Minimum cooldown in seconds between dispatches for this goal (default 1800s / 30m).
     #[serde(default = "default_goal_cooldown_secs")]
     pub cooldown_secs: u64,
@@ -157,6 +167,24 @@ fn default_goal_cooldown_secs() -> u64 {
 }
 
 impl GlobalGoalDto {
+    /// Recognize existing idle review goals created before typed triggers were available.
+    /// Free-form goal prose is not a policy language.
+    pub fn on_stack_drained(&self) -> bool {
+        if self.trigger == Some(GlobalGoalTrigger::OnStackDrained) {
+            return true;
+        }
+        let title = self.title.to_ascii_lowercase();
+        let words: Vec<_> = title.split(|c: char| !c.is_ascii_alphanumeric()).collect();
+        words.contains(&"idle")
+            && words
+                .iter()
+                .any(|w| matches!(*w, "review" | "reviews" | "qa" | "audit" | "audits"))
+    }
+
+    pub fn review_cooldown_secs(&self) -> u64 {
+        self.cooldown_secs.clamp(14_400, 21_600)
+    }
+
     pub fn applies_to_project(&self, project_id: &str) -> bool {
         if self
             .excluded_projects
@@ -423,6 +451,9 @@ impl GoalDispatchStatus {
 /// One planned, staged, or executed work slice created by the Goal Director.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GoalDispatchDto {
+    /// Git revision targeted by an idle review. Only a claimed dispatch consumes the revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_commit: Option<String>,
     pub id: String,
     pub goal_id: String,
     pub goal_title: String,
@@ -487,6 +518,17 @@ pub struct GoalDispatchDto {
 }
 
 impl GoalDispatchDto {
+    /// Only linked coding work produces a failure card. Older ledgers also contain failed
+    /// opportunistic wakes, interruptions and unclaimed PM briefs.
+    pub fn is_coding_failure(&self) -> bool {
+        self.status == GoalDispatchStatus::Failed
+            && self.dispatch_mode == QuotaDispatchMode::PmReviewBrief
+            && self
+                .work_item_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty())
+    }
+
     /// Recorded dispatch origin, defaulting legacy (field-less) records to the Quota Strategist.
     pub fn effective_origin(&self) -> GoalDispatchOrigin {
         self.origin.unwrap_or(GoalDispatchOrigin::QuotaStrategist)
@@ -533,7 +575,8 @@ pub struct GoalDirectorConfigDto {
     /// Never dispatch onto a provider whose active window is below this remaining % (default: 20%).
     #[serde(default = "default_reserve_floor_percent")]
     pub reserve_floor_percent: f64,
-    /// Max concurrent active or pending Goal Director dispatches cluster-wide (default: 1).
+    /// Cluster-wide baseline for active and pending-veto dispatches (default 1).
+    /// Quota pacing and active drain campaigns can raise the effective limit up to six.
     #[serde(default = "default_max_concurrent_goal_runs")]
     pub max_concurrent_goal_runs: u32,
     /// Whether the Goal Director may target projects that already have active user work (default: false).

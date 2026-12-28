@@ -21,6 +21,7 @@ pub mod goal_director;
 pub mod harness_auth;
 pub mod human_trier;
 pub mod identity;
+mod idle_review;
 pub mod inbox_ingress;
 pub mod inbox_steward;
 pub mod leadership;

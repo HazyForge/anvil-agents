@@ -4462,7 +4462,7 @@ impl AnvilRuntime {
                         operator_brief: None,
                     });
                 }
-                GoalDispatchStatus::Failed => {
+                GoalDispatchStatus::Failed if d.is_coding_failure() => {
                     let entry_id = format!("goal_failed:{}", d.id);
                     let fp = d
                         .resolved_at

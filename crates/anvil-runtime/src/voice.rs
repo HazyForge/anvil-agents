@@ -54,7 +54,7 @@ fn records_lock() -> &'static Mutex<()> {
     VOICE_RECORDS_LOCK.get_or_init(|| Mutex::new(()))
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredVoiceConfig {
     #[serde(default)]
     enabled: bool,
@@ -88,6 +88,29 @@ struct StoredVoiceConfig {
     webhook_secret: Option<String>,
     #[serde(default)]
     auto_call_policy: VoiceAutoCallPolicyDto,
+}
+
+impl Default for StoredVoiceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: VoiceProviderKind::default(),
+            elevenlabs_agent_id: None,
+            elevenlabs_voice_id: None,
+            elevenlabs_phone_number_id: None,
+            elevenlabs_api_key: None,
+            openai_realtime_model: default_openai_realtime_model(),
+            openai_voice: default_openai_voice(),
+            openai_api_key: None,
+            gemini_live_model: default_gemini_live_model(),
+            gemini_voice: default_gemini_voice(),
+            gemini_api_key: None,
+            operator_phone_number: None,
+            webhook_public_base_url: None,
+            webhook_secret: None,
+            auto_call_policy: VoiceAutoCallPolicyDto::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -151,6 +174,11 @@ fn save_stored_voice_config(runtime: &AnvilRuntime, cfg: &StoredVoiceConfig) -> 
 
 fn resolve_effective_voice_config(runtime: &AnvilRuntime) -> EffectiveVoiceConfig {
     let stored = load_stored_voice_config(runtime);
+    // Unit tests use an isolated voice_config.json. Ambient credentials would turn a
+    // simulator test into an outbound provider request on a configured developer host.
+    #[cfg(test)]
+    let read_env = |_: &str| None::<String>;
+    #[cfg(not(test))]
     let read_env = |k: &str| anvil_cli_runtime::read_secret_or_env(k).and_then(|v| non_empty(Some(v)));
     let elevenlabs_api_key = read_env("ELEVENLABS_API_KEY").or_else(|| non_empty(stored.elevenlabs_api_key.clone()));
     let elevenlabs_agent_id = read_env("ELEVENLABS_AGENT_ID").or_else(|| non_empty(stored.elevenlabs_agent_id.clone()));
@@ -1985,6 +2013,23 @@ mod tests {
     use super::*;
     use crate::runtime::AnvilRuntimeConfig;
     use anvil_projects::{Project, WorkspaceBinding};
+
+    #[test]
+    fn missing_voice_file_matches_empty_config() {
+        let defaults = StoredVoiceConfig::default();
+        assert_eq!(
+            defaults.openai_realtime_model,
+            default_openai_realtime_model()
+        );
+        assert_eq!(defaults.openai_voice, default_openai_voice());
+        assert_eq!(defaults.gemini_live_model, default_gemini_live_model());
+        assert_eq!(defaults.gemini_voice, default_gemini_voice());
+        let empty: StoredVoiceConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            serde_json::to_value(defaults).unwrap(),
+            serde_json::to_value(empty).unwrap()
+        );
+    }
 
     fn mk_agenda_item(
         category: InboxCategory,

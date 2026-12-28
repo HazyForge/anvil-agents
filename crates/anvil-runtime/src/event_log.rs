@@ -34,6 +34,11 @@ use crate::sql_backend::{
     db_params as params, params_from_iter,
 };
 
+// Only the matching dispatches need decoding. Both database backends store the same
+// compact serde JSON. No separate, unreplicated metadata or time-limited page of results.
+const REVIEW_HISTORY_SQL: &str = r#"SELECT dispatch_json FROM goal_dispatches
+    WHERE dispatch_json LIKE '%"review_commit"%' OR dispatch_json LIKE '%"qa_pass"%'"#;
+
 /// Lightweight raw row from `daemon_events` for fast filtered diagnostic inspection.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct StoredDaemonEventRow {
@@ -64,6 +69,7 @@ pub enum GoalDispatchClaimOutcome {
     AlreadyResolved(GoalDispatchDto),
     ParentGoalInactive(GoalDispatchDto),
     DuplicateInFlight(GoalDispatchDto),
+    AdmissionDenied(GoalDispatchDto),
 }
 
 /// Internal persisted mobile push registration (includes full APNs device token).
@@ -1374,29 +1380,33 @@ impl DaemonStore {
                 )
                 .map_err(sqlite_err)?;
 
-            // 6. goal_dispatches (H4): delete terminal ('completed', 'failed', 'vetoed', 'skipped')
-            //    >30d old + cap terminal rows at 1,000.
-            summary.goal_dispatches += tx
-                .execute(
-                    "DELETE FROM goal_dispatches
+            // Retain the last claimed review per project and unexpired QA state alongside
+            // the normal terminal history. Pruning must not turn an old HEAD into a new one.
+            let history = Self::read_review_history(tx.prepare(REVIEW_HISTORY_SQL).map_err(sqlite_err)?)?;
+            let protected = history.protected_ids(now);
+            let expired = {
+                let mut stmt = tx.prepare(
+                    "SELECT id, updated_at FROM goal_dispatches
                      WHERE status IN ('completed', 'failed', 'vetoed', 'skipped')
-                       AND updated_at < ?1",
-                    params![&cutoff_30d],
-                )
-                .map_err(sqlite_err)?;
-            summary.goal_dispatches += tx
-                .execute(
-                    "DELETE FROM goal_dispatches
-                     WHERE status IN ('completed', 'failed', 'vetoed', 'skipped')
-                       AND id NOT IN (
-                           SELECT id FROM goal_dispatches
-                           WHERE status IN ('completed', 'failed', 'vetoed', 'skipped')
-                           ORDER BY updated_at DESC
-                           LIMIT ?1
-                       )",
-                    params![MAX_TERMINAL_GOAL_DISPATCHES],
-                )
-                .map_err(sqlite_err)?;
+                     ORDER BY updated_at DESC, id DESC"
+                ).map_err(sqlite_err)?;
+                let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map_err(sqlite_err)?;
+                let mut ids = Vec::new();
+                for (index, row) in rows.enumerate() {
+                    let (id, updated) = row.map_err(sqlite_err)?;
+                    if (updated < cutoff_30d || index >= MAX_TERMINAL_GOAL_DISPATCHES as usize)
+                        && !protected.contains(id.as_str()) {
+                        ids.push(id);
+                    }
+                }
+                ids
+            };
+            for id in expired {
+                summary.goal_dispatches += tx.execute(
+                    "DELETE FROM goal_dispatches WHERE id = ?1 AND status IN ('completed', 'failed', 'vetoed', 'skipped')",
+                    params![id],
+                ).map_err(sqlite_err)?;
+            }
 
             // 7. specialist_report_handoffs: delete delivered >14d old.
             summary.specialist_report_handoffs += tx
@@ -5140,6 +5150,24 @@ impl DaemonStore {
                 return Ok(GoalDispatchClaimOutcome::DuplicateInFlight(dispatch));
             }
 
+            // Close the gap between asynchronous project checks and the durable claim.
+            if dispatch.review_commit.is_some() || dispatch.dispatch_mode == anvil_protocol::QuotaDispatchMode::QaPass {
+                let history = Self::read_review_history(tx.prepare(REVIEW_HISTORY_SQL).map_err(sqlite_err)?)?;
+                let blocked = history.check_qa(&dispatch.project_id, dispatch.dispatch_mode, now).err();
+                if blocked.is_some() || dispatch.review_commit.as_ref().is_some_and(|head| history.reviewed(&dispatch.project_id, head)) {
+                    dispatch.status = GoalDispatchStatus::Skipped;
+                    dispatch.execute_at = None;
+                    dispatch.resolved_at = Some(now);
+                    dispatch.resolution_note = Some(blocked.map(|e| e.to_string()).unwrap_or_else(|| "Revision already reviewed".into()));
+                    tx.execute(
+                        "UPDATE goal_dispatches SET status = 'skipped', execute_at = NULL, dispatch_json = ?2, updated_at = ?3 WHERE id = ?1",
+                        params![dispatch_id, serde_json::to_string(&dispatch)?, format_ts(&now)]
+                    ).map_err(sqlite_err)?;
+                    tx.commit().map_err(sqlite_err)?;
+                    return Ok(GoalDispatchClaimOutcome::AdmissionDenied(dispatch));
+                }
+            }
+
             // Atomic CAS into Dispatched state.
             dispatch.status = GoalDispatchStatus::Dispatched;
             dispatch.dispatched_at = Some(now);
@@ -5159,6 +5187,25 @@ impl DaemonStore {
             }
             tx.commit().map_err(sqlite_err)?;
             Ok(GoalDispatchClaimOutcome::Claimed(dispatch))
+        })
+    }
+
+    fn read_review_history(
+        mut stmt: crate::sql_backend::DbStmt<'_>,
+    ) -> Result<crate::idle_review::ReviewHistory> {
+        let mut history = crate::idle_review::ReviewHistory::default();
+        for row in stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(sqlite_err)?
+        {
+            history.record(serde_json::from_str(&row.map_err(sqlite_err)?)?);
+        }
+        Ok(history)
+    }
+
+    pub(crate) fn review_history(&self) -> Result<crate::idle_review::ReviewHistory> {
+        self.with_conn(|conn| {
+            Self::read_review_history(conn.prepare(REVIEW_HISTORY_SQL).map_err(sqlite_err)?)
         })
     }
 
@@ -5280,6 +5327,8 @@ impl DaemonStore {
                 )));
             }
             dispatch.status = GoalDispatchStatus::PendingVeto;
+            dispatch.work_item_id = None;
+            dispatch.pm_outcome = None;
             dispatch.execute_at = None;
             dispatch.resolved_at = None;
             dispatch.resolution_note = None;
@@ -5347,6 +5396,11 @@ impl DaemonStore {
                 out
             };
 
+            if dispatch.review_commit.is_some() && existing_rows.iter().any(|d| {
+                d.project_id == dispatch.project_id && d.review_commit.is_some()
+            }) {
+                return Err(RuntimeError::Conflict(format!("A review is already pending or active on {}", dispatch.project_id)));
+            }
             if let Some(existing) = existing_rows.iter().find(|d| {
                 d.goal_id == dispatch.goal_id
                     && d.project_id == dispatch.project_id
@@ -5396,6 +5450,31 @@ impl DaemonStore {
             .map_err(sqlite_err)?;
             tx.commit().map_err(sqlite_err)?;
             Ok(())
+        })
+    }
+
+    /// Resolve a dispatch once even if a sweep races a work event, veto, or agent wake.
+    pub(crate) fn update_goal_dispatch_if_current(
+        &self,
+        dispatch: &GoalDispatchDto,
+        expected: GoalDispatchStatus,
+    ) -> Result<bool> {
+        let json = serde_json::to_string(dispatch)?;
+        self.with_conn(|conn| {
+            let changed = conn
+                .execute(
+                    "UPDATE goal_dispatches SET status = ?2, execute_at = NULL,
+                 dispatch_json = ?3, updated_at = ?4 WHERE id = ?1 AND status = ?5",
+                    params![
+                        dispatch.id,
+                        dispatch.status.as_str(),
+                        json,
+                        format_ts(&Utc::now()),
+                        expected.as_str()
+                    ],
+                )
+                .map_err(sqlite_err)?;
+            Ok(changed == 1)
         })
     }
 

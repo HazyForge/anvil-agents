@@ -3979,6 +3979,7 @@ async fn cmd_goals(args: Vec<String>) -> Result<(), String> {
                     preferred_providers: providers,
                     preferred_harnesses: Vec::new(),
                     autonomy,
+                    trigger: None,
                     cooldown_secs: 1800,
                     last_dispatched_at: None,
                     dispatch_count: 0,
