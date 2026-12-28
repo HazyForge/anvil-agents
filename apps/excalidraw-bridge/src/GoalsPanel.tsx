@@ -2141,7 +2141,7 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                 />
               </label>
               <label>
-                Max Concurrent Runs
+                <span id="max-concurrent-runs-label">Base Concurrent Runs (Cluster-Wide)</span>
                 <input
                   type="number"
                   min={1}
@@ -2153,12 +2153,13 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                       max_concurrent_goal_runs: Number(e.target.value) || 1,
                     })
                   }
+                  aria-labelledby="max-concurrent-runs-label"
                   aria-describedby="max-concurrent-runs-help"
                   style={{ width: "100%", marginTop: 2 }}
                 />
                 <span id="max-concurrent-runs-help" className="goal-field-help">
-                  A baseline shared by the whole cluster, not a hard cap. Adaptive pacing and drain
-                  campaigns can raise it to 6.
+                  Not a hard cap: adaptive pacing and drain campaigns can raise the limit as high as
+                  6.
                 </span>
               </label>
               <label>

@@ -199,9 +199,16 @@ test("Goal Log and token ledger say how much is shown and page through the rest"
       assert.match(text, /At the last-3h pace, left at landing \(3h before reset\): 55\.0%/);
 
       await page.getByText("Quota Strategist Pacing & Autopilot Policy").click();
+      const baseRuns = page.getByRole("spinbutton", {
+        name: "Base Concurrent Runs (Cluster-Wide)",
+        exact: true,
+      });
+      assert.equal(await baseRuns.inputValue(), "2");
+      assert.equal(await page.getByText("Max Concurrent Runs").count(), 0);
+      assert.equal(await baseRuns.getAttribute("aria-describedby"), "max-concurrent-runs-help");
       assert.match(
         (await page.locator("#max-concurrent-runs-help").textContent()) ?? "",
-        /whole cluster, not a hard cap/
+        /Not a hard cap: adaptive pacing and drain campaigns can raise the limit as high as 6\./
       );
       for (const name of ["+ New Global Goal", "Save Strategy Policy"]) {
         const css = await page
@@ -209,6 +216,8 @@ test("Goal Log and token ledger say how much is shown and page through the rest"
           .evaluate((el) => [getComputedStyle(el).backgroundColor, getComputedStyle(el).borderRadius]);
         assert.deepEqual(css, ["rgb(29, 78, 216)", "7px"], name);
       }
+      await baseRuns.scrollIntoViewIfNeeded();
+      await shot(page, "goals-policy");
       await page.getByText("Codex · Weekly").scrollIntoViewIfNeeded();
       await shot(page, "goals");
     }
