@@ -1000,7 +1000,7 @@ fn build_cross_provider_fallback_tiers(
         let model = if lightweight {
             "agy/claude-sonnet-5-5-low"
         } else {
-            "agy/claude-opus-5-6-high"
+            "agy/claude-opus-5-5-high"
         };
         let exhausted = crate::providers::get_provider_quota_exhausted("antigravity-3p").is_some();
         candidates.push(("antigravity-3p", exhausted, build_agy_cli_tier(model)));

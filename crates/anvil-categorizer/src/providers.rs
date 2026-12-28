@@ -271,7 +271,7 @@ pub fn detect_available_building_providers() -> Vec<AvailableProviderInfo> {
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "agy CLI not found".to_string()),
             example_models: vec![
-                "agy/claude-opus-5-6-high".into(),
+                "agy/claude-opus-5-5-high".into(),
                 "agy/claude-sonnet-5-5-high".into(),
                 "agy/claude-sonnet-5-5-low".into(),
                 "agy/gemini-4-neon-xhigh".into(),

@@ -659,15 +659,18 @@ pub fn normalize_agy_model_and_effort(raw: &str) -> (String, Option<String>) {
         ("claude-sonnet-5-5" | "claude sonnet 5.5" | "sonnet", _) => {
             "claude-sonnet-5-5-high".to_string()
         }
-        ("claude-opus-5-6" | "claude opus 5.6" | "opus-5-6" | "opus 5.6" | "opus", Some("low")) => {
-            "claude-opus-5-6-low".to_string()
+        ("claude-opus-5-6-low", _)
+        | ("claude-opus-5-6" | "claude opus 5.6" | "opus-5-6" | "opus 5.6" | "opus", Some("low")) => {
+            "claude-opus-5-5-low".to_string()
         }
-        (
+        ("claude-opus-5-6-medium", _)
+        | (
             "claude-opus-5-6" | "claude opus 5.6" | "opus-5-6" | "opus 5.6" | "opus",
             Some("medium"),
-        ) => "claude-opus-5-6-medium".to_string(),
-        ("claude-opus-5-6" | "claude opus 5.6" | "opus-5-6" | "opus 5.6" | "opus", _) => {
-            "claude-opus-5-6-high".to_string()
+        ) => "claude-opus-5-5-medium".to_string(),
+        ("claude-opus-5-6-high", _)
+        | ("claude-opus-5-6" | "claude opus 5.6" | "opus-5-6" | "opus 5.6" | "opus", _) => {
+            "claude-opus-5-5-high".to_string()
         }
         ("claude-opus-5-5" | "claude opus 5.5" | "opus-5-5" | "opus 5.5", Some("low")) => {
             "claude-opus-5-5-low".to_string()
@@ -680,15 +683,18 @@ pub fn normalize_agy_model_and_effort(raw: &str) -> (String, Option<String>) {
         }
         _ => bare.to_string(),
     };
-    let inferred_effort = explicit_effort.or_else(|| {
-        let sl = slug.to_ascii_lowercase();
-        for lvl in ["xhigh", "high", "medium", "low"] {
-            if sl.ends_with(&format!("-{lvl}")) {
-                return Some(lvl.to_string());
-            }
-        }
-        None
-    });
+    let sl = slug.to_ascii_lowercase();
+    let slug_effort = ["xhigh", "high", "medium", "low"]
+        .into_iter()
+        .find(|lvl| sl.ends_with(&format!("-{lvl}")))
+        .map(str::to_string);
+    // `agy`'s live Claude catalog only accepts the reasoning tier encoded on the resolved slug
+    // (`low` | `medium` | `high`), so clamp away unsupported explicit suffixes like `:xhigh`.
+    let inferred_effort = if sl.starts_with("claude-") && slug_effort.is_some() {
+        slug_effort
+    } else {
+        explicit_effort.or(slug_effort)
+    };
     (slug, inferred_effort)
 }
 

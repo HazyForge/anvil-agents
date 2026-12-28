@@ -1401,13 +1401,32 @@ mod tests {
         );
         assert_eq!(
             normalize_agy_model_and_effort("claude-opus-5-6-low:high"),
-            ("claude-opus-5-6-high".to_string(), Some("high".to_string()))
+            ("claude-opus-5-5-high".to_string(), Some("high".to_string()))
+        );
+        assert_eq!(
+            normalize_agy_model_and_effort("claude-opus-5-6-high"),
+            ("claude-opus-5-5-high".to_string(), Some("high".to_string()))
+        );
+        assert_eq!(
+            normalize_agy_model_and_effort("agy/claude-opus-5-6-high:xhigh"),
+            ("claude-opus-5-5-high".to_string(), Some("high".to_string()))
+        );
+        assert_eq!(
+            normalize_agy_model_and_effort("claude-opus-5-6-medium"),
+            (
+                "claude-opus-5-5-medium".to_string(),
+                Some("medium".to_string())
+            )
+        );
+        assert_eq!(
+            normalize_agy_model_and_effort("claude-opus-5-6-low"),
+            ("claude-opus-5-5-low".to_string(), Some("low".to_string()))
         );
         assert_eq!(
             normalize_agy_model_and_effort("opus"),
-            ("claude-opus-5-6-high".to_string(), Some("high".to_string()))
+            ("claude-opus-5-5-high".to_string(), Some("high".to_string()))
         );
-        // Legacy explicit 5.5 aliases still normalize cleanly for persisted configs.
+        // Explicit 5.5 aliases still normalize cleanly for persisted configs.
         assert_eq!(
             normalize_agy_model_and_effort("claude-opus-5-5-low:high"),
             ("claude-opus-5-5-high".to_string(), Some("high".to_string()))

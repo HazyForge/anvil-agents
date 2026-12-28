@@ -6401,7 +6401,7 @@ impl AnvilRuntime {
             }
             let route_hint = match sub.provider.as_str() {
                 "google-ai-ultra" => "agy: gemini-4-neon/hydrogen",
-                "antigravity-3p" => "agy: claude-sonnet-5-5-low / claude-opus-5-6-high",
+                "antigravity-3p" => "agy: claude-sonnet-5-5-low / claude-opus-5-5-high",
                 "google-ai-ultra-external" => "pi: google-ai-ultra/gemini-3.5-flash-lite or gemini-4-hydrogen (separate monthly pool)",
                 "openai-codex" => "codex / pi: openai-codex/*",
                 "anthropic-claude" => "claude: claude-haiku-5-5 / sonnet / opus",

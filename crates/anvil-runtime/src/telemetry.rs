@@ -405,7 +405,7 @@ fn classify_agy_group(
             "antigravity-3p".to_string(),
             "Antigravity · Claude & GPT Models".to_string(),
             vec!["agy".to_string()],
-            Some("Separate Antigravity 3P Claude/GPT quota pool — run via `agy --model claude-sonnet-5-5-low` (search/research) or `claude-opus-5-6-high`.".to_string()),
+            Some("Separate Antigravity 3P Claude/GPT quota pool — run via `agy --model claude-sonnet-5-5-low` (search/research) or `claude-opus-5-5-high`.".to_string()),
         )
     } else if has_ext_id || lower.contains("external") || lower.contains("harness") {
         (
