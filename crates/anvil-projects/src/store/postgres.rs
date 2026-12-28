@@ -908,15 +908,20 @@ impl ProjectStore for PostgresProjectStore {
             .map(|b| b.path.clone());
 
         let mut displaced: Vec<StackLease> = Vec::new();
+        let existing_state: Option<String> = tx
+            .query_opt(
+                "SELECT state FROM project_leases WHERE project_id = $1 AND lease_id = $2 FOR UPDATE",
+                &[&lease.project_id.as_str(), &lease.lease_id],
+            )
+            .await
+            .map_err(pg_err)?
+            .map(|r| r.get(0));
+        if existing_state.as_deref() == Some("fenced") && !lease.state.is_fenced() {
+            return Err(ProjectError::InvalidTransition(format!(
+                "lease '{}' is fenced pending confirmed termination", lease.lease_id
+            )));
+        }
         if lease.state.is_open() {
-            let existing_state: Option<String> = tx
-                .query_opt(
-                    "SELECT state FROM project_leases WHERE project_id = $1 AND lease_id = $2",
-                    &[&lease.project_id.as_str(), &lease.lease_id],
-                )
-                .await
-                .map_err(pg_err)?
-                .map(|r| r.get(0));
             if let Some(ref st) = existing_state
                 && let Some(parsed) = LeaseState::parse_loose(st)
                 && !parsed.is_open()
@@ -931,7 +936,8 @@ impl ProjectStore for PostgresProjectStore {
             // AA-003 / C4: Transactionally enforce full `StackLease::conflicts_with`
             // (`claimed_work_ids`, `owned_paths`, whole-repo locks, and canonicalized
             // `worktree_path`) under row locks (`FOR UPDATE`).
-            if lease.access == LeaseAccess::ReadWrite {
+            // A fence protects the worker slot and its claims even against read-only reassignment.
+            {
                 let rows = tx
                     .query(
                         "SELECT project_id, lease_id, thread_id, worker_id, harness_kind, stack_revision,
@@ -941,7 +947,7 @@ impl ProjectStore for PostgresProjectStore {
                          FROM project_leases
                          WHERE project_id = $1
                            AND lease_id != $2
-                           AND state IN ('active', 'negotiating', 'waiting_for_user')
+                           AND state IN ('active', 'negotiating', 'waiting_for_user', 'fenced')
                          FOR UPDATE",
                         &[&lease.project_id.as_str(), &lease.lease_id],
                     )
@@ -949,6 +955,15 @@ impl ProjectStore for PostgresProjectStore {
                     .map_err(pg_err)?;
                 for row in &rows {
                     let other = map_lease_row_pg(row)?;
+                    if other.state.is_fenced()
+                        && ((other.worker_id == lease.worker_id && other.harness_kind == lease.harness_kind)
+                            || lease.claimed_work_ids.iter().any(|id| other.claimed_work_ids.contains(id)))
+                    {
+                        return Err(ProjectError::InvalidTransition(format!(
+                            "lease '{}' blocked by fenced lease '{}' awaiting confirmed termination",
+                            lease.lease_id, other.lease_id
+                        )));
+                    }
                     if let Some(conflict) =
                         lease.conflicts_with(&other, default_ws_path.as_deref())
                     {
@@ -1093,6 +1108,28 @@ impl ProjectStore for PostgresProjectStore {
         Ok(displaced)
     }
 
+    /// Close only the exact open ownership that was confirmed stopped, including a prior fence.
+    async fn release_terminated_lease(&self, lease: &StackLease) -> Result<()> {
+        let client = self.pool.get().await.map_err(pool_err)?;
+        let changed = client.execute(
+            "UPDATE project_leases SET state = 'released', note = $6, updated_at = $7
+             WHERE project_id = $1 AND lease_id = $2 AND worker_id = $3 AND harness_kind = $4
+               AND thread_id = $5 AND claimed_work_ids_json = $8
+               AND state IN ('active', 'negotiating', 'waiting_for_user', 'fenced')",
+            &[
+                &lease.project_id.as_str(), &lease.lease_id, &lease.worker_id.as_str(),
+                &lease.harness_kind.as_str(), &lease.thread_id, &lease.note,
+                &format_ts(&lease.updated_at), &serde_json::to_string(&lease.claimed_work_ids)?,
+            ],
+        ).await.map_err(pg_err)?;
+        if changed != 1 {
+            return Err(ProjectError::InvalidTransition(format!(
+                "owner or claims changed before release of lease '{}'", lease.lease_id
+            )));
+        }
+        Ok(())
+    }
+
     async fn upsert_lease_replicated(&self, lease: &StackLease) -> Result<()> {
         let mut client = self.pool.get().await.map_err(pool_err)?;
         let tx = client.transaction().await.map_err(pg_err)?;
@@ -1208,7 +1245,7 @@ impl ProjectStore for PostgresProjectStore {
                         role, owned_paths_json, worktree_path, access, skills_json, context_policy,
                         created_at, updated_at
                  FROM project_leases
-                 WHERE project_id = $1 AND state IN ('active', 'negotiating', 'waiting_for_user')
+                 WHERE project_id = $1 AND state IN ('active', 'negotiating', 'waiting_for_user', 'fenced')
                  ORDER BY updated_at DESC",
                 &[&project_id.as_str()],
             )
@@ -2189,7 +2226,7 @@ impl ProjectStore for PostgresProjectStore {
                 ))
             })?;
 
-        if !lease.state.is_open() {
+        if !lease.state.is_open() || lease.state.is_fenced() {
             return Err(ProjectError::InvalidTransition(format!(
                 "lease '{}' is no longer open (state={})",
                 lease.lease_id,
@@ -2228,7 +2265,7 @@ impl ProjectStore for PostgresProjectStore {
                      FROM project_leases
                      WHERE project_id = $1
                        AND lease_id != $2
-                       AND state IN ('active', 'negotiating', 'waiting_for_user')",
+                       AND state IN ('active', 'negotiating', 'waiting_for_user', 'fenced')",
                     &[&project_id.as_str(), &lease.lease_id],
                 )
                 .await
@@ -2649,7 +2686,7 @@ impl ProjectStore for PostgresProjectStore {
         let mut deleted = tx
             .execute(
                 "DELETE FROM project_leases
-                 WHERE state NOT IN ('active', 'negotiating', 'waiting_for_user')
+                 WHERE state NOT IN ('active', 'negotiating', 'waiting_for_user', 'fenced')
                    AND updated_at < $1",
                 &[&cutoff],
             )
@@ -2658,7 +2695,7 @@ impl ProjectStore for PostgresProjectStore {
         let pid_rows = tx
             .query(
                 "SELECT DISTINCT project_id FROM project_leases
-                 WHERE state NOT IN ('active', 'negotiating', 'waiting_for_user')",
+                 WHERE state NOT IN ('active', 'negotiating', 'waiting_for_user', 'fenced')",
                 &[],
             )
             .await
@@ -2669,11 +2706,11 @@ impl ProjectStore for PostgresProjectStore {
                 .execute(
                     "DELETE FROM project_leases
                      WHERE project_id = $1
-                       AND state NOT IN ('active', 'negotiating', 'waiting_for_user')
+                       AND state NOT IN ('active', 'negotiating', 'waiting_for_user', 'fenced')
                        AND lease_id NOT IN (
                            SELECT lease_id FROM project_leases
                            WHERE project_id = $1
-                             AND state NOT IN ('active', 'negotiating', 'waiting_for_user')
+                             AND state NOT IN ('active', 'negotiating', 'waiting_for_user', 'fenced')
                            ORDER BY updated_at DESC
                            LIMIT $2
                        )",

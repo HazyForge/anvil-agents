@@ -1540,29 +1540,69 @@ pub async fn reconcile_limbo_projects_once(
                 continue;
             }
 
-            // H5: Only preserve `WaitingForUser` leases when BOTH `is_live` and a matching open
-            // `BuilderHarness` question exist (or still within startup grace), and reap dead
-            // `Negotiating` leases once past `grace_secs` so dead non-Active leases never wedge
-            // a project forever.
-            let keep = match lease.state {
-                LeaseState::Active | LeaseState::Negotiating => is_live || age_secs < grace_secs,
-                LeaseState::WaitingForUser => {
-                    let has_open_slot_question = rt
-                        .has_open_builder_question_for_slot(pid, lease.harness_kind)
-                        .await;
-                    (is_live && has_open_slot_question) || age_secs < grace_secs
+            // H6: A `Fenced` lease was explicitly retained because worker termination could not
+            // be confirmed. Keep it fenced while the owner is offline or probe failed; once the
+            // owner is online and probed cleanly, confirm termination (killing any still-live
+            // process on that slot) before releasing.
+            if lease.state == LeaseState::Fenced {
+                if !owner_online || probe_failed {
+                    if lease.claimed_work_ids.is_empty() {
+                        surviving_unscoped_lease = true;
+                    } else {
+                        for wid in &lease.claimed_work_ids {
+                            surviving_work_ids.insert(wid.clone());
+                        }
+                    }
+                    continue;
                 }
-                _ => false,
-            };
-            if keep {
-                if lease.claimed_work_ids.is_empty() {
-                    surviving_unscoped_lease = true;
-                } else {
-                    for wid in &lease.claimed_work_ids {
-                        surviving_work_ids.insert(wid.clone());
+                if is_live {
+                    let target_wid = if owner_wid == self_nid {
+                        anvil_projects::WorkerId::local()
+                    } else {
+                        anvil_projects::WorkerId::new(&owner_wid)
+                    };
+                    let term = rt
+                        .workers()
+                        .shutdown_for_project_confirmed(pid, &target_wid, lease.harness_kind)
+                        .await;
+                    if !term.confirmed {
+                        if lease.claimed_work_ids.is_empty() {
+                            surviving_unscoped_lease = true;
+                        } else {
+                            for wid in &lease.claimed_work_ids {
+                                surviving_work_ids.insert(wid.clone());
+                            }
+                        }
+                        continue;
                     }
                 }
-                continue;
+            } else {
+                // H5: Only preserve `WaitingForUser` leases when BOTH `is_live` and a matching open
+                // `BuilderHarness` question exist (or still within startup grace), and reap dead
+                // `Negotiating` leases once past `grace_secs` so dead non-Active leases never wedge
+                // a project forever.
+                let keep = match lease.state {
+                    LeaseState::Active | LeaseState::Negotiating => {
+                        is_live || age_secs < grace_secs
+                    }
+                    LeaseState::WaitingForUser => {
+                        let has_open_slot_question = rt
+                            .has_open_builder_question_for_slot(pid, lease.harness_kind)
+                            .await;
+                        (is_live && has_open_slot_question) || age_secs < grace_secs
+                    }
+                    _ => false,
+                };
+                if keep {
+                    if lease.claimed_work_ids.is_empty() {
+                        surviving_unscoped_lease = true;
+                    } else {
+                        for wid in &lease.claimed_work_ids {
+                            surviving_work_ids.insert(wid.clone());
+                        }
+                    }
+                    continue;
+                }
             }
 
             let reason = if !owner_online {
@@ -1580,45 +1620,55 @@ pub async fn reconcile_limbo_projects_once(
             let tid_opt = if lease.thread_id.trim().is_empty() {
                 None
             } else {
-                released_thread_ids.insert(lease.thread_id.clone());
                 Some(lease.thread_id.clone())
             };
             let released_hk = lease.harness_kind;
-            released_slots.insert((owner_wid.clone(), released_hk));
-            for wid in &lease.claimed_work_ids {
-                if !released_work_ids.contains(wid) {
-                    released_work_ids.push(wid.clone());
-                }
-            }
+            let lease_claimed_work_ids = lease.claimed_work_ids.clone();
             if !still_valid_leader() {
                 return report;
             }
             lease.state = LeaseState::Released;
             lease.note = Some(reason.clone());
             lease.updated_at = now;
-            if rt.registry().upsert_lease(lease).await.is_ok() {
+            // H6: Requeue work & clear thread state ONLY after the durable lease transition succeeds.
+            if rt.registry().release_terminated_lease(lease).await.is_ok() {
                 project_leases_released += 1;
                 report.leases_released += 1;
-            }
-            // H5: Expire any orphaned interactive builder prompts bound to this released lease.
-            rt.prune_pending_builder_questions(pid, Some(released_hk))
-                .await;
-            rt.finish_builder_span(
-                pid.as_str(),
-                released_hk.as_str(),
-                "",
-                None,
-                "aborted",
-                String::new(),
-                Some(reason),
-            );
-            let _ = rt
-                .capture_execution_checkpoint(
+                if let Some(ref tid) = tid_opt {
+                    released_thread_ids.insert(tid.clone());
+                }
+                released_slots.insert((owner_wid.clone(), released_hk));
+                for wid in lease_claimed_work_ids {
+                    if !released_work_ids.contains(&wid) {
+                        released_work_ids.push(wid);
+                    }
+                }
+                // H5: Expire any orphaned interactive builder prompts bound to this released lease.
+                rt.prune_pending_builder_questions(pid, Some(released_hk))
+                    .await;
+                rt.finish_builder_span(
                     pid.as_str(),
-                    tid_opt.as_deref(),
-                    "limbo_watchdog_recovered",
-                )
-                .await;
+                    released_hk.as_str(),
+                    "",
+                    None,
+                    "aborted",
+                    String::new(),
+                    Some(reason),
+                );
+                let _ = rt
+                    .capture_execution_checkpoint(
+                        pid.as_str(),
+                        tid_opt.as_deref(),
+                        "limbo_watchdog_recovered",
+                    )
+                    .await;
+            } else if lease_claimed_work_ids.is_empty() {
+                surviving_unscoped_lease = true;
+            } else {
+                for wid in lease_claimed_work_ids {
+                    surviving_work_ids.insert(wid);
+                }
+            }
         }
 
         // Reconcile stale Busy thread rows that belonged to a just-released dead lease OR

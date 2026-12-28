@@ -1127,6 +1127,12 @@ pub struct ExecutionCheckpointDto {
     /// Last recovery error recorded when recovery failed and remains retryable (`wi-67` / M6).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_recovery_error: Option<String>,
+    /// Consensus leader term active when this checkpoint was captured (`wi-68` / H3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leader_term: Option<u64>,
+    /// Project stack revision associated with the checkpoint's originating lease/stack (`wi-68` / H3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack_revision: Option<u64>,
     pub created_at: DateTime<Utc>,
 }
 

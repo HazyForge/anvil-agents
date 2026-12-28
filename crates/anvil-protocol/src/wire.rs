@@ -138,12 +138,24 @@ pub struct GlobalPauseActionResultDto {
     pub projects_affected: usize,
     #[serde(default)]
     pub active_builders_aborted: usize,
+    /// Total builder cancellation attempts issued during Pause All (`wi-68` / H6).
+    #[serde(default)]
+    pub active_builders_abort_attempted: usize,
+    /// Builder cancellations positively confirmed terminated (`wi-68` / H6).
+    #[serde(default)]
+    pub active_builders_abort_confirmed: usize,
     #[serde(default)]
     pub agent_hall_tasks_aborted: usize,
     #[serde(default)]
     pub leases_released: usize,
+    /// Leases retained in `LeaseState::Fenced` because worker termination could not be confirmed (`wi-68` / H6).
+    #[serde(default)]
+    pub leases_fenced: usize,
     #[serde(default)]
     pub work_items_requeued: usize,
+    /// Explicit per-worker termination or lease-transition errors encountered during Pause All (`wi-68` / H6).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub termination_errors: Vec<String>,
     #[serde(default)]
     pub projects_resumed: usize,
     #[serde(default)]

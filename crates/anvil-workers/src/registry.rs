@@ -1,7 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anvil_projects::{
     HarnessKind, LOCAL_WORKER_ID, ProjectId, TrackedThread, WorkerId, WorkspaceBinding,
@@ -108,29 +107,258 @@ pub struct WorkerRegistry {
     replicator: Arc<RwLock<Option<Arc<dyn WorkspaceReplicationPort>>>>,
     /// AA-013: Deduplicate unchanged `configure_launch_scope` RPCs across dispatches.
     launch_scope_cache: Arc<RwLock<HashMap<(ProjectId, WorkerId, HarnessKind), BuilderLaunchScope>>>,
-    /// Transient local self-update drain gate: blocks new `Prompt`/`FollowUp` builder turns on
-    /// local adapters without flipping persistent `builder_paused` flags, while still allowing
-    /// cooperative `Steer` stopping-point notices and `abort()`.
-    ///
-    /// Uses both a refcounted guard counter (`C8`) so overlapping callers / RAII guards never
-    /// prematurely clear one another, and a legacy manual flag for `set_draining_for_update`.
-    draining_for_update: Arc<AtomicBool>,
-    draining_for_update_count: Arc<AtomicUsize>,
-    /// Daemon-wide Global Pause All admission gate (`wi-67` / H1): blocks new builder thread
-    /// launches (`ensure_managed_thread`) and `Prompt`/`FollowUp` dispatches without mutating
-    /// saved per-project pause preferences.
-    globally_paused: Arc<AtomicBool>,
+    /// Unified atomic admission & self-update drain gate (`C8` / `wi-68` M2): serializes drain
+    /// entry against local workload admission so no racing builder, specialist, consult, ops,
+    /// scheduled, or queued follow-up run can start once draining begins, and updates cannot
+    /// proceed while admitted work is still live.
+    admission: WorkloadAdmissionHandle,
+}
+
+/// Categories of local workloads tracked under the unified self-update drain admission gate (`wi-68` / M2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AdmittedWorkloadCategory {
+    BuilderThread,
+    BuilderTurn,
+    SideConsultation,
+    EphemeralSpecialist,
+    AgentHall,
+    OpsCode,
+    ScheduledTask,
+    QueuedFollowUp,
+}
+
+/// Workload admission request kind shared between local `WorkerRegistry` methods and peer HTTP (`wi-68` / M2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkloadAdmissionKind {
+    EnsureManagedThread,
+    Dispatch(DispatchMode),
+    ConsultSideThread,
+    RunEphemeralSpecialist,
+}
+
+#[derive(Debug, Default)]
+struct AdmissionState {
+    draining_guards: usize,
+    draining_manual: bool,
+    globally_paused: bool,
+    in_flight_workloads: usize,
+    in_flight_by_category: HashMap<AdmittedWorkloadCategory, usize>,
+}
+
+/// Shared handle to the node-local workload admission & drain gate (`wi-68` / M2).
+///
+/// Passed to local adapters (such as `AgyLocalAdapter`, `ClaudeLocalAdapter`, `CodexLocalAdapter`)
+/// and runtime subsystems (ops, scheduler, Agent Hall) so every workload entry point shares one
+/// atomic admission decision with self-update drain guards.
+#[derive(Clone)]
+pub struct WorkloadAdmissionHandle {
+    state: Arc<Mutex<AdmissionState>>,
+}
+
+impl Default for WorkloadAdmissionHandle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WorkloadAdmissionHandle {
+    pub fn new() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(AdmissionState::default())),
+        }
+    }
+
+    pub fn set_globally_paused(&self, paused: bool) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).globally_paused = paused;
+    }
+
+    pub fn is_globally_paused(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).globally_paused
+    }
+
+    pub fn set_draining_for_update(&self, draining: bool) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.draining_manual = draining;
+    }
+
+    pub fn enter_draining_for_update(&self) -> WorkerDrainGuard {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.draining_guards = st.draining_guards.saturating_add(1);
+        WorkerDrainGuard {
+            state: Arc::clone(&self.state),
+        }
+    }
+
+    pub fn is_draining_for_update(&self) -> bool {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.draining_manual || st.draining_guards > 0
+    }
+
+    pub fn in_flight_workloads(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .in_flight_workloads
+    }
+
+    pub fn in_flight_for_category(&self, category: AdmittedWorkloadCategory) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .in_flight_by_category
+            .get(&category)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Atomically admit a local workload if neither Global Pause All nor self-update drain is
+    /// active, returning an RAII [`AdmittedWorkloadGuard`] that keeps the workload counted as live
+    /// until dropped. Serializes on the same mutex as [`enter_draining_for_update`] so a racing
+    /// dispatch can never sneak past drain start unseen.
+    pub fn try_admit(
+        &self,
+        category: AdmittedWorkloadCategory,
+        check_global_pause: bool,
+    ) -> Result<AdmittedWorkloadGuard> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if check_global_pause && st.globally_paused {
+            return Err(WorkerError::Process(
+                "cannot start workload while daemon Global Pause All is active; run Resume All first"
+                    .to_string(),
+            ));
+        }
+        if st.draining_manual || st.draining_guards > 0 {
+            return Err(WorkerError::Process(
+                "node is transiently draining for a daemon self-update; new workloads are deferred until restart completes"
+                    .to_string(),
+            ));
+        }
+        st.in_flight_workloads = st.in_flight_workloads.saturating_add(1);
+        *st.in_flight_by_category.entry(category).or_insert(0) += 1;
+        Ok(AdmittedWorkloadGuard {
+            state: Arc::clone(&self.state),
+            category,
+        })
+    }
+}
+
+/// RAII permit representing one admitted in-flight local workload (`wi-68` / M2).
+pub struct AdmittedWorkloadGuard {
+    state: Arc<Mutex<AdmissionState>>,
+    category: AdmittedWorkloadCategory,
+}
+
+impl Drop for AdmittedWorkloadGuard {
+    fn drop(&mut self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        debug_assert!(st.in_flight_workloads > 0, "AdmittedWorkloadGuard underflow");
+        st.in_flight_workloads = st.in_flight_workloads.saturating_sub(1);
+        if let Some(slot) = st.in_flight_by_category.get_mut(&self.category) {
+            *slot = slot.saturating_sub(1);
+            if *slot == 0 {
+                st.in_flight_by_category.remove(&self.category);
+            }
+        }
+    }
 }
 
 /// Refcounted RAII guard keeping [`WorkerRegistry::is_draining_for_update`] active until dropped (`C8`).
 pub struct WorkerDrainGuard {
-    count: Arc<AtomicUsize>,
+    state: Arc<Mutex<AdmissionState>>,
 }
 
 impl Drop for WorkerDrainGuard {
     fn drop(&mut self) {
-        let prev = self.count.fetch_sub(1, Ordering::SeqCst);
-        debug_assert!(prev > 0, "WorkerDrainGuard refcount underflow");
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        debug_assert!(st.draining_guards > 0, "WorkerDrainGuard refcount underflow");
+        st.draining_guards = st.draining_guards.saturating_sub(1);
+    }
+}
+
+/// Structured per-worker outcome of an abort or shutdown attempt (`wi-68` / H6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerTerminationOutcome {
+    pub worker_id: WorkerId,
+    pub harness_kind: HarnessKind,
+    /// True ONLY when worker termination was positively confirmed (child & process group exited,
+    /// remote peer confirmed stop, or target confirmed not running).
+    pub confirmed: bool,
+    /// True when a live process was running before stop (false when confirmed already idle/not running).
+    pub was_running: bool,
+    /// Explicit failure reason when `confirmed == false`.
+    pub error: Option<String>,
+}
+
+/// Durable recovery record persisted when a Layer-2 adapter follow-up queue cannot launch a
+/// queued turn because self-update drain or Global Pause All is active (`wi-68` / M2 / T14).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DeferredFollowUpRecoveryRecord {
+    pub project_id: String,
+    pub thread_id: String,
+    pub worker_id: String,
+    pub harness_kind: String,
+    pub reason: String,
+    pub queued_messages: Vec<String>,
+    pub deferred_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Atomically persist a [`DeferredFollowUpRecoveryRecord`] to `path` (temp file + rename) so
+/// queued turns deferred by drain or Global Pause never disappear silently (`wi-68` / M2 / T14).
+pub fn persist_deferred_follow_up_recovery(
+    path: &Path,
+    record: &DeferredFollowUpRecoveryRecord,
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("json.tmp.{}", uuid::Uuid::new_v4()));
+    let bytes = serde_json::to_vec_pretty(record)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    std::fs::rename(&tmp, path)?;
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Read a previously persisted [`DeferredFollowUpRecoveryRecord`] from `path`, if present.
+pub fn read_deferred_follow_up_recovery(path: &Path) -> Option<DeferredFollowUpRecoveryRecord> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// Aggregated per-worker outcomes from shutting down adapters for a project (`wi-68` / H6).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProjectShutdownReport {
+    pub outcomes: Vec<WorkerTerminationOutcome>,
+}
+
+impl ProjectShutdownReport {
+    pub fn all_confirmed(&self) -> bool {
+        self.outcomes.iter().all(|o| o.confirmed)
+    }
+
+    pub fn confirmed_running_count(&self) -> usize {
+        self.outcomes
+            .iter()
+            .filter(|o| o.confirmed && o.was_running)
+            .count()
+    }
+
+    pub fn unconfirmed(&self) -> impl Iterator<Item = &WorkerTerminationOutcome> {
+        self.outcomes.iter().filter(|o| !o.confirmed)
     }
 }
 
@@ -153,41 +381,109 @@ impl WorkerRegistry {
             scratch_workspaces_root,
             replicator: Arc::new(RwLock::new(None)),
             launch_scope_cache: Arc::new(RwLock::new(HashMap::new())),
-            draining_for_update: Arc::new(AtomicBool::new(false)),
-            draining_for_update_count: Arc::new(AtomicUsize::new(0)),
-            globally_paused: Arc::new(AtomicBool::new(false)),
+            admission: WorkloadAdmissionHandle::new(),
         }
+    }
+
+    /// Return a cloneable handle to this node's unified workload admission & drain gate (`wi-68` / M2).
+    pub fn admission_handle(&self) -> WorkloadAdmissionHandle {
+        self.admission.clone()
     }
 
     /// Synchronize the daemon-wide Global Pause All admission flag (`wi-67` / H1).
     pub fn set_globally_paused(&self, paused: bool) {
-        self.globally_paused.store(paused, Ordering::SeqCst);
+        self.admission.set_globally_paused(paused);
     }
 
     /// True while daemon-wide Global Pause All is active (`wi-67` / H1).
     pub fn is_globally_paused(&self) -> bool {
-        self.globally_paused.load(Ordering::SeqCst)
+        self.admission.is_globally_paused()
     }
 
     /// Enable or disable the transient local self-update drain gate.
     pub fn set_draining_for_update(&self, draining: bool) {
-        self.draining_for_update.store(draining, Ordering::SeqCst);
+        self.admission.set_draining_for_update(draining);
     }
 
     /// Acquire a refcounted RAII drain guard (`C8`). While at least one guard is alive,
-    /// [`is_draining_for_update`] returns `true`.
+    /// [`is_draining_for_update`] returns `true` and no new local workload can be admitted.
     pub fn enter_draining_for_update(&self) -> WorkerDrainGuard {
-        self.draining_for_update_count
-            .fetch_add(1, Ordering::SeqCst);
-        WorkerDrainGuard {
-            count: Arc::clone(&self.draining_for_update_count),
+        self.admission.enter_draining_for_update()
+    }
+
+    /// True while this node is transiently draining local builders/workloads for a daemon self-update.
+    pub fn is_draining_for_update(&self) -> bool {
+        self.admission.is_draining_for_update()
+    }
+
+    /// Count of currently live local workloads holding an [`AdmittedWorkloadGuard`].
+    pub fn in_flight_local_workloads(&self) -> usize {
+        self.admission.in_flight_workloads()
+    }
+
+    /// Atomically admit a non-builder local workload (e.g. ops script or scheduled task) under
+    /// the shared self-update drain gate (`wi-68` / M2).
+    pub fn try_admit_local_workload(
+        &self,
+        category: AdmittedWorkloadCategory,
+    ) -> Result<AdmittedWorkloadGuard> {
+        let check_pause = !matches!(category, AdmittedWorkloadCategory::OpsCode);
+        self.admission.try_admit(category, check_pause)
+    }
+
+    /// Centralized workload admission check matching peer HTTP drain policy (`wi-68` / M2).
+    ///
+    /// Returns `Ok(Some(AdmittedWorkloadGuard))` for admitted local workloads that should be
+    /// tracked as live until their call/launch completes, `Ok(None)` for remote targets or
+    /// exempted cooperative mid-turn steering, and `Err(...)` when blocked by Global Pause All
+    /// or self-update drain.
+    pub async fn check_workload_admission(
+        &self,
+        worker_id: &WorkerId,
+        harness: HarnessKind,
+        kind: WorkloadAdmissionKind,
+        extra_draining: bool,
+    ) -> Result<Option<AdmittedWorkloadGuard>> {
+        let steer = kind == WorkloadAdmissionKind::Dispatch(DispatchMode::Steer);
+        if !self.is_local_worker(worker_id).await {
+            if !steer && self.is_globally_paused() {
+                return Err(WorkerError::Process("daemon Global Pause All is active".into()));
+            }
+            return Ok(None);
+        }
+        let category = match kind {
+            WorkloadAdmissionKind::EnsureManagedThread => AdmittedWorkloadCategory::BuilderThread,
+            WorkloadAdmissionKind::Dispatch(_) => AdmittedWorkloadCategory::BuilderTurn,
+            WorkloadAdmissionKind::ConsultSideThread => AdmittedWorkloadCategory::SideConsultation,
+            WorkloadAdmissionKind::RunEphemeralSpecialist => AdmittedWorkloadCategory::EphemeralSpecialist,
+        };
+        let admission = if extra_draining {
+            Err(WorkerError::Process("peer is draining for update; retry after restart".into()))
+        } else {
+            self.admission.try_admit(category, true)
+        };
+        match admission {
+            Ok(guard) => Ok(Some(guard)),
+            Err(_) if steer && self.adapter_for(worker_id, harness).await
+                .is_ok_and(|a| a.capabilities().supports_mid_turn_steer) => Ok(None),
+            Err(err) => Err(err),
         }
     }
 
-    /// True while this node is transiently draining local builders for a daemon self-update.
-    pub fn is_draining_for_update(&self) -> bool {
-        self.draining_for_update.load(Ordering::SeqCst)
-            || self.draining_for_update_count.load(Ordering::SeqCst) > 0
+    /// Early HTTP rejection uses the same policy. The actual RPC acquires its own permit.
+    pub async fn check_peer_drain_admission(
+        &self,
+        harness: HarnessKind,
+        kind: WorkloadAdmissionKind,
+        peer_updater_draining: bool,
+    ) -> std::result::Result<(), String> {
+        if !peer_updater_draining && !self.is_draining_for_update() {
+            return Ok(());
+        }
+        self.check_workload_admission(&WorkerId::local(), harness, kind, true)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 
     /// Build a default local registry pre-wired with [`PiLocalAdapter`] on `worker_id = "local"`.
@@ -728,6 +1024,9 @@ impl WorkerRegistry {
             }
         });
         let (ref wid, harness) = key;
+        if is_local {
+            adapter.attach_admission_handle(self.admission.clone());
+        }
         self.launch_scope_cache
             .write()
             .await
@@ -858,6 +1157,14 @@ impl WorkerRegistry {
         model: &str,
         question: &str,
     ) -> Result<String> {
+        let _admitted = self
+            .check_workload_admission(
+                &binding.worker_id,
+                harness,
+                WorkloadAdmissionKind::ConsultSideThread,
+                false,
+            )
+            .await?;
         self.adapter_for(&binding.worker_id, harness)
             .await?
             .consult_side_thread(binding, model, question)
@@ -870,6 +1177,14 @@ impl WorkerRegistry {
         harness: HarnessKind,
         spec: &crate::types::EphemeralHarnessRunSpec,
     ) -> Result<crate::types::EphemeralHarnessRunOutput> {
+        let _admitted = self
+            .check_workload_admission(
+                &binding.worker_id,
+                harness,
+                WorkloadAdmissionKind::RunEphemeralSpecialist,
+                false,
+            )
+            .await?;
         self.adapter_for(&binding.worker_id, harness)
             .await?
             .run_ephemeral_specialist(binding, spec)
@@ -896,11 +1211,14 @@ impl WorkerRegistry {
         harness: HarnessKind,
         model: &str,
     ) -> Result<TrackedThread> {
-        if self.is_globally_paused() {
-            return Err(WorkerError::Process(
-                "cannot start builder thread while daemon Global Pause All is active; run Resume All first".to_string(),
-            ));
-        }
+        let _admitted = self
+            .check_workload_admission(
+                &binding.worker_id,
+                harness,
+                WorkloadAdmissionKind::EnsureManagedThread,
+                false,
+            )
+            .await?;
         self.adapter_for(&binding.worker_id, harness)
             .await?
             .ensure_managed_thread(project_id, binding, model)
@@ -915,25 +1233,18 @@ impl WorkerRegistry {
         mode: DispatchMode,
         message: &str,
     ) -> Result<String> {
-        if self.is_globally_paused()
-            && matches!(mode, DispatchMode::Prompt | DispatchMode::FollowUp)
-        {
-            return Err(WorkerError::Process(
-                "cannot dispatch builder turn while daemon Global Pause All is active; run Resume All first".to_string(),
-            ));
-        }
-        if self.is_draining_for_update()
-            && matches!(mode, DispatchMode::Prompt | DispatchMode::FollowUp)
+        let _admitted = self
+            .check_workload_admission(worker_id, harness, WorkloadAdmissionKind::Dispatch(mode), false)
+            .await?;
+        let adapter = self.adapter_for(worker_id, harness).await?;
+        // Several local adapters implement idle Steer by starting a fresh prompt.
+        if mode == DispatchMode::Steer && _admitted.is_none()
             && self.is_local_worker(worker_id).await
+            && adapter.thread_snapshot(project_id).await?.is_some_and(|s| !s.is_busy)
         {
-            return Err(WorkerError::Process(
-                "node is transiently draining for a daemon self-update; new builder turns are deferred until restart completes (cooperative Steer remains permitted)".to_string(),
-            ));
+            return Err(WorkerError::Process("cannot start an idle thread while draining or paused".into()));
         }
-        self.adapter_for(worker_id, harness)
-            .await?
-            .dispatch(project_id, mode, message)
-            .await
+        adapter.dispatch(project_id, mode, message).await
     }
 
     pub async fn respond_to_user_input(
@@ -960,6 +1271,75 @@ impl WorkerRegistry {
             .await?
             .abort(project_id)
             .await
+    }
+
+    /// Abort the active turn on `(worker_id, harness)` for `project_id` and positively verify
+    /// termination before returning a structured [`WorkerTerminationOutcome`] (`wi-68` / H6).
+    ///
+    /// - If the target is a **local** worker with no registered adapter, returns `confirmed: true, was_running: false`.
+    /// - If the target is a **remote** worker with no registered adapter (e.g. disconnected peer),
+    ///   returns `confirmed: false` with an explicit error so leases remain fenced.
+    /// - If `adapter.abort()` succeeds or returns `ThreadNotRunning`, re-checks `thread_snapshot`
+    ///   and only confirms termination when the adapter no longer reports `is_busy == true`.
+    pub async fn abort_confirmed(
+        &self,
+        project_id: &ProjectId,
+        worker_id: &WorkerId,
+        harness: HarnessKind,
+    ) -> WorkerTerminationOutcome {
+        self.terminate_confirmed(project_id, worker_id, harness, false).await
+    }
+
+    async fn terminate_confirmed(
+        &self,
+        project_id: &ProjectId,
+        worker_id: &WorkerId,
+        harness: HarnessKind,
+        shutdown: bool,
+    ) -> WorkerTerminationOutcome {
+        let local = self.is_local_worker(worker_id).await;
+        let outcome = |was_running, error: Option<String>| WorkerTerminationOutcome {
+            worker_id: worker_id.clone(),
+            harness_kind: harness,
+            confirmed: error.is_none(),
+            was_running,
+            error,
+        };
+        let adapter = match self.adapter_for(worker_id, harness).await {
+            Ok(adapter) => adapter,
+            Err(_) if local => return outcome(false, None),
+            Err(err) => return outcome(true, Some(format!(
+                "remote worker '{worker_id}' ({harness}) unreachable/unregistered: {err}"
+            ))),
+        };
+        let before = adapter.thread_snapshot(project_id).await;
+        let was_running = match before {
+            Ok(Some(snap)) => shutdown || snap.is_busy,
+            Ok(None) => false,
+            Err(_) => true,
+        };
+        let result = if shutdown {
+            adapter.shutdown_project(project_id).await
+        } else {
+            adapter.abort(project_id).await
+        };
+        let action = if shutdown { "shutdown" } else { "abort" };
+        if let Err(err) = result
+            && !matches!(err, WorkerError::ThreadNotRunning(_))
+        {
+            return outcome(was_running || !local, Some(err.to_string()));
+        }
+        // ThreadNotRunning requires the same verification as an acknowledged stop.
+        match adapter.thread_snapshot(project_id).await {
+            Ok(Some(snap)) if snap.is_busy => outcome(true, Some(format!(
+                "worker '{worker_id}' ({harness}) thread '{}' is still busy after {action}",
+                snap.thread_id
+            ))),
+            Ok(_) => outcome(was_running, None),
+            Err(err) => outcome(was_running, Some(format!(
+                "worker '{worker_id}' ({harness}) post-{action} verification failed: {err}"
+            ))),
+        }
     }
 
     pub async fn thread_snapshot(
@@ -998,12 +1378,87 @@ impl WorkerRegistry {
         adapter.shutdown_project(project_id).await
     }
 
-    pub async fn shutdown_all_for_project(&self, project_id: &ProjectId) {
-        let list: Vec<Arc<dyn WorkerHarnessAdapter>> =
-            self.adapters.read().await.values().cloned().collect();
-        for adapter in list {
-            let _ = adapter.shutdown_project(project_id).await;
+    /// Shut down `(worker_id, harness)` for `project_id` and return a structured confirmation
+    /// outcome (`wi-68` / H6), never discarding errors or treating unreachable remote peers as stopped.
+    pub async fn shutdown_for_project_confirmed(
+        &self,
+        project_id: &ProjectId,
+        worker_id: &WorkerId,
+        harness: HarnessKind,
+    ) -> WorkerTerminationOutcome {
+        self.terminate_confirmed(project_id, worker_id, harness, true).await
+    }
+
+    /// Shut down all distinct registered adapters for `project_id` and return structured per-worker
+    /// confirmation outcomes instead of discarding adapter errors (`wi-68` / H6).
+    pub async fn shutdown_all_for_project(&self, project_id: &ProjectId) -> ProjectShutdownReport {
+        self.shutdown_all_for_project_excluding(project_id, &[])
+            .await
+    }
+
+    /// Shut down all distinct registered adapters for `project_id` except those matching an
+    /// excluded `(worker_id, harness)` slot (e.g. preserved `WaitingForUser` leases), returning
+    /// structured per-worker termination outcomes (`wi-68` / H6).
+    pub async fn shutdown_all_for_project_excluding(
+        &self,
+        project_id: &ProjectId,
+        excluded_slots: &[(WorkerId, HarnessKind)],
+    ) -> ProjectShutdownReport {
+        self.shutdown_adapters(project_id, excluded_slots, false).await
+    }
+
+    /// Shut down all distinct **local** registered adapters for `project_id` except those matching
+    /// an excluded `(worker_id, harness)` slot, returning structured confirmation outcomes (`wi-68` / H6).
+    ///
+    /// Used by `handoff_interrupted_project_builders` for catching lease-less local processes
+    /// without spamming unrelated offline remote peer adapters that hold no lease/thread on `project_id`.
+    pub async fn shutdown_all_local_for_project_excluding(
+        &self,
+        project_id: &ProjectId,
+        excluded_slots: &[(WorkerId, HarnessKind)],
+    ) -> ProjectShutdownReport {
+        self.shutdown_adapters(project_id, excluded_slots, true).await
+    }
+
+    async fn shutdown_adapters(
+        &self,
+        project_id: &ProjectId,
+        excluded_slots: &[(WorkerId, HarnessKind)],
+        local_only: bool,
+    ) -> ProjectShutdownReport {
+        let local_ids = self.local_worker_ids.read().await.clone();
+        let entries: Vec<((WorkerId, HarnessKind), Arc<dyn WorkerHarnessAdapter>)> = self
+            .adapters
+            .read()
+            .await
+            .iter()
+            .filter(|((wid, _), _)| !local_only || wid.is_local() || local_ids.contains(wid))
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect();
+        let mut seen_ptrs: HashSet<usize> = HashSet::new();
+        let mut report = ProjectShutdownReport::default();
+
+        for ((wid, harness), adapter) in entries {
+            let ptr = Arc::as_ptr(&adapter) as *const () as usize;
+            if !seen_ptrs.insert(ptr) {
+                continue;
+            }
+            let mut skip = false;
+            for (ex_wid, ex_h) in excluded_slots {
+                if *ex_h == harness && self.is_same_worker(&wid, ex_wid).await {
+                    skip = true;
+                    break;
+                }
+            }
+            if skip {
+                continue;
+            }
+            let outcome = self
+                .shutdown_for_project_confirmed(project_id, &wid, harness)
+                .await;
+            report.outcomes.push(outcome);
         }
+        report
     }
 
     /// Enumerate live snapshots across all local harness adapters on this node (AA-003 / AA-004).
@@ -1025,27 +1480,18 @@ impl WorkerRegistry {
     }
 
     /// Gracefully shut down all currently running local managed builder processes on this node (AA-003).
-    pub async fn shutdown_all_local_projects(&self) {
-        let snapshots = self.list_local_active_snapshots().await;
-        let local_ids = self.local_worker_ids.read().await.clone();
-        let local_adapters: Vec<Arc<dyn WorkerHarnessAdapter>> = self
-            .adapters
-            .read()
-            .await
-            .iter()
-            .filter(|((wid, _), _)| wid.is_local() || local_ids.contains(wid))
-            .map(|(_, adapter)| Arc::clone(adapter))
-            .collect();
-        let mut seen = std::collections::HashSet::new();
-        for snap in snapshots {
+    pub async fn shutdown_all_local_projects(&self) -> Vec<(ProjectId, WorkerTerminationOutcome)> {
+        let mut seen = HashSet::new();
+        let mut outcomes = Vec::new();
+        for snap in self.list_local_active_snapshots().await {
             if seen.insert((snap.project_id.clone(), snap.harness_kind)) {
-                for adapter in &local_adapters {
-                    if adapter.harness_kind() == snap.harness_kind {
-                        let _ = adapter.shutdown_project(&snap.project_id).await;
-                    }
-                }
+                let stop = self.shutdown_for_project_confirmed(
+                    &snap.project_id, &snap.worker_id, snap.harness_kind,
+                ).await;
+                outcomes.push((snap.project_id, stop));
             }
         }
+        outcomes
     }
 }
 
@@ -1086,7 +1532,7 @@ mod tests {
                 transport: "mock".into(),
                 contract_injection: "mock".into(),
                 native_follow_up_queue: false,
-                supports_mid_turn_steer: false,
+                supports_mid_turn_steer: true,
                 native_plan_stream: false,
                 side_thread_strategy: "mock".into(),
                 default_model: "mock".into(),
@@ -1260,5 +1706,367 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    struct ConfigurableMockAdapter {
+        worker_id: WorkerId,
+        harness: HarnessKind,
+        supports_steer: bool,
+        events_tx: broadcast::Sender<CanonicalThreadEvent>,
+        raw_tx: broadcast::Sender<RawHarnessEmit>,
+        started_notify: Option<Arc<tokio::sync::Notify>>,
+        release_notify: Option<Arc<tokio::sync::Notify>>,
+    }
+
+    impl ConfigurableMockAdapter {
+        fn new(harness: HarnessKind, supports_steer: bool) -> Self {
+            let (events_tx, _) = broadcast::channel(8);
+            let (raw_tx, _) = broadcast::channel(8);
+            Self {
+                worker_id: WorkerId::local(),
+                harness,
+                supports_steer,
+                events_tx,
+                raw_tx,
+                started_notify: None,
+                release_notify: None,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl WorkerHarnessAdapter for ConfigurableMockAdapter {
+        fn worker_id(&self) -> &WorkerId {
+            &self.worker_id
+        }
+        fn harness_kind(&self) -> HarnessKind {
+            self.harness
+        }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                harness_kind: self.harness,
+                transport: "mock".into(),
+                contract_injection: "mock".into(),
+                native_follow_up_queue: false,
+                supports_mid_turn_steer: self.supports_steer,
+                native_plan_stream: false,
+                side_thread_strategy: "mock".into(),
+                default_model: "mock".into(),
+                persist_external_sessions: None,
+            }
+        }
+        async fn verify_workspace(&self, _: &str) -> Result<WorkspaceCheckResult> {
+            unimplemented!()
+        }
+        async fn inspect_workspace_diff(&self, _: &str) -> Result<WorkspaceEvidence> {
+            unimplemented!()
+        }
+        async fn init_git_workspace(&self, _: &str) -> Result<WorkspaceBinding> {
+            unimplemented!()
+        }
+        async fn sync_stack_contract(&self, _: &ProjectId, _: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn configure_launch_scope(
+            &self,
+            _: &ProjectId,
+            _: BuilderLaunchScope,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn consult_side_thread(
+            &self,
+            _: &WorkspaceBinding,
+            _: &str,
+            _: &str,
+        ) -> Result<String> {
+            Ok("consult_ok".into())
+        }
+        async fn run_ephemeral_specialist(
+            &self,
+            _: &WorkspaceBinding,
+            _: &crate::types::EphemeralHarnessRunSpec,
+        ) -> Result<crate::types::EphemeralHarnessRunOutput> {
+            if let Some(ref n) = self.started_notify {
+                n.notify_one();
+            }
+            if let Some(ref r) = self.release_notify {
+                r.notified().await;
+            }
+            Ok(crate::types::EphemeralHarnessRunOutput {
+                final_text: "specialist_ok".into(),
+                resolved_model: Some("mock".into()),
+                input_tokens: 1,
+                output_tokens: 1,
+                cached_input_tokens: 0,
+            })
+        }
+        async fn discover_external_sessions(
+            &self,
+            _: &ProjectId,
+            _: &WorkspaceBinding,
+            _: usize,
+        ) -> Result<Vec<ExternalSessionSummary>> {
+            Ok(Vec::new())
+        }
+        async fn ensure_managed_thread(
+            &self,
+            pid: &ProjectId,
+            _: &WorkspaceBinding,
+            model: &str,
+        ) -> Result<TrackedThread> {
+            Ok(TrackedThread::new_managed(
+                format!("thr-{}", self.harness.as_str()),
+                pid.clone(),
+                self.worker_id.clone(),
+                self.harness,
+                "sess-mock",
+                model,
+            ))
+        }
+        async fn dispatch(&self, _: &ProjectId, _: DispatchMode, _: &str) -> Result<String> {
+            Ok("dispatched".into())
+        }
+        async fn abort(&self, _: &ProjectId) -> Result<()> {
+            Ok(())
+        }
+        async fn clear_queue(&self, _: &ProjectId) -> Result<()> {
+            Ok(())
+        }
+        async fn thread_snapshot(&self, _: &ProjectId) -> Result<Option<ThreadSnapshot>> {
+            Ok(None)
+        }
+        async fn take_delta_since_last_check(
+            &self,
+            _: &ProjectId,
+        ) -> Result<Option<(String, ThreadSnapshot)>> {
+            Ok(None)
+        }
+        fn subscribe(&self) -> broadcast::Receiver<CanonicalThreadEvent> {
+            self.events_tx.subscribe()
+        }
+        fn subscribe_raw(&self) -> broadcast::Receiver<RawHarnessEmit> {
+            self.raw_tx.subscribe()
+        }
+        async fn shutdown_project(&self, _: &ProjectId) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn wi68_t12_local_drain_admission_matches_peer_http_policy_across_all_workloads() {
+        let reg = WorkerRegistry::new(std::env::temp_dir());
+        reg.register(Arc::new(ConfigurableMockAdapter::new(
+            HarnessKind::Codex,
+            true,
+        )))
+        .await;
+        reg.register(Arc::new(ConfigurableMockAdapter::new(
+            HarnessKind::Agy,
+            false,
+        )))
+        .await;
+
+        let pid = ProjectId::new("t12-proj");
+        let wid = WorkerId::local();
+        let binding = WorkspaceBinding::local("/tmp/t12-ws");
+        let spec = crate::types::EphemeralHarnessRunSpec {
+            model: "mock".into(),
+            prompt: "audit".into(),
+            allow_web_research: false,
+            allow_browseros: false,
+            allow_shell: false,
+            timeout_secs: 30,
+        };
+
+        // Pre-drain baseline: all workload types admitted.
+        assert!(
+            reg.run_ephemeral_specialist(&binding, HarnessKind::Codex, &spec)
+                .await
+                .is_ok()
+        );
+        assert!(
+            reg.consult_side_thread(&binding, HarnessKind::Codex, "mock", "q")
+                .await
+                .is_ok()
+        );
+        assert!(
+            reg.ensure_managed_thread(&pid, &binding, HarnessKind::Codex, "mock")
+                .await
+                .is_ok()
+        );
+
+        // Enter refcounted drain gate.
+        let drain_guard = reg.enter_draining_for_update();
+        assert!(reg.is_draining_for_update());
+
+        // 1. Local specialist run, side-thread consultation, managed-thread creation, prompt, and
+        //    follow-up MUST ALL be blocked locally AND rejected by peer drain policy!
+        assert!(
+            reg.run_ephemeral_specialist(&binding, HarnessKind::Codex, &spec)
+                .await
+                .is_err()
+        );
+        assert!(
+            reg.check_peer_drain_admission(
+                HarnessKind::Codex,
+                WorkloadAdmissionKind::RunEphemeralSpecialist,
+                false
+            )
+            .await
+            .is_err()
+        );
+
+        assert!(
+            reg.consult_side_thread(&binding, HarnessKind::Codex, "mock", "q")
+                .await
+                .is_err()
+        );
+        assert!(
+            reg.check_peer_drain_admission(
+                HarnessKind::Codex,
+                WorkloadAdmissionKind::ConsultSideThread,
+                false
+            )
+            .await
+            .is_err()
+        );
+
+        assert!(
+            reg.ensure_managed_thread(&pid, &binding, HarnessKind::Codex, "mock")
+                .await
+                .is_err()
+        );
+        assert!(
+            reg.check_peer_drain_admission(
+                HarnessKind::Codex,
+                WorkloadAdmissionKind::EnsureManagedThread,
+                false
+            )
+            .await
+            .is_err()
+        );
+
+        assert!(
+            reg.dispatch(&pid, &wid, HarnessKind::Codex, DispatchMode::Prompt, "p")
+                .await
+                .is_err()
+        );
+        assert!(
+            reg.check_peer_drain_admission(
+                HarnessKind::Codex,
+                WorkloadAdmissionKind::Dispatch(DispatchMode::Prompt),
+                false
+            )
+            .await
+            .is_err()
+        );
+
+        assert!(
+            reg.dispatch(&pid, &wid, HarnessKind::Codex, DispatchMode::FollowUp, "f")
+                .await
+                .is_err()
+        );
+        assert!(
+            reg.check_peer_drain_admission(
+                HarnessKind::Codex,
+                WorkloadAdmissionKind::Dispatch(DispatchMode::FollowUp),
+                false
+            )
+            .await
+            .is_err()
+        );
+
+        // 2. Cooperative Steer: ALLOWED on mid-turn-steer adapters (Codex) and BLOCKED on
+        //    non-mid-turn-steer adapters (Agy) — identical locally and via peer HTTP policy!
+        assert!(
+            reg.dispatch(&pid, &wid, HarnessKind::Codex, DispatchMode::Steer, "stop safely")
+                .await
+                .is_ok()
+        );
+        assert!(
+            reg.check_peer_drain_admission(
+                HarnessKind::Codex,
+                WorkloadAdmissionKind::Dispatch(DispatchMode::Steer),
+                false
+            )
+            .await
+            .is_ok()
+        );
+
+        assert!(
+            reg.dispatch(&pid, &wid, HarnessKind::Agy, DispatchMode::Steer, "stop safely")
+                .await
+                .is_err()
+        );
+        assert!(
+            reg.check_peer_drain_admission(
+                HarnessKind::Agy,
+                WorkloadAdmissionKind::Dispatch(DispatchMode::Steer),
+                false
+            )
+            .await
+            .is_err()
+        );
+
+        // 3. Releasing drain guard immediately restores full workload admission.
+        drop(drain_guard);
+        assert!(!reg.is_draining_for_update());
+        assert!(
+            reg.run_ephemeral_specialist(&binding, HarnessKind::Codex, &spec)
+                .await
+                .is_ok()
+        );
+        assert!(
+            reg.ensure_managed_thread(&pid, &binding, HarnessKind::Agy, "mock")
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn wi68_m2_admitted_workload_racing_with_drain_start_is_tracked_until_completion() {
+        let reg = WorkerRegistry::new(std::env::temp_dir());
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mut slow_adapter = ConfigurableMockAdapter::new(HarnessKind::Codex, true);
+        slow_adapter.started_notify = Some(Arc::clone(&started));
+        slow_adapter.release_notify = Some(Arc::clone(&release));
+        reg.register(Arc::new(slow_adapter)).await;
+
+        let reg_c = reg.clone();
+        let binding = WorkspaceBinding::local("/tmp/race-ws");
+        let spec = crate::types::EphemeralHarnessRunSpec {
+            model: "mock".into(),
+            prompt: "slow audit".into(),
+            allow_web_research: false,
+            allow_browseros: false,
+            allow_shell: false,
+            timeout_secs: 30,
+        };
+        let task = tokio::spawn(async move {
+            reg_c
+                .run_ephemeral_specialist(&binding, HarnessKind::Codex, &spec)
+                .await
+        });
+
+        // Wait until the specialist was admitted and entered execution.
+        started.notified().await;
+
+        // Now drain starts concurrently: the admitted workload MUST remain visible as in-flight
+        // so an update cannot proceed, while any new racing dispatch is immediately rejected!
+        let drain_guard = reg.enter_draining_for_update();
+        assert_eq!(reg.in_flight_local_workloads(), 1);
+        assert!(
+            reg.consult_side_thread(&WorkspaceBinding::local("/tmp/race-ws"), HarnessKind::Codex, "mock", "late")
+                .await
+                .is_err()
+        );
+
+        // Once the in-flight specialist finishes, in-flight count drops cleanly to 0.
+        release.notify_one();
+        assert!(task.await.unwrap().is_ok());
+        assert_eq!(reg.in_flight_local_workloads(), 0);
+        drop(drain_guard);
     }
 }

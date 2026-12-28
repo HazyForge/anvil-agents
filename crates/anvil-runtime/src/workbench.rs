@@ -5994,42 +5994,77 @@ impl AnvilRuntime {
         self.get_work_item_detail(project_id, work_item_id).await
     }
 
-    /// Release open `StackLease` records on `pid` (optionally filtered to one harness or work item)
-    /// so subsequent interventions, checkpoint resumes, or reopens are never blocked by stale
-    /// exclusive `ReadWrite` leases (`ANV-19` / `ANV-21` / `ANV-23`).
-    pub(crate) async fn release_open_project_leases(
+    /// Release only positively idle owners. Resume/reopen must not stop a running sibling
+    /// or treat a transport error as evidence that its lease is stale.
+    async fn release_idle_leases(
         &self,
         pid: &ProjectId,
         harness_filter: Option<HarnessKind>,
         work_item_filter: Option<&WorkItemId>,
         reason: &str,
-    ) -> usize {
-        let active_leases = self
-            .registry()
-            .list_active_leases(pid)
-            .await
-            .unwrap_or_default();
-        let mut released = 0usize;
-        for mut lease in active_leases {
-            if let Some(h) = harness_filter
-                && lease.harness_kind != h
+    ) -> Result<usize> {
+        let leases = self.registry().list_active_leases(pid).await
+            .map_err(|e| RuntimeError::Storage(e.to_string()))?;
+        let mut released = 0;
+        for mut lease in leases {
+            if harness_filter.is_some_and(|h| h != lease.harness_kind)
+                || work_item_filter.is_some_and(|id| !lease.claimed_work_ids.contains(id))
             {
                 continue;
             }
-            if let Some(wid) = work_item_filter
-                && !lease.claimed_work_ids.is_empty()
-                && !lease.claimed_work_ids.iter().any(|id| id == wid)
-            {
-                continue;
+            if lease.state.is_fenced() {
+                return Err(RuntimeError::Conflict(format!(
+                    "lease '{}' requires confirmed shutdown before resume", lease.lease_id
+                )));
             }
-            lease.state = LeaseState::Released;
+            let adapter = self.workers().adapter_for(&lease.worker_id, lease.harness_kind).await
+                .map_err(|e| RuntimeError::Conflict(e.to_string()))?;
+            if adapter.thread_snapshot(pid).await
+                .map_err(|e| RuntimeError::Conflict(e.to_string()))?
+                .is_some_and(|s| s.is_busy)
+            {
+                return Err(RuntimeError::Conflict(format!(
+                    "worker for lease '{}' is still busy", lease.lease_id
+                )));
+            }
             lease.note = Some(reason.to_string());
             lease.updated_at = Utc::now();
-            if self.registry().upsert_lease(lease).await.is_ok() {
+            self.registry().release_terminated_lease(lease).await
+                .map_err(|e| RuntimeError::Storage(e.to_string()))?;
+            released += 1;
+        }
+        Ok(released)
+    }
+
+    async fn abort_intervention_target(
+        &self, pid: &ProjectId, worker: &WorkerId, harness: HarnessKind, reason: &str,
+    ) -> Result<usize> {
+        let leases = self.registry().list_active_leases(pid).await
+            .map_err(|e| RuntimeError::Storage(e.to_string()))?;
+        let stop = self.workers().abort_confirmed(pid, worker, harness).await;
+        let mut released = 0;
+        for mut lease in leases {
+            if lease.harness_kind != harness || !self.workers().is_same_worker(worker, &lease.worker_id).await {
+                continue;
+            }
+            lease.updated_at = Utc::now();
+            lease.note = Some(reason.to_string());
+            if stop.confirmed {
+                self.registry().release_terminated_lease(lease).await
+                    .map_err(|e| RuntimeError::Storage(e.to_string()))?;
                 released += 1;
+            } else {
+                lease.state = LeaseState::Fenced;
+                self.registry().upsert_lease(lease).await
+                    .map_err(|e| RuntimeError::Storage(e.to_string()))?;
             }
         }
-        released
+        if !stop.confirmed {
+            return Err(RuntimeError::Conflict(format!(
+                "unconfirmed termination of {harness}@{worker}: {}", stop.error.unwrap_or_default()
+            )));
+        }
+        Ok(released)
     }
 
     pub async fn reopen_work_item(
@@ -6040,20 +6075,17 @@ impl AnvilRuntime {
     ) -> Result<WorkItemDetailDto> {
         let pid = ProjectId::new(project_id);
         let wid = WorkItemId::new(work_item_id);
-        let reopened = self
-            .registry()
-            .reopen(&pid, &wid, reason.clone(), "operator")
-            .await
+        if reason.trim().is_empty() || !self.registry().get_work_item(&pid, &wid).await
+            .map_err(|e| RuntimeError::Storage(e.to_string()))?
+            .is_some_and(|item| item.status.is_terminal())
+        {
+            return Err(RuntimeError::InvalidArgument("reopen requires a terminal work item and reason".into()));
+        }
+        self.release_idle_leases(
+            &pid, None, Some(&wid), &format!("Released stale lease for reopened work item {work_item_id}"),
+        ).await?;
+        let reopened = self.registry().reopen(&pid, &wid, reason.clone(), "operator").await
             .map_err(|e| RuntimeError::InvalidArgument(e.to_string()))?;
-        // Release any stale open lease referencing this work item so the PM can dispatch it again.
-        let _ = self
-            .release_open_project_leases(
-                &pid,
-                None,
-                Some(&wid),
-                &format!("Released stale lease for reopened work item {work_item_id}"),
-            )
-            .await;
         // Persist durable WorkItemChanged synchronously BEFORE returning (matches evidence/review durability).
         if self.leadership().is_writable_leader() {
             let stack_revision = self
@@ -6212,6 +6244,11 @@ impl AnvilRuntime {
         thread_id: Option<&str>,
         reason: &str,
     ) -> Result<ExecutionCheckpointDto> {
+        #[cfg(test)]
+        if let Some(err_msg) = self.test_fail_checkpoint_capture_reason() {
+            return Err(RuntimeError::Storage(err_msg));
+        }
+
         let pid = ProjectId::new(project_id);
         let project = self
             .registry()
@@ -6224,16 +6261,14 @@ impl AnvilRuntime {
             .project_stack(&pid)
             .await
             .map_err(|e| RuntimeError::Storage(e.to_string()))?;
-        let threads = self.registry().list_threads(&pid).await.unwrap_or_default();
-        let active_leases = self
-            .registry()
-            .list_active_leases(&pid)
-            .await
-            .unwrap_or_default();
-        let chosen_thread = thread_id
-            .and_then(|tid| threads.iter().find(|t| t.thread_id == tid))
-            .or_else(|| threads.iter().find(|t| t.status == ThreadStatus::Busy))
-            .or_else(|| threads.first());
+        let threads = self.registry().list_threads(&pid).await
+            .map_err(|e| RuntimeError::Storage(e.to_string()))?;
+        let active_leases = self.registry().list_active_leases(&pid).await
+            .map_err(|e| RuntimeError::Storage(e.to_string()))?;
+        let chosen_thread = match thread_id.filter(|tid| !tid.trim().is_empty()) {
+            Some(tid) => threads.iter().find(|t| t.thread_id == tid),
+            None => threads.iter().find(|t| t.status == ThreadStatus::Busy).or_else(|| threads.first()),
+        };
 
         // C1: Match the originating StackLease strictly to the target thread/builder so
         // checkpoint capture never conflates sibling builders' work items or drops lease scope.
@@ -6426,7 +6461,11 @@ impl AnvilRuntime {
         if let Some(ref ws_path) = workspace_path {
             if self.is_local_worker_id(&worker_id) {
                 match capture_local_workspace_checkpoint(ws_path, &checkpoint_id).await {
-                    Ok(snap) if snap.exists && snap.is_git_repo => {
+                    Ok(snap)
+                        if snap.exists
+                            && snap.is_git_repo
+                            && !snap.fingerprint.trim().is_empty() =>
+                    {
                         git_head = snap.git_head;
                         git_checkpoint_ref = snap.git_checkpoint_ref;
                         dirty_files = snap.dirty_files;
@@ -6438,9 +6477,13 @@ impl AnvilRuntime {
                             format!(
                                 "workspace `{ws_path}` does not exist on owning node `{worker_id}`"
                             )
-                        } else {
+                        } else if !snap.is_git_repo {
                             format!(
                                 "workspace `{ws_path}` on owning node `{worker_id}` is not a git repository"
+                            )
+                        } else {
+                            format!(
+                                "workspace `{ws_path}` on owning node `{worker_id}` produced an empty checkpoint integrity fingerprint"
                             )
                         });
                     }
@@ -6457,7 +6500,12 @@ impl AnvilRuntime {
                     .capture_peer_workspace_checkpoint(&worker_id, project_id, ws_path, &checkpoint_id)
                     .await
                 {
-                    Ok(resp) if resp.ok && resp.exists && resp.is_git_repo => {
+                    Ok(resp)
+                        if resp.ok
+                            && resp.exists
+                            && resp.is_git_repo
+                            && !resp.fingerprint.trim().is_empty() =>
+                    {
                         git_head = resp.git_head;
                         git_checkpoint_ref = resp.git_checkpoint_ref;
                         dirty_files = resp.dirty_files;
@@ -6470,9 +6518,13 @@ impl AnvilRuntime {
                                 format!(
                                     "workspace `{ws_path}` does not exist on owning peer `{worker_id}`"
                                 )
-                            } else {
+                            } else if !resp.is_git_repo {
                                 format!(
                                     "workspace `{ws_path}` on owning peer `{worker_id}` is not a git repository"
+                                )
+                            } else {
+                                format!(
+                                    "workspace `{ws_path}` on owning peer `{worker_id}` produced an empty checkpoint integrity fingerprint"
                                 )
                             }
                         }));
@@ -6548,6 +6600,11 @@ impl AnvilRuntime {
             resumed_lease_id: None,
             resumed_thread_id: None,
             last_recovery_error: None,
+            leader_term: Some(self.leadership().current_term()),
+            stack_revision: chosen_lease
+                .as_ref()
+                .map(|l| l.stack_revision)
+                .or(Some(project.stack_revision)),
             created_at: Utc::now(),
         };
 
@@ -6558,6 +6615,214 @@ impl AnvilRuntime {
             });
         }
         Ok(cp)
+    }
+
+    /// Validate a persisted [`ExecutionCheckpointDto`]'s structural integrity, workspace
+    /// availability/git-ref integrity, and match against expected project, lease, and consensus
+    /// term BEFORE interrupting workers, restoring, or advancing state (`wi-68` / H3).
+    pub async fn validate_execution_checkpoint(
+        &self,
+        cp: &ExecutionCheckpointDto,
+        expected_project_id: Option<&str>,
+        expected_lease_id: Option<&str>,
+        expected_term: Option<u64>,
+        require_workspace_available: bool,
+    ) -> Result<()> {
+        if cp.checkpoint_id.trim().is_empty() {
+            return Err(RuntimeError::Conflict(
+                "invalid checkpoint: checkpoint_id is empty".to_string(),
+            ));
+        }
+        if cp.project_id.trim().is_empty() || cp.worker_id.trim().is_empty() {
+            return Err(RuntimeError::Conflict(format!(
+                "invalid checkpoint '{}': missing project_id or worker_id",
+                cp.checkpoint_id
+            )));
+        }
+        let parsed_harness = HarnessKind::parse_loose(&cp.harness_kind).ok_or_else(|| {
+            RuntimeError::Conflict(format!(
+                "invalid checkpoint '{}': unsupported harness '{}'",
+                cp.checkpoint_id, cp.harness_kind
+            ))
+        })?;
+        if !matches!(cp.status.as_str(), "active" | "recovery_failed") {
+            return Err(RuntimeError::Conflict(format!(
+                "stale or invalid checkpoint '{}': status '{}' cannot be applied or resumed",
+                cp.checkpoint_id, cp.status
+            )));
+        }
+
+        if let Some(exp_pid) = expected_project_id
+            && cp.project_id != exp_pid
+        {
+            return Err(RuntimeError::Conflict(format!(
+                "checkpoint '{}' project mismatch: expected '{}', found '{}'",
+                cp.checkpoint_id, exp_pid, cp.project_id
+            )));
+        }
+
+        let pid = ProjectId::new(&cp.project_id);
+        let project = self
+            .registry()
+            .get_project(&pid)
+            .await
+            .map_err(|e| RuntimeError::Storage(e.to_string()))?
+            .ok_or_else(|| {
+                RuntimeError::NotFound(format!("project '{}' not found", cp.project_id))
+            })?;
+
+        // Term validation: reject zero/future terms and any mismatch against an explicitly expected term.
+        let current_term = self.leadership().current_term();
+        if let Some(cp_term) = cp.leader_term {
+            if cp_term == 0 {
+                return Err(RuntimeError::Conflict(format!(
+                    "invalid checkpoint '{}': leader_term cannot be 0",
+                    cp.checkpoint_id
+                )));
+            }
+            if cp_term > current_term {
+                return Err(RuntimeError::Conflict(format!(
+                    "stale/split-brain checkpoint '{}': leader_term {} exceeds local consensus term {}",
+                    cp.checkpoint_id, cp_term, current_term
+                )));
+            }
+        }
+        if let Some(exp_term) = expected_term
+            && cp.leader_term != Some(exp_term)
+        {
+            return Err(RuntimeError::Conflict(format!(
+                "checkpoint '{}' term mismatch: expected term {}, found {:?}",
+                cp.checkpoint_id, exp_term, cp.leader_term
+            )));
+        }
+
+        // Lease validation: ensure checkpoint matches expected lease, belongs to the same project
+        // & harness, is not already Settled/Fenced (when resuming), and has not been superseded.
+        if let Some(exp_lid) = expected_lease_id
+            && cp.lease_id.as_deref() != Some(exp_lid)
+        {
+            return Err(RuntimeError::Conflict(format!(
+                "checkpoint '{}' lease mismatch: expected '{}', found {:?}",
+                cp.checkpoint_id, exp_lid, cp.lease_id
+            )));
+        }
+        if let Some(ref lid) = cp.lease_id {
+            let leases = self
+                .registry()
+                .list_leases(&pid, 0)
+                .await
+                .map_err(|e| RuntimeError::Storage(e.to_string()))?;
+            let matched = leases.iter().find(|l| l.lease_id == *lid).ok_or_else(|| {
+                RuntimeError::Conflict(format!(
+                    "invalid checkpoint '{}': originating lease '{}' does not belong to project '{}'",
+                    cp.checkpoint_id, lid, cp.project_id
+                ))
+            })?;
+            if matched.harness_kind != parsed_harness {
+                return Err(RuntimeError::Conflict(format!(
+                    "corrupt checkpoint '{}': lease '{}' harness '{}' disagrees with checkpoint harness '{}'",
+                    cp.checkpoint_id, lid, matched.harness_kind, cp.harness_kind
+                )));
+            }
+            if matched.state == LeaseState::Settled {
+                return Err(RuntimeError::Conflict(format!(
+                    "stale checkpoint '{}': originating lease '{}' is already settled",
+                    cp.checkpoint_id, lid
+                )));
+            }
+            if !require_workspace_available && matched.state == LeaseState::Fenced {
+                return Err(RuntimeError::Conflict(format!(
+                    "cannot resume checkpoint '{}': originating lease '{}' is fenced awaiting confirmed worker termination",
+                    cp.checkpoint_id, lid
+                )));
+            }
+            if let Ok(siblings) = self.store().list_execution_checkpoints(Some(&cp.project_id)) {
+                let superseded = siblings.iter().any(|other| {
+                    other.checkpoint_id != cp.checkpoint_id
+                        && other.lease_id.as_deref() == Some(lid.as_str())
+                        && other.created_at >= cp.created_at
+                        && matches!(other.status.as_str(), "resumed" | "superseded")
+                });
+                if superseded {
+                    return Err(RuntimeError::Conflict(format!(
+                        "stale checkpoint '{}': a newer checkpoint for lease '{}' has already been resumed or superseded",
+                        cp.checkpoint_id, lid
+                    )));
+                }
+            }
+        }
+
+        // Workspace integrity & availability validation.
+        if require_workspace_available && !cp.workspace_available {
+            return Err(RuntimeError::Conflict(format!(
+                "unusable checkpoint '{}': workspace unavailable ({})",
+                cp.checkpoint_id,
+                cp.workspace_unavailable_reason
+                    .as_deref()
+                    .unwrap_or("workspace_available=false")
+            )));
+        }
+        if let Some(ref ws_path) = cp.workspace_path {
+            if require_workspace_available && cp.git_checkpoint_ref.is_none() {
+                return Err(RuntimeError::Conflict(format!(
+                    "checkpoint '{}' lacks a recoverable git snapshot", cp.checkpoint_id
+                )));
+            }
+            if cp.workspace_available && cp.workspace_fingerprint.trim().is_empty() {
+                return Err(RuntimeError::Conflict(format!(
+                    "partial/corrupt checkpoint '{}': workspace_available=true but workspace_fingerprint is empty",
+                    cp.checkpoint_id
+                )));
+            }
+            if let Some(ref git_ref) = cp.git_checkpoint_ref {
+                if !git_ref.starts_with("refs/anvil/checkpoints/") {
+                    return Err(RuntimeError::Conflict(format!(
+                        "corrupt checkpoint '{}': unexpected git_checkpoint_ref '{}'",
+                        cp.checkpoint_id, git_ref
+                    )));
+                }
+                if cp.workspace_available && self.is_local_worker_id(&cp.worker_id) {
+                    let valid = anvil_workers::verify_local_checkpoint_ref(ws_path, git_ref)
+                        .await
+                        .unwrap_or(false);
+                    if !valid {
+                        return Err(RuntimeError::Conflict(format!(
+                            "corrupt/partial checkpoint '{}': git checkpoint ref '{}' missing or invalid in '{}'",
+                            cp.checkpoint_id, git_ref, ws_path
+                        )));
+                    }
+                }
+            }
+        } else if require_workspace_available && project.properties.git_repo.is_acquired() {
+            return Err(RuntimeError::Conflict(format!(
+                "unusable checkpoint '{}': project '{}' has a bound git repository but checkpoint lacks workspace_path",
+                cp.checkpoint_id, cp.project_id
+            )));
+        }
+
+        Ok(())
+    }
+
+    async fn rollback_recovery_launch(
+        &self,
+        mut lease: anvil_projects::StackLease,
+        reason: &str,
+    ) -> Result<()> {
+        let stop = self.workers().shutdown_for_project_confirmed(
+            &lease.project_id, &lease.worker_id, lease.harness_kind,
+        ).await;
+        lease.updated_at = Utc::now();
+        lease.note = Some(format!("Recovery launch failed: {reason}"));
+        if !stop.confirmed {
+            lease.state = LeaseState::Fenced;
+            self.registry().upsert_lease(lease).await
+                .map_err(|e| RuntimeError::Storage(e.to_string()))?;
+            return Err(RuntimeError::Conflict(format!(
+                "recovery lease fenced after {reason}: {}", stop.error.unwrap_or_default()
+            )));
+        }
+        self.registry().release_terminated_lease(lease).await
+            .map_err(|e| RuntimeError::Storage(e.to_string()))
     }
 
     pub async fn assess_checkpoint_recovery(
@@ -6797,6 +7062,13 @@ impl AnvilRuntime {
                     .to_string(),
             ));
         }
+        // M2: Reject checkpoint recovery BEFORE any side effects while node is draining for update.
+        if self.workers().is_draining_for_update() {
+            return Err(RuntimeError::Conflict(
+                "cannot resume checkpoint while node is draining for a daemon self-update; retry after restart"
+                    .to_string(),
+            ));
+        }
 
         let mut cp = self
             .store()
@@ -6821,6 +7093,11 @@ impl AnvilRuntime {
             .lease_context_policy
             .as_deref()
             .and_then(anvil_projects::ContextPolicy::parse_loose);
+
+        // H3: Validate checkpoint integrity, project match, lease match, term, and staleness
+        // BEFORE shutting down any worker, releasing any lease, or mutating workspace/project state.
+        self.validate_execution_checkpoint(&cp, Some(cp.project_id.as_str()), None, None, false)
+            .await?;
 
         let assessment = self.assess_checkpoint_recovery(checkpoint_id).await?;
         let pid = ProjectId::new(&cp.project_id);
@@ -6857,13 +7134,53 @@ impl AnvilRuntime {
             .map(str::to_string)
             .unwrap_or_else(|| cp.worker_id.clone());
 
+        // H3: Reject partial/unavailable workspace checkpoints BEFORE any state mutation unless
+        // failing over to a distinct worker that holds a verified replica path.
+        let same_target_worker = self
+            .workers()
+            .is_same_worker(&WorkerId::new(&cp.worker_id), &WorkerId::new(&chosen_worker))
+            .await;
+        if same_target_worker {
+            if !cp.workspace_available {
+                return Err(RuntimeError::Conflict(format!(
+                    "cannot resume checkpoint '{}' on '{}': checkpoint workspace was unavailable ({})",
+                    cp.checkpoint_id,
+                    chosen_worker,
+                    cp.workspace_unavailable_reason
+                        .as_deref()
+                        .unwrap_or("workspace_available=false")
+                )));
+            }
+            if cp.workspace_path.is_some() && !assessment.workspace_available {
+                return Err(RuntimeError::Conflict(format!(
+                    "cannot resume checkpoint '{}' on '{}': target workspace is currently unavailable ({})",
+                    cp.checkpoint_id,
+                    chosen_worker,
+                    assessment
+                        .workspace_unavailable_reason
+                        .as_deref()
+                        .unwrap_or("workspace unavailable")
+                )));
+            }
+        } else if (!cp.workspace_available || !assessment.workspace_available)
+            && !project
+                .properties
+                .replica_for_worker(&chosen_worker)
+                .is_some_and(|r| !r.path.trim().is_empty())
+        {
+            return Err(RuntimeError::Conflict(format!(
+                "cannot resume checkpoint '{}' onto '{}': source workspace is unavailable and '{}' has no existing replica",
+                cp.checkpoint_id, chosen_worker, chosen_worker
+            )));
+        }
+
         // C1: Scope shutdown and lease release STRICTLY to the checkpoint's originating lease and
         // thread — NEVER shut down or release unrelated sibling builders on the same project.
         let active_leases = self
             .registry()
             .list_active_leases(&pid)
             .await
-            .unwrap_or_default();
+            .map_err(|err| RuntimeError::Storage(err.to_string()))?;
         let cp_tid = cp.thread_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let (matching_leases, unrelated_leases): (Vec<_>, Vec<_>) =
             active_leases.into_iter().partition(|l| {
@@ -6873,14 +7190,31 @@ impl AnvilRuntime {
                         && Some(l.thread_id.as_str()) == cp_tid)
             });
 
+        // H6: Confirm worker termination BEFORE releasing any matching prior lease!
         let mut shut_down_targets: Vec<(WorkerId, HarnessKind)> = Vec::new();
         for mut lease in matching_leases {
             let pair = (lease.worker_id.clone(), lease.harness_kind);
             if !shut_down_targets.contains(&pair) {
-                let _ = self
+                let term = self
                     .workers()
-                    .shutdown_for_project(&pid, &lease.worker_id, lease.harness_kind)
+                    .shutdown_for_project_confirmed(&pid, &lease.worker_id, lease.harness_kind)
                     .await;
+                if !term.confirmed {
+                    let err_detail = term
+                        .error
+                        .unwrap_or_else(|| "worker termination unconfirmed".to_string());
+                    lease.state = LeaseState::Fenced;
+                    lease.note = Some(format!(
+                        "Fenced during checkpoint {} resume (prior worker termination unconfirmed): {err_detail}",
+                        cp.checkpoint_id
+                    ));
+                    lease.updated_at = Utc::now();
+                    let _ = self.registry().upsert_lease(lease).await;
+                    return Err(RuntimeError::Conflict(format!(
+                        "cannot resume checkpoint '{}': prior worker {}@{} termination could not be confirmed ({err_detail}); lease remains fenced",
+                        cp.checkpoint_id, pair.1, pair.0
+                    )));
+                }
                 shut_down_targets.push(pair);
             }
             lease.state = LeaseState::Released;
@@ -6889,7 +7223,15 @@ impl AnvilRuntime {
                 cp.checkpoint_id
             ));
             lease.updated_at = Utc::now();
-            let _ = self.registry().upsert_lease(lease).await;
+            self.registry()
+                .release_terminated_lease(lease)
+                .await
+                .map_err(|e| {
+                    RuntimeError::Storage(format!(
+                        "cannot resume checkpoint '{}': failed to durably release prior lease: {e}",
+                        cp.checkpoint_id
+                    ))
+                })?;
         }
         if shut_down_targets.is_empty()
             && let Some(oh) = orig_harness
@@ -6908,7 +7250,13 @@ impl AnvilRuntime {
                 }
             }
             if !adapter_owned_by_unrelated {
-                let _ = self.workers().shutdown_for_project(&pid, &orig_wid, oh).await;
+                let stop = self.workers().shutdown_for_project_confirmed(&pid, &orig_wid, oh).await;
+                if !stop.confirmed {
+                    return Err(RuntimeError::Conflict(format!(
+                        "cannot verify prior worker shutdown on {orig_wid}: {}",
+                        stop.error.unwrap_or_default()
+                    )));
+                }
             }
         }
 
@@ -7182,19 +7530,13 @@ impl AnvilRuntime {
                                     );
                                 }
                                 Err(err) => {
-                                    lease.state = anvil_projects::LeaseState::Released;
-                                    lease.note = Some(format!("Recovery dispatch failed: {err}"));
-                                    lease.updated_at = Utc::now();
-                                    let _ = self.registry().upsert_lease(lease).await;
+                                    self.rollback_recovery_launch(lease, &err.to_string()).await?;
                                     direct_dispatch_error = Some(err.to_string());
                                 }
                             }
                         }
                         Err(err) => {
-                            lease.state = anvil_projects::LeaseState::Released;
-                            lease.note = Some(format!("Recovery thread startup failed: {err}"));
-                            lease.updated_at = Utc::now();
-                            let _ = self.registry().upsert_lease(lease).await;
+                            self.rollback_recovery_launch(lease, &err.to_string()).await?;
                             direct_dispatch_error = Some(err.to_string());
                         }
                     }
@@ -7350,30 +7692,14 @@ impl AnvilRuntime {
                         .await
                         .ok()
                         .map(|c| c.checkpoint_id);
-                    let abort_res = self.workers().abort(&pid, &worker, h).await;
-                    // ANV-21: Release the paused worker's open ReadWrite lease so ResumeAgent
-                    // (or reassignment/model switch) is never deadlocked by a stale exclusive lease.
-                    let released = self
-                        .release_open_project_leases(
-                            &pid,
-                            Some(h),
-                            None,
-                            "Paused via operator live intervention",
-                        )
-                        .await;
-                    let (status, detail) = match abort_res {
-                        Ok(()) => (
+                    let (status, detail) = match self.abort_intervention_target(
+                        &pid, &worker, h, "Paused via operator live intervention",
+                    ).await {
+                        Ok(released) => (
                             InterventionAckStatus::Acknowledged,
-                            format!(
-                                "Paused {project_id}, interrupted active {h} worker on {worker}, and released {released} lease(s)."
-                            ),
+                            format!("Paused {project_id}, confirmed {h} stopped on {worker}, and released {released} lease(s)."),
                         ),
-                        Err(_) => (
-                            InterventionAckStatus::Delivered,
-                            format!(
-                                "Paused {project_id} builder floor (no active {h} turn needed interruption; released {released} lease(s))."
-                            ),
-                        ),
+                        Err(err) => (InterventionAckStatus::Failed, format!("Paused {project_id}, {err}")),
                     };
                     (
                         Some(project_id.clone()),
@@ -7391,25 +7717,14 @@ impl AnvilRuntime {
                     ..
                 } => {
                     let pid = ProjectId::new(project_id);
-                    let proj = self
-                        .registry()
-                        .set_builder_paused(&pid, false)
-                        .await
+                    let released = self.release_idle_leases(
+                        &pid, harness.as_deref().and_then(HarnessKind::parse_loose),
+                        None, "Cleared stale lease on operator resume",
+                    ).await?;
+                    let proj = self.registry().set_builder_paused(&pid, false).await
                         .map_err(|e| RuntimeError::Storage(e.to_string()))?;
-                    let h = harness
-                        .as_deref()
-                        .and_then(HarnessKind::parse_loose)
+                    let h = harness.as_deref().and_then(HarnessKind::parse_loose)
                         .unwrap_or(proj.properties.preferred_harness);
-                    // ANV-21: Clear any stale open leases left by an interrupted/paused worker
-                    // so `OutsideStackChanged` actually wakes the PM and resumes execution!
-                    let released = self
-                        .release_open_project_leases(
-                            &pid,
-                            harness.as_deref().and_then(HarnessKind::parse_loose),
-                            None,
-                            "Cleared stale lease on operator resume",
-                        )
-                        .await;
                     let has_open_work = self
                         .registry()
                         .project_stack(&pid)
@@ -7662,15 +7977,10 @@ impl AnvilRuntime {
                         )
                     } else if access_downgraded {
                         // Downgrading read_write -> read_only requires aborting & re-scoping sandbox!
-                        let _ = self.workers().abort(&pid, &target_w, target_h).await;
-                        let _ = self
-                            .release_open_project_leases(
-                                &pid,
-                                Some(target_h),
-                                None,
-                                "Scope downgraded to read_only; restarting with restricted launch scope",
-                            )
-                            .await;
+                        self.abort_intervention_target(
+                            &pid, &target_w, target_h,
+                            "Scope downgraded to read_only; restarting with restricted launch scope",
+                        ).await?;
                         let composed = compose_project_contexts(
                             &self.registry(),
                             Some(&pid),
@@ -7781,86 +8091,103 @@ impl AnvilRuntime {
                         .await;
 
                     if let Some(binding) = proj.properties.git_repo.as_acquired() {
-                        let _ = self.workers().abort(&pid, &binding.worker_id, h).await;
-                        let _ = self.workers().shutdown_all_for_project(&pid).await;
-                        // ANV-21: Release old machine's open leases so the new machine can claim & run!
-                        let _ = self
-                            .release_open_project_leases(
+                        // H6: Confirm worker termination on the old host BEFORE releasing leases or
+                        // reassigning work to the target machine!
+                        let handoff = self
+                            .handoff_interrupted_project_builders(
                                 &pid,
-                                None,
-                                None,
                                 &format!("Reassigned project to machine `{target_worker_id}`"),
-                            )
-                            .await;
-                        let sync_outcome = match self
-                            .sync_project_workspace_with_options(
-                                &pid,
-                                target_worker_id,
-                                Some(binding.worker_id.as_str()),
-                                None,
+                                "pre_machine_reassignment",
                                 true,
                                 false,
-                                false,
                             )
-                            .await
-                        {
-                            Ok(_) => Ok(format!(
-                                "Checkpointed, replicated workspace to `{target_worker_id}`, promoted primary, released old lease, and triggered execution."
-                            )),
-                            Err(err) => {
-                                // Offline-source fallback: if target already has a replica, promote it directly!
-                                if let Some(rep) = proj.properties.replica_for_worker(target_worker_id)
-                                    && !rep.path.trim().is_empty()
-                                {
-                                    let _ = self
-                                        .registry()
-                                        .bind_workspace(
-                                            &pid,
-                                            anvil_projects::WorkspaceBinding::on_worker(
-                                                WorkerId::new(target_worker_id),
-                                                rep.path.clone(),
-                                            ),
-                                        )
-                                        .await;
-                                    Ok(format!(
-                                        "Source `{}` offline ({err}); promoted existing replica `{}` on `{target_worker_id}`, released old lease, and triggered execution.",
-                                        binding.worker_id, rep.path
-                                    ))
-                                } else {
-                                    Err(err)
-                                }
-                            }
-                        };
-                        match sync_outcome {
-                            Ok(msg) => {
-                                let reason_note = if let Some(ref cid) = cp_id {
-                                    format!("reassigned_to:{target_worker_id}:checkpoint={cid}")
-                                } else {
-                                    format!("reassigned_to:{target_worker_id}")
-                                };
-                                let _ = self.floor_tx().send(ProjectFloorTrigger::OutsideStackChanged {
-                                    project_id: pid,
-                                    reason: reason_note,
-                                });
-                                (
-                                    Some(project_id.clone()),
-                                    Some(h.to_string()),
-                                    Some(target_worker_id.clone()),
-                                    InterventionAckStatus::Delivered,
-                                    msg,
-                                    None,
-                                    cp_id,
-                                )
-                            }
-                            Err(err) => (
+                            .await;
+                        if handoff.leases_fenced > 0 || !handoff.errors.is_empty() {
+                            (
                                 Some(project_id.clone()),
                                 Some(h.to_string()),
                                 Some(target_worker_id.clone()),
                                 InterventionAckStatus::Failed,
-                                format!("Failed to replicate workspace to `{target_worker_id}`: {err}"),
+                                format!(
+                                    "Refused reassignment of `{project_id}` to `{target_worker_id}`: prior worker termination could not be confirmed ({}); {} lease(s) remain fenced.",
+                                    handoff.errors.join("; "),
+                                    handoff.leases_fenced
+                                ),
                                 None,
                                 cp_id,
-                            ),
+                            )
+                        } else {
+                            let sync_outcome = match self
+                                .sync_project_workspace_with_options(
+                                    &pid,
+                                    target_worker_id,
+                                    Some(binding.worker_id.as_str()),
+                                    None,
+                                    true,
+                                    false,
+                                    false,
+                                )
+                                .await
+                            {
+                                Ok(_) => Ok(format!(
+                                    "Checkpointed, confirmed prior worker stopped, replicated workspace to `{target_worker_id}`, promoted primary, released {} lease(s), and triggered execution.",
+                                    handoff.leases_released
+                                )),
+                                Err(err) => {
+                                    // Offline-source fallback: if target already has a replica, promote it directly!
+                                    if let Some(rep) = proj.properties.replica_for_worker(target_worker_id)
+                                        && !rep.path.trim().is_empty()
+                                    {
+                                        let _ = self
+                                            .registry()
+                                            .bind_workspace(
+                                                &pid,
+                                                anvil_projects::WorkspaceBinding::on_worker(
+                                                    WorkerId::new(target_worker_id),
+                                                    rep.path.clone(),
+                                                ),
+                                            )
+                                            .await;
+                                        Ok(format!(
+                                            "Source `{}` offline ({err}); promoted existing replica `{}` on `{target_worker_id}`, released {} lease(s), and triggered execution.",
+                                            binding.worker_id, rep.path, handoff.leases_released
+                                        ))
+                                    } else {
+                                        Err(err)
+                                    }
+                                }
+                            };
+                            match sync_outcome {
+                                Ok(msg) => {
+                                    let reason_note = if let Some(ref cid) = cp_id {
+                                        format!("reassigned_to:{target_worker_id}:checkpoint={cid}")
+                                    } else {
+                                        format!("reassigned_to:{target_worker_id}")
+                                    };
+                                    let _ = self.floor_tx().send(ProjectFloorTrigger::OutsideStackChanged {
+                                        project_id: pid,
+                                        reason: reason_note,
+                                    });
+                                    (
+                                        Some(project_id.clone()),
+                                        Some(h.to_string()),
+                                        Some(target_worker_id.clone()),
+                                        InterventionAckStatus::Delivered,
+                                        msg,
+                                        None,
+                                        cp_id,
+                                    )
+                                }
+                                Err(err) => (
+                                    Some(project_id.clone()),
+                                    Some(h.to_string()),
+                                    Some(target_worker_id.clone()),
+                                    InterventionAckStatus::Failed,
+                                    format!("Failed to replicate workspace to `{target_worker_id}`: {err}"),
+                                    None,
+                                    cp_id,
+                                ),
+                            }
                         }
                     } else {
                         (
@@ -7901,7 +8228,7 @@ impl AnvilRuntime {
                         .set_preferred_builder(&pid, h, Some(new_model.clone()))
                         .await
                         .map_err(|e| RuntimeError::Storage(e.to_string()))?;
-                    let (released, requeued) = self
+                    let handoff = self
                         .handoff_interrupted_project_builders(
                             &pid,
                             &format!("Model switched to {h}:{new_model}"),
@@ -7910,10 +8237,31 @@ impl AnvilRuntime {
                             false,
                         )
                         .await;
-                    let _ = self.floor_tx().send(ProjectFloorTrigger::OutsideStackChanged {
-                        project_id: pid,
-                        reason: format!("model_changed:{h}:{new_model}"),
-                    });
+                    if handoff.leases_fenced == 0 {
+                        let _ = self.floor_tx().send(ProjectFloorTrigger::OutsideStackChanged {
+                            project_id: pid,
+                            reason: format!("model_changed:{h}:{new_model}"),
+                        });
+                    }
+                    let (ack, detail) = if handoff.leases_fenced > 0 {
+                        (
+                            InterventionAckStatus::Failed,
+                            format!(
+                                "Updated preferred model to {h}:{new_model}, but {} lease(s) remain fenced because prior worker termination was unconfirmed ({}).",
+                                handoff.leases_fenced,
+                                handoff.errors.join("; ")
+                            ),
+                        )
+                    } else {
+                        (
+                            InterventionAckStatus::Delivered,
+                            format!(
+                                "Switched {project_id} builder to {h} model `{new_model}`, cleared {} lease(s), re-queued {} active item(s), and triggered worker restart.",
+                                handoff.leases_released,
+                                handoff.requeued_work_ids.len()
+                            ),
+                        )
+                    };
                     (
                         Some(project_id.clone()),
                         Some(h.to_string()),
@@ -7921,11 +8269,8 @@ impl AnvilRuntime {
                             .git_repo
                             .as_acquired()
                             .map(|b| b.worker_id.to_string()),
-                        InterventionAckStatus::Delivered,
-                        format!(
-                            "Switched {project_id} builder to {h} model `{new_model}`, cleared {released} lease(s), re-queued {} active item(s), and triggered worker restart.",
-                            requeued.len()
-                        ),
+                        ack,
+                        detail,
                         None,
                         cp_id,
                     )
@@ -8129,11 +8474,6 @@ impl AnvilRuntime {
                         if let Ok(Some(item)) = self.registry().get_work_item(&pid, &wid).await
                             && item.status.is_open()
                         {
-                            let _ = self
-                                .registry()
-                                .cancel(&pid, Some(&wid), stop_reason.clone())
-                                .await;
-                            cancelled_count += 1;
                             touched_projects.insert(wi.project_id.clone());
                         }
                     }
@@ -8177,21 +8517,23 @@ impl AnvilRuntime {
                     for (pid_str, worker_str, harness_str) in &targets_to_abort {
                         let pid = ProjectId::new(pid_str);
                         if let Some(hk) = HarnessKind::parse_loose(harness_str) {
-                            if self
-                                .workers()
-                                .abort(&pid, &WorkerId::new(worker_str), hk)
-                                .await
-                                .is_ok()
-                            {
-                                aborted_ok += 1;
-                            }
+                            released_leases += self.abort_intervention_target(
+                                &pid, &WorkerId::new(worker_str), hk, &stop_reason,
+                            ).await?;
+                            aborted_ok += 1;
                         }
                     }
-                    for pid_str in &touched_projects {
-                        let pid = ProjectId::new(pid_str);
-                        released_leases += self
-                            .release_open_project_leases(&pid, None, None, &stop_reason)
-                            .await;
+                    for wi in &trace.work_items_created {
+                        let pid = ProjectId::new(&wi.project_id);
+                        let wid = WorkItemId::new(&wi.work_item_id);
+                        if self.registry().get_work_item(&pid, &wid).await
+                            .map_err(|e| RuntimeError::Storage(e.to_string()))?
+                            .is_some_and(|item| item.status.is_open())
+                        {
+                            self.registry().cancel(&pid, Some(&wid), stop_reason.clone()).await
+                                .map_err(|e| RuntimeError::Storage(e.to_string()))?;
+                            cancelled_count += 1;
+                        }
                     }
                     // Also clear any pending reply associated with this message
                     let _ = self.store().resolve_pending_reply(message_id);
@@ -10906,6 +11248,10 @@ mod phase1_evidence_tests {
         ));
         let repo = dir.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
+        let _ = std::process::Command::new("git")
+            .args(["init"])
+            .current_dir(&repo)
+            .output();
 
         let rt = AnvilRuntime::start(crate::runtime::AnvilRuntimeConfig {
             data_dir: Some(dir.clone()),
@@ -11027,6 +11373,210 @@ mod phase1_evidence_tests {
             live_rx.try_recv().is_ok(),
             "confirmed PM floor trigger must be delivered on retry"
         );
+
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wi68_h3_validated_checkpoints_reject_corrupt_partial_stale_and_mismatched_leaving_state_intact()
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-wi68-cp-val-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-b", "master"])
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let _ = std::process::Command::new("git")
+            .args(["config", "user.email", "test@anvil.local"])
+            .current_dir(&repo)
+            .status();
+        let _ = std::process::Command::new("git")
+            .args(["config", "user.name", "Test"])
+            .current_dir(&repo)
+            .status();
+        std::fs::write(repo.join("app.txt"), "clean baseline\n").unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["add", "-A"])
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .args(["commit", "-m", "init"])
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let rt = AnvilRuntime::start(crate::runtime::AnvilRuntimeConfig {
+            data_dir: Some(dir.clone()),
+            node_id: Some("node-cp-val".to_string()),
+            enable_live_llm: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let local_wid = WorkerId::new("node-cp-val");
+        let adapter = std::sync::Arc::new(RecordingMockAdapter::new(
+            local_wid.clone(),
+            HarnessKind::Codex,
+            "thr-cp-resumed",
+        ));
+        rt.workers().register(adapter.clone()).await;
+
+        let pid = ProjectId::new("proj-cp-val");
+        rt.registry()
+            .register_project(anvil_projects::Project::new(pid.clone(), "Proj CP Val"))
+            .await
+            .unwrap();
+        rt.registry()
+            .bind_workspace(
+                &pid,
+                anvil_projects::WorkspaceBinding::on_worker(
+                    local_wid.clone(),
+                    repo.to_string_lossy().to_string(),
+                ),
+            )
+            .await
+            .unwrap();
+        let wi = rt
+            .registry()
+            .enqueue(&pid, anvil_projects::NewWorkItem::new("Work", "Body"))
+            .await
+            .unwrap();
+        let lease = anvil_projects::StackLease::new(
+            "lease-cp-val",
+            pid.clone(),
+            "thr-cp-val",
+            local_wid.clone(),
+            HarnessKind::Codex,
+            1,
+            vec![wi.id.clone()],
+        )
+        .with_access(anvil_projects::LeaseAccess::ReadWrite);
+        rt.registry().upsert_lease(lease.clone()).await.unwrap();
+
+        let good_cp = rt
+            .capture_execution_checkpoint("proj-cp-val", Some("thr-cp-val"), "manual_checkpoint")
+            .await
+            .unwrap();
+        assert!(good_cp.workspace_available);
+        assert!(good_cp.leader_term.is_some());
+        assert!(!good_cp.workspace_fingerprint.is_empty());
+        assert!(good_cp.git_checkpoint_ref.is_some());
+
+        // 1. Corrupt empty fingerprint while workspace_available=true -> rejected with zero side effects.
+        let mut corrupt_fp = good_cp.clone();
+        corrupt_fp.checkpoint_id = "cp-corrupt-fp".into();
+        corrupt_fp.workspace_fingerprint.clear();
+        rt.store().upsert_execution_checkpoint(&corrupt_fp).unwrap();
+        let err = rt
+            .resume_from_checkpoint("cp-corrupt-fp", None, None, None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RuntimeError::Conflict(_)), "empty fp must reject: {err:?}");
+
+        // 2. Corrupt/tampered git_checkpoint_ref -> rejected with zero side effects.
+        let mut corrupt_ref = good_cp.clone();
+        corrupt_ref.checkpoint_id = "cp-corrupt-ref".into();
+        corrupt_ref.git_checkpoint_ref = Some("refs/anvil/checkpoints/does-not-exist".into());
+        rt.store().upsert_execution_checkpoint(&corrupt_ref).unwrap();
+        let err = rt
+            .resume_from_checkpoint("cp-corrupt-ref", None, None, None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RuntimeError::Conflict(_)), "missing git ref must reject: {err:?}");
+
+        // 3. Unavailable workspace checkpoint on same worker -> rejected!
+        let mut unavail = good_cp.clone();
+        unavail.checkpoint_id = "cp-unavail".into();
+        unavail.workspace_available = false;
+        unavail.workspace_unavailable_reason = Some("disk offline".into());
+        rt.store().upsert_execution_checkpoint(&unavail).unwrap();
+        let err = rt
+            .resume_from_checkpoint("cp-unavail", None, None, None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RuntimeError::Conflict(_)), "unavailable workspace must reject: {err:?}");
+
+        // 4. Stale future/split-brain term & zero term -> rejected!
+        let mut future_term = good_cp.clone();
+        future_term.checkpoint_id = "cp-future-term".into();
+        future_term.leader_term = Some(rt.leadership().current_term() + 5);
+        rt.store().upsert_execution_checkpoint(&future_term).unwrap();
+        let err = rt
+            .resume_from_checkpoint("cp-future-term", None, None, None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RuntimeError::Conflict(_)), "future term must reject: {err:?}");
+
+        // 5. Bogus/mismatched lease_id -> rejected!
+        let mut bad_lease = good_cp.clone();
+        bad_lease.checkpoint_id = "cp-bad-lease".into();
+        bad_lease.lease_id = Some("lease-nonexistent".into());
+        rt.store().upsert_execution_checkpoint(&bad_lease).unwrap();
+        let err = rt
+            .resume_from_checkpoint("cp-bad-lease", None, None, None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RuntimeError::Conflict(_)), "unknown lease must reject: {err:?}");
+
+        // 6. Stale status (`resumed` / `superseded`) -> rejected!
+        let mut already_resumed = good_cp.clone();
+        already_resumed.checkpoint_id = "cp-already-resumed".into();
+        already_resumed.status = "resumed".into();
+        rt.store().upsert_execution_checkpoint(&already_resumed).unwrap();
+        let err = rt
+            .resume_from_checkpoint("cp-already-resumed", None, None, None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RuntimeError::Conflict(_)), "already resumed must reject: {err:?}");
+
+        // 7. Reject while draining for self-update -> zero side effects!
+        let drain_guard = rt.workers().enter_draining_for_update();
+        let err = rt
+            .resume_from_checkpoint(&good_cp.checkpoint_id, None, None, None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RuntimeError::Conflict(_)), "drain must reject resume: {err:?}");
+        drop(drain_guard);
+
+        // Verify ALL rejections left existing lease, adapter, and workspace 100% intact!
+        assert_eq!(
+            adapter.shutdown_count.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "rejected checkpoints must never shut down existing worker"
+        );
+        assert!(adapter.dispatches.lock().unwrap().is_empty());
+        let active = rt.registry().list_active_leases(&pid).await.unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].lease_id, "lease-cp-val");
+        assert_eq!(std::fs::read_to_string(repo.join("app.txt")).unwrap(), "clean baseline\n");
+
+        // 8. Settled lease makes checkpoint stale -> rejected!
+        let mut settled_lease = lease;
+        settled_lease.state = LeaseState::Settled;
+        settled_lease.updated_at = Utc::now();
+        rt.registry().upsert_lease(settled_lease).await.unwrap();
+        let err = rt
+            .resume_from_checkpoint(&good_cp.checkpoint_id, None, None, None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RuntimeError::Conflict(_)), "settled lease checkpoint must reject: {err:?}");
 
         rt.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);

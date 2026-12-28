@@ -2057,6 +2057,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             "active" => LeaseState::Active,
                             "negotiating" => LeaseState::Negotiating,
                             "waiting_for_user" => LeaseState::WaitingForUser,
+                            "fenced" => LeaseState::Fenced,
                             "settled" => LeaseState::Settled,
                             "released" => LeaseState::Released,
                             other => {
@@ -2220,6 +2221,11 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             .await
                             .ok()
                             .flatten();
+                        if prev_lease.as_ref().is_some_and(|l| l.state.is_fenced()) || state.is_fenced() {
+                            return Ok(ToolOutput::error(
+                                "fenced ownership requires confirmed worker termination before brokering"
+                            ));
+                        }
                         let mut lease = match prev_lease.clone() {
                             Some(existing) => existing,
                             None => {
@@ -4862,28 +4868,49 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 .as_acquired()
                                 .map(|b| b.worker_id.clone())
                                 .unwrap_or_default();
-                            match w.abort(&pid, &worker_id, harness).await {
-                                Ok(()) => {
-                                    if let Ok(Some(mut lease)) = reg.get_active_lease_for_harness(&pid, harness).await {
-                                        lease.state = LeaseState::Released;
-                                        lease.note = Some(format!("Aborted by operator/manager: {reason}"));
-                                        lease.updated_at = chrono::Utc::now();
-                                        let _ = reg.upsert_lease(lease).await;
-                                    }
-                                    let remaining = reg.list_active_leases(&pid).await.unwrap_or_default();
-                                    if remaining.is_empty() {
-                                        let _ = reg.set_builder_paused(&pid, true).await;
-                                        Ok(ToolOutput::text(format!(
-                                            "Aborted {harness} and paused builder floor on {pid} ({reason}), lease released. Will stay paused until the user resumes."
-                                        )))
-                                    } else {
-                                        Ok(ToolOutput::text(format!(
-                                            "Aborted {harness} on {pid} ({reason}) and released its lease; {} sibling builder lease(s) left running undisturbed.",
-                                            remaining.len()
-                                        )))
+                            let current = match reg.get_active_lease_for_harness(&pid, harness).await {
+                                Ok(lease) => lease,
+                                Err(e) => return Ok(ToolOutput::error(e.to_string())),
+                            };
+                            let worker_id = current.as_ref().map(|l| l.worker_id.clone()).unwrap_or(worker_id);
+                            let term = w.abort_confirmed(&pid, &worker_id, harness).await;
+                            if term.confirmed {
+                                if let Some(mut lease) = current {
+                                    lease.note = Some(format!("Aborted by operator/manager: {reason}"));
+                                    lease.updated_at = chrono::Utc::now();
+                                    if let Err(err) = reg.release_terminated_lease(lease).await {
+                                        return Ok(ToolOutput::error(format!(
+                                            "worker terminated but failed to durably release lease: {err}"
+                                        )));
                                     }
                                 }
-                                Err(e) => Ok(ToolOutput::error(format!("abort_builder failed: {e}"))),
+                                let remaining = reg.list_active_leases(&pid).await.unwrap_or_default();
+                                if remaining.is_empty() {
+                                    let _ = reg.set_builder_paused(&pid, true).await;
+                                    Ok(ToolOutput::text(format!(
+                                        "Aborted {harness} and paused builder floor on {pid} ({reason}), lease released. Will stay paused until the user resumes."
+                                    )))
+                                } else {
+                                    Ok(ToolOutput::text(format!(
+                                        "Aborted {harness} on {pid} ({reason}) and released its lease; {} sibling builder lease(s) left running undisturbed.",
+                                        remaining.len()
+                                    )))
+                                }
+                            } else {
+                                let err_msg = term
+                                    .error
+                                    .unwrap_or_else(|| "worker termination unconfirmed".to_string());
+                                if let Some(mut lease) = current {
+                                    lease.state = LeaseState::Fenced;
+                                    lease.note = Some(format!(
+                                        "Fenced on abort_builder (termination unconfirmed): {err_msg}"
+                                    ));
+                                    lease.updated_at = chrono::Utc::now();
+                                    let _ = reg.upsert_lease(lease).await;
+                                }
+                                Ok(ToolOutput::error(format!(
+                                    "abort_builder unconfirmed on {worker_id}/{harness} ({err_msg}); lease remains fenced"
+                                )))
                             }
                         }
                     },
@@ -4946,16 +4973,41 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 if let Ok(leases) = reg.list_active_leases(&pid).await {
                                     for mut lease in leases {
                                         let abort_wid = if !lease.worker_id.as_str().trim().is_empty() {
-                                            &lease.worker_id
+                                            lease.worker_id.clone()
                                         } else {
-                                            &wid
+                                            wid.clone()
                                         };
-                                        let _ = w.abort(&pid, abort_wid, lease.harness_kind).await;
-                                        lease.state = LeaseState::Released;
-                                        lease.note = Some(format!("Aborted while pausing: {reason}"));
-                                        lease.updated_at = chrono::Utc::now();
-                                        let _ = reg.upsert_lease(lease).await;
-                                        aborted_note.push_str(" Active builder aborted and lease released.");
+                                        let term = w
+                                            .abort_confirmed(&pid, &abort_wid, lease.harness_kind)
+                                            .await;
+                                        if term.confirmed {
+                                            lease.state = LeaseState::Released;
+                                            lease.note =
+                                                Some(format!("Aborted while pausing: {reason}"));
+                                            lease.updated_at = chrono::Utc::now();
+                                            if reg.release_terminated_lease(lease).await.is_ok() {
+                                                aborted_note.push_str(
+                                                    " Active builder confirmed stopped and lease released.",
+                                                );
+                                            } else {
+                                                aborted_note.push_str(
+                                                    " Active builder stopped but lease release write failed.",
+                                                );
+                                            }
+                                        } else {
+                                            let err_msg = term.error.unwrap_or_else(|| {
+                                                "worker termination unconfirmed".to_string()
+                                            });
+                                            lease.state = LeaseState::Fenced;
+                                            lease.note = Some(format!(
+                                                "Fenced while pausing (termination unconfirmed): {err_msg}"
+                                            ));
+                                            lease.updated_at = chrono::Utc::now();
+                                            let _ = reg.upsert_lease(lease).await;
+                                            aborted_note.push_str(&format!(
+                                                " Worker termination unconfirmed ({err_msg}); lease remains fenced."
+                                            ));
+                                        }
                                     }
                                 }
                             }
@@ -9975,6 +10027,14 @@ async fn dispatch_to_builder(
     prompt: String,
     target: BuilderDispatchTarget,
 ) -> harness::Result<ToolOutput> {
+    let _admission = if mode == DispatchMode::Steer {
+        None
+    } else {
+        match workers.try_admit_local_workload(anvil_workers::AdmittedWorkloadCategory::BuilderTurn) {
+            Ok(guard) => Some(guard),
+            Err(err) => return Ok(ToolOutput::error(err.to_string())),
+        }
+    };
     let Some(proj) = reg.get_project(pid).await.ok().flatten() else {
         return Ok(ToolOutput::error(format!("project `{pid}` not found")));
     };
@@ -10328,22 +10388,53 @@ async fn dispatch_to_builder(
         )));
     }
 
-    if mode != DispatchMode::Steer
-        && let Ok(Some(existing_lease)) = reg.get_active_lease_for_harness(pid, harness).await
-        && existing_lease.state.blocks_auto_dispatch()
-    {
-        return Ok(ToolOutput::error(format!(
-            "active StackLease {} ({harness}) on `{pid}` is `{}` — wait for user clarification or broker_lease to `active` first",
-            existing_lease.lease_id,
-            existing_lease.state.as_str()
-        )));
+    let existing_for_harness = match reg.get_active_lease_for_harness(pid, harness).await {
+        Ok(lease) => lease,
+        Err(err) => return Ok(ToolOutput::error(err.to_string())),
+    };
+    if let Some(existing) = &existing_for_harness {
+        if existing.state.is_fenced() {
+            return Ok(ToolOutput::error(format!(
+                "lease {} is fenced pending confirmed termination on {}",
+                existing.lease_id, existing.worker_id
+            )));
+        }
+        if mode != DispatchMode::Steer && existing.state.blocks_auto_dispatch() {
+            return Ok(ToolOutput::error(format!(
+                "active StackLease {} ({harness}) on `{pid}` is `{}` — wait for user clarification or broker_lease to `active` first",
+                existing.lease_id, existing.state.as_str()
+            )));
+        }
     }
 
-    let existing_for_harness = reg
-        .get_active_lease_for_harness(pid, harness)
-        .await
-        .ok()
-        .flatten();
+    // Steering targets the current turn. Going through thread creation during a drain would
+    // reject the launch and run failed-start cleanup against an unrelated, live process.
+    if mode == DispatchMode::Steer {
+        let Some(owner) = existing_for_harness else {
+            return Ok(ToolOutput::error("no active builder lease to steer"));
+        };
+        let snap = match workers.thread_snapshot(pid, &owner.worker_id, harness).await {
+            Ok(Some(snap)) if snap.is_busy && snap.thread_id == owner.thread_id => snap,
+            Ok(_) => return Ok(ToolOutput::error("no matching busy builder thread to steer")),
+            Err(err) => return Ok(ToolOutput::error(err.to_string())),
+        };
+        let disposition = match workers.dispatch(pid, &owner.worker_id, harness, mode, &prompt).await {
+            Ok(disposition) => disposition,
+            Err(err) => return Ok(ToolOutput::error(err.to_string())),
+        };
+        let _ = events.send(CategorizerEvent::FeederDispatched {
+            project_id: pid.to_string(),
+            worker_id: owner.worker_id.to_string(),
+            harness: harness.to_string(),
+            model: snap.model,
+            requested_model: snap.requested_model,
+            mode: mode.as_str().to_string(),
+            work_ids,
+            prompt_preview: truncate_str(&prompt, 4000),
+            disposition: disposition.clone(),
+        });
+        return Ok(ToolOutput::text(disposition));
+    }
 
     // Resolve optional pinned worktree path (explicit arg -> existing lease's worktree_path -> default binding).
     let requested_wt = target
@@ -10515,7 +10606,7 @@ async fn dispatch_to_builder(
         Some(lease) => match reg.upsert_lease(lease.clone()).await {
             Ok(()) => Some(lease),
             Err(err) => {
-                rollback_failed_dispatch(
+                let rollback = rollback_failed_dispatch(
                     reg,
                     workers,
                     pid,
@@ -10524,11 +10615,12 @@ async fn dispatch_to_builder(
                     &newly_activated_work_ids,
                     None,
                     prior_lease.as_ref(),
+                    false,
                     &format!("lease upsert rejected: {err}"),
                 )
                 .await;
                 return Ok(ToolOutput::error(format!(
-                    "failed to acquire builder lease for {harness} on `{pid}`: {err}"
+                    "failed to acquire builder lease for {harness} on `{pid}`: {err} ({rollback})"
                 )));
             }
         },
@@ -10581,7 +10673,7 @@ async fn dispatch_to_builder(
         .configure_launch_scope(pid, &binding.worker_id, harness, launch_scope.clone())
         .await
     {
-        rollback_failed_dispatch(
+        let rollback = rollback_failed_dispatch(
             reg,
             workers,
             pid,
@@ -10590,11 +10682,12 @@ async fn dispatch_to_builder(
             &newly_activated_work_ids,
             active_lease.as_ref(),
             prior_lease.as_ref(),
+            false,
             &format!("worker refused launch permissions: {e}"),
         )
         .await;
         return Ok(ToolOutput::error(format!(
-            "worker `{}` refused requested launch permissions for {harness} (access={}, context={}): {e} (lease & work items rolled back to queued)",
+            "worker `{}` refused requested launch permissions for {harness} (access={}, context={}): {e} ({rollback})",
             binding.worker_id,
             launch_scope.access.as_str(),
             launch_scope.context_policy.as_str(),
@@ -10607,7 +10700,7 @@ async fn dispatch_to_builder(
     {
         Ok(t) => t,
         Err(e) => {
-            rollback_failed_dispatch(
+            let rollback = rollback_failed_dispatch(
                 reg,
                 workers,
                 pid,
@@ -10616,11 +10709,12 @@ async fn dispatch_to_builder(
                 &newly_activated_work_ids,
                 active_lease.as_ref(),
                 prior_lease.as_ref(),
+                true,
                 &format!("builder start failed: {e}"),
             )
             .await;
             return Ok(ToolOutput::error(format!(
-                "failed to start managed {harness} builder thread on `{}`: {e} (lease & work items rolled back to queued; if this is a remote host startup, auth, missing CLI/browser, or env issue, delegate to `consult_system_ops` with this exact node, harness, and verbatim error)",
+                "failed to start managed {harness} builder thread on `{}`: {e} ({rollback}; if this is a remote host startup, auth, missing CLI/browser, or env issue, delegate to `consult_system_ops` with this exact node, harness, and verbatim error)",
                 binding.compact_label()
             )));
         }
@@ -10640,10 +10734,7 @@ async fn dispatch_to_builder(
         )),
     };
     if let Err(perm_err) = perm_check {
-        if let Ok(adapter) = workers.adapter_for(&binding.worker_id, harness).await {
-            let _ = adapter.shutdown_project(pid).await;
-        }
-        rollback_failed_dispatch(
+        let rollback = rollback_failed_dispatch(
             reg,
             workers,
             pid,
@@ -10652,11 +10743,12 @@ async fn dispatch_to_builder(
             &newly_activated_work_ids,
             active_lease.as_ref(),
             prior_lease.as_ref(),
+            true,
             &format!("permission verification failed: {perm_err}"),
         )
         .await;
         return Ok(ToolOutput::error(format!(
-            "REFUSED EXECUTION — permission acknowledgment failed on `{}` ({harness}): {perm_err} (lease & work items rolled back to queued)",
+            "REFUSED EXECUTION — permission acknowledgment failed on `{}` ({harness}): {perm_err} ({rollback})",
             binding.worker_id
         )));
     }
@@ -10691,7 +10783,11 @@ async fn dispatch_to_builder(
     {
         lease.thread_id = tracked.thread_id.clone();
         lease.updated_at = chrono::Utc::now();
-        let _ = reg.upsert_lease(lease.clone()).await;
+        if let Err(err) = reg.upsert_lease(lease.clone()).await {
+            return Ok(ToolOutput::error(format!(
+                "refused dispatch after lease ownership changed: {err}"
+            )));
+        }
     }
 
     match workers
@@ -10766,7 +10862,7 @@ async fn dispatch_to_builder(
             )))
         }
         Err(e) => {
-            rollback_failed_dispatch(
+            let rollback = rollback_failed_dispatch(
                 reg,
                 workers,
                 pid,
@@ -10775,11 +10871,12 @@ async fn dispatch_to_builder(
                 &newly_activated_work_ids,
                 final_lease.as_ref(),
                 prior_lease.as_ref(),
+                true,
                 &format!("builder dispatch failed: {e}"),
             )
             .await;
             Ok(ToolOutput::error(format!(
-                "builder dispatch failed on `{}` ({harness}): {e} (lease & work items rolled back to queued; if this is a host, auth, or startup failure, delegate to `consult_system_ops` with this exact node, harness, and verbatim error)",
+                "builder dispatch failed on `{}` ({harness}): {e} ({rollback}; if this is a host, auth, or startup failure, delegate to `consult_system_ops` with this exact node, harness, and verbatim error)",
                 binding.compact_label()
             )))
         }
@@ -10796,11 +10893,52 @@ async fn rollback_failed_dispatch(
     newly_activated_work_ids: &[WorkItemId],
     created_or_updated_lease: Option<&StackLease>,
     prior_lease: Option<&StackLease>,
+    may_have_started: bool,
     reason: &str,
-) {
+) -> String {
+    // A lost startup/dispatch response does not prove that the peer never launched.
+    // Keep all claims until both shutdown and the ownership transition are confirmed.
+    if let Some(created) = created_or_updated_lease {
+        if may_have_started {
+            let stop = workers
+                .shutdown_for_project_confirmed(pid, &created.worker_id, harness)
+                .await;
+            if !stop.confirmed {
+                let mut fenced = created.clone();
+                let detail = stop.error.unwrap_or_else(|| "unknown shutdown error".into());
+                fenced.state = LeaseState::Fenced;
+                fenced.note = Some(format!("termination unconfirmed after {reason}: {detail}"));
+                fenced.updated_at = chrono::Utc::now();
+                return match reg.upsert_lease(fenced).await {
+                    Ok(()) => format!("lease fenced pending termination: {detail}"),
+                    Err(e) => format!("termination unconfirmed ({detail}), failed to persist fence: {e}"),
+                };
+            }
+        }
+        let transition = if let Some(prev) = prior_lease {
+            let mut restored = prev.clone();
+            restored.updated_at = chrono::Utc::now();
+            reg.upsert_lease(restored).await
+        } else {
+            let mut released = created.clone();
+            released.state = LeaseState::Released;
+            released.note = Some(format!("aborted: {}", truncate_str(reason, 180)));
+            released.updated_at = chrono::Utc::now();
+            // Generic upsert cannot erase a fence acquired concurrently by Pause All.
+            reg.upsert_lease(released).await
+        };
+        if let Err(err) = transition {
+            return format!("lease rollback failed, work retained: {err}");
+        }
+    }
+    let open = match reg.list_active_leases(pid).await {
+        Ok(open) => open,
+        Err(err) => return format!("could not verify ownership before requeue: {err}"),
+    };
     for wid in newly_activated_work_ids {
         // Never resurrect an item that was cancelled or already settled concurrently.
-        if let Ok(Some(cur)) = reg.get_work_item(pid, wid).await
+        if !open.iter().any(|l| l.claimed_work_ids.contains(wid))
+            && let Ok(Some(cur)) = reg.get_work_item(pid, wid).await
             && cur.status == WorkItemStatus::Active
         {
             let _ = reg
@@ -10812,15 +10950,6 @@ async fn rollback_failed_dispatch(
                 )
                 .await;
         }
-    }
-    if let Some(prev) = prior_lease {
-        let _ = reg.upsert_lease(prev.clone()).await;
-    } else if let Some(created) = created_or_updated_lease {
-        let mut released = created.clone();
-        released.state = LeaseState::Released;
-        released.note = Some(format!("aborted: {}", truncate_str(reason, 180)));
-        released.updated_at = chrono::Utc::now();
-        let _ = reg.upsert_lease(released).await;
     }
     // AA-004: Clear stale Busy/Waiting status on TrackedThread if dispatch rolled back.
     if let Ok(threads) = reg.list_threads(pid).await {
@@ -10841,6 +10970,69 @@ async fn rollback_failed_dispatch(
         }
     }
     sync_all_active_stack_contracts(reg, workers, pid, base_binding, Some(harness)).await;
+    "dispatch rolled back".to_string()
+}
+
+#[tokio::test]
+async fn wi68_steer_during_drain_never_starts_or_shuts_down_a_builder() {
+    use anvil_projects::{InMemoryKnowledgeBase, InMemoryProjectStore, LocalGitLogReader, Project};
+
+    let reg = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    let workers = WorkerRegistry::new(std::env::temp_dir());
+    let pid = ProjectId::new("draining-steer");
+    reg.register_project(Project::new(pid.clone(), "Steer")).await.unwrap();
+    let binding = WorkspaceBinding::on_worker("disconnected-peer", "/scratch");
+    reg.bind_workspace(&pid, binding.clone()).await.unwrap();
+    let lease = StackLease::new(
+        "lease-steer", pid.clone(), "busy-thread", binding.worker_id,
+        HarnessKind::Codex, 1, vec![WorkItemId::new("wi-1")],
+    );
+    reg.upsert_lease(lease.clone()).await.unwrap();
+    let _drain = workers.enter_draining_for_update();
+    let (events, _) = broadcast::channel(1);
+    let result = dispatch_to_builder(
+        &reg, &workers, &events, &pid, DispatchMode::Steer, Vec::new(), "pause".into(),
+        BuilderDispatchTarget { harness: Some(HarnessKind::Codex), ..Default::default() },
+    ).await.unwrap();
+    assert!(result.is_error);
+    assert_eq!(reg.get_active_lease(&pid).await.unwrap(), Some(lease));
+}
+
+#[tokio::test]
+async fn wi68_lost_remote_startup_or_dispatch_reply_keeps_active_claims_fenced() {
+    use anvil_projects::{InMemoryKnowledgeBase, InMemoryProjectStore, LocalGitLogReader, Project};
+
+    for failure in ["builder start failed", "builder dispatch failed"] {
+        let reg = ProjectRegistry::new(
+            Arc::new(InMemoryProjectStore::new()),
+            Arc::new(InMemoryKnowledgeBase::new()),
+            Arc::new(LocalGitLogReader::new()),
+        );
+        let workers = WorkerRegistry::new(std::env::temp_dir());
+        let pid = ProjectId::new("lost-reply");
+        reg.register_project(Project::new(pid.clone(), "Lost reply")).await.unwrap();
+        let item = reg.enqueue(&pid, NewWorkItem::new("Build", "Run")).await.unwrap();
+        reg.sync_work_status(&pid, &item.id, WorkItemStatus::Active, None).await.unwrap();
+        let mut binding = WorkspaceBinding::local("/scratch");
+        binding.worker_id = WorkerId::new("disconnected-peer");
+        let lease = StackLease::new(
+            "lease-remote", pid.clone(), "codex-lost-reply", binding.worker_id.clone(),
+            HarnessKind::Codex, 1, vec![item.id.clone()],
+        );
+        reg.upsert_lease(lease.clone()).await.unwrap();
+        let result = rollback_failed_dispatch(
+            &reg, &workers, &pid, &binding, HarnessKind::Codex,
+            std::slice::from_ref(&item.id), Some(&lease), None, true, failure,
+        ).await;
+        assert!(result.contains("fenced"), "{result}");
+        assert_eq!(reg.get_active_lease(&pid).await.unwrap().unwrap().state, LeaseState::Fenced);
+        assert_eq!(reg.get_work_item(&pid, &item.id).await.unwrap().unwrap().status, WorkItemStatus::Active);
+        assert!(reg.upsert_lease(lease).await.is_err(), "late startup reply must not overwrite fence");
+    }
 }
 
 pub(crate) async fn render_completed_work_history(

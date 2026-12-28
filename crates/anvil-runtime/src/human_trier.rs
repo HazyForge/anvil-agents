@@ -3098,6 +3098,7 @@ impl ProjectHumanTrierPort for RuntimeProjectHumanTrierBridge {
         let packet_id = format!("trier-pkt-{}", &Uuid::new_v4().simple().to_string()[..10]);
         let is_sync = req.delivery_mode.eq_ignore_ascii_case("sync");
 
+        let admission = self.runtime.admit_agent_hall()?;
         if !is_sync {
             self.check_async_budget(&req.project_id)?;
             let runtime = self.runtime.clone();
@@ -3110,6 +3111,7 @@ impl ProjectHumanTrierPort for RuntimeProjectHumanTrierBridge {
 
             let runtime_track = self.runtime.clone();
             runtime_track.spawn_tracked_agent_hall_task(async move {
+                let _admission = admission;
                 let outcome = Self::run_trier_once(
                     runtime.clone(),
                     trier_agent,

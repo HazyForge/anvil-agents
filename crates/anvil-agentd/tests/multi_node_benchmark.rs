@@ -1154,6 +1154,8 @@ async fn aa016_repeatable_multi_node_three_app_benchmark_and_report() {
         .enqueue(
             &pid_sr,
             NewWorkItem::new("Stockroom durability verification", "Confirm durability caveat recorded")
+                // Exercise the registered benchmark worker, independent of installed CLIs.
+                .with_required_harness("codex")
                 .with_depends_on(vec![wi_sr1.id.clone()]),
         )
         .await

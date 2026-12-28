@@ -21,6 +21,10 @@ use crate::codex_sessions::{default_codex_sessions_root, discover_codex_external
 use crate::error::{Result, WorkerError};
 use crate::pi_sessions::truncate_line;
 use crate::ports::WorkerHarnessAdapter;
+use crate::registry::{
+    AdmittedWorkloadCategory, DeferredFollowUpRecoveryRecord, WorkloadAdmissionHandle,
+    persist_deferred_follow_up_recovery,
+};
 use crate::runtime::{
     HarnessCapabilities, ManagedRuntimeState, run_ephemeral_streaming_process,
 };
@@ -111,16 +115,19 @@ impl ManagedCodexProcess {
         matches!(child.try_wait(), Ok(None))
     }
 
-    async fn shutdown(&self) {
+    async fn shutdown(&self) -> Result<()> {
         self.reader_task.abort();
         if let Some(t) = &self.stderr_task {
             t.abort();
         }
-        if let Some(pid) = self.pgid {
-            anvil_cli_runtime::kill_process_group(pid);
-        }
         let mut child = self.child.lock().await;
-        let _ = child.kill().await;
+        anvil_cli_runtime::kill_and_confirm_process_group(
+            &mut child,
+            self.pgid,
+            Duration::from_secs(5),
+        )
+        .await
+        .map_err(WorkerError::Process)
     }
 }
 
@@ -220,6 +227,7 @@ pub struct CodexLocalAdapter {
     raw_events_tx: broadcast::Sender<RawHarnessEmit>,
     processes: RwLock<HashMap<ProjectId, Arc<ManagedCodexProcess>>>,
     launch_scopes: RwLock<HashMap<ProjectId, BuilderLaunchScope>>,
+    admission: Arc<std::sync::RwLock<Option<WorkloadAdmissionHandle>>>,
     ephemeral_min_timeout_secs: u64,
 }
 
@@ -250,8 +258,15 @@ impl CodexLocalAdapter {
             raw_events_tx,
             processes: RwLock::new(HashMap::new()),
             launch_scopes: RwLock::new(HashMap::new()),
+            admission: Arc::new(std::sync::RwLock::new(None)),
             ephemeral_min_timeout_secs: 30,
         }
+    }
+
+    pub fn deferred_follow_up_recovery_path(&self, project_id: &ProjectId) -> PathBuf {
+        self.managed_contracts_root
+            .join(project_id.as_str())
+            .join("deferred-follow-ups.json")
     }
 
     pub fn with_persist_sessions(self, persist: bool) -> Self {
@@ -322,6 +337,10 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
         }
     }
 
+    fn attach_admission_handle(&self, handle: WorkloadAdmissionHandle) {
+        *self.admission.write().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    }
+
     async fn set_persist_external_sessions(&self, persist: bool) -> Result<bool> {
         let prev = self.persist_sessions.swap(persist, Ordering::SeqCst);
         if prev != persist {
@@ -343,8 +362,10 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
             if !idle_ids.is_empty() {
                 let mut map = self.processes.write().await;
                 for pid in idle_ids {
-                    if let Some(proc_handle) = map.remove(&pid) {
-                        proc_handle.shutdown().await;
+                    if let Some(proc_handle) = map.get(&pid).cloned()
+                        && proc_handle.shutdown().await.is_ok()
+                    {
+                        map.remove(&pid);
                     }
                 }
             }
@@ -807,7 +828,7 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
                     desired_scope.access.as_str(),
                 )));
             }
-            existing.shutdown().await;
+            existing.shutdown().await?;
             self.processes.write().await.remove(project_id);
         }
 
@@ -878,6 +899,8 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
             project_id: project_id.clone(),
             worker_id: self.worker_id.clone(),
             contract_path: self.project_contract_path(project_id),
+            recovery_path: self.deferred_follow_up_recovery_path(project_id),
+            admission: Arc::clone(&self.admission),
             stdin: Arc::clone(&stdin_arc),
             pending_rpc: Arc::clone(&pending_rpc),
             pending_user_input: Arc::clone(&pending_user_input),
@@ -975,11 +998,11 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
             )
             .await
         {
-            proc_handle.shutdown().await;
+            let _ = proc_handle.shutdown().await;
             return Err(err);
         }
         if let Err(err) = proc_handle.send_notification("initialized", None).await {
-            proc_handle.shutdown().await;
+            let _ = proc_handle.shutdown().await;
             return Err(err);
         }
 
@@ -1036,7 +1059,7 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
                     && let Some(actual_m) = confirmed_model
                     && !actual_m.eq_ignore_ascii_case(&codex_base_model)
                 {
-                    proc_handle.shutdown().await;
+                    let _ = proc_handle.shutdown().await;
                     return Err(WorkerError::Process(format!(
                         "codex substituted model `{actual_m}` instead of requested `{codex_base_model}` — refusing silent model substitution"
                     )));
@@ -1045,7 +1068,7 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
                     && let Some(actual_effort) = confirmed_effort
                     && !actual_effort.eq_ignore_ascii_case(want_effort)
                 {
-                    proc_handle.shutdown().await;
+                    let _ = proc_handle.shutdown().await;
                     return Err(WorkerError::Process(format!(
                         "codex confirmed reasoningEffort `{actual_effort}` instead of requested `{want_effort}` for `{codex_base_model}` — refusing silent reasoning downgrade"
                     )));
@@ -1106,7 +1129,7 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
             }
             Err(err) => {
                 warn!(project = %project_id, "codex thread/start failed: {err}");
-                proc_handle.shutdown().await;
+                let _ = proc_handle.shutdown().await;
                 return Err(err);
             }
         }
@@ -1390,21 +1413,20 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
     async fn abort(&self, project_id: &ProjectId) -> Result<()> {
         let proc_handle = self
             .processes
-            .write()
+            .read()
             .await
-            .remove(project_id)
+            .get(project_id)
+            .cloned()
             .ok_or_else(|| WorkerError::ThreadNotRunning(project_id.to_string()))?;
 
         let (thread_id, active_turn_id) = {
-            let mut st = proc_handle.state.write().await;
-            st.queued_follow_ups.clear();
-            st.pending_follow_up = 0;
+            let st = proc_handle.state.read().await;
             (st.thread_id.clone(), st.active_turn_id.clone())
         };
 
         // Best-effort soft interrupt first so Codex can flush turn state, then tear down the
         // managed process and its entire descendant tree (including any `setsid()` shell tools
-        // that survive `turn/interrupt`).
+        // that survive `turn/interrupt`) and confirm exit before clearing state (`wi-68` / H6).
         if let Some(turn_id) = active_turn_id {
             let _ = tokio::time::timeout(
                 Duration::from_millis(500),
@@ -1419,8 +1441,17 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
             .await;
         }
 
+        if let Err(err) = proc_handle.shutdown().await {
+            let mut st = proc_handle.state.write().await;
+            st.push_note(format!("codex abort termination unconfirmed: {err}"));
+            return Err(err);
+        }
+
+        self.processes.write().await.remove(project_id);
         let last_text = {
             let mut st = proc_handle.state.write().await;
+            st.queued_follow_ups.clear();
+            st.pending_follow_up = 0;
             st.is_busy = false;
             st.active_turn_id = None;
             st.provider_backoff = None;
@@ -1428,7 +1459,6 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
             st.push_note("aborted by operator/feeder".to_string());
             st.last_assistant_text.clone()
         };
-        proc_handle.shutdown().await;
         let _ = self.raw_events_tx.send(RawHarnessEmit {
             project_id: project_id.clone(),
             thread_id: thread_id.clone(),
@@ -1513,7 +1543,14 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
     }
 
     async fn shutdown_project(&self, project_id: &ProjectId) -> Result<()> {
-        if let Some(proc_handle) = self.processes.write().await.remove(project_id) {
+        let proc_handle = self.processes.read().await.get(project_id).cloned();
+        if let Some(proc_handle) = proc_handle {
+            if let Err(err) = proc_handle.shutdown().await {
+                let mut st = proc_handle.state.write().await;
+                st.push_note(format!("codex shutdown termination unconfirmed: {err}"));
+                return Err(err);
+            }
+            self.processes.write().await.remove(project_id);
             let (was_busy, thread_id, last_text) = {
                 let mut st = proc_handle.state.write().await;
                 let b = st.is_busy;
@@ -1522,7 +1559,6 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
                 st.active_tool = None;
                 (b, st.thread_id.clone(), st.last_assistant_text.clone())
             };
-            proc_handle.shutdown().await;
             if was_busy {
                 let _ = self.events_tx.send(CanonicalThreadEvent::AgentSettled {
                     project_id: project_id.clone(),
@@ -2212,6 +2248,8 @@ struct CodexReaderCtx {
     project_id: ProjectId,
     worker_id: WorkerId,
     contract_path: PathBuf,
+    recovery_path: PathBuf,
+    admission: Arc<std::sync::RwLock<Option<WorkloadAdmissionHandle>>>,
     stdin: Arc<Mutex<ChildStdin>>,
     pending_rpc: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
     pending_user_input: Arc<Mutex<HashMap<String, PendingCodexInput>>>,
@@ -2767,7 +2805,11 @@ fn spawn_codex_stdout_reader(
                 continue;
             };
 
-            let mut follow_up_to_start: Option<(String, String)> = None;
+            let mut follow_up_to_start: Option<(
+                String,
+                String,
+                Option<crate::registry::AdmittedWorkloadGuard>,
+            )> = None;
             let mut cleared_backoff = false;
             {
                 let mut st = ctx.state.write().await;
@@ -2845,16 +2887,79 @@ fn spawn_codex_stdout_reader(
                         st.provider_backoff = None;
                         st.active_turn_id = None;
                         st.active_tool = None;
-                        if !*aborted
-                            && let Some(next_msg) = st.queued_follow_ups.pop_front()
-                        {
-                            st.pending_follow_up = st.queued_follow_ups.len();
-                            st.is_busy = true;
-                            st.push_note(format!(
-                                "draining queued follow_up: {}",
-                                truncate_line(&next_msg, 120)
-                            ));
-                            follow_up_to_start = Some((st.thread_id.clone(), next_msg));
+                        if !*aborted && !st.queued_follow_ups.is_empty() {
+                            let admission_handle = ctx
+                                .admission
+                                .read()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            let admission_res = match admission_handle.as_ref() {
+                                Some(h) => h
+                                    .try_admit(AdmittedWorkloadCategory::QueuedFollowUp, true)
+                                    .map(Some),
+                                None => Ok(None),
+                            };
+                            match admission_res {
+                                Ok(guard) => {
+                                    let next_msg = st
+                                        .queued_follow_ups
+                                        .pop_front()
+                                        .expect("queued_follow_ups checked non-empty");
+                                    st.pending_follow_up = st.queued_follow_ups.len();
+                                    st.is_busy = true;
+                                    st.push_note(format!(
+                                        "draining queued follow_up: {}",
+                                        truncate_line(&next_msg, 120)
+                                    ));
+                                    follow_up_to_start =
+                                        Some((st.thread_id.clone(), next_msg, guard));
+                                }
+                                Err(err) => {
+                                    let queued_messages: Vec<String> =
+                                        st.queued_follow_ups.iter().cloned().collect();
+                                    let rem = queued_messages.len();
+                                    st.pending_follow_up = rem;
+                                    st.is_busy = false;
+                                    *last_assistant_text = st.last_assistant_text.clone();
+                                    st.push_note(format!(
+                                        "deferred {rem} queued follow_up(s) due to admission gate: {err}"
+                                    ));
+                                    let record = DeferredFollowUpRecoveryRecord {
+                                        project_id: ctx.project_id.to_string(),
+                                        thread_id: st.thread_id.clone(),
+                                        worker_id: ctx.worker_id.to_string(),
+                                        harness_kind: HarnessKind::Codex.as_str().to_string(),
+                                        reason: err.to_string(),
+                                        queued_messages,
+                                        deferred_at: Utc::now(),
+                                    };
+                                    let persist_err = persist_deferred_follow_up_recovery(
+                                        &ctx.recovery_path,
+                                        &record,
+                                    )
+                                    .err()
+                                    .map(|e| e.to_string());
+                                    let _ = ctx.raw_events_tx.send(RawHarnessEmit {
+                                        project_id: ctx.project_id.clone(),
+                                        thread_id: st.thread_id.clone(),
+                                        worker_id: ctx.worker_id.clone(),
+                                        harness_kind: HarnessKind::Codex,
+                                        event_type: "anvil_follow_up_deferred_drain".to_string(),
+                                        summary: format!(
+                                            "deferred {} queued follow_up(s) during admission drain/pause",
+                                            record.queued_messages.len()
+                                        ),
+                                        raw_json: json!({
+                                            "type": "anvil_follow_up_deferred_drain",
+                                            "harness": "codex",
+                                            "recovery_path": ctx.recovery_path.display().to_string(),
+                                            "persist_error": persist_err,
+                                            "record": record,
+                                        })
+                                        .to_string(),
+                                    });
+                                }
+                            }
                         } else {
                             if *aborted {
                                 st.queued_follow_ups.clear();
@@ -2886,7 +2991,7 @@ fn spawn_codex_stdout_reader(
                 });
             }
 
-            if let Some((tid, next_msg)) = follow_up_to_start {
+            if let Some((tid, next_msg, admitted_guard)) = follow_up_to_start {
                 let stdin_c = Arc::clone(&ctx.stdin);
                 let pending_c = Arc::clone(&ctx.pending_rpc);
                 let req_seq_c = Arc::clone(&ctx.req_seq);
@@ -2896,6 +3001,7 @@ fn spawn_codex_stdout_reader(
                 let base_model_c = ctx.base_model.clone();
                 let desired_effort_c = ctx.desired_effort.clone();
                 tokio::spawn(async move {
+                    let _admitted_guard = admitted_guard;
                     let mut turn_params = json!({
                         "threadId": tid,
                         "input": [{ "type": "text", "text": next_msg }],

@@ -9814,6 +9814,8 @@ mod quota_burn_tests {
             resumed_lease_id: Some("lease-resumed".to_string()),
             resumed_thread_id: Some("thr-resumed".to_string()),
             last_recovery_error: Some("floor receiver closed".to_string()),
+            leader_term: Some(2),
+            stack_revision: Some(5),
             created_at: Utc::now(),
         };
         store.upsert_execution_checkpoint(&cp).unwrap();

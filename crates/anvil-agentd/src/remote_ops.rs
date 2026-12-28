@@ -148,12 +148,33 @@ pub async fn serve_peer_ops_exec_ws(
         return;
     }
 
+    // M2: Atomically admit remote ops execution under the shared self-update drain gate and hold
+    // the permit across the entire local `ops_runner` run so updates cannot proceed while live.
+    let _admitted_ops = match runtime
+        .workers()
+        .try_admit_local_workload(anvil_workers::AdmittedWorkloadCategory::OpsCode)
+    {
+        Ok(guard) => guard,
+        Err(err) => {
+            let err_frame = PeerOpsWsServerFrame::Error {
+                exec_id: start_req.exec_id.clone(),
+                message: err.to_string(),
+            };
+            if let Ok(txt) = serde_json::to_string(&err_frame) {
+                let _ = socket.send(AxumWsMessage::Text(txt.into())).await;
+            }
+            let _ = socket.send(AxumWsMessage::Close(None)).await;
+            return;
+        }
+    };
+
     let exec_id_for_fence = start_req.exec_id.clone();
     let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<PeerOpsWsServerFrame>();
     let (cancel_tx, cancel_rx) = watch::channel(false);
 
     let runner = runtime.ops_runner().clone();
     let exec_task = tokio::spawn(async move {
+        let _admitted_ops = _admitted_ops;
         runner
             .execute_local_streaming(
                 start_req,

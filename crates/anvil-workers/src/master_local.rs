@@ -355,15 +355,29 @@ struct ManagedMasterPair {
 }
 
 impl ManagedMasterPair {
-    async fn shutdown(&self) {
+    async fn shutdown(&self) -> Result<()> {
         self.bridge_task.abort();
         self.master_ev_task.abort();
         self.master_raw_task.abort();
         self.sub_ev_task.abort();
         self.sub_raw_task.abort();
-        let _ = self.subordinate_adapter.shutdown_project(&self.project_id).await;
-        let _ = self.master_adapter.shutdown_project(&self.project_id).await;
+        let mut errs = Vec::new();
+        if let Err(e) = self.subordinate_adapter.shutdown_project(&self.project_id).await
+            && !matches!(e, WorkerError::ThreadNotRunning(_))
+        {
+            errs.push(format!("subordinate shutdown failed: {e}"));
+        }
+        if let Err(e) = self.master_adapter.shutdown_project(&self.project_id).await
+            && !matches!(e, WorkerError::ThreadNotRunning(_))
+        {
+            errs.push(format!("master shutdown failed: {e}"));
+        }
         let _ = tokio::fs::remove_file(&self.bridge_socket_path).await;
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(WorkerError::Process(errs.join("; ")))
+        }
     }
 }
 
@@ -393,6 +407,7 @@ pub struct MasterHarnessAdapter {
     pairs: RwLock<HashMap<ProjectId, Arc<ManagedMasterPair>>>,
     launch_scopes: RwLock<HashMap<ProjectId, BuilderLaunchScope>>,
     contracts: RwLock<HashMap<ProjectId, String>>,
+    admission: std::sync::RwLock<Option<crate::WorkloadAdmissionHandle>>,
 }
 
 impl MasterHarnessAdapter {
@@ -434,6 +449,7 @@ impl MasterHarnessAdapter {
             pairs: RwLock::new(HashMap::new()),
             launch_scopes: RwLock::new(HashMap::new()),
             contracts: RwLock::new(HashMap::new()),
+            admission: std::sync::RwLock::new(None),
         }
     }
 
@@ -766,6 +782,7 @@ PYEOF
 
 #[derive(Clone)]
 struct DriverBridgeContext {
+    admission: Option<crate::WorkloadAdmissionHandle>,
     project_id: ProjectId,
     worker_id: WorkerId,
     spec: MasterHarnessSpec,
@@ -1134,6 +1151,13 @@ impl DriverBridgeContext {
                 if clean_prompt.is_empty() {
                     return DriverBridgeResponse::err("send prompt must not be empty");
                 }
+                let _admission = match &self.admission {
+                    Some(gate) => match gate.try_admit(crate::AdmittedWorkloadCategory::BuilderTurn, true) {
+                        Ok(guard) => Some(guard),
+                        Err(e) => return DriverBridgeResponse::err(e.to_string()),
+                    },
+                    None => None,
+                };
                 if let Err(e) = self.ensure_subordinate_ready().await {
                     return DriverBridgeResponse::err(format!(
                         "failed to start subordinate `{}`: {e}",
@@ -1510,6 +1534,13 @@ impl WorkerHarnessAdapter for MasterHarnessAdapter {
         }
     }
 
+    fn attach_admission_handle(&self, handle: crate::WorkloadAdmissionHandle) {
+        for child in self.child_adapters.values() {
+            child.attach_admission_handle(handle.clone());
+        }
+        *self.admission.write().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    }
+
     fn subscribe(&self) -> broadcast::Receiver<CanonicalThreadEvent> {
         self.events_tx.subscribe()
     }
@@ -1742,7 +1773,7 @@ impl WorkerHarnessAdapter for MasterHarnessAdapter {
                 )));
             }
 
-            existing.shutdown().await;
+            existing.shutdown().await?;
             self.pairs.write().await.remove(project_id);
         }
 
@@ -1804,6 +1835,7 @@ impl WorkerHarnessAdapter for MasterHarnessAdapter {
         let subordinate_ensured = Arc::new(Mutex::new(false));
 
         let bridge_ctx = DriverBridgeContext {
+            admission: self.admission.read().unwrap_or_else(|e| e.into_inner()).clone(),
             project_id: project_id.clone(),
             worker_id: self.worker_id.clone(),
             spec: spec.clone(),
@@ -2570,10 +2602,24 @@ impl WorkerHarnessAdapter for MasterHarnessAdapter {
         let Some(pair) = self.pairs.read().await.get(project_id).cloned() else {
             return Ok(());
         };
-        let _ = pair.subordinate_adapter.abort(project_id).await;
-        let _ = pair.subordinate_adapter.clear_queue(project_id).await;
-        let _ = pair.master_adapter.abort(project_id).await;
-        let _ = pair.master_adapter.clear_queue(project_id).await;
+        let mut errs = Vec::new();
+        if let Err(e) = pair.subordinate_adapter.abort(project_id).await
+            && !matches!(e, WorkerError::ThreadNotRunning(_))
+        {
+            errs.push(format!("subordinate abort failed: {e}"));
+        } else {
+            let _ = pair.subordinate_adapter.clear_queue(project_id).await;
+        }
+        if let Err(e) = pair.master_adapter.abort(project_id).await
+            && !matches!(e, WorkerError::ThreadNotRunning(_))
+        {
+            errs.push(format!("master abort failed: {e}"));
+        } else {
+            let _ = pair.master_adapter.clear_queue(project_id).await;
+        }
+        if !errs.is_empty() {
+            return Err(WorkerError::Process(errs.join("; ")));
+        }
         pair.pending_sub_questions.lock().await.clear();
         let mut st = pair.state.write().await;
         st.is_busy = false;
@@ -2647,8 +2693,10 @@ impl WorkerHarnessAdapter for MasterHarnessAdapter {
     }
 
     async fn shutdown_project(&self, project_id: &ProjectId) -> Result<()> {
-        if let Some(pair) = self.pairs.write().await.remove(project_id) {
-            pair.shutdown().await;
+        let pair = self.pairs.read().await.get(project_id).cloned();
+        if let Some(pair) = pair {
+            pair.shutdown().await?;
+            self.pairs.write().await.remove(project_id);
         }
         Ok(())
     }

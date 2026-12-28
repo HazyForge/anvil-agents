@@ -2761,26 +2761,41 @@ async fn peer_worker_rpc(
     {
         return (code, Json(json!({ "ok": false, "error": msg })));
     }
-    // M11: Unify drain gating across PeerUpdateManager and local WorkerRegistry self-update drain,
-    // while exempting cooperative `DispatchMode::Steer` stopping-point notices so leaders can still
-    // ask active remote builders to pause cleanly during drain.
-    let is_draining = state.mesh.updater().is_draining()
-        || state.mesh.runtime().workers().is_draining_for_update();
-    let blocked_by_drain = match &req {
-        PeerWorkerRpcRequest::Dispatch { mode, .. } => {
-            !matches!(mode, anvil_workers::DispatchMode::Steer)
-        }
-        PeerWorkerRpcRequest::RunEphemeralSpecialist { .. }
-        | PeerWorkerRpcRequest::EnsureManagedThread { .. }
-        | PeerWorkerRpcRequest::ConsultSideThread { .. } => true,
-        _ => false,
+    // M11 / wi-68 M2: Delegate peer HTTP drain gating to the centralized `WorkerRegistry`
+    // workload admission policy (matching local registry checks and preserving cooperative
+    // `DispatchMode::Steer` strictly on adapters that support mid-turn steering).
+    let admission_target = match &req {
+        PeerWorkerRpcRequest::Dispatch { harness, mode, .. } => Some((
+            *harness,
+            anvil_workers::WorkloadAdmissionKind::Dispatch(*mode),
+        )),
+        PeerWorkerRpcRequest::RunEphemeralSpecialist { harness, .. } => Some((
+            *harness,
+            anvil_workers::WorkloadAdmissionKind::RunEphemeralSpecialist,
+        )),
+        PeerWorkerRpcRequest::EnsureManagedThread { harness, .. } => Some((
+            *harness,
+            anvil_workers::WorkloadAdmissionKind::EnsureManagedThread,
+        )),
+        PeerWorkerRpcRequest::ConsultSideThread { harness, .. } => Some((
+            *harness,
+            anvil_workers::WorkloadAdmissionKind::ConsultSideThread,
+        )),
+        _ => None,
     };
-    if is_draining && blocked_by_drain {
+    if let Some((harness, kind)) = admission_target
+        && let Err(reason) = state
+            .mesh
+            .runtime()
+            .workers()
+            .check_peer_drain_admission(harness, kind, state.mesh.updater().is_draining())
+            .await
+    {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({
                 "ok": false,
-                "error": "peer is draining for update; retry after restart"
+                "error": reason
             })),
         );
     }
@@ -2817,6 +2832,19 @@ async fn peer_ops_ws(
         Ok(pair) => pair,
         Err((code, _)) => return code.into_response(),
     };
+    // M2: Block new remote ops executions while this peer is draining for an update.
+    if state.mesh.updater().is_draining()
+        || state.mesh.runtime().workers().is_draining_for_update()
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "ok": false,
+                "error": "peer is draining for update; ops execution deferred until restart completes"
+            })),
+        )
+            .into_response();
+    }
     let rt = state.mesh.runtime().clone();
     let has_token = state.mesh.cluster_token().is_some();
     ws.max_message_size(WS_MAX_MESSAGE_BYTES)

@@ -486,9 +486,9 @@ pub async fn capture_local_workspace_checkpoint(
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .filter(|s| !s.is_empty())
-            .or_else(|| head_full.clone())
     } else {
-        head_full.clone()
+        // A failed temporary index must never pin an unrelated clean HEAD as the snapshot.
+        None
     };
 
     if let Some(oid) = target_oid
@@ -506,6 +506,26 @@ pub async fn capture_local_workspace_checkpoint(
         dirty_files: evidence.changed_files,
         fingerprint,
     })
+}
+
+/// Verify that a local git checkpoint ref exists, matches the `refs/anvil/checkpoints/` namespace,
+/// and resolves to a valid git commit object without mutating the repository (`wi-68` / H3).
+pub async fn verify_local_checkpoint_ref(path: &str, git_ref: &str) -> Result<bool> {
+    let trimmed_path = path.trim();
+    let trimmed_ref = git_ref.trim();
+    if trimmed_path.is_empty() || !trimmed_ref.starts_with("refs/anvil/checkpoints/") {
+        return Ok(false);
+    }
+    let p = PathBuf::from(trimmed_path);
+    if !p.is_dir() {
+        return Ok(false);
+    }
+    let verified = run_git(&p, &["rev-parse", "--verify", &format!("{trimmed_ref}^{{commit}}")])
+        .await
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    Ok(verified.is_some())
 }
 
 /// Summarize relative file paths into compact, deterministic app sections / top-level areas

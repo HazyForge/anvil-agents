@@ -83,6 +83,11 @@ impl ProjectStore for InMemoryProjectStore {
         self.inner.upsert_lease_returning_displaced(lease).await
     }
 
+    /// Close only the exact open ownership that was confirmed stopped, including a prior fence.
+    async fn release_terminated_lease(&self, lease: &StackLease) -> Result<()> {
+        self.inner.release_terminated_lease(lease).await
+    }
+
     async fn upsert_lease_replicated(&self, lease: &StackLease) -> Result<()> {
         self.inner.upsert_lease_replicated(lease).await
     }

@@ -21,6 +21,10 @@ use crate::agy_sessions::{default_agy_summaries_db, discover_agy_external_sessio
 use crate::error::{Result, WorkerError};
 use crate::pi_sessions::truncate_line;
 use crate::ports::WorkerHarnessAdapter;
+use crate::registry::{
+    AdmittedWorkloadCategory, DeferredFollowUpRecoveryRecord, WorkloadAdmissionHandle,
+    persist_deferred_follow_up_recovery, read_deferred_follow_up_recovery,
+};
 use crate::runtime::{
     HarnessCapabilities, ManagedRuntimeState, run_ephemeral_streaming_process,
 };
@@ -57,16 +61,19 @@ impl ManagedAgyProcess {
         matches!(child.try_wait(), Ok(None))
     }
 
-    async fn shutdown(&self) {
+    async fn shutdown(&self) -> Result<()> {
         self.reader_task.abort();
         if let Some(t) = &self.stderr_task {
             t.abort();
         }
-        if let Some(pid) = self.pgid {
-            anvil_cli_runtime::kill_process_group(pid);
-        }
         let mut child = self.child.lock().await;
-        let _ = child.kill().await;
+        anvil_cli_runtime::kill_and_confirm_process_group(
+            &mut child,
+            self.pgid,
+            Duration::from_secs(5),
+        )
+        .await
+        .map_err(WorkerError::Process)
     }
 }
 
@@ -159,6 +166,7 @@ pub struct AgyLocalAdapter {
     processes: RwLock<HashMap<ProjectId, Arc<ManagedAgyProcess>>>,
     launch_scopes: RwLock<HashMap<ProjectId, BuilderLaunchScope>>,
     last_session_ids: Arc<RwLock<HashMap<ProjectId, (String, String)>>>,
+    admission: Arc<std::sync::RwLock<Option<WorkloadAdmissionHandle>>>,
     ephemeral_min_timeout_secs: u64,
 }
 
@@ -186,8 +194,55 @@ impl AgyLocalAdapter {
             processes: RwLock::new(HashMap::new()),
             launch_scopes: RwLock::new(HashMap::new()),
             last_session_ids: Arc::new(RwLock::new(HashMap::new())),
+            admission: Arc::new(std::sync::RwLock::new(None)),
             ephemeral_min_timeout_secs: 30,
         }
+    }
+
+    pub fn with_admission_handle(self, handle: WorkloadAdmissionHandle) -> Self {
+        *self.admission.write().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        self
+    }
+
+    pub fn deferred_follow_up_recovery_path(&self, project_id: &ProjectId) -> PathBuf {
+        self.managed_contracts_root
+            .join(project_id.as_str())
+            .join("deferred-follow-ups.json")
+    }
+
+    pub fn read_deferred_follow_up_recovery(
+        &self,
+        project_id: &ProjectId,
+    ) -> Option<DeferredFollowUpRecoveryRecord> {
+        read_deferred_follow_up_recovery(&self.deferred_follow_up_recovery_path(project_id))
+    }
+
+    async fn save_pending_for_drain(
+        &self,
+        project_id: &ProjectId,
+        process: &ManagedAgyProcess,
+    ) -> Result<()> {
+        let blocked = self.admission.read().unwrap_or_else(|e| e.into_inner())
+            .as_ref().is_some_and(|h| h.is_draining_for_update() || h.is_globally_paused());
+        if !blocked {
+            return Ok(());
+        }
+        let st = process.state.read().await;
+        if !st.queued_follow_ups.is_empty() {
+            persist_deferred_follow_up_recovery(
+                &self.deferred_follow_up_recovery_path(project_id),
+                &DeferredFollowUpRecoveryRecord {
+                    project_id: project_id.to_string(),
+                    thread_id: st.thread_id.clone(),
+                    worker_id: self.worker_id.to_string(),
+                    harness_kind: HarnessKind::Agy.as_str().to_string(),
+                    reason: "worker stopped while draining or paused".into(),
+                    queued_messages: st.queued_follow_ups.iter().cloned().collect(),
+                    deferred_at: Utc::now(),
+                },
+            ).map_err(|e| WorkerError::Process(format!("cannot preserve queued turns: {e}")))?;
+        }
+        Ok(())
     }
 
     pub fn with_agy_binary(mut self, path: impl Into<PathBuf>) -> Self {
@@ -261,6 +316,10 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
             default_model: DEFAULT_AGY_MODEL.to_string(),
             persist_external_sessions: None,
         }
+    }
+
+    fn attach_admission_handle(&self, handle: WorkloadAdmissionHandle) {
+        *self.admission.write().unwrap_or_else(|e| e.into_inner()) = Some(handle);
     }
 
     fn subscribe(&self) -> broadcast::Receiver<CanonicalThreadEvent> {
@@ -805,7 +864,7 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
                 allow_conversation_resume = false;
                 self.last_session_ids.write().await.remove(project_id);
             }
-            existing.shutdown().await;
+            existing.shutdown().await?;
             self.processes.write().await.remove(project_id);
         }
 
@@ -941,6 +1000,7 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
         });
 
         let contract_path = self.project_contract_path(project_id);
+        let recovery_path = self.deferred_follow_up_recovery_path(project_id);
         let reader_task = spawn_agy_stdout_reader(
             AgyReaderCtx {
                 project_id: project_id.clone(),
@@ -950,6 +1010,8 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
                 aborted_flag: Arc::clone(&aborted_flag),
                 last_session_ids: Arc::clone(&self.last_session_ids),
                 contract_path,
+                recovery_path,
+                admission: Arc::clone(&self.admission),
                 events_tx: self.events_tx.clone(),
                 raw_events_tx: self.raw_events_tx.clone(),
             },
@@ -1048,6 +1110,16 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
         mode: DispatchMode,
         message: &str,
     ) -> Result<String> {
+        // M2 defense-in-depth: `agy` does not support mid-turn steering (`Steer` queues a new turn),
+        // so refuse ALL dispatch modes when the shared admission gate is draining or globally paused.
+        let _admitted_guard = {
+            let handle = self.admission.read().unwrap_or_else(|e| e.into_inner()).clone();
+            match handle {
+                Some(h) => Some(h.try_admit(AdmittedWorkloadCategory::BuilderTurn, true)?),
+                None => None,
+            }
+        };
+
         let proc_handle = self
             .processes
             .read()
@@ -1163,12 +1235,24 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
     async fn abort(&self, project_id: &ProjectId) -> Result<()> {
         let proc_handle = self
             .processes
-            .write()
+            .read()
             .await
-            .remove(project_id)
+            .get(project_id)
+            .cloned()
             .ok_or_else(|| WorkerError::ThreadNotRunning(project_id.to_string()))?;
 
+        self.save_pending_for_drain(project_id, &proc_handle).await?;
         proc_handle.aborted_flag.store(true, Ordering::SeqCst);
+
+        // H6: Confirm child & process-group termination BEFORE removing the process handle,
+        // marking idle, clearing queues, or emitting `AgentSettled`.
+        if let Err(err) = proc_handle.shutdown().await {
+            let mut st = proc_handle.state.write().await;
+            st.push_note(format!("agy abort termination unconfirmed: {err}"));
+            return Err(err);
+        }
+
+        self.processes.write().await.remove(project_id);
         let (thread_id, last_text) = {
             let mut st = proc_handle.state.write().await;
             st.queued_follow_ups.clear();
@@ -1181,10 +1265,6 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
             st.push_note("aborted by operator/feeder".to_string());
             (st.thread_id.clone(), st.last_assistant_text.clone())
         };
-
-        // Kill the active process cleanly while keeping `last_session_ids` intact so the
-        // next `ensure_managed_thread` resumes the exact conversation via `--conversation <id>`.
-        proc_handle.shutdown().await;
 
         let _ = self.raw_events_tx.send(RawHarnessEmit {
             project_id: project_id.clone(),
@@ -1272,7 +1352,15 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
     }
 
     async fn shutdown_project(&self, project_id: &ProjectId) -> Result<()> {
-        if let Some(proc_handle) = self.processes.write().await.remove(project_id) {
+        let proc_handle = self.processes.read().await.get(project_id).cloned();
+        if let Some(proc_handle) = proc_handle {
+            self.save_pending_for_drain(project_id, &proc_handle).await?;
+            if let Err(err) = proc_handle.shutdown().await {
+                let mut st = proc_handle.state.write().await;
+                st.push_note(format!("agy shutdown termination unconfirmed: {err}"));
+                return Err(err);
+            }
+            self.processes.write().await.remove(project_id);
             let (was_busy, thread_id, last_text) = {
                 let mut st = proc_handle.state.write().await;
                 let b = st.is_busy;
@@ -1282,7 +1370,6 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
                 st.provider_backoff = None;
                 (b, st.thread_id.clone(), st.last_assistant_text.clone())
             };
-            proc_handle.shutdown().await;
             if was_busy {
                 let _ = self.events_tx.send(CanonicalThreadEvent::AgentSettled {
                     project_id: project_id.clone(),
@@ -1360,6 +1447,8 @@ struct AgyReaderCtx {
     aborted_flag: Arc<AtomicBool>,
     last_session_ids: Arc<RwLock<HashMap<ProjectId, (String, String)>>>,
     contract_path: PathBuf,
+    recovery_path: PathBuf,
+    admission: Arc<std::sync::RwLock<Option<WorkloadAdmissionHandle>>>,
     events_tx: broadcast::Sender<CanonicalThreadEvent>,
     raw_events_tx: broadcast::Sender<RawHarnessEmit>,
 }
@@ -1598,7 +1687,19 @@ fn spawn_agy_stdout_reader(
                         ..
                     } => {
                         let explicitly_aborted = ctx.aborted_flag.swap(false, Ordering::SeqCst);
-                        let (next_queued, remaining_count, final_text, was_aborted) = {
+                        let admission_handle = ctx
+                            .admission
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        let (
+                            next_queued,
+                            admitted_guard,
+                            deferred_record,
+                            remaining_count,
+                            final_text,
+                            was_aborted,
+                        ) = {
                             let mut st = ctx.state.write().await;
                             if let Some(txt) = last_assistant_text
                                 && !txt.trim().is_empty()
@@ -1612,17 +1713,70 @@ fn spawn_agy_stdout_reader(
                             st.pending_steering = 0;
                             thread_id = st.thread_id.clone();
 
-                            if !was_aborted
-                                && let Some(next_msg) = st.queued_follow_ups.pop_front()
-                            {
-                                let rem = st.queued_follow_ups.len();
-                                st.pending_follow_up = rem;
-                                st.is_busy = true;
-                                st.push_note(format!(
-                                    "draining queued follow_up ({rem} left): {}",
-                                    truncate_line(&next_msg, 120)
-                                ));
-                                (Some(next_msg), rem, st.last_assistant_text.clone(), false)
+                            if !was_aborted && !st.queued_follow_ups.is_empty() {
+                                // M2 / T14: Enforce the shared workload admission & self-update
+                                // drain gate BEFORE launching any queued follow-up turn. If drain
+                                // or Global Pause blocks admission, preserve all queued turns and
+                                // emit a durable recovery record instead of launching or dropping!
+                                let admission_res = match admission_handle.as_ref() {
+                                    Some(h) => h.try_admit(
+                                        AdmittedWorkloadCategory::QueuedFollowUp,
+                                        true,
+                                    ).map(Some),
+                                    None => Ok(None),
+                                };
+                                match admission_res {
+                                    Ok(guard) => {
+                                        let next_msg = st
+                                            .queued_follow_ups
+                                            .pop_front()
+                                            .expect("queued_follow_ups checked non-empty");
+                                        let rem = st.queued_follow_ups.len();
+                                        st.pending_follow_up = rem;
+                                        st.is_busy = true;
+                                        st.push_note(format!(
+                                            "draining queued follow_up ({rem} left): {}",
+                                            truncate_line(&next_msg, 120)
+                                        ));
+                                        (
+                                            Some(next_msg),
+                                            guard,
+                                            None,
+                                            rem,
+                                            st.last_assistant_text.clone(),
+                                            false,
+                                        )
+                                    }
+                                    Err(err) => {
+                                        let queued_messages: Vec<String> =
+                                            st.queued_follow_ups.iter().cloned().collect();
+                                        let rem = queued_messages.len();
+                                        // Publish idle only after the queue is durable. If the
+                                        // write fails, abort must retry before clearing this queue.
+                                        st.is_busy = true;
+                                        st.pending_follow_up = rem;
+                                        st.push_note(format!(
+                                            "deferred {rem} queued follow_up(s) due to admission gate: {err}"
+                                        ));
+                                        let record = DeferredFollowUpRecoveryRecord {
+                                            project_id: ctx.project_id.to_string(),
+                                            thread_id: thread_id.clone(),
+                                            worker_id: ctx.worker_id.to_string(),
+                                            harness_kind: HarnessKind::Agy.as_str().to_string(),
+                                            reason: err.to_string(),
+                                            queued_messages,
+                                            deferred_at: Utc::now(),
+                                        };
+                                        (
+                                            None,
+                                            None,
+                                            Some(record),
+                                            rem,
+                                            st.last_assistant_text.clone(),
+                                            false,
+                                        )
+                                    }
+                                }
                             } else {
                                 st.is_busy = false;
                                 st.pending_follow_up = st.queued_follow_ups.len();
@@ -1631,11 +1785,19 @@ fn spawn_agy_stdout_reader(
                                 } else {
                                     "agy settled (idle)".to_string()
                                 });
-                                (None, 0, st.last_assistant_text.clone(), was_aborted)
+                                (
+                                    None,
+                                    None,
+                                    None,
+                                    st.queued_follow_ups.len(),
+                                    st.last_assistant_text.clone(),
+                                    was_aborted,
+                                )
                             }
                         };
 
                         if let Some(next_msg) = next_queued {
+                            let _admitted_guard = admitted_guard;
                             let _ = ctx.events_tx.send(CanonicalThreadEvent::QueueUpdated {
                                 project_id: ctx.project_id.clone(),
                                 thread_id: thread_id.clone(),
@@ -1667,6 +1829,38 @@ fn spawn_agy_stdout_reader(
                                 });
                             }
                         } else {
+                            if let Some(record) = deferred_record {
+                                let persist_err =
+                                    persist_deferred_follow_up_recovery(&ctx.recovery_path, &record)
+                                        .err()
+                                        .map(|e| e.to_string());
+                                ctx.state.write().await.is_busy = persist_err.is_some();
+                                let _ = ctx.raw_events_tx.send(RawHarnessEmit {
+                                    project_id: ctx.project_id.clone(),
+                                    thread_id: thread_id.clone(),
+                                    worker_id: ctx.worker_id.clone(),
+                                    harness_kind: HarnessKind::Agy,
+                                    event_type: "anvil_follow_up_deferred_drain".to_string(),
+                                    summary: format!(
+                                        "deferred {} queued follow_up(s) during admission drain/pause",
+                                        record.queued_messages.len()
+                                    ),
+                                    raw_json: json!({
+                                        "type": "anvil_follow_up_deferred_drain",
+                                        "harness": "agy",
+                                        "recovery_path": ctx.recovery_path.display().to_string(),
+                                        "persist_error": persist_err,
+                                        "record": record,
+                                    })
+                                    .to_string(),
+                                });
+                                let _ = ctx.events_tx.send(CanonicalThreadEvent::QueueUpdated {
+                                    project_id: ctx.project_id.clone(),
+                                    thread_id: thread_id.clone(),
+                                    steering_count: 0,
+                                    follow_up_count: remaining_count,
+                                });
+                            }
                             let _ = ctx.events_tx.send(CanonicalThreadEvent::AgentSettled {
                                 project_id: ctx.project_id.clone(),
                                 thread_id: thread_id.clone(),
@@ -2257,5 +2451,165 @@ mod tests {
             "total_tokens": 18563
         });
         assert_eq!(parse_agy_usage_object(&no_cache), Some((18_365, 198, 0)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wi68_t14_agy_queued_follow_up_cannot_start_during_drain_and_persists_recovery_record()
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "anvil-wi68-t14-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let ws = tmp.join("ws");
+        let contracts = tmp.join("contracts");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&contracts).unwrap();
+
+        let turns_log = tmp.join("received_turns.log");
+        let release_turn1 = tmp.join("release_turn1");
+        let mock_bin = tmp.join("mock-agy.sh");
+        let script = format!(
+            "#!/usr/bin/env bash\n\
+             set -euo pipefail\n\
+             turn=0\n\
+             while IFS= read -r line; do\n\
+               turn=$((turn + 1))\n\
+               printf '%s\\n' \"$line\" >> {log_path:?}\n\
+               if [ \"$turn\" -eq 1 ]; then\n\
+                 printf '{{\"event\":\"init\",\"conversation_id\":\"conv-t14\",\"init\":{{\"model\":\"gemini-4-neon-high\"}}}}\\n'\n\
+                 while [ ! -f {rel_path:?} ]; do sleep 0.02; done\n\
+                 printf '{{\"event\":\"result\",\"conversation_id\":\"conv-t14\",\"result\":\"turn 1 done\",\"is_error\":false}}\\n'\n\
+               else\n\
+                 printf '{{\"event\":\"result\",\"conversation_id\":\"conv-t14\",\"result\":\"turn 2 ran unexpectedly\",\"is_error\":false}}\\n'\n\
+               fi\n\
+             done\n",
+            log_path = turns_log.to_string_lossy(),
+            rel_path = release_turn1.to_string_lossy(),
+        );
+        std::fs::write(&mock_bin, script).unwrap();
+        let mut perms = std::fs::metadata(&mock_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&mock_bin, perms).unwrap();
+
+        let reg = crate::registry::WorkerRegistry::new(tmp.join("scratch"));
+        let adapter = Arc::new(AgyLocalAdapter::new(contracts).with_agy_binary(mock_bin));
+        reg.register(adapter.clone()).await;
+
+        let mut canonical_rx = adapter.subscribe();
+        let mut raw_rx = adapter.subscribe_raw();
+
+        let pid = ProjectId::new("t14-proj");
+        let binding = WorkspaceBinding::local(ws.to_string_lossy().to_string());
+        let _tracked = reg
+            .ensure_managed_thread(&pid, &binding, HarnessKind::Agy, "gemini-4-neon-high")
+            .await
+            .expect("start mock agy thread");
+
+        // 1. Start turn 1 and queue a follow-up turn BEFORE self-update drain starts.
+        assert_eq!(
+            reg.dispatch(&pid, &WorkerId::local(), HarnessKind::Agy, DispatchMode::Prompt, "first turn")
+                .await
+                .unwrap(),
+            "started"
+        );
+        assert_eq!(
+            reg.dispatch(
+                &pid,
+                &WorkerId::local(),
+                HarnessKind::Agy,
+                DispatchMode::FollowUp,
+                "queued follow-up turn during drain",
+            )
+            .await
+            .unwrap(),
+            "queued_follow_up"
+        );
+        let snap_before = adapter.thread_snapshot(&pid).await.unwrap().unwrap();
+        assert!(snap_before.is_busy);
+        assert_eq!(snap_before.pending_follow_up, 1);
+
+        // 2. Arm self-update drain gate; direct Steer on Agy must also be refused during drain.
+        let drain_guard = reg.enter_draining_for_update();
+        assert!(
+            reg.dispatch(&pid, &WorkerId::local(), HarnessKind::Agy, DispatchMode::Steer, "steer")
+                .await
+                .is_err(),
+            "T14: Agy Steer must not queue/launch a turn during drain"
+        );
+
+        // 3. Let turn 1 complete while drain is active.
+        std::fs::write(&release_turn1, "go").unwrap();
+
+        // Wait for AgentSettled { aborted: false } while drain is still active.
+        let mut saw_settled = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(200), canonical_rx.recv()).await {
+                Ok(Ok(CanonicalThreadEvent::AgentSettled {
+                    project_id,
+                    aborted: false,
+                    ..
+                })) if project_id == pid => {
+                    saw_settled = true;
+                    break;
+                }
+                Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                _ => break,
+            }
+        }
+        assert!(saw_settled, "T14: turn 1 must settle cleanly during drain");
+
+        // Brief pause to confirm no queued follow-up is sent to stdin behind the scenes.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let logged_lines: Vec<String> = std::fs::read_to_string(&turns_log)
+            .unwrap_or_default()
+            .lines()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            logged_lines.len(),
+            1,
+            "T14: queued follow-up MUST NOT be sent to agy stdin during drain; log={logged_lines:?}"
+        );
+
+        // Thread settled to idle while preserving pending_follow_up count (never dropped silently).
+        let snap_after = adapter.thread_snapshot(&pid).await.unwrap().unwrap();
+        assert!(!snap_after.is_busy, "T14: builder must settle to idle during drain");
+        assert_eq!(
+            snap_after.pending_follow_up, 1,
+            "T14: queued follow-up must not vanish from pending queue"
+        );
+
+        // Durable recovery record MUST exist on disk with exact queued message and drain reason!
+        let rec = adapter
+            .read_deferred_follow_up_recovery(&pid)
+            .expect("T14: deferred follow-up recovery record must be persisted on disk");
+        assert_eq!(rec.project_id, "t14-proj");
+        assert_eq!(rec.harness_kind, "agy");
+        assert_eq!(
+            rec.queued_messages,
+            vec!["queued follow-up turn during drain".to_string()]
+        );
+        assert!(rec.reason.contains("draining"));
+
+        // Raw harness event stream also recorded `anvil_follow_up_deferred_drain`.
+        let mut saw_raw_deferred = false;
+        while let Ok(ev) = raw_rx.try_recv() {
+            if ev.event_type == "anvil_follow_up_deferred_drain" {
+                saw_raw_deferred = true;
+                break;
+            }
+        }
+        assert!(
+            saw_raw_deferred,
+            "T14: raw harness event stream must record anvil_follow_up_deferred_drain"
+        );
+
+        drop(drain_guard);
+        adapter.shutdown_project(&pid).await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -1592,6 +1592,10 @@ pub enum LeaseState {
     Active,
     Negotiating,
     WaitingForUser,
+    /// Open ownership fence retained when worker cancellation/termination could not yet be
+    /// confirmed (e.g., disconnected remote worker or reap failure). Prevents duplicate dispatch
+    /// or work reassignment until termination is confirmed or ownership is reconciled (`wi-68` / H6).
+    Fenced,
     Settled,
     Released,
 }
@@ -1602,6 +1606,7 @@ impl LeaseState {
             Self::Active => "active",
             Self::Negotiating => "negotiating",
             Self::WaitingForUser => "waiting_for_user",
+            Self::Fenced => "fenced",
             Self::Settled => "settled",
             Self::Released => "released",
         }
@@ -1612,20 +1617,29 @@ impl LeaseState {
             "active" => Some(Self::Active),
             "negotiating" => Some(Self::Negotiating),
             "waiting_for_user" | "waiting" => Some(Self::WaitingForUser),
+            "fenced" | "interrupted_fenced" | "termination_pending" => Some(Self::Fenced),
             "settled" => Some(Self::Settled),
             "released" => Some(Self::Released),
             _ => None,
         }
     }
 
-    /// True while a lease is still open on the floor (`Active`, `Negotiating`, or `WaitingForUser`).
+    /// True while a lease is still open on the floor (`Active`, `Negotiating`, `WaitingForUser`, or `Fenced`).
     pub fn is_open(&self) -> bool {
-        matches!(self, Self::Active | Self::Negotiating | Self::WaitingForUser)
+        matches!(
+            self,
+            Self::Active | Self::Negotiating | Self::WaitingForUser | Self::Fenced
+        )
+    }
+
+    /// True when this lease holds an unconfirmed-termination ownership fence (`wi-68` / H6).
+    pub fn is_fenced(&self) -> bool {
+        matches!(self, Self::Fenced)
     }
 
     /// True when automated background ticks/checkpoints must NOT auto-dispatch work.
     pub fn blocks_auto_dispatch(&self) -> bool {
-        matches!(self, Self::WaitingForUser)
+        matches!(self, Self::WaitingForUser | Self::Fenced)
     }
 }
 

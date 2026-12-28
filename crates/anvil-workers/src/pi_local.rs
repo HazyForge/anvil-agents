@@ -152,16 +152,19 @@ impl ManagedPiProcess {
         matches!(child.try_wait(), Ok(None))
     }
 
-    async fn shutdown(&self) {
+    async fn shutdown(&self) -> Result<()> {
         self.reader_task.abort();
         if let Some(t) = &self.stderr_task {
             t.abort();
         }
-        if let Some(pid) = self.pgid {
-            anvil_cli_runtime::kill_process_group(pid);
-        }
         let mut child = self.child.lock().await;
-        let _ = child.kill().await;
+        anvil_cli_runtime::kill_and_confirm_process_group(
+            &mut child,
+            self.pgid,
+            Duration::from_secs(5),
+        )
+        .await
+        .map_err(WorkerError::Process)
     }
 }
 
@@ -688,7 +691,7 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
                     desired_scope.access.as_str(),
                 )));
             }
-            existing.shutdown().await;
+            existing.shutdown().await?;
             self.processes.write().await.remove(project_id);
         }
 
@@ -928,7 +931,7 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
             }
             Err(err) => {
                 warn!(project = %project_id, "pi RPC get_state failed on startup: {err}");
-                proc_handle.shutdown().await;
+                let _ = proc_handle.shutdown().await;
                 return Err(err);
             }
         }
@@ -1149,15 +1152,22 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
     async fn abort(&self, project_id: &ProjectId) -> Result<()> {
         let proc_handle = self
             .processes
-            .write()
+            .read()
             .await
-            .remove(project_id)
+            .get(project_id)
+            .cloned()
             .ok_or_else(|| WorkerError::ThreadNotRunning(project_id.to_string()))?;
         let _ = tokio::time::timeout(
             Duration::from_millis(500),
             proc_handle.send_rpc(json!({"type": "abort"})),
         )
         .await;
+        if let Err(err) = proc_handle.shutdown().await {
+            let mut st = proc_handle.state.write().await;
+            st.push_note(format!("pi abort termination unconfirmed: {err}"));
+            return Err(err);
+        }
+        self.processes.write().await.remove(project_id);
         let (thread_id, last_text) = {
             let mut st = proc_handle.state.write().await;
             st.is_busy = false;
@@ -1165,7 +1175,6 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
             st.push_note("aborted by operator/feeder".to_string());
             (st.thread_id.clone(), st.last_assistant_text.clone())
         };
-        proc_handle.shutdown().await;
         let _ = self.raw_events_tx.send(RawHarnessEmit {
             project_id: project_id.clone(),
             thread_id: thread_id.clone(),
@@ -1248,7 +1257,14 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
     }
 
     async fn shutdown_project(&self, project_id: &ProjectId) -> Result<()> {
-        if let Some(proc_handle) = self.processes.write().await.remove(project_id) {
+        let proc_handle = self.processes.read().await.get(project_id).cloned();
+        if let Some(proc_handle) = proc_handle {
+            if let Err(err) = proc_handle.shutdown().await {
+                let mut st = proc_handle.state.write().await;
+                st.push_note(format!("pi shutdown termination unconfirmed: {err}"));
+                return Err(err);
+            }
+            self.processes.write().await.remove(project_id);
             let (was_busy, thread_id, last_text) = {
                 let mut st = proc_handle.state.write().await;
                 let b = st.is_busy;
@@ -1256,7 +1272,6 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
                 st.active_tool = None;
                 (b, st.thread_id.clone(), st.last_assistant_text.clone())
             };
-            proc_handle.shutdown().await;
             if was_busy {
                 let _ = self.events_tx.send(CanonicalThreadEvent::AgentSettled {
                     project_id: project_id.clone(),

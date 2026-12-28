@@ -426,6 +426,29 @@ async fn wait_peer_adapter(leader: &RunningDaemon, peer_id: &str) {
     panic!("remote adapter for `{peer_id}` did not connect");
 }
 
+// A restarting follower can have the same persisted cursor before its first heartbeat.
+// Wait for it to learn the current leader and term before forcing another election.
+async fn wait_for_rejoined_follower(leader: &RunningDaemon, follower: &RunningDaemon) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let head = leader.runtime.head_cursor();
+        if leader.runtime.is_writable_leader()
+            && head.seq > 0
+            && head == follower.runtime.head_cursor()
+            && matches!(
+                follower.runtime.leadership().role(),
+                anvil_protocol::NodeRole::Follower { term, leader_id, .. }
+                    if term == leader.runtime.leadership().current_term()
+                        && leader_id == leader.runtime.identity().node_id
+            )
+        {
+            return;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "follower failed to rejoin current term");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+}
+
 async fn wait_cursors_converged(a: &RunningDaemon, b: &RunningDaemon) {
     let dl = tokio::time::Instant::now() + Duration::from_secs(15);
     while tokio::time::Instant::now() < dl {
@@ -1526,7 +1549,7 @@ async fn aa017_10_repeated_leadership_changes() {
     let control_ws = root.join("control-ws");
     let (_ctrl_pid, ctrl_wi) = seed_control_project(&ubuntu1, &control_ws, "ubuntu-wsl").await;
     let t1 = ubuntu1.runtime.leadership().current_term();
-    wait_cursors_converged(&ubuntu1, &arch1).await;
+    wait_for_rejoined_follower(&ubuntu1, &arch1).await;
 
     // Transition 1: Ubuntu -> Arch
     ubuntu1.shutdown().await;
@@ -1545,7 +1568,7 @@ async fn aa017_10_repeated_leadership_changes() {
     ))
     .await
     .unwrap();
-    wait_cursors_converged(&arch1, &ubuntu2).await;
+    wait_for_rejoined_follower(&arch1, &ubuntu2).await;
 
     arch1.shutdown().await;
     wait_leader(&ubuntu2, 6).await;
@@ -1563,7 +1586,7 @@ async fn aa017_10_repeated_leadership_changes() {
     ))
     .await
     .unwrap();
-    wait_cursors_converged(&ubuntu2, &arch2).await;
+    wait_for_rejoined_follower(&ubuntu2, &arch2).await;
 
     ubuntu2.shutdown().await;
     wait_leader(&arch2, 6).await;

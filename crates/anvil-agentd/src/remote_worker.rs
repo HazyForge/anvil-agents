@@ -476,16 +476,15 @@ pub async fn execute_peer_worker_rpc(
         PeerWorkerRpcRequest::Abort {
             harness,
             project_id,
-        } => match workers.abort(&project_id, &local_wid, harness).await {
-            Ok(()) => {
+        } => {
+            let outcome = workers.abort_confirmed(&project_id, &local_wid, harness).await;
+            if outcome.confirmed {
                 clear_local_thread_busy(runtime, &project_id, &self_wid, harness).await;
                 PeerWorkerRpcResponse::ok_val(true)
+            } else {
+                PeerWorkerRpcResponse::err(outcome.error.unwrap_or_else(|| "abort unconfirmed".into()))
             }
-            Err(e) => {
-                clear_local_thread_busy(runtime, &project_id, &self_wid, harness).await;
-                PeerWorkerRpcResponse::err(e.to_string())
-            }
-        },
+        }
         PeerWorkerRpcRequest::ClearQueue {
             harness,
             project_id,
@@ -528,16 +527,15 @@ pub async fn execute_peer_worker_rpc(
         PeerWorkerRpcRequest::ShutdownProject {
             harness,
             project_id,
-        } => match workers.adapter_for(&local_wid, harness).await {
-            Ok(adapter) => match adapter.shutdown_project(&project_id).await {
-                Ok(()) => {
-                    clear_local_thread_busy(runtime, &project_id, &self_wid, harness).await;
-                    PeerWorkerRpcResponse::ok_val(true)
-                }
-                Err(e) => PeerWorkerRpcResponse::err(e.to_string()),
-            },
-            Err(e) => PeerWorkerRpcResponse::err(e.to_string()),
-        },
+        } => {
+            let outcome = workers.shutdown_for_project_confirmed(&project_id, &local_wid, harness).await;
+            if outcome.confirmed {
+                clear_local_thread_busy(runtime, &project_id, &self_wid, harness).await;
+                PeerWorkerRpcResponse::ok_val(true)
+            } else {
+                PeerWorkerRpcResponse::err(outcome.error.unwrap_or_else(|| "shutdown unconfirmed".into()))
+            }
+        }
         PeerWorkerRpcRequest::ListRunningProcesses => {
             let mut snaps = workers.list_local_active_snapshots().await;
             for snap in &mut snaps {
@@ -1152,13 +1150,11 @@ impl WorkerHarnessAdapter for RemotePeerWorkerAdapter {
     }
 
     async fn abort(&self, project_id: &ProjectId) -> WorkerResult<()> {
-        let _: bool = self
-            .call_rpc(PeerWorkerRpcRequest::Abort {
-                harness: self.harness_kind,
-                project_id: project_id.clone(),
-            })
-            .await?;
-        Ok(())
+        let confirmed: bool = self.call_rpc(PeerWorkerRpcRequest::Abort {
+            harness: self.harness_kind,
+            project_id: project_id.clone(),
+        }).await?;
+        confirmed.then_some(()).ok_or_else(|| WorkerError::Process("remote abort unconfirmed".into()))
     }
 
     async fn clear_queue(&self, project_id: &ProjectId) -> WorkerResult<()> {
@@ -1191,13 +1187,13 @@ impl WorkerHarnessAdapter for RemotePeerWorkerAdapter {
     }
 
     async fn shutdown_project(&self, project_id: &ProjectId) -> WorkerResult<()> {
-        let _: bool = self
+        let confirmed: bool = self
             .call_rpc(PeerWorkerRpcRequest::ShutdownProject {
                 harness: self.harness_kind,
                 project_id: project_id.clone(),
             })
             .await?;
-        Ok(())
+        confirmed.then_some(()).ok_or_else(|| WorkerError::Process("remote shutdown unconfirmed".into()))
     }
 }
 

@@ -188,6 +188,7 @@ impl ProjectArtifactProducerPort for RuntimeProjectArtifactProducerBridge {
             ));
         }
 
+        let admission = self.runtime.admit_agent_hall()?;
         if !is_sync {
             self.check_async_budget(&req.project_id)?;
             let runtime = self.runtime.clone();
@@ -214,6 +215,7 @@ impl ProjectArtifactProducerPort for RuntimeProjectArtifactProducerBridge {
 
             let runtime_track = self.runtime.clone();
             runtime_track.spawn_tracked_agent_hall_task(async move {
+                let _admission = admission;
                 let outcome = run_artifact_producer_once(
                     runtime.clone(),
                     building_models,

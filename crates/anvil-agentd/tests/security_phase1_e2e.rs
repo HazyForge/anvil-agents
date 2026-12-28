@@ -2299,31 +2299,33 @@ async fn wi67_t02_forwarded_resume_from_checkpoint_rejected_with_conflict_under_
     let leader = DaemonServer::start(cfg_leader).await.unwrap();
     let follower = DaemonServer::start(cfg_follower).await.unwrap();
 
-    // Wait until a leader is elected and follower discovers it.
-    let mut leader_ref = &leader;
-    let mut follower_ref = &follower;
-    let mut follower_base = addr_follower.clone();
-    for _ in 0..80 {
-        if leader.runtime.leadership().is_writable_leader()
-            && !follower.runtime.leadership().is_leader()
-            && follower.runtime.leadership().leader_addr().is_some()
-        {
-            leader_ref = &leader;
-            follower_ref = &follower;
-            follower_base = addr_follower.clone();
-            break;
-        }
-        if follower.runtime.leadership().is_writable_leader()
-            && !leader.runtime.leadership().is_leader()
-            && leader.runtime.leadership().leader_addr().is_some()
-        {
-            leader_ref = &follower;
-            follower_ref = &leader;
-            follower_base = addr_leader.clone();
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    // A cold cluster can take the full election timeout (5s) before either peer
+    // becomes writable. Never fall back to guessing the leader from startup order.
+    let (leader_ref, follower_ref, follower_base) = tokio::time::timeout(
+        Duration::from_secs(15),
+        async {
+            loop {
+                for (candidate, peer, base) in [
+                    (&leader, &follower, &addr_follower),
+                    (&follower, &leader, &addr_leader),
+                ] {
+                    if candidate.runtime.is_writable_leader()
+                        && matches!(
+                            peer.runtime.leadership().role(),
+                            anvil_protocol::NodeRole::Follower { term, leader_id, leader_addr: Some(_), .. }
+                                if term == candidate.runtime.leadership().current_term()
+                                    && leader_id == candidate.runtime.identity().node_id
+                        )
+                    {
+                        return (candidate, peer, base.clone());
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        },
+    )
+    .await
+    .expect("cluster must converge before exercising forwarded resume");
     assert!(leader_ref.runtime.leadership().is_writable_leader());
     assert!(!follower_ref.runtime.leadership().is_leader());
 

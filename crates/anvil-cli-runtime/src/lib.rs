@@ -32,7 +32,10 @@ pub use exhaustion::{
     list_exhausted_provider_pools_at, record_builder_quota_signal,
     record_provider_quota_exhausted, record_provider_quota_exhausted_at,
 };
-pub use process_group::{ProcessGroupKillGuard, configure_process_group, kill_process_group};
+pub use process_group::{
+    ProcessGroupKillGuard, configure_process_group, is_process_group_alive,
+    kill_and_confirm_process_group, kill_process_group,
+};
 pub use secrets::{
     default_secrets_env_path, parse_env_file_value, read_secret_or_env,
     read_secret_or_env_with_path,

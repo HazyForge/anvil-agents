@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anvil_projects::{
-    ComposableContext, LeaseAccess, LeaseState, Project, ProjectId, ProjectRegistry,
+    ComposableContext, LeaseAccess, Project, ProjectId, ProjectRegistry,
     ProjectSignalPacket, ProjectSignalSourceKind, StackLease,
 };
 use anvil_tools::{ContextKind, ContextResponsibility, ContextScope};
@@ -137,10 +137,7 @@ fn canonicalize_lossy(path: &Path) -> String {
 fn open_leased_paths(leases: &[StackLease], workspace_path: &str) -> HashSet<String> {
     let mut set = HashSet::new();
     for lease in leases {
-        if !matches!(
-            lease.state,
-            LeaseState::Active | LeaseState::Negotiating | LeaseState::WaitingForUser
-        ) {
+        if !lease.state.is_open() {
             continue;
         }
         if let Some(ref wt) = lease.worktree_path {
@@ -299,13 +296,9 @@ pub async fn sweep_project_worktrees(
     let hygiene_law_active = project_has_worktree_hygiene_law(contexts, project);
     let leases = registry.list_leases(&project.id, 64).await.unwrap_or_default();
     let leased_paths = open_leased_paths(&leases, ws_path);
-    let has_active_rw = leases.iter().any(|l| {
-        l.access == LeaseAccess::ReadWrite
-            && matches!(
-                l.state,
-                LeaseState::Active | LeaseState::Negotiating | LeaseState::WaitingForUser
-            )
-    });
+    let has_active_rw = leases
+        .iter()
+        .any(|l| l.access == LeaseAccess::ReadWrite && l.state.is_open());
 
     let mut worktrees = inspect_local_worktrees(ws_path, binding.default_branch.as_deref())
         .await

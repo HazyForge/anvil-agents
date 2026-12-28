@@ -21,6 +21,10 @@ use crate::claude_sessions::{default_claude_projects_root, discover_claude_exter
 use crate::error::{Result, WorkerError};
 use crate::pi_sessions::truncate_line;
 use crate::ports::WorkerHarnessAdapter;
+use crate::registry::{
+    AdmittedWorkloadCategory, DeferredFollowUpRecoveryRecord, WorkloadAdmissionHandle,
+    persist_deferred_follow_up_recovery,
+};
 use crate::runtime::{
     HarnessCapabilities, ManagedRuntimeState, run_ephemeral_streaming_process,
 };
@@ -75,16 +79,19 @@ impl ManagedClaudeProcess {
         matches!(child.try_wait(), Ok(None))
     }
 
-    async fn shutdown(&self) {
+    async fn shutdown(&self) -> Result<()> {
         self.reader_task.abort();
         if let Some(t) = &self.stderr_task {
             t.abort();
         }
-        if let Some(pid) = self.pgid {
-            anvil_cli_runtime::kill_process_group(pid);
-        }
         let mut child = self.child.lock().await;
-        let _ = child.kill().await;
+        anvil_cli_runtime::kill_and_confirm_process_group(
+            &mut child,
+            self.pgid,
+            Duration::from_secs(5),
+        )
+        .await
+        .map_err(WorkerError::Process)
     }
 }
 
@@ -150,6 +157,7 @@ pub struct ClaudeLocalAdapter {
     processes: RwLock<HashMap<ProjectId, Arc<ManagedClaudeProcess>>>,
     launch_scopes: RwLock<HashMap<ProjectId, BuilderLaunchScope>>,
     last_session_ids: Arc<RwLock<HashMap<ProjectId, (String, String)>>>,
+    admission: Arc<std::sync::RwLock<Option<WorkloadAdmissionHandle>>>,
     ephemeral_min_timeout_secs: u64,
 }
 
@@ -173,8 +181,15 @@ impl ClaudeLocalAdapter {
             processes: RwLock::new(HashMap::new()),
             launch_scopes: RwLock::new(HashMap::new()),
             last_session_ids: Arc::new(RwLock::new(HashMap::new())),
+            admission: Arc::new(std::sync::RwLock::new(None)),
             ephemeral_min_timeout_secs: 30,
         }
+    }
+
+    pub fn deferred_follow_up_recovery_path(&self, project_id: &ProjectId) -> PathBuf {
+        self.managed_contracts_root
+            .join(project_id.as_str())
+            .join("deferred-follow-ups.json")
     }
 
     pub fn with_claude_binary(mut self, path: impl Into<PathBuf>) -> Self {
@@ -244,6 +259,10 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
             default_model: DEFAULT_CLAUDE_MODEL.to_string(),
             persist_external_sessions: None,
         }
+    }
+
+    fn attach_admission_handle(&self, handle: WorkloadAdmissionHandle) {
+        *self.admission.write().unwrap_or_else(|e| e.into_inner()) = Some(handle);
     }
 
     fn subscribe(&self) -> broadcast::Receiver<CanonicalThreadEvent> {
@@ -625,7 +644,7 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
                 allow_session_resume = false;
                 self.last_session_ids.write().await.remove(project_id);
             }
-            existing.shutdown().await;
+            existing.shutdown().await?;
             self.processes.write().await.remove(project_id);
         }
 
@@ -841,6 +860,7 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
         });
 
         let contract_path = self.project_contract_path(project_id);
+        let recovery_path = self.deferred_follow_up_recovery_path(project_id);
         let reader_task = spawn_claude_stdout_reader(
             ClaudeReaderCtx {
                 project_id: project_id.clone(),
@@ -853,6 +873,8 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
                 aborted_flag: Arc::clone(&aborted_flag),
                 last_session_ids: Arc::clone(&self.last_session_ids),
                 contract_path,
+                recovery_path,
+                admission: Arc::clone(&self.admission),
                 events_tx: self.events_tx.clone(),
                 raw_events_tx: self.raw_events_tx.clone(),
             },
@@ -1144,9 +1166,10 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
     async fn abort(&self, project_id: &ProjectId) -> Result<()> {
         let proc_handle = self
             .processes
-            .write()
+            .read()
             .await
-            .remove(project_id)
+            .get(project_id)
+            .cloned()
             .ok_or_else(|| WorkerError::ThreadNotRunning(project_id.to_string()))?;
 
         let req_id = format!(
@@ -1154,6 +1177,23 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
             proc_handle.req_seq.fetch_add(1, Ordering::SeqCst) + 1
         );
         proc_handle.aborted_flag.store(true, Ordering::SeqCst);
+
+        let _ = tokio::time::timeout(
+            Duration::from_millis(500),
+            proc_handle.write_json_line(&json!({
+                "type": "control_request",
+                "request_id": req_id,
+                "request": { "subtype": "interrupt" }
+            })),
+        )
+        .await;
+        if let Err(err) = proc_handle.shutdown().await {
+            let mut st = proc_handle.state.write().await;
+            st.push_note(format!("claude abort termination unconfirmed: {err}"));
+            return Err(err);
+        }
+
+        self.processes.write().await.remove(project_id);
         let (thread_id, last_text) = {
             let mut st = proc_handle.state.write().await;
             st.queued_follow_ups.clear();
@@ -1166,17 +1206,6 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
             st.push_note("aborted by operator/feeder".to_string());
             (st.thread_id.clone(), st.last_assistant_text.clone())
         };
-
-        let _ = tokio::time::timeout(
-            Duration::from_millis(500),
-            proc_handle.write_json_line(&json!({
-                "type": "control_request",
-                "request_id": req_id,
-                "request": { "subtype": "interrupt" }
-            })),
-        )
-        .await;
-        proc_handle.shutdown().await;
 
         let _ = self.raw_events_tx.send(RawHarnessEmit {
             project_id: project_id.clone(),
@@ -1264,7 +1293,14 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
     }
 
     async fn shutdown_project(&self, project_id: &ProjectId) -> Result<()> {
-        if let Some(proc_handle) = self.processes.write().await.remove(project_id) {
+        let proc_handle = self.processes.read().await.get(project_id).cloned();
+        if let Some(proc_handle) = proc_handle {
+            if let Err(err) = proc_handle.shutdown().await {
+                let mut st = proc_handle.state.write().await;
+                st.push_note(format!("claude shutdown termination unconfirmed: {err}"));
+                return Err(err);
+            }
+            self.processes.write().await.remove(project_id);
             let (was_busy, thread_id, last_text) = {
                 let mut st = proc_handle.state.write().await;
                 let b = st.is_busy;
@@ -1274,7 +1310,6 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
                 st.provider_backoff = None;
                 (b, st.thread_id.clone(), st.last_assistant_text.clone())
             };
-            proc_handle.shutdown().await;
             if was_busy {
                 let _ = self.events_tx.send(CanonicalThreadEvent::AgentSettled {
                     project_id: project_id.clone(),
@@ -1514,6 +1549,8 @@ struct ClaudeReaderCtx {
     aborted_flag: Arc<AtomicBool>,
     last_session_ids: Arc<RwLock<HashMap<ProjectId, (String, String)>>>,
     contract_path: PathBuf,
+    recovery_path: PathBuf,
+    admission: Arc<std::sync::RwLock<Option<WorkloadAdmissionHandle>>>,
     events_tx: broadcast::Sender<CanonicalThreadEvent>,
     raw_events_tx: broadcast::Sender<RawHarnessEmit>,
 }
@@ -1999,7 +2036,19 @@ fn spawn_claude_stdout_reader(
                         ..
                     } => {
                         let explicitly_aborted = ctx.aborted_flag.swap(false, Ordering::SeqCst);
-                        let (next_queued, remaining_count, final_text, was_aborted) = {
+                        let admission_handle = ctx
+                            .admission
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        let (
+                            next_queued,
+                            admitted_guard,
+                            deferred_record,
+                            remaining_count,
+                            final_text,
+                            was_aborted,
+                        ) = {
                             let mut st = ctx.state.write().await;
                             if let Some(txt) = last_assistant_text
                                 && !txt.trim().is_empty()
@@ -2018,17 +2067,72 @@ fn spawn_claude_stdout_reader(
                             st.pending_steering = 0;
                             thread_id = st.thread_id.clone();
 
-                            if !was_aborted
-                                && let Some(next_msg) = st.queued_follow_ups.pop_front()
-                            {
-                                let rem = st.queued_follow_ups.len();
-                                st.pending_follow_up = rem;
-                                st.is_busy = true;
-                                st.push_note(format!(
-                                    "draining queued follow_up ({rem} left): {}",
-                                    truncate_line(&next_msg, 120)
-                                ));
-                                (Some(next_msg), rem, st.last_assistant_text.clone(), false)
+                            if !was_aborted && !st.queued_follow_ups.is_empty() {
+                                let admission_res = if had_pending_steer {
+                                    // Mid-turn cooperative steer already delivered an interrupt for
+                                    // this turn; still respect drain/pause for ordinary follow-ups.
+                                    Ok(None)
+                                } else {
+                                    match admission_handle.as_ref() {
+                                        Some(h) => h
+                                            .try_admit(
+                                                AdmittedWorkloadCategory::QueuedFollowUp,
+                                                true,
+                                            )
+                                            .map(Some),
+                                        None => Ok(None),
+                                    }
+                                };
+                                match admission_res {
+                                    Ok(guard) => {
+                                        let next_msg = st
+                                            .queued_follow_ups
+                                            .pop_front()
+                                            .expect("queued_follow_ups checked non-empty");
+                                        let rem = st.queued_follow_ups.len();
+                                        st.pending_follow_up = rem;
+                                        st.is_busy = true;
+                                        st.push_note(format!(
+                                            "draining queued follow_up ({rem} left): {}",
+                                            truncate_line(&next_msg, 120)
+                                        ));
+                                        (
+                                            Some(next_msg),
+                                            guard,
+                                            None,
+                                            rem,
+                                            st.last_assistant_text.clone(),
+                                            false,
+                                        )
+                                    }
+                                    Err(err) => {
+                                        let queued_messages: Vec<String> =
+                                            st.queued_follow_ups.iter().cloned().collect();
+                                        let rem = queued_messages.len();
+                                        st.is_busy = false;
+                                        st.pending_follow_up = rem;
+                                        st.push_note(format!(
+                                            "deferred {rem} queued follow_up(s) due to admission gate: {err}"
+                                        ));
+                                        let record = DeferredFollowUpRecoveryRecord {
+                                            project_id: ctx.project_id.to_string(),
+                                            thread_id: thread_id.clone(),
+                                            worker_id: ctx.worker_id.to_string(),
+                                            harness_kind: HarnessKind::Claude.as_str().to_string(),
+                                            reason: err.to_string(),
+                                            queued_messages,
+                                            deferred_at: Utc::now(),
+                                        };
+                                        (
+                                            None,
+                                            None,
+                                            Some(record),
+                                            rem,
+                                            st.last_assistant_text.clone(),
+                                            false,
+                                        )
+                                    }
+                                }
                             } else {
                                 st.is_busy = false;
                                 st.pending_follow_up = st.queued_follow_ups.len();
@@ -2037,11 +2141,19 @@ fn spawn_claude_stdout_reader(
                                 } else {
                                     "claude settled (idle)".to_string()
                                 });
-                                (None, 0, st.last_assistant_text.clone(), was_aborted)
+                                (
+                                    None,
+                                    None,
+                                    None,
+                                    st.queued_follow_ups.len(),
+                                    st.last_assistant_text.clone(),
+                                    was_aborted,
+                                )
                             }
                         };
 
                         if let Some(next_msg) = next_queued {
+                            let _admitted_guard = admitted_guard;
                             let _ = ctx.events_tx.send(CanonicalThreadEvent::QueueUpdated {
                                 project_id: ctx.project_id.clone(),
                                 thread_id: thread_id.clone(),
@@ -2073,6 +2185,37 @@ fn spawn_claude_stdout_reader(
                                 });
                             }
                         } else {
+                            if let Some(record) = deferred_record {
+                                let persist_err =
+                                    persist_deferred_follow_up_recovery(&ctx.recovery_path, &record)
+                                        .err()
+                                        .map(|e| e.to_string());
+                                let _ = ctx.raw_events_tx.send(RawHarnessEmit {
+                                    project_id: ctx.project_id.clone(),
+                                    thread_id: thread_id.clone(),
+                                    worker_id: ctx.worker_id.clone(),
+                                    harness_kind: HarnessKind::Claude,
+                                    event_type: "anvil_follow_up_deferred_drain".to_string(),
+                                    summary: format!(
+                                        "deferred {} queued follow_up(s) during admission drain/pause",
+                                        record.queued_messages.len()
+                                    ),
+                                    raw_json: json!({
+                                        "type": "anvil_follow_up_deferred_drain",
+                                        "harness": "claude",
+                                        "recovery_path": ctx.recovery_path.display().to_string(),
+                                        "persist_error": persist_err,
+                                        "record": record,
+                                    })
+                                    .to_string(),
+                                });
+                                let _ = ctx.events_tx.send(CanonicalThreadEvent::QueueUpdated {
+                                    project_id: ctx.project_id.clone(),
+                                    thread_id: thread_id.clone(),
+                                    steering_count: 0,
+                                    follow_up_count: remaining_count,
+                                });
+                            }
                             let _ = ctx.events_tx.send(CanonicalThreadEvent::AgentSettled {
                                 project_id: ctx.project_id.clone(),
                                 thread_id: thread_id.clone(),

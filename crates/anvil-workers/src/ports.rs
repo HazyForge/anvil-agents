@@ -24,6 +24,11 @@ pub trait WorkerHarnessAdapter: Send + Sync {
     /// Declare this harness's exact wire transport, contract-injection strategy, and native vs emulated capabilities.
     fn capabilities(&self) -> HarnessCapabilities;
 
+    /// Attach the owning [`crate::registry::WorkloadAdmissionHandle`] so local adapters with
+    /// internal follow-up queues enforce self-update drain and Global Pause admission policy
+    /// atomically without launching queued turns outside admission (`wi-68` / M2).
+    fn attach_admission_handle(&self, _handle: crate::registry::WorkloadAdmissionHandle) {}
+
     /// Toggle whether Anvil-managed threads are persisted into the harness's external app/CLI
     /// session history (e.g., Codex `thread/start { ephemeral: !persist }`).
     /// Returns `Ok(true)` when supported by this adapter, or `Ok(false)` otherwise.

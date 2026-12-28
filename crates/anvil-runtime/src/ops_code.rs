@@ -386,6 +386,11 @@ impl OpsCodeRunner {
         }
     }
 
+    /// Count of currently running local `run_ops_code` child process groups (`wi-68` / M2).
+    pub fn active_count(&self) -> usize {
+        self.active_pids.lock().map(|m| m.len()).unwrap_or(0)
+    }
+
     /// Validate node-local policy + any attached custom authorizer (`ZITADEL` / RBAC hook).
     pub async fn authorize_request(
         &self,

@@ -81,7 +81,12 @@ pub use pi_sessions::{
     summarize_pi_session_file,
 };
 pub use ports::WorkerHarnessAdapter;
-pub use registry::{REMOTE_SCRATCH_PREFIX, WorkerDrainGuard, WorkerHostEntry, WorkerRegistry};
+pub use registry::{
+    AdmittedWorkloadCategory, AdmittedWorkloadGuard, DeferredFollowUpRecoveryRecord,
+    ProjectShutdownReport, REMOTE_SCRATCH_PREFIX, WorkerDrainGuard, WorkerHostEntry,
+    WorkerRegistry, WorkerTerminationOutcome, WorkloadAdmissionHandle, WorkloadAdmissionKind,
+    persist_deferred_follow_up_recovery, read_deferred_follow_up_recovery,
+};
 pub use runtime::{HarnessCapabilities, ManagedRuntimeState, parse_provider_backoff_stderr_line};
 pub use skills::{
     AvailableSkillInfo, BuilderLaunchScope, MAX_SKILL_VIEW_CHARS, ResolvedSkill, SkillContent,
@@ -105,7 +110,7 @@ pub use workspace::{
     inspect_local_workspace_diff_with_baseline, inspect_local_worktrees,
     parse_git_status_changed_files, remove_local_git_worktree, resolve_cli_binary,
     sanitize_worktree_slug, summarize_touched_areas, validate_git_branch_name,
-    verify_local_workspace,
+    verify_local_checkpoint_ref, verify_local_workspace,
 };
 pub use workspace_sync::{
     AppliedPathArchive, AppliedRepoBundle, ApplyRepoBundleOptions, DEFAULT_MAX_PATH_ARCHIVE_BYTES,

@@ -710,17 +710,20 @@ impl ProjectStore for SqliteProjectStore {
                 .as_acquired()
                 .map(|b| b.path.clone());
             let mut displaced: Vec<StackLease> = Vec::new();
+            let existing_state: Option<String> = tx
+                .query_row(
+                    "SELECT state FROM project_leases WHERE project_id = ?1 AND lease_id = ?2",
+                    params![lease.project_id.as_str(), &lease.lease_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            if existing_state.as_deref() == Some("fenced") && !lease.state.is_fenced() {
+                return Err(ProjectError::InvalidTransition(format!(
+                    "lease '{}' is fenced pending confirmed termination", lease.lease_id
+                )));
+            }
             if lease.state.is_open() {
-                // Never allow re-opening an already-closed lease_id (prevents a stale worker upsert
-                // from displacing a reassigned active lease on the same `(worker_id, harness_kind)`).
-                let existing_state: Option<String> = tx
-                    .query_row(
-                        "SELECT state FROM project_leases WHERE project_id = ?1 AND lease_id = ?2",
-                        params![lease.project_id.as_str(), &lease.lease_id],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(sqlite_err)?;
                 if let Some(ref st) = existing_state
                     && let Some(parsed) = LeaseState::parse_loose(st)
                     && !parsed.is_open()
@@ -734,7 +737,8 @@ impl ProjectStore for SqliteProjectStore {
                 // AA-003 / C4: Transactionally enforce full `StackLease::conflicts_with`
                 // (`claimed_work_ids`, `owned_paths`, whole-repo locks, and canonicalized
                 // `worktree_path`) across all distinct open ReadWrite leases on the same project.
-                if lease.access == crate::types::LeaseAccess::ReadWrite {
+                // A fence protects the worker slot and its claims even against read-only reassignment.
+                {
                     let mut stmt = tx
                         .prepare(
                             "SELECT project_id, lease_id, thread_id, worker_id, harness_kind, stack_revision,
@@ -744,7 +748,7 @@ impl ProjectStore for SqliteProjectStore {
                              FROM project_leases
                              WHERE project_id = ?1
                                AND lease_id != ?2
-                               AND state IN ('active', 'negotiating', 'waiting_for_user')",
+                               AND state IN ('active', 'negotiating', 'waiting_for_user', 'fenced')",
                         )
                         .map_err(sqlite_err)?;
                     let rows = stmt
@@ -755,6 +759,15 @@ impl ProjectStore for SqliteProjectStore {
                         .map_err(sqlite_err)?;
                     for row in rows {
                         let other = row.map_err(sqlite_err)??;
+                        if other.state.is_fenced()
+                            && ((other.worker_id == lease.worker_id && other.harness_kind == lease.harness_kind)
+                                || lease.claimed_work_ids.iter().any(|id| other.claimed_work_ids.contains(id)))
+                        {
+                            return Err(ProjectError::InvalidTransition(format!(
+                                "lease '{}' blocked by fenced lease '{}' awaiting confirmed termination",
+                                lease.lease_id, other.lease_id
+                            )));
+                        }
                         if let Some(conflict) =
                             lease.conflicts_with(&other, default_ws_path.as_deref())
                         {
@@ -900,6 +913,30 @@ impl ProjectStore for SqliteProjectStore {
         .await
     }
 
+    /// Close only the exact open ownership that was confirmed stopped, including a prior fence.
+    async fn release_terminated_lease(&self, lease: &StackLease) -> Result<()> {
+        let lease = lease.clone();
+        self.with_conn(move |conn| {
+            let changed = conn.execute(
+                "UPDATE project_leases SET state = 'released', note = ?6, updated_at = ?7
+                 WHERE project_id = ?1 AND lease_id = ?2 AND worker_id = ?3 AND harness_kind = ?4
+                   AND thread_id = ?5 AND claimed_work_ids_json = ?8
+                   AND state IN ('active', 'negotiating', 'waiting_for_user', 'fenced')",
+                params![
+                    lease.project_id.as_str(), &lease.lease_id, lease.worker_id.as_str(),
+                    lease.harness_kind.as_str(), &lease.thread_id, &lease.note,
+                    format_ts(&lease.updated_at), serde_json::to_string(&lease.claimed_work_ids)?,
+                ],
+            ).map_err(sqlite_err)?;
+            if changed != 1 {
+                return Err(ProjectError::InvalidTransition(format!(
+                    "owner or claims changed before release of lease '{}'", lease.lease_id
+                )));
+            }
+            Ok(())
+        }).await
+    }
+
     async fn upsert_lease_replicated(&self, lease: &StackLease) -> Result<()> {
         let lease = lease.clone();
         self.with_conn(move |conn| {
@@ -1016,7 +1053,7 @@ impl ProjectStore for SqliteProjectStore {
                             role, owned_paths_json, worktree_path, access, skills_json, context_policy,
                             created_at, updated_at
                      FROM project_leases
-                     WHERE project_id = ?1 AND state IN ('active', 'negotiating', 'waiting_for_user')
+                     WHERE project_id = ?1 AND state IN ('active', 'negotiating', 'waiting_for_user', 'fenced')
                      ORDER BY updated_at DESC",
                 )
                 .map_err(sqlite_err)?;
@@ -1696,7 +1733,7 @@ impl ProjectStore for SqliteProjectStore {
             let mut deleted = tx
                 .execute(
                     "DELETE FROM project_leases
-                     WHERE state NOT IN ('active', 'negotiating', 'waiting_for_user')
+                     WHERE state NOT IN ('active', 'negotiating', 'waiting_for_user', 'fenced')
                        AND updated_at < ?1",
                     params![&cutoff],
                 )
@@ -1705,7 +1742,7 @@ impl ProjectStore for SqliteProjectStore {
                 let mut stmt = tx
                     .prepare(
                         "SELECT DISTINCT project_id FROM project_leases
-                         WHERE state NOT IN ('active', 'negotiating', 'waiting_for_user')",
+                         WHERE state NOT IN ('active', 'negotiating', 'waiting_for_user', 'fenced')",
                     )
                     .map_err(sqlite_err)?;
                 let rows = stmt
@@ -1722,11 +1759,11 @@ impl ProjectStore for SqliteProjectStore {
                     .execute(
                         "DELETE FROM project_leases
                          WHERE project_id = ?1
-                           AND state NOT IN ('active', 'negotiating', 'waiting_for_user')
+                           AND state NOT IN ('active', 'negotiating', 'waiting_for_user', 'fenced')
                            AND lease_id NOT IN (
                                SELECT lease_id FROM project_leases
                                WHERE project_id = ?1
-                                 AND state NOT IN ('active', 'negotiating', 'waiting_for_user')
+                                 AND state NOT IN ('active', 'negotiating', 'waiting_for_user', 'fenced')
                                ORDER BY updated_at DESC
                                LIMIT ?2
                            )",
@@ -2159,7 +2196,7 @@ impl ProjectStore for SqliteProjectStore {
                     ))
                 })?;
 
-            if !lease.state.is_open() {
+            if !lease.state.is_open() || lease.state.is_fenced() {
                 return Err(ProjectError::InvalidTransition(format!(
                     "lease '{}' is no longer open (state={})",
                     lease.lease_id,
@@ -2199,7 +2236,7 @@ impl ProjectStore for SqliteProjectStore {
                          FROM project_leases
                          WHERE project_id = ?1
                            AND lease_id != ?2
-                           AND state IN ('active', 'negotiating', 'waiting_for_user')",
+                           AND state IN ('active', 'negotiating', 'waiting_for_user', 'fenced')",
                     )
                     .map_err(sqlite_err)?;
                 let other_rows = other_stmt

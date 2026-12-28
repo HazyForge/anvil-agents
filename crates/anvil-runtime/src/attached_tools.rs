@@ -2544,6 +2544,9 @@ struct BusyBuilderState {
     active_tool: Option<String>,
     baseline_assistant_text: Option<String>,
     checkpoint_id: Option<String>,
+    checkpoint_validated: bool,
+    checkpoint_error: Option<String>,
+    abort_error: Option<String>,
     notified: bool,
     do_not_interrupt_reason: Option<String>,
 }
@@ -2705,15 +2708,26 @@ async fn execute_self_update_from_source(
                 .unwrap_or(DEFAULT_DRAIN_TIMEOUT_SECS)
                 .min(MAX_DRAIN_TIMEOUT_SECS);
             let interrupt_if_safe = args["interrupt_if_safe"].as_bool().unwrap_or(false);
+            let teardown_timeout_secs = config
+                .get("interrupt_teardown_timeout_secs")
+                .and_then(Value::as_u64)
+                .unwrap_or(8);
+            let poll_interval_ms = config
+                .get("drain_poll_interval_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(1500)
+                .clamp(20, 5000);
 
             let drain_guard = DrainGuard::arm(runtime.clone());
-            let drain_res = coordinate_cooperative_drain(
+            let drain_res = coordinate_cooperative_drain_with_options(
                 runtime,
                 ".prev rollback",
                 &reason,
                 notify_active,
                 drain_timeout,
                 interrupt_if_safe,
+                teardown_timeout_secs,
+                Duration::from_millis(poll_interval_ms),
             )
             .await;
             let interrupted_checkpoints = match drain_res {
@@ -2723,14 +2737,37 @@ async fn execute_self_update_from_source(
                 CooperativeDrainOutcome::DeferredBusy {
                     remaining,
                     settled,
+                    in_flight_workloads,
                 } => {
                     let payload = json!({
                         "ok": false,
                         "action": "rollback",
                         "status": "deferred_busy",
                         "settled_projects": settled,
+                        "in_flight_workloads": in_flight_workloads,
                         "busy_builders": remaining.iter().map(busy_builder_json).collect::<Vec<_>>(),
-                        "message": "Rollback deferred because active builder(s) have not reached a safe stopping point yet (or signaled DO NOT INTERRUPT)."
+                        "message": "Rollback deferred because active builder(s) or admitted workload(s) have not reached a safe stopping point yet (or signaled DO NOT INTERRUPT)."
+                    });
+                    return Ok(serde_json::to_string_pretty(&payload)
+                        .unwrap_or_else(|_| payload.to_string()));
+                }
+                CooperativeDrainOutcome::InterruptFailed {
+                    remaining,
+                    settled,
+                    interrupted_checkpoints,
+                    failures,
+                    in_flight_workloads,
+                } => {
+                    let payload = json!({
+                        "ok": false,
+                        "action": "rollback",
+                        "status": "interrupt_failed",
+                        "settled_projects": settled,
+                        "in_flight_workloads": in_flight_workloads,
+                        "interrupted_checkpoints": interrupted_checkpoints,
+                        "busy_builders": remaining.iter().map(busy_builder_json).collect::<Vec<_>>(),
+                        "failures": failures,
+                        "message": "Rollback refused: could not capture/validate recovery checkpoint or confirm clean worker termination for all active builders."
                     });
                     return Ok(serde_json::to_string_pretty(&payload)
                         .unwrap_or_else(|_| payload.to_string()));
@@ -2921,14 +2958,25 @@ async fn execute_self_update_from_source(
             }
 
             // Phase 2: Enter transient drain gate + cooperative stopping-point protocol.
+            let teardown_timeout_secs = config
+                .get("interrupt_teardown_timeout_secs")
+                .and_then(Value::as_u64)
+                .unwrap_or(8);
+            let poll_interval_ms = config
+                .get("drain_poll_interval_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(1500)
+                .clamp(20, 5000);
             let drain_guard = DrainGuard::arm(runtime.clone());
-            let drain_res = coordinate_cooperative_drain(
+            let drain_res = coordinate_cooperative_drain_with_options(
                 runtime,
                 &git_info.head_short,
                 &reason,
                 notify_active,
                 drain_timeout,
                 interrupt_if_safe,
+                teardown_timeout_secs,
+                Duration::from_millis(poll_interval_ms),
             )
             .await;
             let interrupted_checkpoints = match drain_res {
@@ -2938,6 +2986,7 @@ async fn execute_self_update_from_source(
                 CooperativeDrainOutcome::DeferredBusy {
                     remaining,
                     settled,
+                    in_flight_workloads,
                 } => {
                     let dni_count = remaining
                         .iter()
@@ -2953,13 +3002,40 @@ async fn execute_self_update_from_source(
                         "desktop_rebuild_recommended": git_info.desktop_changed,
                         "build_summary": build_log.trim(),
                         "settled_projects": settled,
+                        "in_flight_workloads": in_flight_workloads,
                         "do_not_interrupt_count": dni_count,
                         "busy_builders": remaining.iter().map(busy_builder_json).collect::<Vec<_>>(),
                         "next_step": if dni_count > 0 {
                             "One or more active builders explicitly signaled DO NOT INTERRUPT (critical operation in progress). Wait for them to finish, then re-run `self_update_from_source(action=\"update\")` (the release build is already cached)."
                         } else {
-                            "Active sibling builder(s) have not settled yet. Either wait and retry `self_update_from_source(action=\"update\")` via `schedule_task`, or pass `interrupt_if_safe=true` if their current work is safe to pause at the captured ExecutionCheckpoint and resume post-boot."
+                            "Active sibling builder(s) or admitted workload(s) have not settled yet. Either wait and retry `self_update_from_source(action=\"update\")` via `schedule_task`, or pass `interrupt_if_safe=true` if their current work is safe to pause at a validated ExecutionCheckpoint and resume post-boot."
                         }
+                    });
+                    return Ok(serde_json::to_string_pretty(&payload)
+                        .unwrap_or_else(|_| payload.to_string()));
+                }
+                CooperativeDrainOutcome::InterruptFailed {
+                    remaining,
+                    settled,
+                    interrupted_checkpoints,
+                    failures,
+                    in_flight_workloads,
+                } => {
+                    let payload = json!({
+                        "ok": false,
+                        "action": "update",
+                        "status": "interrupt_failed",
+                        "binaries_ready": true,
+                        "built_git_sha": git_info.head_short,
+                        "skip_ui": skip_ui,
+                        "desktop_rebuild_recommended": git_info.desktop_changed,
+                        "build_summary": build_log.trim(),
+                        "settled_projects": settled,
+                        "in_flight_workloads": in_flight_workloads,
+                        "interrupted_checkpoints": interrupted_checkpoints,
+                        "busy_builders": remaining.iter().map(busy_builder_json).collect::<Vec<_>>(),
+                        "failures": failures,
+                        "message": "Self-update refused: could not capture/validate a usable recovery checkpoint or confirm clean worker termination for all active builders."
                     });
                     return Ok(serde_json::to_string_pretty(&payload)
                         .unwrap_or_else(|_| payload.to_string()));
@@ -3039,6 +3115,7 @@ async fn execute_self_update_from_source(
     }
 }
 
+#[derive(Debug)]
 enum CooperativeDrainOutcome {
     Ready {
         interrupted_checkpoints: Vec<SelfUpdateInterruptedCheckpoint>,
@@ -3046,9 +3123,25 @@ enum CooperativeDrainOutcome {
     DeferredBusy {
         remaining: Vec<BusyBuilderState>,
         settled: Vec<String>,
+        in_flight_workloads: usize,
+    },
+    InterruptFailed {
+        remaining: Vec<BusyBuilderState>,
+        settled: Vec<String>,
+        interrupted_checkpoints: Vec<SelfUpdateInterruptedCheckpoint>,
+        failures: Vec<String>,
+        in_flight_workloads: usize,
     },
 }
 
+fn live_in_flight_workload_count(runtime: &AnvilRuntime) -> usize {
+    runtime
+        .workers()
+        .in_flight_local_workloads()
+        .max(runtime.ops_runner().active_count())
+}
+
+#[cfg(test)]
 async fn coordinate_cooperative_drain(
     runtime: &AnvilRuntime,
     target_label: &str,
@@ -3057,37 +3150,70 @@ async fn coordinate_cooperative_drain(
     drain_timeout_secs: u64,
     interrupt_if_safe: bool,
 ) -> CooperativeDrainOutcome {
-    let mut busy = inspect_busy_builders(runtime).await;
-    if busy.is_empty() {
-        return CooperativeDrainOutcome::Ready {
-            interrupted_checkpoints: Vec::new(),
-        };
-    }
+    coordinate_cooperative_drain_with_options(
+        runtime,
+        target_label,
+        reason,
+        notify_active,
+        drain_timeout_secs,
+        interrupt_if_safe,
+        8,
+        Duration::from_millis(1500),
+    )
+    .await
+}
 
-    if notify_active {
-        let notice = build_stopping_point_steer_notice(target_label, reason);
-        notify_and_checkpoint_builders(runtime, &mut busy, &notice).await;
-    } else {
-        capture_checkpoints_for_builders(runtime, &mut busy).await;
+#[allow(clippy::too_many_arguments)]
+async fn coordinate_cooperative_drain_with_options(
+    runtime: &AnvilRuntime,
+    target_label: &str,
+    reason: &str,
+    notify_active: bool,
+    drain_timeout_secs: u64,
+    interrupt_if_safe: bool,
+    teardown_timeout_secs: u64,
+    poll_interval: Duration,
+) -> CooperativeDrainOutcome {
+    let mut busy = inspect_busy_builders(runtime).await;
+    if !busy.is_empty() {
+        if notify_active {
+            let notice = build_stopping_point_steer_notice(target_label, reason);
+            notify_and_checkpoint_builders(runtime, &mut busy, &notice).await;
+        } else {
+            capture_checkpoints_for_builders(runtime, &mut busy).await;
+        }
     }
 
     let (settled, mut remaining) =
-        poll_builders_until_settled(runtime, &mut busy, drain_timeout_secs).await;
+        poll_builders_until_settled_with_interval(runtime, &mut busy, drain_timeout_secs, poll_interval)
+            .await;
 
+    let in_flight_after_poll = live_in_flight_workload_count(runtime);
     if remaining.is_empty() {
-        let cps = busy
-            .into_iter()
-            .filter(|b| b.checkpoint_id.is_some())
-            .map(|b| SelfUpdateInterruptedCheckpoint {
-                project_id: b.project_id.to_string(),
-                thread_id: b.thread_id,
-                harness: b.harness.as_str().to_string(),
-                checkpoint_id: b.checkpoint_id,
-                interrupted: false,
-            })
-            .collect();
-        return CooperativeDrainOutcome::Ready {
-            interrupted_checkpoints: cps,
+        // M2: Take one final fresh snapshot so a builder that re-busied right as polling ended
+        // or an admitted specialist/ops workload still in flight can never slip into `Ready`.
+        let final_busy = inspect_busy_builders(runtime).await;
+        let final_in_flight = live_in_flight_workload_count(runtime);
+        if final_busy.is_empty() && final_in_flight == 0 {
+            let cps = busy
+                .into_iter()
+                .filter(|b| b.checkpoint_validated && b.checkpoint_id.is_some())
+                .map(|b| SelfUpdateInterruptedCheckpoint {
+                    project_id: b.project_id.to_string(),
+                    thread_id: b.thread_id,
+                    harness: b.harness.as_str().to_string(),
+                    checkpoint_id: b.checkpoint_id,
+                    interrupted: false,
+                })
+                .collect();
+            return CooperativeDrainOutcome::Ready {
+                interrupted_checkpoints: cps,
+            };
+        }
+        return CooperativeDrainOutcome::DeferredBusy {
+            remaining: final_busy,
+            settled,
+            in_flight_workloads: final_in_flight,
         };
     }
 
@@ -3096,50 +3222,190 @@ async fn coordinate_cooperative_drain(
         .iter()
         .any(|b| b.do_not_interrupt_reason.is_some());
     if !interrupt_if_safe || any_dni {
-        return CooperativeDrainOutcome::DeferredBusy { remaining, settled };
+        return CooperativeDrainOutcome::DeferredBusy {
+            remaining,
+            settled,
+            in_flight_workloads: in_flight_after_poll,
+        };
     }
 
-    // `interrupt_if_safe == true` and ZERO builders signaled DO NOT INTERRUPT:
-    // ensure durable checkpoint exists, cleanly abort active turns, and wait briefly for idle.
-    let mut interrupted_checkpoints = Vec::new();
+    // H3: `interrupt_if_safe == true` and ZERO builders signaled DO NOT INTERRUPT.
+    // 1. Require a validated, persisted, usable recovery checkpoint (`workspace_available == true`,
+    //    matching project/lease/term, valid integrity) for EVERY remaining busy builder BEFORE
+    //    interrupting ANY builder!
+    let expected_term = runtime.leadership().current_term();
+    let mut checkpoint_failures = Vec::new();
     for b in &mut remaining {
-        if b.checkpoint_id.is_none()
-            && let Ok(cp) = runtime
-                .capture_execution_checkpoint(
-                    b.project_id.as_str(),
-                    Some(b.thread_id.as_str()),
-                    "pre_self_update_interrupt",
-                )
-                .await
-        {
-            b.checkpoint_id = Some(cp.checkpoint_id);
-        }
-        let _ = runtime
-            .workers()
-            .abort(&b.project_id, &b.worker_id, b.harness)
+        // Refresh after the cooperative wait. The workspace or active lease may have
+        // changed since the original stopping-point notice.
+        if b.checkpoint_error.is_none() {
+            capture_and_validate_checkpoint_for_builder(
+                runtime,
+                b,
+                "pre_self_update_interrupt",
+                expected_term,
+            )
             .await;
-        interrupted_checkpoints.push(SelfUpdateInterruptedCheckpoint {
-            project_id: b.project_id.to_string(),
-            thread_id: b.thread_id.clone(),
-            harness: b.harness.as_str().to_string(),
-            checkpoint_id: b.checkpoint_id.clone(),
-            interrupted: true,
-        });
+        }
+        if !b.checkpoint_validated {
+            let err_reason = b
+                .checkpoint_error
+                .clone()
+                .unwrap_or_else(|| "recovery checkpoint capture/validation failed".to_string());
+            checkpoint_failures.push(format!(
+                "{} ({} / {}): {}",
+                b.project_id, b.harness, b.thread_id, err_reason
+            ));
+        }
+    }
+    if !checkpoint_failures.is_empty() {
+        return CooperativeDrainOutcome::InterruptFailed {
+            remaining,
+            settled,
+            interrupted_checkpoints: Vec::new(),
+            failures: checkpoint_failures,
+            in_flight_workloads: live_in_flight_workload_count(runtime),
+        };
     }
 
-    // Give aborted processes up to 8s to finish teardown cleanly before swapping.
-    let settle_deadline = Instant::now() + Duration::from_secs(8);
-    while Instant::now() < settle_deadline {
+    // Re-check fresh snapshots immediately before issuing aborts so a late `DO NOT INTERRUPT`
+    // pushback or newly re-busied builder is always honored.
+    let pre_abort_live = runtime.workers().list_local_active_snapshots().await;
+    let pre_abort_by_key: HashMap<(String, String), anvil_workers::ThreadSnapshot> = pre_abort_live
+        .into_iter()
+        .filter(|s| s.is_busy)
+        .map(|s| ((s.project_id.to_string(), s.thread_id.clone()), s))
+        .collect();
+    let mut late_dni = false;
+    if runtime.leadership().current_term() != expected_term
+        || pre_abort_by_key.keys().any(|(pid, tid)| {
+            !remaining.iter().any(|b| b.project_id.as_str() == pid && &b.thread_id == tid)
+        })
+        || !remaining.iter().all(|b| {
+            pre_abort_by_key.get(&(b.project_id.to_string(), b.thread_id.clone()))
+                .is_some_and(|snap| snap.harness_kind == b.harness && snap.worker_id == b.worker_id)
+        })
+    {
+        return CooperativeDrainOutcome::DeferredBusy {
+            remaining: inspect_busy_builders(runtime).await,
+            settled,
+            in_flight_workloads: live_in_flight_workload_count(runtime),
+        };
+    }
+    for b in &mut remaining {
+        let key = (b.project_id.to_string(), b.thread_id.clone());
+        if let Some(snap) = pre_abort_by_key.get(&key)
+            && let Some(reason) = extract_do_not_interrupt_reason(
+                b.baseline_assistant_text.as_deref(),
+                snap.last_assistant_text.as_deref(),
+            )
+        {
+            b.do_not_interrupt_reason = Some(reason);
+            late_dni = true;
+        }
+    }
+    if late_dni {
+        return CooperativeDrainOutcome::DeferredBusy {
+            remaining,
+            settled,
+            in_flight_workloads: live_in_flight_workload_count(runtime),
+        };
+    }
+
+    // 2. Abort every remaining busy builder and propagate abort failures instead of discarding them.
+    let mut interrupted_checkpoints = Vec::new();
+    let mut failures = Vec::new();
+    let mut attempted = HashSet::new();
+    for b in &mut remaining {
+        if !attempted.insert((b.project_id.clone(), b.harness, b.thread_id.clone())) {
+            continue;
+        }
+        let term = runtime
+            .workers()
+            .abort_confirmed(&b.project_id, &b.worker_id, b.harness)
+            .await;
+        if term.confirmed {
+            interrupted_checkpoints.push(SelfUpdateInterruptedCheckpoint {
+                project_id: b.project_id.to_string(),
+                thread_id: b.thread_id.clone(),
+                harness: b.harness.as_str().to_string(),
+                checkpoint_id: b.checkpoint_id.clone(),
+                interrupted: true,
+            });
+        } else {
+            let err_msg = term
+                .error
+                .unwrap_or_else(|| "worker abort termination unconfirmed".to_string());
+            b.abort_error = Some(err_msg.clone());
+            failures.push(format!(
+                "abort failed for {} ({} / {}): {}",
+                b.project_id, b.harness, b.thread_id, err_msg
+            ));
+        }
+    }
+
+    // 3. Give aborted processes up to `teardown_timeout_secs` to finish teardown cleanly before swapping.
+    let settle_deadline = Instant::now() + Duration::from_secs(teardown_timeout_secs.min(MAX_DRAIN_TIMEOUT_SECS));
+    loop {
         let still_busy = runtime
             .workers()
             .list_local_active_snapshots()
             .await
             .into_iter()
             .any(|s| s.is_busy);
-        if !still_busy {
+        let in_flight = live_in_flight_workload_count(runtime);
+        if !still_busy && in_flight == 0 {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        if Instant::now() >= settle_deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // 4. H3: Verify post-teardown state from a fresh snapshot. NEVER return `Ready` if any abort
+    //    failed, any builder remains busy past teardown, or any admitted workload is still live!
+    let mut final_busy = inspect_busy_builders(runtime).await;
+    let final_in_flight = live_in_flight_workload_count(runtime);
+    for fb in &mut final_busy {
+        if let Some(prev) = remaining
+            .iter()
+            .find(|r| r.project_id == fb.project_id && r.thread_id == fb.thread_id)
+        {
+            fb.checkpoint_id = prev.checkpoint_id.clone();
+            fb.checkpoint_validated = prev.checkpoint_validated;
+            fb.checkpoint_error = prev.checkpoint_error.clone();
+            fb.abort_error = prev.abort_error.clone();
+            fb.notified = prev.notified;
+            fb.do_not_interrupt_reason = prev.do_not_interrupt_reason.clone();
+        }
+        failures.push(format!(
+            "builder {} ({} / {}) remained busy past {}s teardown deadline",
+            fb.project_id, fb.harness, fb.thread_id, teardown_timeout_secs
+        ));
+    }
+    if final_in_flight > 0 {
+        failures.push(format!(
+            "{final_in_flight} admitted local workload(s) remained live past {teardown_timeout_secs}s teardown deadline"
+        ));
+    }
+
+    if !failures.is_empty() {
+        let reported_remaining = if !final_busy.is_empty() {
+            final_busy
+        } else {
+            remaining
+                .into_iter()
+                .filter(|b| b.abort_error.is_some() || !b.checkpoint_validated)
+                .collect()
+        };
+        return CooperativeDrainOutcome::InterruptFailed {
+            remaining: reported_remaining,
+            settled,
+            interrupted_checkpoints,
+            failures,
+            in_flight_workloads: final_in_flight,
+        };
     }
 
     CooperativeDrainOutcome::Ready {
@@ -3163,6 +3429,9 @@ async fn inspect_busy_builders(runtime: &AnvilRuntime) -> Vec<BusyBuilderState> 
             active_tool: s.active_tool,
             baseline_assistant_text: s.last_assistant_text,
             checkpoint_id: None,
+            checkpoint_validated: false,
+            checkpoint_error: None,
+            abort_error: None,
             notified: false,
             do_not_interrupt_reason: None,
         })
@@ -3178,18 +3447,108 @@ fn build_stopping_point_steer_notice(target_label: &str, reason: &str) -> String
     )
 }
 
-async fn capture_checkpoints_for_builders(runtime: &AnvilRuntime, busy: &mut [BusyBuilderState]) {
-    for b in busy.iter_mut() {
-        if b.checkpoint_id.is_none()
-            && let Ok(cp) = runtime
-                .capture_execution_checkpoint(
-                    b.project_id.as_str(),
-                    Some(b.thread_id.as_str()),
-                    "pre_self_update_stopping_point",
+async fn capture_and_validate_checkpoint_for_builder(
+    runtime: &AnvilRuntime,
+    b: &mut BusyBuilderState,
+    label: &str,
+    expected_term: u64,
+) {
+    b.checkpoint_validated = false;
+    let leases = match runtime.registry().list_active_leases(&b.project_id).await {
+        Ok(leases) => leases,
+        Err(err) => {
+            b.checkpoint_error = Some(format!("cannot verify active ownership: {err}"));
+            return;
+        }
+    };
+    let expected_lease = leases.iter().find(|lease| {
+        lease.thread_id == b.thread_id && lease.harness_kind == b.harness
+    });
+    if expected_lease.is_some_and(|l| l.state.is_fenced()) {
+        b.checkpoint_error = Some("worker termination already pending reconciliation".into());
+        return;
+    }
+    let expected_lease_id = expected_lease.map(|l| l.lease_id.as_str());
+
+    match runtime
+        .capture_execution_checkpoint(
+            b.project_id.as_str(),
+            Some(b.thread_id.as_str()),
+            label,
+        )
+        .await
+    {
+        Ok(cp) => {
+            b.checkpoint_id = Some(cp.checkpoint_id.clone());
+            // Re-read the persisted checkpoint from durable storage and validate integrity,
+            // workspace_available == true, project, lease, and consensus term!
+            let persisted = match runtime.store().get_execution_checkpoint(&cp.checkpoint_id) {
+                Ok(Some(stored)) => stored,
+                Ok(None) => {
+                    b.checkpoint_validated = false;
+                    b.checkpoint_error = Some(format!(
+                        "captured checkpoint '{}' was not found in durable storage after write",
+                        cp.checkpoint_id
+                    ));
+                    return;
+                }
+                Err(err) => {
+                    b.checkpoint_validated = false;
+                    b.checkpoint_error = Some(format!(
+                        "failed to verify persisted checkpoint '{}': {err}",
+                        cp.checkpoint_id
+                    ));
+                    return;
+                }
+            };
+            if persisted.thread_id.as_deref() != Some(b.thread_id.as_str())
+                || persisted.harness_kind != b.harness.as_str()
+                || persisted.lease_id.as_deref() != expected_lease_id
+                || !runtime.workers().is_same_worker(
+                    &b.worker_id, &anvil_projects::WorkerId::new(&persisted.worker_id),
+                ).await
+            {
+                b.checkpoint_error = Some("checkpoint ownership does not match the live builder".into());
+                return;
+            }
+            match runtime
+                .validate_execution_checkpoint(
+                    &persisted,
+                    Some(b.project_id.as_str()),
+                    expected_lease_id,
+                    Some(expected_term),
+                    true,
                 )
                 .await
-        {
-            b.checkpoint_id = Some(cp.checkpoint_id);
+            {
+                Ok(()) => {
+                    b.checkpoint_validated = true;
+                    b.checkpoint_error = None;
+                }
+                Err(err) => {
+                    b.checkpoint_validated = false;
+                    b.checkpoint_error = Some(err.to_string());
+                }
+            }
+        }
+        Err(err) => {
+            b.checkpoint_validated = false;
+            b.checkpoint_error = Some(err.to_string());
+        }
+    }
+}
+
+async fn capture_checkpoints_for_builders(runtime: &AnvilRuntime, busy: &mut [BusyBuilderState]) {
+    let expected_term = runtime.leadership().current_term();
+    for b in busy.iter_mut() {
+        if !b.checkpoint_validated {
+            capture_and_validate_checkpoint_for_builder(
+                runtime,
+                b,
+                "pre_self_update_stopping_point",
+                expected_term,
+            )
+            .await;
         }
     }
 }
@@ -3229,55 +3588,102 @@ async fn notify_and_checkpoint_builders(
 
 async fn poll_builders_until_settled(
     runtime: &AnvilRuntime,
-    busy: &mut [BusyBuilderState],
+    busy: &mut Vec<BusyBuilderState>,
     timeout_secs: u64,
 ) -> (Vec<String>, Vec<BusyBuilderState>) {
+    poll_builders_until_settled_with_interval(
+        runtime,
+        busy,
+        timeout_secs,
+        Duration::from_millis(1500),
+    )
+    .await
+}
+
+async fn poll_builders_until_settled_with_interval(
+    runtime: &AnvilRuntime,
+    busy: &mut Vec<BusyBuilderState>,
+    timeout_secs: u64,
+    poll_interval: Duration,
+) -> (Vec<String>, Vec<BusyBuilderState>) {
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-    // C8: Key by `(project_id, thread_id)` so a multi-builder project where one builder settles
-    // never drops a sibling busy builder (or its `DO NOT INTERRUPT:` pushback) on the same project!
-    let mut settled_set: HashSet<(String, String)> = HashSet::new();
 
     loop {
+        // M2 / T13: Compute busy builders strictly from a FRESH snapshot every tick — NEVER
+        // permanently memoize settled identities so a builder that settles while a sibling stays
+        // busy and then becomes busy again (or emits a new DO NOT INTERRUPT veto) is always included!
         let live = runtime.workers().list_local_active_snapshots().await;
         let live_by_key: HashMap<(String, String), anvil_workers::ThreadSnapshot> = live
             .into_iter()
             .map(|s| ((s.project_id.to_string(), s.thread_id.clone()), s))
             .collect();
 
-        let mut still_busy_count = 0usize;
+        // Include any newly busy builder not present when polling started.
+        for ((pid_str, tid), snap) in &live_by_key {
+            if !snap.is_busy {
+                continue;
+            }
+            let already_tracked = busy
+                .iter()
+                .any(|b| b.project_id.as_str() == pid_str && b.thread_id == *tid);
+            if !already_tracked {
+                busy.push(BusyBuilderState {
+                    project_id: snap.project_id.clone(),
+                    worker_id: snap.worker_id.clone(),
+                    harness: snap.harness_kind,
+                    thread_id: snap.thread_id.clone(),
+                    model: snap.model.clone(),
+                    active_tool: snap.active_tool.clone(),
+                    baseline_assistant_text: None,
+                    checkpoint_id: None,
+                    checkpoint_validated: false,
+                    checkpoint_error: None,
+                    abort_error: None,
+                    notified: false,
+                    do_not_interrupt_reason: None,
+                });
+            }
+        }
+
+        let mut currently_busy_keys: HashSet<(String, String)> = HashSet::new();
         let mut any_dni_detected = false;
 
         for b in busy.iter_mut() {
             let key = (b.project_id.to_string(), b.thread_id.clone());
-            match live_by_key.get(&key) {
-                Some(snap) if snap.is_busy => {
-                    b.active_tool = snap.active_tool.clone();
-                    if let Some(reason) = extract_do_not_interrupt_reason(
-                        b.baseline_assistant_text.as_deref(),
-                        snap.last_assistant_text.as_deref(),
-                    ) {
-                        b.do_not_interrupt_reason = Some(reason);
-                        any_dni_detected = true;
-                    }
-                    still_busy_count += 1;
+            if let Some(snap) = live_by_key.get(&key)
+                && snap.is_busy
+            {
+                b.active_tool = snap.active_tool.clone();
+                if let Some(reason) = extract_do_not_interrupt_reason(
+                    b.baseline_assistant_text.as_deref(),
+                    snap.last_assistant_text.as_deref(),
+                ) {
+                    b.do_not_interrupt_reason = Some(reason);
+                    any_dni_detected = true;
+                } else if b.do_not_interrupt_reason.is_some() {
+                    any_dni_detected = true;
                 }
-                _ => {
-                    settled_set.insert(key);
-                }
+                currently_busy_keys.insert(key);
             }
         }
 
-        if still_busy_count == 0 || any_dni_detected || Instant::now() >= deadline {
+        let in_flight = live_in_flight_workload_count(runtime);
+        if (currently_busy_keys.is_empty() && in_flight == 0)
+            || any_dni_detected
+            || Instant::now() >= deadline
+        {
             let remaining: Vec<BusyBuilderState> = busy
                 .iter()
-                .filter(|b| !settled_set.contains(&(b.project_id.to_string(), b.thread_id.clone())))
+                .filter(|b| {
+                    currently_busy_keys.contains(&(b.project_id.to_string(), b.thread_id.clone()))
+                })
                 .cloned()
                 .collect();
             let remaining_projects: HashSet<&str> =
                 remaining.iter().map(|b| b.project_id.as_str()).collect();
-            let mut settled: Vec<String> = settled_set
-                .into_iter()
-                .map(|(pid, _)| pid)
+            let mut settled: Vec<String> = busy
+                .iter()
+                .map(|b| b.project_id.to_string())
                 .filter(|pid| !remaining_projects.contains(pid.as_str()))
                 .collect::<std::collections::BTreeSet<_>>()
                 .into_iter()
@@ -3286,7 +3692,7 @@ async fn poll_builders_until_settled(
             return (settled, remaining);
         }
 
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        tokio::time::sleep(poll_interval).await;
     }
 }
 
@@ -3328,6 +3734,9 @@ fn busy_builder_json(b: &BusyBuilderState) -> Value {
         "model": b.model,
         "active_tool": b.active_tool,
         "checkpoint_id": b.checkpoint_id,
+        "checkpoint_validated": b.checkpoint_validated,
+        "checkpoint_error": b.checkpoint_error,
+        "abort_error": b.abort_error,
         "notified": b.notified,
         "do_not_interrupt_reason": b.do_not_interrupt_reason,
     })
@@ -4804,6 +5213,9 @@ mod tests {
                 active_tool: None,
                 baseline_assistant_text: None,
                 checkpoint_id: None,
+                checkpoint_validated: false,
+                checkpoint_error: None,
+                abort_error: None,
                 notified: true,
                 do_not_interrupt_reason: None,
             },
@@ -4816,6 +5228,9 @@ mod tests {
                 active_tool: Some("bash".into()),
                 baseline_assistant_text: Some("starting".into()),
                 checkpoint_id: None,
+                checkpoint_validated: false,
+                checkpoint_error: None,
+                abort_error: None,
                 notified: true,
                 do_not_interrupt_reason: None,
             },
@@ -5450,5 +5865,768 @@ mod tests {
 
         runtime.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wi68_t04_self_update_and_rollback_refuse_completion_on_checkpoint_or_abort_failure_or_stubborn_busy()
+    {
+        use anvil_projects::{HarnessKind, LeaseAccess, NewWorkItem, StackLease, TrackedThread, WorkerId, WorkspaceBinding};
+        use anvil_workers::ports::WorkerHarnessAdapter;
+        use anvil_workers::{
+            BuilderLaunchScope, BuilderUserInputResolution, CanonicalThreadEvent, DispatchMode,
+            ExternalSessionSummary, HarnessCapabilities, RawHarnessEmit, Result as WorkerResult,
+            ThreadSnapshot, WorkerError, WorkspaceCheckResult, WorkspaceEvidence,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::sync::broadcast;
+
+        struct T04MockAdapter {
+            worker_id: WorkerId,
+            project_id: ProjectId,
+            thread_id: String,
+            is_busy: AtomicBool,
+            fail_abort: AtomicBool,
+            stay_busy_after_abort: AtomicBool,
+            ev_tx: broadcast::Sender<CanonicalThreadEvent>,
+            raw_tx: broadcast::Sender<RawHarnessEmit>,
+        }
+
+        #[async_trait::async_trait]
+        impl WorkerHarnessAdapter for T04MockAdapter {
+            fn worker_id(&self) -> &WorkerId {
+                &self.worker_id
+            }
+            fn harness_kind(&self) -> HarnessKind {
+                HarnessKind::Codex
+            }
+            fn capabilities(&self) -> HarnessCapabilities {
+                HarnessCapabilities {
+                    harness_kind: HarnessKind::Codex,
+                    transport: "test".into(),
+                    contract_injection: "test".into(),
+                    native_follow_up_queue: false,
+                    supports_mid_turn_steer: true,
+                    native_plan_stream: false,
+                    side_thread_strategy: "mock".into(),
+                    default_model: "gpt-5".into(),
+                    persist_external_sessions: None,
+                }
+            }
+            fn subscribe(&self) -> broadcast::Receiver<CanonicalThreadEvent> {
+                self.ev_tx.subscribe()
+            }
+            fn subscribe_raw(&self) -> broadcast::Receiver<RawHarnessEmit> {
+                self.raw_tx.subscribe()
+            }
+            async fn verify_workspace(&self, _: &str) -> WorkerResult<WorkspaceCheckResult> {
+                Ok(WorkspaceCheckResult {
+                    exists: true,
+                    is_git_repo: true,
+                    default_branch: Some("master".into()),
+                    git_remote: None,
+                })
+            }
+            async fn inspect_workspace_diff(&self, path: &str) -> WorkerResult<WorkspaceEvidence> {
+                Ok(WorkspaceEvidence {
+                    workspace_path: path.into(),
+                    exists: true,
+                    is_git_repo: true,
+                    branch: Some("master".into()),
+                    head_commit: None,
+                    status_short: String::new(),
+                    diff_stat: String::new(),
+                    changed_files: Vec::new(),
+                    recent_commits: Vec::new(),
+                    worktrees: Vec::new(),
+                })
+            }
+            async fn init_git_workspace(&self, path: &str) -> WorkerResult<WorkspaceBinding> {
+                Ok(WorkspaceBinding::local(path))
+            }
+            async fn sync_stack_contract(&self, _: &ProjectId, _: &str) -> WorkerResult<()> {
+                Ok(())
+            }
+            async fn configure_launch_scope(
+                &self,
+                _: &ProjectId,
+                _: BuilderLaunchScope,
+            ) -> WorkerResult<()> {
+                Ok(())
+            }
+            async fn consult_side_thread(
+                &self,
+                _: &WorkspaceBinding,
+                _: &str,
+                _: &str,
+            ) -> WorkerResult<String> {
+                Ok(String::new())
+            }
+            async fn discover_external_sessions(
+                &self,
+                _: &ProjectId,
+                _: &WorkspaceBinding,
+                _: usize,
+            ) -> WorkerResult<Vec<ExternalSessionSummary>> {
+                Ok(vec![])
+            }
+            async fn ensure_managed_thread(
+                &self,
+                pid: &ProjectId,
+                _: &WorkspaceBinding,
+                model: &str,
+            ) -> WorkerResult<TrackedThread> {
+                Ok(TrackedThread::new_managed(
+                    &self.thread_id,
+                    pid.clone(),
+                    self.worker_id.clone(),
+                    HarnessKind::Codex,
+                    "sess-t04",
+                    model,
+                ))
+            }
+            async fn dispatch(
+                &self,
+                _: &ProjectId,
+                _: DispatchMode,
+                _: &str,
+            ) -> WorkerResult<String> {
+                Ok("ok".into())
+            }
+            async fn respond_to_user_input(
+                &self,
+                _: &ProjectId,
+                _: &str,
+                _: BuilderUserInputResolution,
+            ) -> WorkerResult<()> {
+                Ok(())
+            }
+            async fn abort(&self, _: &ProjectId) -> WorkerResult<()> {
+                if self.fail_abort.load(Ordering::SeqCst) {
+                    return Err(WorkerError::Process("simulated abort failure".into()));
+                }
+                if !self.stay_busy_after_abort.load(Ordering::SeqCst) {
+                    self.is_busy.store(false, Ordering::SeqCst);
+                }
+                Ok(())
+            }
+            async fn clear_queue(&self, _: &ProjectId) -> WorkerResult<()> {
+                Ok(())
+            }
+            async fn thread_snapshot(&self, pid: &ProjectId) -> WorkerResult<Option<ThreadSnapshot>> {
+                if pid != &self.project_id {
+                    return Ok(None);
+                }
+                Ok(Some(ThreadSnapshot {
+                    worker_id: self.worker_id.clone(),
+                    project_id: self.project_id.clone(),
+                    harness_kind: HarnessKind::Codex,
+                    thread_id: self.thread_id.clone(),
+                    model: "gpt-5".into(),
+                    requested_model: None,
+                    effective_permissions: None,
+                    session_ref: "sess-t04".into(),
+                    is_busy: self.is_busy.load(Ordering::SeqCst),
+                    active_tool: Some("edit_file".into()),
+                    active_turn_id: None,
+                    pending_steering: 0,
+                    pending_follow_up: 0,
+                    tool_calls_since_start: 1,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cached_input_tokens: 0,
+                    rolling_summary: String::new(),
+                    last_reasoning_summary: None,
+                    last_assistant_text: Some("working".into()),
+                    provider_backoff: None,
+                    paired_state: None,
+                    updated_at: Utc::now(),
+                }))
+            }
+            async fn list_active_snapshots(&self) -> Vec<ThreadSnapshot> {
+                self.thread_snapshot(&self.project_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .into_iter()
+                    .collect()
+            }
+            async fn take_delta_since_last_check(
+                &self,
+                _: &ProjectId,
+            ) -> WorkerResult<Option<(String, ThreadSnapshot)>> {
+                Ok(None)
+            }
+            async fn shutdown_project(&self, pid: &ProjectId) -> WorkerResult<()> {
+                self.abort(pid).await
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!("anvil-wi68-t04-{}", Uuid::new_v4().simple()));
+        let self_repo = tmp.join("self-repo");
+        let busy_git_repo = tmp.join("busy-git-repo");
+        let busy_non_git = tmp.join("busy-non-git");
+        std::fs::create_dir_all(self_repo.join("scripts")).unwrap();
+        std::fs::create_dir_all(&busy_git_repo).unwrap();
+        std::fs::create_dir_all(&busy_non_git).unwrap();
+
+        // Initialize real clean git repos on branch `master`.
+        for r in [&self_repo, &busy_git_repo] {
+            assert!(
+                std::process::Command::new("git")
+                    .args(["init", "-b", "master"])
+                    .current_dir(r)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let _ = std::process::Command::new("git")
+                .args(["config", "user.email", "test@anvil.local"])
+                .current_dir(r)
+                .status();
+            let _ = std::process::Command::new("git")
+                .args(["config", "user.name", "Test"])
+                .current_dir(r)
+                .status();
+        }
+        let swap_marker = tmp.join("swap_invoked.marker");
+        let refresh_script = self_repo.join("scripts/refresh-prod.sh");
+        std::fs::write(
+            &refresh_script,
+            format!(
+                "#!/usr/bin/env sh\ntouch {:?}\necho scheduled\n",
+                swap_marker.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&refresh_script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&refresh_script, perms).unwrap();
+        }
+        std::fs::write(self_repo.join("README.md"), "self repo\n").unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["add", "-A"])
+                .current_dir(&self_repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .args(["commit", "-m", "init"])
+                .current_dir(&self_repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(busy_git_repo.join("lib.rs"), "pub fn ok() {}\n").unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["add", "-A"])
+                .current_dir(&busy_git_repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .args(["commit", "-m", "init"])
+                .current_dir(&busy_git_repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let runtime = AnvilRuntime::start(crate::AnvilRuntimeConfig {
+            data_dir: Some(tmp.join("data")),
+            enable_live_llm: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let self_pid = ProjectId::new("anvil-agents");
+        runtime
+            .registry()
+            .register_project(Project::new(self_pid.clone(), "Anvil Agents"))
+            .await
+            .unwrap();
+        runtime
+            .registry()
+            .bind_workspace(
+                &self_pid,
+                WorkspaceBinding::local(self_repo.to_string_lossy().to_string()),
+            )
+            .await
+            .unwrap();
+
+        let busy_pid = ProjectId::new("sibling-busy");
+        runtime
+            .registry()
+            .register_project(Project::new(busy_pid.clone(), "Sibling Busy"))
+            .await
+            .unwrap();
+        runtime
+            .registry()
+            .bind_workspace(
+                &busy_pid,
+                WorkspaceBinding::local(busy_git_repo.to_string_lossy().to_string()),
+            )
+            .await
+            .unwrap();
+        let wi = runtime
+            .registry()
+            .enqueue(&busy_pid, NewWorkItem::new("Busy task", "Keep safe"))
+            .await
+            .unwrap();
+        let lease = StackLease::new(
+            "lease-t04",
+            busy_pid.clone(),
+            "thr-t04",
+            WorkerId::local(),
+            HarnessKind::Codex,
+            1,
+            vec![wi.id.clone()],
+        )
+        .with_access(LeaseAccess::ReadWrite);
+        runtime.registry().upsert_lease(lease).await.unwrap();
+
+        let (ev_tx, _) = broadcast::channel(8);
+        let (raw_tx, _) = broadcast::channel(8);
+        let adapter = Arc::new(T04MockAdapter {
+            worker_id: WorkerId::local(),
+            project_id: busy_pid.clone(),
+            thread_id: "thr-t04".into(),
+            is_busy: AtomicBool::new(true),
+            fail_abort: AtomicBool::new(false),
+            stay_busy_after_abort: AtomicBool::new(false),
+            ev_tx,
+            raw_tx,
+        });
+        runtime.workers().register(adapter.clone()).await;
+
+        let cfg = json!({
+            "skip_build_for_test": true,
+            "interrupt_teardown_timeout_secs": 1,
+            "drain_poll_interval_ms": 25
+        });
+
+        let run_case = |action: &'static str| {
+            let rt = runtime.clone();
+            let pid = self_pid.clone();
+            let cfg_c = cfg.clone();
+            async move {
+                let raw = execute_self_update_from_source(
+                    &rt,
+                    "project_manager:anvil-agents",
+                    &pid,
+                    &cfg_c,
+                    json!({
+                        "action": action,
+                        "force_rebuild": true,
+                        "notify_active_builders": false,
+                        "drain_timeout_secs": 0,
+                        "interrupt_if_safe": true,
+                        "reason": format!("T04 {action}")
+                    }),
+                )
+                .await
+                .expect("tool should return structured JSON refusal");
+                serde_json::from_str::<Value>(&raw).expect("valid json")
+            }
+        };
+
+        // Failure mode 1: checkpoint write failure.
+        runtime.set_test_fail_checkpoint_capture(Some("simulated checkpoint store failure"));
+        for action in ["update", "rollback"] {
+            let res = run_case(action).await;
+            assert_eq!(res["ok"], json!(false), "T04 checkpoint write failure ({action}): {res}");
+            assert_eq!(res["status"], json!("interrupt_failed"));
+            assert!(!swap_marker.exists(), "T04 must NEVER schedule swap on checkpoint write failure");
+            assert!(runtime.attached_tools().peek_pending_self_update().is_none());
+            assert!(!runtime.workers().is_draining_for_update(), "drain guard must release after failure");
+        }
+        runtime.set_test_fail_checkpoint_capture(None);
+
+        // Failure mode 2: `workspace_available = false` (non-git workspace).
+        runtime
+            .registry()
+            .bind_workspace(
+                &busy_pid,
+                WorkspaceBinding::local(busy_non_git.to_string_lossy().to_string()),
+            )
+            .await
+            .unwrap();
+        for action in ["update", "rollback"] {
+            let res = run_case(action).await;
+            assert_eq!(res["ok"], json!(false), "T04 workspace_available=false ({action}): {res}");
+            assert_eq!(res["status"], json!("interrupt_failed"));
+            assert!(!swap_marker.exists(), "T04 must NEVER schedule swap when workspace_available=false");
+            assert!(runtime.attached_tools().peek_pending_self_update().is_none());
+            assert!(!runtime.workers().is_draining_for_update());
+        }
+        // Restore valid git workspace.
+        runtime
+            .registry()
+            .bind_workspace(
+                &busy_pid,
+                WorkspaceBinding::local(busy_git_repo.to_string_lossy().to_string()),
+            )
+            .await
+            .unwrap();
+
+        // Failure mode 3: worker abort failure.
+        adapter.fail_abort.store(true, Ordering::SeqCst);
+        for action in ["update", "rollback"] {
+            let res = run_case(action).await;
+            assert_eq!(res["ok"], json!(false), "T04 abort failure ({action}): {res}");
+            assert_eq!(res["status"], json!("interrupt_failed"));
+            assert!(!swap_marker.exists(), "T04 must NEVER schedule swap on abort failure");
+            assert!(runtime.attached_tools().peek_pending_self_update().is_none());
+            assert!(!runtime.workers().is_draining_for_update());
+        }
+        adapter.fail_abort.store(false, Ordering::SeqCst);
+
+        // Failure mode 4: permanently busy adapter (abort returns Ok(()) but adapter stays busy).
+        adapter.stay_busy_after_abort.store(true, Ordering::SeqCst);
+        for action in ["update", "rollback"] {
+            let res = run_case(action).await;
+            assert_eq!(res["ok"], json!(false), "T04 permanently busy ({action}): {res}");
+            assert_eq!(res["status"], json!("interrupt_failed"));
+            assert!(!swap_marker.exists(), "T04 must NEVER schedule swap while adapter stays busy");
+            assert!(runtime.attached_tools().peek_pending_self_update().is_none());
+            assert!(!runtime.workers().is_draining_for_update());
+        }
+        adapter.stay_busy_after_abort.store(false, Ordering::SeqCst);
+
+        // Also verify admitted non-builder workload (e.g. OpsCode) prevents Ready until it completes!
+        adapter.is_busy.store(false, Ordering::SeqCst);
+        let ops_guard = runtime
+            .workers()
+            .try_admit_local_workload(anvil_workers::AdmittedWorkloadCategory::OpsCode)
+            .unwrap();
+        let drain_while_ops = coordinate_cooperative_drain(
+            &runtime,
+            "test-head",
+            "ops in flight",
+            false,
+            0,
+            false,
+        )
+        .await;
+        assert!(
+            matches!(
+                drain_while_ops,
+                CooperativeDrainOutcome::DeferredBusy {
+                    in_flight_workloads: 1,
+                    ..
+                }
+            ),
+            "M2: live admitted workload must block self-update drain from returning Ready"
+        );
+        drop(ops_guard);
+
+        // Positive path: valid git workspace + clean abort -> Ready with validated checkpoint!
+        adapter.is_busy.store(true, Ordering::SeqCst);
+        let ready = coordinate_cooperative_drain(&runtime, "test-head", "clean test", false, 0, true)
+            .await;
+        match ready {
+            CooperativeDrainOutcome::Ready {
+                interrupted_checkpoints,
+            } => {
+                assert_eq!(interrupted_checkpoints.len(), 1);
+                assert!(interrupted_checkpoints[0].interrupted);
+                assert!(interrupted_checkpoints[0].checkpoint_id.is_some());
+            }
+            other => panic!("expected Ready after clean validated checkpoint & confirmed abort, got {other:?}"),
+        }
+
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn wi68_t13_rebusied_builder_after_settling_is_included_and_new_dni_veto_is_honored() {
+        use anvil_projects::{HarnessKind, TrackedThread, WorkerId, WorkspaceBinding};
+        use anvil_workers::ports::WorkerHarnessAdapter;
+        use anvil_workers::{
+            BuilderLaunchScope, BuilderUserInputResolution, CanonicalThreadEvent, DispatchMode,
+            ExternalSessionSummary, HarnessCapabilities, RawHarnessEmit, Result as WorkerResult,
+            ThreadSnapshot, WorkspaceCheckResult, WorkspaceEvidence,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::broadcast;
+
+        /// Tick 1: Builder A settled (`is_busy=false`), Builder B busy (`is_busy=true`).
+        /// Tick 2+: Builder A becomes busy AGAIN with `DO NOT INTERRUPT: committing migration`!
+        struct RebusyingAdapter {
+            worker_id: WorkerId,
+            pid_a: ProjectId,
+            pid_b: ProjectId,
+            polls: AtomicUsize,
+            ev_tx: broadcast::Sender<CanonicalThreadEvent>,
+            raw_tx: broadcast::Sender<RawHarnessEmit>,
+        }
+
+        #[async_trait::async_trait]
+        impl WorkerHarnessAdapter for RebusyingAdapter {
+            fn worker_id(&self) -> &WorkerId {
+                &self.worker_id
+            }
+            fn harness_kind(&self) -> HarnessKind {
+                HarnessKind::Codex
+            }
+            fn capabilities(&self) -> HarnessCapabilities {
+                HarnessCapabilities {
+                    harness_kind: HarnessKind::Codex,
+                    transport: "test".into(),
+                    contract_injection: "test".into(),
+                    native_follow_up_queue: false,
+                    supports_mid_turn_steer: true,
+                    native_plan_stream: false,
+                    side_thread_strategy: "mock".into(),
+                    default_model: "gpt-5".into(),
+                    persist_external_sessions: None,
+                }
+            }
+            fn subscribe(&self) -> broadcast::Receiver<CanonicalThreadEvent> {
+                self.ev_tx.subscribe()
+            }
+            fn subscribe_raw(&self) -> broadcast::Receiver<RawHarnessEmit> {
+                self.raw_tx.subscribe()
+            }
+            async fn verify_workspace(&self, _: &str) -> WorkerResult<WorkspaceCheckResult> {
+                unimplemented!()
+            }
+            async fn inspect_workspace_diff(&self, _: &str) -> WorkerResult<WorkspaceEvidence> {
+                unimplemented!()
+            }
+            async fn init_git_workspace(&self, path: &str) -> WorkerResult<WorkspaceBinding> {
+                Ok(WorkspaceBinding::local(path))
+            }
+            async fn sync_stack_contract(&self, _: &ProjectId, _: &str) -> WorkerResult<()> {
+                Ok(())
+            }
+            async fn configure_launch_scope(
+                &self,
+                _: &ProjectId,
+                _: BuilderLaunchScope,
+            ) -> WorkerResult<()> {
+                Ok(())
+            }
+            async fn consult_side_thread(
+                &self,
+                _: &WorkspaceBinding,
+                _: &str,
+                _: &str,
+            ) -> WorkerResult<String> {
+                Ok(String::new())
+            }
+            async fn discover_external_sessions(
+                &self,
+                _: &ProjectId,
+                _: &WorkspaceBinding,
+                _: usize,
+            ) -> WorkerResult<Vec<ExternalSessionSummary>> {
+                Ok(vec![])
+            }
+            async fn ensure_managed_thread(
+                &self,
+                pid: &ProjectId,
+                _: &WorkspaceBinding,
+                model: &str,
+            ) -> WorkerResult<TrackedThread> {
+                Ok(TrackedThread::new_managed(
+                    "thr",
+                    pid.clone(),
+                    self.worker_id.clone(),
+                    HarnessKind::Codex,
+                    "sess",
+                    model,
+                ))
+            }
+            async fn dispatch(
+                &self,
+                _: &ProjectId,
+                _: DispatchMode,
+                _: &str,
+            ) -> WorkerResult<String> {
+                Ok("ok".into())
+            }
+            async fn respond_to_user_input(
+                &self,
+                _: &ProjectId,
+                _: &str,
+                _: BuilderUserInputResolution,
+            ) -> WorkerResult<()> {
+                Ok(())
+            }
+            async fn abort(&self, _: &ProjectId) -> WorkerResult<()> {
+                Ok(())
+            }
+            async fn clear_queue(&self, _: &ProjectId) -> WorkerResult<()> {
+                Ok(())
+            }
+            async fn thread_snapshot(&self, _: &ProjectId) -> WorkerResult<Option<ThreadSnapshot>> {
+                Ok(None)
+            }
+            async fn list_active_snapshots(&self) -> Vec<ThreadSnapshot> {
+                let tick = self.polls.fetch_add(1, Ordering::SeqCst);
+                let (a_busy, a_text) = match tick {
+                    // Initial inspect: both A and B busy.
+                    0 => (true, Some("initial work A".to_string())),
+                    // Poll 1: A settled, B still busy!
+                    1 => (false, Some("done step 1".to_string())),
+                    // Poll 2+: A became busy AGAIN with a fresh DO NOT INTERRUPT veto!
+                    _ => (
+                        true,
+                        Some("DO NOT INTERRUPT: applying atomic schema migration".to_string()),
+                    ),
+                };
+                vec![
+                    ThreadSnapshot {
+                        worker_id: self.worker_id.clone(),
+                        project_id: self.pid_a.clone(),
+                        harness_kind: HarnessKind::Codex,
+                        thread_id: "thr-a".into(),
+                        model: "gpt-5".into(),
+                        requested_model: None,
+                        effective_permissions: None,
+                        session_ref: "sess-a".into(),
+                        is_busy: a_busy,
+                        active_tool: a_busy.then(|| "run_command".into()),
+                        active_turn_id: None,
+                        pending_steering: 0,
+                        pending_follow_up: 0,
+                        tool_calls_since_start: 1,
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        cached_input_tokens: 0,
+                        rolling_summary: String::new(),
+                        last_reasoning_summary: None,
+                        last_assistant_text: a_text,
+                        provider_backoff: None,
+                        paired_state: None,
+                        updated_at: Utc::now(),
+                    },
+                    ThreadSnapshot {
+                        worker_id: self.worker_id.clone(),
+                        project_id: self.pid_b.clone(),
+                        harness_kind: HarnessKind::Codex,
+                        thread_id: "thr-b".into(),
+                        model: "gpt-5".into(),
+                        requested_model: None,
+                        effective_permissions: None,
+                        session_ref: "sess-b".into(),
+                        is_busy: true,
+                        active_tool: Some("bash".into()),
+                        active_turn_id: None,
+                        pending_steering: 0,
+                        pending_follow_up: 0,
+                        tool_calls_since_start: 1,
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        cached_input_tokens: 0,
+                        rolling_summary: String::new(),
+                        last_reasoning_summary: None,
+                        last_assistant_text: Some("working B".into()),
+                        provider_backoff: None,
+                        paired_state: None,
+                        updated_at: Utc::now(),
+                    },
+                ]
+            }
+            async fn take_delta_since_last_check(
+                &self,
+                _: &ProjectId,
+            ) -> WorkerResult<Option<(String, ThreadSnapshot)>> {
+                Ok(None)
+            }
+            async fn shutdown_project(&self, _: &ProjectId) -> WorkerResult<()> {
+                Ok(())
+            }
+        }
+
+        let runtime = AnvilRuntime::start(crate::AnvilRuntimeConfig {
+            enable_live_llm: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let pid_a = ProjectId::new("proj-a");
+        let pid_b = ProjectId::new("proj-b");
+        runtime
+            .registry()
+            .register_project(Project::new(pid_a.clone(), "Proj A"))
+            .await
+            .unwrap();
+        runtime
+            .registry()
+            .register_project(Project::new(pid_b.clone(), "Proj B"))
+            .await
+            .unwrap();
+
+        let (ev_tx, _) = broadcast::channel(8);
+        let (raw_tx, _) = broadcast::channel(8);
+        runtime
+            .workers()
+            .register(Arc::new(RebusyingAdapter {
+                worker_id: WorkerId::local(),
+                pid_a: pid_a.clone(),
+                pid_b: pid_b.clone(),
+                polls: AtomicUsize::new(0),
+                ev_tx,
+                raw_tx,
+            }))
+            .await;
+
+        let outcome = coordinate_cooperative_drain_with_options(
+            &runtime,
+            "head-t13",
+            "T13 rebusied check",
+            false,
+            2,
+            true, // Even with interrupt_if_safe=true, A's new DNI veto MUST defer!
+            1,
+            Duration::from_millis(30),
+        )
+        .await;
+
+        match outcome {
+            CooperativeDrainOutcome::DeferredBusy {
+                remaining,
+                settled,
+                ..
+            } => {
+                assert!(
+                    !settled.contains(&"proj-a".to_string()),
+                    "T13: re-busied proj-a must NOT be reported settled; settled={settled:?}"
+                );
+                let builder_a = remaining
+                    .iter()
+                    .find(|b| b.project_id == pid_a && b.thread_id == "thr-a")
+                    .expect("T13: final remaining busy builders MUST re-include re-busied builder A");
+                assert!(
+                    builder_a
+                        .do_not_interrupt_reason
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("atomic schema migration"),
+                    "T13: builder A's new DO NOT INTERRUPT veto must be preserved, got {:?}",
+                    builder_a.do_not_interrupt_reason
+                );
+                assert!(
+                    remaining.iter().any(|b| b.project_id == pid_b),
+                    "T13: builder B must also remain in busy builders"
+                );
+            }
+            other => panic!("T13: expected DeferredBusy honoring re-busied A's DNI veto, got {other:?}"),
+        }
+
+        runtime.shutdown().await;
     }
 }

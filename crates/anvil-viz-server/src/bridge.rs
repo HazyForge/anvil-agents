@@ -7459,9 +7459,13 @@ impl LiveBridge {
             changed,
             projects_affected,
             active_builders_aborted: 0,
+            active_builders_abort_attempted: 0,
+            active_builders_abort_confirmed: 0,
             agent_hall_tasks_aborted: 0,
             leases_released: 0,
+            leases_fenced: 0,
             work_items_requeued: 0,
+            termination_errors: Vec::new(),
             projects_resumed: 0,
             projects_kept_paused: 0,
             projects_woken: 0,
@@ -7489,9 +7493,13 @@ impl LiveBridge {
                 changed: false,
                 projects_affected: 0,
                 active_builders_aborted: 0,
+                active_builders_abort_attempted: 0,
+                active_builders_abort_confirmed: 0,
                 agent_hall_tasks_aborted: 0,
                 leases_released: 0,
+                leases_fenced: 0,
                 work_items_requeued: 0,
+                termination_errors: Vec::new(),
                 projects_resumed: 0,
                 projects_kept_paused: 0,
                 projects_woken: 0,
@@ -7533,9 +7541,13 @@ impl LiveBridge {
             changed: true,
             projects_affected,
             active_builders_aborted: 0,
+            active_builders_abort_attempted: 0,
+            active_builders_abort_confirmed: 0,
             agent_hall_tasks_aborted: 0,
             leases_released: 0,
+            leases_fenced: 0,
             work_items_requeued: 0,
+            termination_errors: Vec::new(),
             projects_resumed,
             projects_kept_paused,
             projects_woken,
@@ -7625,21 +7637,28 @@ impl LiveBridge {
             .await
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("project `{pid}` not found"))?;
-        let _ = reg.set_builder_paused(&pid, true).await;
-        if let Ok(Some(mut lease)) = reg.get_active_lease(&pid).await {
-            lease.transition(LeaseState::Released, Some("Aborted by operator".to_string()));
-            let _ = reg.upsert_lease(lease).await;
+        reg.set_builder_paused(&pid, true).await.map_err(|e| e.to_string())?;
+        let lease = reg.get_active_lease(&pid).await.map_err(|e| e.to_string())?;
+        let (wid, harness) = lease.as_ref()
+            .map(|l| (l.worker_id.clone(), l.harness_kind))
+            .unwrap_or_else(|| (
+                proj.properties.git_repo.as_acquired()
+                    .map(|b| b.worker_id.clone()).unwrap_or_default(),
+                proj.properties.preferred_harness,
+            ));
+        let stop = workers.abort_confirmed(&pid, &wid, harness).await;
+        if !stop.confirmed {
+            let error = stop.error.unwrap_or_else(|| "worker termination unconfirmed".into());
+            if let Some(mut lease) = lease {
+                lease.transition(LeaseState::Fenced, Some(error.clone()));
+                reg.upsert_lease(lease).await.map_err(|e| e.to_string())?;
+            }
+            return Err(error);
         }
-        let wid = proj
-            .properties
-            .git_repo
-            .as_acquired()
-            .map(|b| b.worker_id.clone())
-            .unwrap_or_default();
-        workers
-            .abort(&pid, &wid, proj.properties.preferred_harness)
-            .await
-            .map_err(|e| e.to_string())?;
+        if let Some(mut lease) = lease {
+            lease.transition(LeaseState::Released, Some("Aborted by operator".to_string()));
+            reg.release_terminated_lease(lease).await.map_err(|e| e.to_string())?;
+        }
         Ok(())
     }
 

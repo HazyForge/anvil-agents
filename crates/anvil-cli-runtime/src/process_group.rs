@@ -144,6 +144,165 @@ fn collect_linux_descendants(root_pid: i32) -> (Vec<i32>, Vec<i32>) {
     (desc_pids, desc_pgids.into_iter().collect())
 }
 
+/// Check whether any non-zombie process still belongs to `pid`'s process group or Linux descendant
+/// tree (`wi-68` / H6).
+pub fn is_process_group_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        let Ok(root_pid) = i32::try_from(pid) else {
+            return false;
+        };
+        if root_pid <= 1 {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if is_linux_pid_non_zombie(root_pid) {
+                return true;
+            }
+            if has_linux_non_zombie_in_pgrp_or_tree(root_pid) {
+                return true;
+            }
+            return false;
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            // SAFETY: signal 0 only probes process-group existence without delivering a signal.
+            let pgrp_alive = unsafe { libc::kill(-root_pid, 0) } == 0
+                || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+            let pid_alive = unsafe { libc::kill(root_pid, 0) } == 0
+                || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+            pgrp_alive || pid_alive
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_linux_pid_non_zombie(pid: i32) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let Some(rparen) = stat.rfind(')') else {
+        return false;
+    };
+    let state = stat[rparen + 1..].split_whitespace().next();
+    !matches!(state, Some("Z") | Some("X") | None)
+}
+
+#[cfg(target_os = "linux")]
+fn has_linux_non_zombie_in_pgrp_or_tree(root_pid: i32) -> bool {
+    let (desc_pids, _) = collect_linux_descendants(root_pid);
+    if desc_pids.into_iter().any(is_linux_pid_non_zombie) {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Ok(proc_pid) = name_str.parse::<i32>() else {
+            continue;
+        };
+        if proc_pid <= 1 {
+            continue;
+        }
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some(rparen) = stat.rfind(')') else {
+            continue;
+        };
+        let mut fields = stat[rparen + 1..].split_whitespace();
+        let state = fields.next();
+        let _ppid = fields.next();
+        let Some(pgrp) = fields.next().and_then(|s| s.parse::<i32>().ok()) else {
+            continue;
+        };
+        if pgrp == root_pid && !matches!(state, Some("Z") | Some("X") | None) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Kill a child process, its Unix process group, and any escaped Linux descendants, then wait
+/// until BOTH the child is reaped AND no live non-zombie process remains in the process group.
+/// Returns `Ok(())` only once termination is positively confirmed (`wi-68` / H6).
+pub async fn kill_and_confirm_process_group(
+    child: &mut tokio::process::Child,
+    pgid: Option<u32>,
+    timeout: std::time::Duration,
+) -> Result<(), String> {
+    let effective_pgid = pgid.or_else(|| child.id());
+    // Save descendants before signalling. A setsid child can be reparented as soon as
+    // the root exits and disappear from a later traversal of the original group.
+    #[cfg(target_os = "linux")]
+    let descendants = effective_pgid
+        .and_then(|pid| i32::try_from(pid).ok())
+        .filter(|pid| *pid > 1)
+        .map(|pid| collect_linux_descendants(pid).0)
+        .unwrap_or_default();
+    if let Some(pid) = effective_pgid {
+        kill_process_group(pid);
+    }
+    let deadline = tokio::time::Instant::now() + timeout;
+
+    // 1. Ensure the direct child handle is killed and reaped.
+    match child.try_wait() {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            let _ = child.start_kill();
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(rem, child.wait()).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
+                    return Err(format!("failed waiting for worker child exit: {e}"));
+                }
+                Err(_) => {
+                    return Err(format!(
+                        "worker child process (pid={:?}) did not terminate within {}ms",
+                        effective_pgid,
+                        timeout.as_millis()
+                    ));
+                }
+            }
+        }
+        Err(e) => {
+            return Err(format!("failed polling worker child exit status: {e}"));
+        }
+    }
+
+    // 2. Confirm no process-group members or escaped descendants remain alive.
+    if let Some(pid) = effective_pgid {
+        let still_alive = || {
+            #[cfg(target_os = "linux")]
+            if descendants.iter().copied().any(is_linux_pid_non_zombie) {
+                return true;
+            }
+            is_process_group_alive(pid)
+        };
+        while still_alive() {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "worker process group {pid} still has live process(es) after {}ms",
+                    timeout.as_millis()
+                ));
+            }
+            kill_process_group(pid);
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
+    Ok(())
+}
+
 /// RAII guard that kills the child's entire process group on drop unless explicitly [`disarm`]ed.
 pub struct ProcessGroupKillGuard {
     pid: Option<u32>,
@@ -202,8 +361,11 @@ mod tests {
         assert_eq!(unsafe { libc::kill(grandchild_pid, 0) }, 0);
         assert_ne!(unsafe { libc::getpgid(grandchild_pid) }, child_pid as i32);
 
-        kill_process_group(child_pid);
-        let _ = child.wait().await;
+        kill_and_confirm_process_group(&mut child, Some(child_pid), Duration::from_secs(5))
+            .await
+            .expect("reap the child and confirm its whole tree has stopped");
+        assert!(!is_process_group_alive(child_pid));
+        assert!(!is_linux_pid_non_zombie(grandchild_pid));
 
         let mut dead = false;
         for _ in 0..40 {

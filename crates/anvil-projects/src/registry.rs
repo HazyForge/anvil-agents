@@ -697,6 +697,14 @@ impl ProjectRegistry {
         Ok(())
     }
 
+    /// Publish a release only after a confirmed stop and a durable compare-and-set on ownership.
+    pub async fn release_terminated_lease(&self, mut lease: StackLease) -> Result<()> {
+        lease.state = LeaseState::Released;
+        self.store.release_terminated_lease(&lease).await?;
+        let _ = self.events.send(ProjectEvent::LeaseUpdated { lease });
+        Ok(())
+    }
+
     /// Fetch the most recent open `StackLease` (`Active`, `Negotiating`, or `WaitingForUser`), if any.
     pub async fn get_active_lease(&self, project_id: &ProjectId) -> Result<Option<StackLease>> {
         self.store.get_active_lease(project_id).await
@@ -1194,6 +1202,13 @@ impl ProjectRegistry {
     ) -> Result<WorkItem> {
         let mut item = self.require_item(project_id, id).await?;
         let prev = item.status;
+        if prev != target_status && self.list_active_leases(project_id).await?.iter().any(|l| {
+            l.state.is_fenced() && (l.claimed_work_ids.is_empty() || l.claims_item(id))
+        }) {
+            return Err(ProjectError::InvalidTransition(format!(
+                "work item {id} is fenced pending confirmed worker termination"
+            )));
+        }
         if prev.is_terminal() && prev != target_status {
             return Err(ProjectError::InvalidTransition(format!(
                 "cannot transition terminal work item {} from '{}' to '{}' via sync_work_status; use reopen() first",

@@ -54,6 +54,14 @@ pub trait ProjectStore: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Close only the exact open ownership that was confirmed stopped, including a prior fence.
+    async fn release_terminated_lease(&self, lease: &StackLease) -> Result<()> {
+        let _ = lease;
+        Err(crate::error::ProjectError::Store(
+            "store does not support confirmed lease release".into(),
+        ))
+    }
+
     /// Idempotent, side-effect-free lease replication upsert (AA-002): preserves exact timestamps,
     /// does not mutate sibling leases, and ignores stale updates with older `updated_at` or attempts
     /// to re-open an already closed lease at `<= updated_at`.

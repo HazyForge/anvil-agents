@@ -2076,30 +2076,34 @@ impl PeerUpdateManager {
             .unwrap_or_else(Instant::now);
         loop {
             let live_snaps = self.runtime.workers().list_local_active_snapshots().await;
-            let active = live_snaps.iter().filter(|s| s.is_busy).count();
+            let active_builders = live_snaps.iter().filter(|s| s.is_busy).count();
+            let in_flight_workloads = self
+                .runtime
+                .workers()
+                .in_flight_local_workloads()
+                .max(self.runtime.ops_runner().active_count());
+            let active_total = active_builders + in_flight_workloads;
             let mut st = self.local_status();
             st.state = PeerUpdateStateKind::Draining;
-            st.active_builders = active;
-            st.detail = Some(if active == 0 {
-                "all local builders idle; proceeding to atomic swap".to_string()
+            st.active_builders = active_total;
+            st.detail = Some(if active_total == 0 {
+                "all local builders and admitted workloads idle; proceeding to atomic swap"
+                    .to_string()
             } else {
-                format!("draining: waiting for {active} active builder(s) to finish")
+                format!(
+                    "draining: waiting for {active_builders} active builder(s) and {in_flight_workloads} admitted workload(s) to finish"
+                )
             });
             self.set_local_status(st);
 
-            if active == 0 {
+            if active_total == 0 {
                 return Ok(drain_guard);
             }
-            if force {
-                warn!(
-                    active_builders = active,
-                    "force update requested while builders are active; proceeding immediately"
-                );
-                return Ok(drain_guard);
-            }
-            if Instant::now() >= deadline {
+            // Only the leader can coordinate validated checkpoints and cooperative
+            // interruption. A peer-local forced update cannot bypass that protocol.
+            if force || Instant::now() >= deadline {
                 return Err(format!(
-                    "deferred: {active} active builder(s) still running after {clamped_secs}s drain timeout"
+                    "deferred: {active_builders} active builder(s) and {in_flight_workloads} admitted workload(s) still running after {clamped_secs}s drain timeout"
                 ));
             }
             tokio::time::sleep(Duration::from_millis(500)).await;

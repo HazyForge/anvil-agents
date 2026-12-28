@@ -650,6 +650,10 @@ pub struct AnvilRuntime {
     global_pause_lock: Arc<Mutex<()>>,
     #[cfg(test)]
     test_fail_resume_project_id: Arc<std::sync::Mutex<Option<String>>>,
+    #[cfg(test)]
+    test_fail_checkpoint_capture: Arc<std::sync::Mutex<Option<String>>>,
+    #[cfg(test)]
+    test_fail_lease_release: Arc<std::sync::Mutex<Option<String>>>,
     inbox_steward: crate::inbox_steward::InboxStewardCoordinator,
     inbox_push: crate::push::InboxPushCoordinator,
     last_user_activity_at: Arc<std::sync::RwLock<chrono::DateTime<Utc>>>,
@@ -670,6 +674,28 @@ pub struct AnvilRuntime {
     deferred_startup_remote_owners: Arc<Mutex<HashSet<String>>>,
     /// Shared `BurstPipeline` handle exposed to internal routers such as `voice_call`.
     burst_pipeline: Arc<std::sync::RwLock<Option<BurstPipeline>>>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct GlobalPauseSuspendOutcome {
+    abort_attempted: usize,
+    abort_confirmed: usize,
+    tasks_aborted: usize,
+    leases_released: usize,
+    leases_fenced: usize,
+    work_items_requeued: usize,
+    termination_errors: Vec<String>,
+}
+
+/// Structured result returned by [`AnvilRuntime::handoff_interrupted_project_builders`] (`wi-68` / H6).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ProjectHandoffOutcome {
+    pub attempted_cancellations: usize,
+    pub confirmed_cancellations: usize,
+    pub leases_released: usize,
+    pub leases_fenced: usize,
+    pub requeued_work_ids: Vec<WorkItemId>,
+    pub errors: Vec<String>,
 }
 
 /// Enforce strict secret hygiene on a `BrowserHandoffSessionDto` before storing or broadcasting.
@@ -1129,6 +1155,10 @@ impl AnvilRuntime {
             global_pause_lock: Arc::new(Mutex::new(())),
             #[cfg(test)]
             test_fail_resume_project_id: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            test_fail_checkpoint_capture: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            test_fail_lease_release: Arc::new(std::sync::Mutex::new(None)),
             inbox_steward: crate::inbox_steward::InboxStewardCoordinator::new(
                 persisted_inbox_steward,
                 if config.enable_live_llm {
@@ -1510,6 +1540,43 @@ impl AnvilRuntime {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_test_fail_checkpoint_capture(&self, error: Option<&str>) {
+        *self
+            .test_fail_checkpoint_capture
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = error.map(ToString::to_string);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_fail_checkpoint_capture_reason(&self) -> Option<String> {
+        self.test_fail_checkpoint_capture
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_fail_lease_release(&self, error: Option<&str>) {
+        *self
+            .test_fail_lease_release
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = error.map(ToString::to_string);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_fail_lease_release_reason(&self) -> Option<String> {
+        self.test_fail_lease_release
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// True while this node is transiently draining for a daemon self-update (`wi-68` / M2).
+    pub fn is_draining_for_update(&self) -> bool {
+        self.workers().is_draining_for_update()
+    }
+
+    #[cfg(test)]
     pub(crate) fn replace_floor_tx_for_test(
         &self,
         tx: mpsc::UnboundedSender<ProjectFloorTrigger>,
@@ -1520,14 +1587,16 @@ impl AnvilRuntime {
             .floor_tx = tx;
     }
 
-    /// Cleanly abort active builder & Agent Hall child process groups (local + remote), release
-    /// active leases, capture recovery checkpoints, and return all interrupted `Active` work items
-    /// back to `WorkItemStatus::Queued` (NEVER canceling or failing them).
+    /// Cleanly abort active builder & Agent Hall child process groups (local + remote), confirm
+    /// termination before releasing leases, retain `LeaseState::Fenced` leases whenever worker
+    /// termination cannot be confirmed, capture recovery checkpoints, and return ONLY confirmed
+    /// interrupted `Active` work items back to `WorkItemStatus::Queued` (NEVER canceling or
+    /// failing them) (`wi-68` / H6).
     async fn suspend_active_work_for_global_pause(
         &self,
         projects: &[Project],
         reason: &str,
-    ) -> (usize, usize, usize, usize) {
+    ) -> GlobalPauseSuspendOutcome {
         let aborted_hall = self.agent_hall_tasks.abort_all();
         let aborted_cp = self.control_plane_tasks.abort_all();
         let tasks_aborted = aborted_hall + aborted_cp;
@@ -1536,45 +1605,15 @@ impl AnvilRuntime {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
 
-        let mut leases_released = 0usize;
-        let mut work_items_requeued = 0usize;
-        let mut builders_aborted = 0usize;
-        let mut aborted_keys: HashSet<(ProjectId, WorkerId, HarnessKind)> = HashSet::new();
+        let mut outcome = GlobalPauseSuspendOutcome {
+            tasks_aborted,
+            ..Default::default()
+        };
 
         for proj in projects {
-            // Proactively dispatch abort signals to every active local or remote lease/thread so
-            // connected cluster nodes terminate child process groups immediately for CPU/RAM relief.
-            if let Ok(active_leases) = self.registry().list_active_leases(&proj.id).await {
-                for lease in &active_leases {
-                    let key = (proj.id.clone(), lease.worker_id.clone(), lease.harness_kind);
-                    if aborted_keys.insert(key) {
-                        let _ = self
-                            .workers()
-                            .abort(&proj.id, &lease.worker_id, lease.harness_kind)
-                            .await;
-                        builders_aborted += 1;
-                    }
-                }
-            }
-            if let Ok(threads) = self.registry().list_threads(&proj.id).await {
-                for thread in &threads {
-                    if thread.status.is_active_turn() {
-                        let key = (proj.id.clone(), thread.worker_id.clone(), thread.harness_kind);
-                        if aborted_keys.insert(key) {
-                            let _ = self
-                                .workers()
-                                .abort(&proj.id, &thread.worker_id, thread.harness_kind)
-                                .await;
-                            builders_aborted += 1;
-                        }
-                    }
-                }
-            }
-
-            // Shut down all adapters for the project, release active leases, capture checkpoints,
-            // clear stale Busy threads, and return interrupted Active work items cleanly to Queued
-            // with `wake_pm = false` (NEVER canceling work items or waking PMs while globally paused).
-            let (released, requeued) = self
+            // H6: Perform confirmed per-worker shutdown/abort, lease release or fencing,
+            // checkpoint capture, and durable-transition-gated requeue in one unified pass.
+            let handoff = self
                 .handoff_interrupted_project_builders(
                     &proj.id,
                     reason,
@@ -1583,27 +1622,31 @@ impl AnvilRuntime {
                     false,
                 )
                 .await;
-            leases_released += released;
-            work_items_requeued += requeued.len();
+            outcome.abort_attempted += handoff.attempted_cancellations;
+            outcome.abort_confirmed += handoff.confirmed_cancellations;
+            outcome.leases_released += handoff.leases_released;
+            outcome.leases_fenced += handoff.leases_fenced;
+            outcome.work_items_requeued += handoff.requeued_work_ids.len();
+            outcome.termination_errors.extend(handoff.errors);
         }
 
         // Catch any remaining busy local worker process groups not yet tied to a project lease.
         for snap in self.workers().list_local_active_snapshots().await {
             if snap.is_busy {
-                let _ = self
+                outcome.abort_attempted += 1;
+                let term = self
                     .workers()
-                    .abort(&snap.project_id, &WorkerId::local(), snap.harness_kind)
+                    .abort_confirmed(&snap.project_id, &WorkerId::local(), snap.harness_kind)
                     .await;
-                builders_aborted += 1;
+                if term.confirmed {
+                    outcome.abort_confirmed += 1;
+                } else if let Some(err) = term.error {
+                    outcome.termination_errors.push(err);
+                }
             }
         }
 
-        (
-            builders_aborted,
-            tasks_aborted,
-            leases_released,
-            work_items_requeued,
-        )
+        outcome
     }
 
     /// Activate daemon-wide Pause All (`wi-56`).
@@ -1678,25 +1721,24 @@ impl AnvilRuntime {
                 .as_deref()
                 .map(|r| format!("Global Pause All active ({r})"))
                 .unwrap_or_else(|| "Global Pause All active".to_string());
-            let (
-                active_builders_aborted,
-                agent_hall_tasks_aborted,
-                leases_released,
-                work_items_requeued,
-            ) = if abort_active {
+            let suspend = if abort_active {
                 self.suspend_active_work_for_global_pause(&projects, &pause_note)
                     .await
             } else {
-                (0, 0, 0, 0)
+                GlobalPauseSuspendOutcome::default()
             };
             return Ok(GlobalPauseActionResultDto {
                 state: current,
                 changed: false,
                 projects_affected,
-                active_builders_aborted,
-                agent_hall_tasks_aborted,
-                leases_released,
-                work_items_requeued,
+                active_builders_aborted: suspend.abort_confirmed,
+                active_builders_abort_attempted: suspend.abort_attempted,
+                active_builders_abort_confirmed: suspend.abort_confirmed,
+                agent_hall_tasks_aborted: suspend.tasks_aborted,
+                leases_released: suspend.leases_released,
+                leases_fenced: suspend.leases_fenced,
+                work_items_requeued: suspend.work_items_requeued,
+                termination_errors: suspend.termination_errors,
                 projects_resumed: 0,
                 projects_kept_paused: 0,
                 projects_woken: 0,
@@ -1735,24 +1777,22 @@ impl AnvilRuntime {
             .as_deref()
             .map(|r| format!("Global Pause All activated ({r})"))
             .unwrap_or_else(|| "Global Pause All activated".to_string());
-        let (
-            active_builders_aborted,
-            agent_hall_tasks_aborted,
-            leases_released,
-            work_items_requeued,
-        ) = if abort_active {
+        let suspend = if abort_active {
             self.suspend_active_work_for_global_pause(&projects, &pause_note)
                 .await
         } else {
-            (0, 0, 0, 0)
+            GlobalPauseSuspendOutcome::default()
         };
 
         tracing::info!(
             projects_affected,
-            active_builders_aborted,
-            agent_hall_tasks_aborted,
-            leases_released,
-            work_items_requeued,
+            active_builders_abort_attempted = suspend.abort_attempted,
+            active_builders_abort_confirmed = suspend.abort_confirmed,
+            agent_hall_tasks_aborted = suspend.tasks_aborted,
+            leases_released = suspend.leases_released,
+            leases_fenced = suspend.leases_fenced,
+            work_items_requeued = suspend.work_items_requeued,
+            termination_errors = ?suspend.termination_errors,
             reason = ?next_state.reason,
             "daemon Global Pause All activated"
         );
@@ -1761,10 +1801,14 @@ impl AnvilRuntime {
             state: next_state,
             changed: true,
             projects_affected,
-            active_builders_aborted,
-            agent_hall_tasks_aborted,
-            leases_released,
-            work_items_requeued,
+            active_builders_aborted: suspend.abort_confirmed,
+            active_builders_abort_attempted: suspend.abort_attempted,
+            active_builders_abort_confirmed: suspend.abort_confirmed,
+            agent_hall_tasks_aborted: suspend.tasks_aborted,
+            leases_released: suspend.leases_released,
+            leases_fenced: suspend.leases_fenced,
+            work_items_requeued: suspend.work_items_requeued,
+            termination_errors: suspend.termination_errors,
             projects_resumed: 0,
             projects_kept_paused: 0,
             projects_woken: 0,
@@ -1789,9 +1833,13 @@ impl AnvilRuntime {
                 changed: false,
                 projects_affected: 0,
                 active_builders_aborted: 0,
+                active_builders_abort_attempted: 0,
+                active_builders_abort_confirmed: 0,
                 agent_hall_tasks_aborted: 0,
                 leases_released: 0,
+                leases_fenced: 0,
                 work_items_requeued: 0,
+                termination_errors: Vec::new(),
                 projects_resumed: 0,
                 projects_kept_paused: 0,
                 projects_woken: 0,
@@ -1903,9 +1951,13 @@ impl AnvilRuntime {
             changed: true,
             projects_affected,
             active_builders_aborted: 0,
+            active_builders_abort_attempted: 0,
+            active_builders_abort_confirmed: 0,
             agent_hall_tasks_aborted: 0,
             leases_released: 0,
+            leases_fenced: 0,
             work_items_requeued: 0,
+            termination_errors: Vec::new(),
             projects_resumed,
             projects_kept_paused,
             projects_woken,
@@ -2319,10 +2371,11 @@ impl AnvilRuntime {
         Ok((self.project_overview(&saved).await, prev_harness, prev_model))
     }
 
-    /// Stop running builder subprocesses on `pid`, cleanly release any interrupted open leases,
-    /// transition stale `Busy` threads back to `Idle`, capture a recovery checkpoint, re-queue
-    /// interrupted `Active` work items preserving progress/steering notes, and optionally dock a
-    /// PM wake signal so work continues immediately on the new target without ever sitting in limbo.
+    /// Stop running builder subprocesses on `pid` with confirmed termination (`wi-68` / H6),
+    /// retain `LeaseState::Fenced` leases whenever worker termination cannot be confirmed,
+    /// durably release confirmed leases before re-queuing interrupted `Active` work items or
+    /// clearing stale `Busy` threads, capture recovery checkpoints, and optionally dock a PM wake
+    /// signal when confirmed work was released.
     pub(crate) async fn handoff_interrupted_project_builders(
         &self,
         pid: &ProjectId,
@@ -2330,57 +2383,248 @@ impl AnvilRuntime {
         checkpoint_label: &str,
         release_waiting_leases: bool,
         wake_pm: bool,
-    ) -> (usize, Vec<WorkItemId>) {
-        // Snapshot open leases BEFORE shutting down workers so we capture exact thread IDs and
-        // claimed work items even if async `AgentSettled { aborted: true }` events race behind us.
-        let open_leases = self
-            .registry()
-            .list_active_leases(pid)
-            .await
-            .unwrap_or_default();
-
-        self.workers().shutdown_all_for_project(pid).await;
-
-        let mut released_leases = 0usize;
-        let mut had_unscoped_lease = false;
-        let mut candidate_work_ids: Vec<WorkItemId> = Vec::new();
+    ) -> ProjectHandoffOutcome {
+        // Snapshot open leases & active threads BEFORE shutting down workers so we capture exact
+        // thread IDs, worker targets, and claimed work items even if async `AgentSettled` races.
+        let mut outcome = ProjectHandoffOutcome::default();
+        let open_leases = match self.registry().list_active_leases(pid).await {
+            Ok(leases) => leases,
+            Err(err) => {
+                outcome.errors.push(format!("cannot inspect leases for {pid}: {err}"));
+                return outcome;
+            }
+        };
+        let threads_before = match self.registry().list_threads(pid).await {
+            Ok(threads) => threads,
+            Err(err) => {
+                outcome.errors.push(format!("cannot inspect threads for {pid}: {err}"));
+                Vec::new()
+            }
+        };
         let mut preserved_work_ids: HashSet<WorkItemId> = HashSet::new();
-        let mut released_harnesses: HashSet<HarnessKind> = HashSet::new();
+        let mut preserved_slots: Vec<(WorkerId, HarnessKind)> = Vec::new();
+        let mut target_leases: Vec<StackLease> = Vec::new();
 
-        for mut lease in open_leases {
+        for lease in open_leases {
             if !release_waiting_leases && lease.state == LeaseState::WaitingForUser {
                 for wid in &lease.claimed_work_ids {
                     preserved_work_ids.insert(wid.clone());
                 }
-                continue;
-            }
-            if lease.claimed_work_ids.is_empty() {
-                had_unscoped_lease = true;
+                preserved_slots.push((lease.worker_id.clone(), lease.harness_kind));
             } else {
-                for wid in &lease.claimed_work_ids {
-                    if !candidate_work_ids.contains(wid) {
-                        candidate_work_ids.push(wid.clone());
-                    }
+                target_leases.push(lease);
+            }
+        }
+
+        // Collect every distinct target `(worker_id, harness_kind)` that needs confirmed termination.
+        let mut target_slots: Vec<(WorkerId, HarnessKind)> = Vec::new();
+        for lease in &target_leases {
+            let mut exists = false;
+            for (ew, eh) in &target_slots {
+                if *eh == lease.harness_kind
+                    && self.workers().is_same_worker(ew, &lease.worker_id).await
+                {
+                    exists = true;
+                    break;
                 }
             }
-            released_harnesses.insert(lease.harness_kind);
+            if !exists {
+                target_slots.push((lease.worker_id.clone(), lease.harness_kind));
+            }
+        }
+        for t in &threads_before {
+            if !t.status.is_active_turn() {
+                continue;
+            }
+            let mut is_preserved = false;
+            for (pw, ph) in &preserved_slots {
+                if *ph == t.harness_kind && self.workers().is_same_worker(pw, &t.worker_id).await {
+                    is_preserved = true;
+                    break;
+                }
+            }
+            if is_preserved {
+                continue;
+            }
+            let mut exists = false;
+            for (ew, eh) in &target_slots {
+                if *eh == t.harness_kind && self.workers().is_same_worker(ew, &t.worker_id).await {
+                    exists = true;
+                    break;
+                }
+            }
+            if !exists {
+                target_slots.push((t.worker_id.clone(), t.harness_kind));
+            }
+        }
+
+        // 1. Confirm termination for EVERY targeted `(worker_id, harness)` slot FIRST.
+        let mut slot_outcomes: Vec<(WorkerId, HarnessKind, anvil_workers::WorkerTerminationOutcome)> =
+            Vec::new();
+        for (wid, hk) in target_slots {
+            outcome.attempted_cancellations += 1;
+            let term = self
+                .workers()
+                .shutdown_for_project_confirmed(pid, &wid, hk)
+                .await;
+            if term.confirmed {
+                outcome.confirmed_cancellations += 1;
+            } else if let Some(ref err) = term.error {
+                outcome.errors.push(format!(
+                    "worker {}@{} termination unconfirmed on `{pid}`: {err}",
+                    hk, wid
+                ));
+            }
+            slot_outcomes.push((wid, hk, term));
+        }
+
+        // Also shut down any remaining non-preserved LOCAL adapters registered for this project
+        // (catching running local processes without a lease row) without spamming unrelated
+        // remote adapters that hold no lease or active thread on this project.
+        let mut excluded_for_sweep = preserved_slots.clone();
+        for (wid, hk, _) in &slot_outcomes {
+            excluded_for_sweep.push((wid.clone(), *hk));
+        }
+        let sweep_report = self
+            .workers()
+            .shutdown_all_local_for_project_excluding(pid, &excluded_for_sweep)
+            .await;
+        for extra in sweep_report.outcomes {
+            if extra.was_running {
+                outcome.attempted_cancellations += 1;
+                if extra.confirmed {
+                    outcome.confirmed_cancellations += 1;
+                }
+            }
+            if !extra.confirmed
+                && let Some(ref err) = extra.error
+            {
+                outcome.errors.push(format!(
+                    "worker {}@{} shutdown unconfirmed on `{pid}`: {err}",
+                    extra.harness_kind, extra.worker_id
+                ));
+            }
+            slot_outcomes.push((extra.worker_id.clone(), extra.harness_kind, extra));
+        }
+
+        // 2. Process target leases STRICTLY according to confirmed termination & durable lease writes!
+        let mut had_confirmed_unscoped_lease = false;
+        let mut has_unconfirmed_unscoped_lease = false;
+        let mut candidate_work_ids: Vec<WorkItemId> = Vec::new();
+        let mut released_harnesses: HashSet<HarnessKind> = HashSet::new();
+        let mut confirmed_released_slots: Vec<(WorkerId, HarnessKind)> = Vec::new();
+
+        for mut lease in target_leases {
+            let mut slot_outcome: Option<&anvil_workers::WorkerTerminationOutcome> = None;
+            for (ow, oh, term) in &slot_outcomes {
+                if *oh == lease.harness_kind
+                    && self.workers().is_same_worker(ow, &lease.worker_id).await
+                {
+                    slot_outcome = Some(term);
+                    break;
+                }
+            }
+            let confirmed_terminated = slot_outcome.is_some_and(|t| t.confirmed);
+
+            if !confirmed_terminated {
+                // H6: Termination NOT confirmed! Keep the lease FENCED (never release, never
+                // clear thread, never requeue its claimed work items) so no duplicate execution
+                // can start on another worker!
+                let err_detail = slot_outcome
+                    .and_then(|t| t.error.clone())
+                    .unwrap_or_else(|| "worker termination unconfirmed".to_string());
+                if lease.claimed_work_ids.is_empty() {
+                    has_unconfirmed_unscoped_lease = true;
+                } else {
+                    for wid in &lease.claimed_work_ids {
+                        preserved_work_ids.insert(wid.clone());
+                    }
+                }
+                lease.state = LeaseState::Fenced;
+                lease.note = Some(format!(
+                    "Fenced ({checkpoint_label}; termination unconfirmed): {err_detail}"
+                ));
+                lease.updated_at = Utc::now();
+                if let Err(db_err) = self.registry().upsert_lease(lease.clone()).await {
+                    outcome.errors.push(format!(
+                        "failed to persist fenced lease '{}' on `{pid}`: {db_err}",
+                        lease.lease_id
+                    ));
+                } else {
+                    outcome.leases_fenced += 1;
+                }
+                continue;
+            }
+
+            // Capture recovery checkpoint BEFORE releasing the lease so checkpoint inherits exact
+            // originating lease scope (`lease_id`, `lease_access`, `lease_owned_paths`, `work_item_ids`).
             let tid_opt = if lease.thread_id.trim().is_empty() {
                 None
             } else {
                 Some(lease.thread_id.clone())
             };
-            lease.state = LeaseState::Released;
-            lease.note = Some(reason.to_string());
-            lease.updated_at = Utc::now();
-            if self.registry().upsert_lease(lease).await.is_ok() {
-                released_leases += 1;
-            }
             let _ = self
                 .capture_execution_checkpoint(pid.as_str(), tid_opt.as_deref(), checkpoint_label)
                 .await;
+
+            // Durably transition lease to `Released`. Requeue work ONLY if this write succeeds!
+            let lease_id = lease.lease_id.clone();
+            let lease_wid = lease.worker_id.clone();
+            let lease_hk = lease.harness_kind;
+            let lease_claimed = lease.claimed_work_ids.clone();
+            lease.state = LeaseState::Released;
+            lease.note = Some(reason.to_string());
+            lease.updated_at = Utc::now();
+
+            #[cfg(test)]
+            let injected_lease_err = self.test_fail_lease_release_reason();
+            #[cfg(not(test))]
+            let injected_lease_err: Option<String> = None;
+
+            let release_res: std::result::Result<(), String> = if let Some(msg) = injected_lease_err
+            {
+                Err(msg)
+            } else {
+                self.registry()
+                    .release_terminated_lease(lease)
+                    .await
+                    .map_err(|e| e.to_string())
+            };
+
+            match release_res {
+                Ok(()) => {
+                    outcome.leases_released += 1;
+                    released_harnesses.insert(lease_hk);
+                    confirmed_released_slots.push((lease_wid, lease_hk));
+                    if lease_claimed.is_empty() {
+                        had_confirmed_unscoped_lease = true;
+                    } else {
+                        for wid in lease_claimed {
+                            if !candidate_work_ids.contains(&wid) {
+                                candidate_work_ids.push(wid);
+                            }
+                        }
+                    }
+                }
+                Err(db_err) => {
+                    // H6: Storage error releasing lease — DO NOT requeue work items while an
+                    // open lease still exists in DB!
+                    outcome.errors.push(format!(
+                        "failed to durably release lease '{lease_id}' on `{pid}`: {db_err}"
+                    ));
+                    preserved_slots.push((lease_wid, lease_hk));
+                    if lease_claimed.is_empty() {
+                        has_unconfirmed_unscoped_lease = true;
+                    } else {
+                        for wid in lease_claimed {
+                            preserved_work_ids.insert(wid);
+                        }
+                    }
+                }
+            }
         }
 
-        // Close any open in-flight builder span cleanly (idempotent if AgentSettled already took it).
+        // Close any open in-flight builder span cleanly ONLY for confirmed-released harnesses.
         for hk in &released_harnesses {
             self.finish_builder_span(
                 pid.as_str(),
@@ -2393,10 +2637,44 @@ impl AnvilRuntime {
             );
         }
 
-        // Clear any stale Busy threads back to Idle so live views & watchdogs match reality.
+        // Clear stale Busy/Waiting threads ONLY for slots with confirmed termination (and NOT
+        // belonging to preserved `WaitingForUser` or `Fenced` / failed-release leases!).
         if let Ok(threads) = self.registry().list_threads(pid).await {
             for mut t in threads {
-                if t.status.is_active_turn() {
+                if !t.status.is_active_turn() {
+                    continue;
+                }
+                let mut is_confirmed_stopped = false;
+                for (cw, ch) in &confirmed_released_slots {
+                    if *ch == t.harness_kind && self.workers().is_same_worker(cw, &t.worker_id).await
+                    {
+                        is_confirmed_stopped = true;
+                        break;
+                    }
+                }
+                if !is_confirmed_stopped {
+                    let mut is_protected = false;
+                    for (pw, ph) in &preserved_slots {
+                        if *ph == t.harness_kind
+                            && self.workers().is_same_worker(pw, &t.worker_id).await
+                        {
+                            is_protected = true;
+                            break;
+                        }
+                    }
+                    if !is_protected {
+                        for (ow, oh, term) in &slot_outcomes {
+                            if *oh == t.harness_kind
+                                && term.confirmed
+                                && self.workers().is_same_worker(ow, &t.worker_id).await
+                            {
+                                is_confirmed_stopped = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if is_confirmed_stopped {
                     t.status = ThreadStatus::Idle;
                     t.active_tool = None;
                     t.active_turn_id = None;
@@ -2407,11 +2685,13 @@ impl AnvilRuntime {
             }
         }
 
-        if released_leases > 0 {
-            self.prune_pending_builder_questions(pid, None).await;
+        for hk in &released_harnesses {
+            self.prune_pending_builder_questions(pid, Some(*hk)).await;
         }
 
-        if released_leases > 0 || had_unscoped_lease {
+        if has_unconfirmed_unscoped_lease {
+            candidate_work_ids.clear();
+        } else if had_confirmed_unscoped_lease {
             if let Ok(all_items) = self.registry().store().list_work_items(pid).await {
                 for wi in all_items {
                     if wi.status == WorkItemStatus::Active
@@ -2424,7 +2704,6 @@ impl AnvilRuntime {
             }
         }
 
-        let mut requeued_work_ids: Vec<WorkItemId> = Vec::new();
         for wid in candidate_work_ids {
             if preserved_work_ids.contains(&wid) {
                 continue;
@@ -2439,18 +2718,21 @@ impl AnvilRuntime {
                 )
                 .await
             {
-                requeued_work_ids.push(wid);
+                outcome.requeued_work_ids.push(wid);
             }
         }
 
         if wake_pm
             && self.leadership.is_writable_leader()
-            && (released_leases > 0 || !requeued_work_ids.is_empty())
+            && outcome.errors.is_empty()
+            && outcome.leases_fenced == 0
+            && (outcome.leases_released > 0 || !outcome.requeued_work_ids.is_empty())
         {
-            let ids_csv = if requeued_work_ids.is_empty() {
+            let ids_csv = if outcome.requeued_work_ids.is_empty() {
                 "(no active work item IDs)".to_string()
             } else {
-                requeued_work_ids
+                outcome
+                    .requeued_work_ids
                     .iter()
                     .map(WorkItemId::as_str)
                     .collect::<Vec<_>>()
@@ -2459,9 +2741,10 @@ impl AnvilRuntime {
             let body = format!(
                 "Interrupted builder handoff on `{pid}` ({checkpoint_label}):\n\
                  - Reason: {reason}\n\
-                 - Released open lease(s): {released_leases}\n\
+                 - Released open lease(s): {}\n\
                  - Re-queued interrupted work item(s): {ids_csv}\n\n\
-                 Inspect the workspace (`inspect_workspace_diff` / existing progress notes & steering notes) and either settle already-completed edits or immediately resume/dispatch the re-queued work on the project's updated builder target. Do NOT leave this work in limbo."
+                 Inspect the workspace (`inspect_workspace_diff` / existing progress notes & steering notes) and either settle already-completed edits or immediately resume/dispatch the re-queued work on the project's updated builder target. Do NOT leave this work in limbo.",
+                outcome.leases_released
             );
             let packet = ProjectSignalPacket::new(
                 format!(
@@ -2479,7 +2762,7 @@ impl AnvilRuntime {
             self.dock_project_signal(packet);
         }
 
-        (released_leases, requeued_work_ids)
+        outcome
     }
 
     /// Safely return one interrupted/orphaned `Active` work item back to `Queued`, preserving
@@ -2497,6 +2780,12 @@ impl AnvilRuntime {
             return false;
         };
         if wi.status != WorkItemStatus::Active {
+            return false;
+        }
+        let Ok(leases) = self.registry().list_active_leases(pid).await else {
+            return false;
+        };
+        if leases.iter().any(|l| l.claimed_work_ids.is_empty() || l.claimed_work_ids.contains(wid)) {
             return false;
         }
         wi.status = WorkItemStatus::Queued;
@@ -7617,7 +7906,10 @@ impl AnvilRuntime {
     /// is under-burning at `"maximum"` or `"heavy"` intensity (or an active Quota Drain Campaign
     /// is running), pull `next_evaluation_at` forward so empty slots refill promptly!
     async fn schedule_fast_quota_refill_if_cramming(&self) {
-        if !self.leadership.is_writable_leader() || self.is_globally_paused() {
+        if !self.leadership.is_writable_leader()
+            || self.is_globally_paused()
+            || self.is_draining_for_update()
+        {
             return;
         }
         let active_drains = self.active_quota_drains();
@@ -8524,6 +8816,12 @@ impl AnvilRuntime {
         if self.is_globally_paused() {
             return Err(RuntimeError::InvalidArgument(
                 "Daemon is globally paused; resume all before executing Goal Director dispatches"
+                    .to_string(),
+            ));
+        }
+        if self.is_draining_for_update() {
+            return Err(RuntimeError::Conflict(
+                "Node is transiently draining for a daemon self-update; Goal Director dispatches are deferred until restart completes"
                     .to_string(),
             ));
         }
@@ -9652,6 +9950,12 @@ impl AnvilRuntime {
             return Ok(json!({
                 "ran": false,
                 "reason": "Daemon is globally paused; resume all before running Goal Director / Quota Strategist sweeps",
+            }));
+        }
+        if self.is_draining_for_update() {
+            return Ok(json!({
+                "ran": false,
+                "reason": "Node is transiently draining for a daemon self-update; Goal Director sweeps are deferred until restart completes",
             }));
         }
         let Ok(_guard) = self.goal_sweep_lock.try_lock() else {
@@ -11520,6 +11824,31 @@ impl AnvilRuntime {
                     ResolvedTarget::Local => {
                         let node_id = rt.identity.node_id.clone();
                         let node_label = rt.identity.label.clone();
+                        // M2: Enforce unified self-update drain admission for local ops execution
+                        // and hold the RAII permit across the entire script run.
+                        let _admitted_ops = match rt.workers().try_admit_local_workload(
+                            anvil_workers::AdmittedWorkloadCategory::OpsCode,
+                        ) {
+                            Ok(guard) => guard,
+                            Err(err) => {
+                                let res = OpsCodeNodeResult {
+                                    exec_id: batch_id,
+                                    node_id,
+                                    node_label,
+                                    language: req.language,
+                                    ok: false,
+                                    exit_code: -1,
+                                    timed_out: false,
+                                    cancelled: false,
+                                    truncated: false,
+                                    duration_ms: 0,
+                                    stdout: String::new(),
+                                    stderr: String::new(),
+                                    error: Some(err.to_string()),
+                                };
+                                return (idx, res);
+                            }
+                        };
                         let _ = rt.emit_event(DaemonEvent::OpsCodeStarted {
                             exec_id: batch_id.clone(),
                             target_node_id: node_id.clone(),
@@ -13310,6 +13639,12 @@ impl AnvilRuntime {
         self.takeover_reconcile_lock.lock().await
     }
 
+    pub(crate) fn admit_agent_hall(&self) -> std::result::Result<anvil_workers::AdmittedWorkloadGuard, String> {
+        self.workers()
+            .try_admit_local_workload(anvil_workers::AdmittedWorkloadCategory::AgentHall)
+            .map_err(|e| e.to_string())
+    }
+
     /// Spawn a detached Agent Hall background task tracked for clean cancellation on daemon
     /// shutdown or leadership demotion.
     pub(crate) fn spawn_tracked_agent_hall_task<F>(&self, fut: F)
@@ -13653,6 +13988,94 @@ impl AnvilRuntime {
                     };
                     let key = (proj.id.clone(), owner_wid.clone(), lease.harness_kind);
                     let owner_online = online_node_ids.contains(&owner_wid);
+                    // H6: A `Fenced` lease was explicitly retained because worker termination could
+                    // not be confirmed. Keep it fenced while the owner is offline or probe failed;
+                    // once the owner is online and probed cleanly, confirm termination (stopping any
+                    // still-running process) before releasing.
+                    if lease.state == anvil_projects::LeaseState::Fenced {
+                        if !owner_online || probe_failed_nodes.contains(&owner_wid) {
+                            adopted_keys.insert(key);
+                            for wid in &lease.claimed_work_ids {
+                                adopted_work_ids.insert((proj.id.clone(), wid.clone()));
+                            }
+                            continue;
+                        }
+                        if live_busy.contains_key(&key) {
+                            let target_wid = if owner_wid == self_nid {
+                                WorkerId::local()
+                            } else {
+                                WorkerId::new(&owner_wid)
+                            };
+                            let term = self
+                                .workers()
+                                .shutdown_for_project_confirmed(
+                                    &proj.id,
+                                    &target_wid,
+                                    lease.harness_kind,
+                                )
+                                .await;
+                            if !term.confirmed {
+                                adopted_keys.insert(key);
+                                for wid in &lease.claimed_work_ids {
+                                    adopted_work_ids.insert((proj.id.clone(), wid.clone()));
+                                }
+                                continue;
+                            }
+                            live_busy.remove(&key);
+                        }
+                        let reason = format!(
+                            "Released fenced lease during takeover reconciliation (termination confirmed on '{}')",
+                            owner_wid
+                        );
+                        let lease_claimed = lease.claimed_work_ids.clone();
+                        let thread_id_for_cp = if lease.thread_id.is_empty() {
+                            None
+                        } else {
+                            Some(lease.thread_id.clone())
+                        };
+                        let released_hk = lease.harness_kind;
+                        lease.state = anvil_projects::LeaseState::Released;
+                        lease.note = Some(reason);
+                        lease.updated_at = Utc::now();
+                        if self.registry().release_terminated_lease(lease).await.is_ok() {
+                            released_work_ids.extend(lease_claimed);
+                            self.prune_pending_builder_questions(&proj.id, Some(released_hk))
+                                .await;
+                            if let Ok(threads) = self.registry().list_threads(&proj.id).await {
+                                for mut t in threads {
+                                    let t_wid = if t.worker_id.is_local() {
+                                        self_nid.clone()
+                                    } else {
+                                        t.worker_id.as_str().to_string()
+                                    };
+                                    if t.status.is_active_turn()
+                                        && t_wid == owner_wid
+                                        && t.harness_kind == released_hk
+                                    {
+                                        t.status = ThreadStatus::Idle;
+                                        t.active_tool = None;
+                                        t.active_turn_id = None;
+                                        t.provider_backoff = None;
+                                        t.updated_at = Utc::now();
+                                        let _ = self.registry().upsert_thread(t).await;
+                                    }
+                                }
+                            }
+                            let _ = self
+                                .capture_execution_checkpoint(
+                                    proj.id.as_str(),
+                                    thread_id_for_cp.as_deref(),
+                                    "leader_failover_fenced_reconciled",
+                                )
+                                .await;
+                        } else {
+                            adopted_keys.insert(key);
+                            for wid in lease_claimed {
+                                adopted_work_ids.insert((proj.id.clone(), wid));
+                            }
+                        }
+                        continue;
+                    }
                     let should_defer_remote = defer_remote_owners
                         && owner_wid != self_nid
                         && !owner_online
@@ -13721,7 +14144,7 @@ impl AnvilRuntime {
                                 lease.harness_kind, owner_wid
                             )
                         };
-                        released_work_ids.extend(lease.claimed_work_ids.iter().cloned());
+                        let lease_claimed = lease.claimed_work_ids.clone();
                         let thread_id_for_cp = if lease.thread_id.is_empty() {
                             None
                         } else {
@@ -13731,45 +14154,67 @@ impl AnvilRuntime {
                         lease.state = anvil_projects::LeaseState::Released;
                         lease.note = Some(reason.clone());
                         lease.updated_at = Utc::now();
-                        let _ = self.registry().upsert_lease(lease).await;
+                        // H6: Requeue work & clear thread state ONLY after the durable lease
+                        // transition succeeds!
+                        if self.registry().release_terminated_lease(lease).await.is_ok() {
+                            released_work_ids.extend(lease_claimed);
 
-                        // H5: Expire any orphaned interactive builder prompts bound to the released lease.
-                        self.prune_pending_builder_questions(&proj.id, Some(released_hk))
-                            .await;
+                            // H5: Expire any orphaned interactive builder prompts bound to the released lease.
+                            self.prune_pending_builder_questions(&proj.id, Some(released_hk))
+                                .await;
 
-                        // H8: Clear stale Busy/Waiting thread status and turn metadata for this dead lease.
-                        if let Ok(threads) = self.registry().list_threads(&proj.id).await {
-                            for mut t in threads {
-                                let t_wid = if t.worker_id.is_local() {
-                                    self_nid.clone()
-                                } else {
-                                    t.worker_id.as_str().to_string()
-                                };
-                                if t.status.is_active_turn()
-                                    && t_wid == owner_wid
-                                    && t.harness_kind == released_hk
-                                {
-                                    t.status = ThreadStatus::Idle;
-                                    t.active_tool = None;
-                                    t.active_turn_id = None;
-                                    t.provider_backoff = None;
-                                    t.updated_at = Utc::now();
-                                    let _ = self.registry().upsert_thread(t).await;
+                            // H8: Clear stale Busy/Waiting thread status and turn metadata for this dead lease.
+                            if let Ok(threads) = self.registry().list_threads(&proj.id).await {
+                                for mut t in threads {
+                                    let t_wid = if t.worker_id.is_local() {
+                                        self_nid.clone()
+                                    } else {
+                                        t.worker_id.as_str().to_string()
+                                    };
+                                    if t.status.is_active_turn()
+                                        && t_wid == owner_wid
+                                        && t.harness_kind == released_hk
+                                    {
+                                        t.status = ThreadStatus::Idle;
+                                        t.active_tool = None;
+                                        t.active_turn_id = None;
+                                        t.provider_backoff = None;
+                                        t.updated_at = Utc::now();
+                                        let _ = self.registry().upsert_thread(t).await;
+                                    }
                                 }
                             }
-                        }
 
-                        // Capture checkpoint so interrupted progress & git baseline are preserved.
-                        let _ = self
-                            .capture_execution_checkpoint(
-                                proj.id.as_str(),
-                                thread_id_for_cp.as_deref(),
-                                "leader_failover_interrupted",
-                            )
-                            .await;
+                            // Capture checkpoint so interrupted progress & git baseline are preserved.
+                            let _ = self
+                                .capture_execution_checkpoint(
+                                    proj.id.as_str(),
+                                    thread_id_for_cp.as_deref(),
+                                    "leader_failover_interrupted",
+                                )
+                                .await;
+                        } else {
+                            adopted_keys.insert(key);
+                            for wid in lease_claimed {
+                                adopted_work_ids.insert((proj.id.clone(), wid));
+                            }
+                        }
                     }
                 }
 
+                // Re-read durable claims after reconciliation. An unscoped owner protects
+                // all active work, including when a release write or a remote probe failed.
+                let Ok(open) = self.registry().list_active_leases(&proj.id).await else {
+                    continue;
+                };
+                if open.iter().any(|l| l.claimed_work_ids.is_empty()) {
+                    continue;
+                }
+                for lease in open {
+                    for wid in lease.claimed_work_ids {
+                        adopted_work_ids.insert((proj.id.clone(), wid));
+                    }
+                }
                 // Safely re-queue ALL interrupted/orphaned Active work items that have no surviving
                 // adopted open lease while preserving their existing progress notes (AA-003).
                 let mut candidate_work_ids: HashSet<WorkItemId> =
@@ -16861,85 +17306,141 @@ impl AnvilRuntime {
                     .await
                     .unwrap_or_default();
                 let stack_before = self.registry().project_stack(&pid).await.ok();
+                let resolved_target_wid = wid.clone().or_else(|| {
+                    stack_before
+                        .as_ref()
+                        .and_then(|st| st.all_active().first().map(|a| a.id.clone()))
+                });
+                let was_active_before = resolved_target_wid.as_ref().is_some_and(|twid| {
+                    stack_before
+                        .as_ref()
+                        .is_some_and(|st| st.all_active().iter().any(|a| &a.id == twid))
+                });
+
+                // H6: Before cancelling an active/leased work item, releasing its lease, or
+                // requeuing bundled siblings, positively confirm termination of EVERY leased worker.
+                let mut matched_leases: Vec<StackLease> = Vec::new();
+                if let Some(ref twid) = resolved_target_wid {
+                    for lease in &open_leases_before {
+                        let matches_item = lease.claimed_work_ids.contains(twid)
+                            || (was_active_before && lease.claimed_work_ids.is_empty());
+                        if matches_item {
+                            matched_leases.push(lease.clone());
+                        }
+                    }
+                }
+
+                let mut unconfirmed_errors: Vec<String> = Vec::new();
+                let mut confirmed_slots: Vec<(WorkerId, HarnessKind)> = Vec::new();
+                for lease in &matched_leases {
+                    let mut already_checked = false;
+                    for (cw, ch) in &confirmed_slots {
+                        if *ch == lease.harness_kind
+                            && self.workers().is_same_worker(cw, &lease.worker_id).await
+                        {
+                            already_checked = true;
+                            break;
+                        }
+                    }
+                    if already_checked {
+                        continue;
+                    }
+                    let term = self
+                        .workers()
+                        .abort_confirmed(&pid, &lease.worker_id, lease.harness_kind)
+                        .await;
+                    if term.confirmed {
+                        confirmed_slots.push((lease.worker_id.clone(), lease.harness_kind));
+                    } else {
+                        let err_msg = term
+                            .error
+                            .unwrap_or_else(|| "worker termination unconfirmed".to_string());
+                        unconfirmed_errors.push(format!(
+                            "{}@{}: {err_msg}",
+                            lease.harness_kind, lease.worker_id
+                        ));
+                    }
+                }
+
+                if !unconfirmed_errors.is_empty() {
+                    // Fence every unconfirmed matched lease instead of releasing or cancelling.
+                    for mut lease in matched_leases {
+                        let mut slot_ok = false;
+                        for (cw, ch) in &confirmed_slots {
+                            if *ch == lease.harness_kind
+                                && self.workers().is_same_worker(cw, &lease.worker_id).await
+                            {
+                                slot_ok = true;
+                                break;
+                            }
+                        }
+                        if !slot_ok {
+                            lease.state = LeaseState::Fenced;
+                            lease.note = Some(format!(
+                                "Fenced during CancelWork (worker termination unconfirmed): {}",
+                                unconfirmed_errors.join("; ")
+                            ));
+                            lease.updated_at = Utc::now();
+                            let _ = self.registry().upsert_lease(lease).await;
+                        }
+                    }
+                    return DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(
+                            WireErrorCode::Conflict,
+                            format!(
+                                "cannot cancel active work item on `{pid}`: worker termination unconfirmed ({}); lease(s) fenced",
+                                unconfirmed_errors.join("; ")
+                            ),
+                        ),
+                    );
+                }
+
                 match self.registry().cancel(&pid, wid.as_ref(), reason.clone()).await {
                     Ok(wi) => {
                         let cancelled_wid = wi.id.clone();
-                        let was_active = stack_before
-                            .as_ref()
-                            .is_some_and(|st| st.all_active().iter().any(|a| a.id == cancelled_wid));
-                        // Collect every active lease claiming this cancelled work item (or any open
-                        // lease if this item was active), aborting the ACTUAL leased harness + worker
-                        // rather than only `proj.properties.preferred_harness`, and releasing leases.
-                        let mut abort_targets: Vec<(WorkerId, HarnessKind)> = Vec::new();
                         let mut sibling_active_ids: Vec<WorkItemId> = Vec::new();
-                        let mut matched_any_lease = false;
-                        for lease in &open_leases_before {
-                            let matches_item = lease.claimed_work_ids.contains(&cancelled_wid)
-                                || (was_active && lease.claimed_work_ids.is_empty());
-                            if matches_item {
-                                matched_any_lease = true;
-                                let pair = (lease.worker_id.clone(), lease.harness_kind);
-                                if !abort_targets.contains(&pair) {
-                                    abort_targets.push(pair);
-                                }
-                                for other_wid in &lease.claimed_work_ids {
-                                    if other_wid != &cancelled_wid
-                                        && !sibling_active_ids.contains(other_wid)
+                        let mut released_harnesses: HashSet<HarnessKind> = HashSet::new();
+
+                        // Durably release confirmed leases FIRST, then requeue bundled siblings
+                        // ONLY for leases whose durable release succeeded (`wi-68` / H6).
+                        for mut lease in matched_leases {
+                            let lease_claimed = lease.claimed_work_ids.clone();
+                            let lease_hk = lease.harness_kind;
+                            lease.state = LeaseState::Released;
+                            lease.note =
+                                Some(format!("Cancelled work item `{}`: {reason}", wi.id));
+                            lease.updated_at = Utc::now();
+                            if self.registry().release_terminated_lease(lease).await.is_ok() {
+                                released_harnesses.insert(lease_hk);
+                                for other_wid in lease_claimed {
+                                    if other_wid != cancelled_wid
+                                        && !sibling_active_ids.contains(&other_wid)
                                     {
-                                        sibling_active_ids.push(other_wid.clone());
+                                        sibling_active_ids.push(other_wid);
                                     }
                                 }
                             }
                         }
-                        // Release matching leases BEFORE awaiting abort so a racing builder
-                        // settlement is fenced immediately against the closed lease.
-                        if matched_any_lease || was_active {
-                            let _ = self
-                                .release_open_project_leases(
-                                    &pid,
-                                    None,
-                                    Some(&cancelled_wid),
-                                    &format!("Cancelled work item `{}`: {reason}", wi.id),
-                                )
-                                .await;
-                            // Re-queue any sibling Active work items that shared a released
-                            // bundled lease so they are never stranded Active without a builder.
-                            for sib_id in &sibling_active_ids {
-                                if let Ok(Some(sib)) = self.registry().get_work_item(&pid, sib_id).await
-                                    && sib.status == WorkItemStatus::Active
-                                {
-                                    let _ = self
-                                        .registry()
-                                        .sync_work_status(
-                                            &pid,
-                                            sib_id,
-                                            WorkItemStatus::Queued,
-                                            Some(format!(
-                                                "returned to queue after sibling `{}` was cancelled",
-                                                wi.id
-                                            )),
-                                        )
-                                        .await;
-                                }
-                            }
+                        for hk in released_harnesses {
+                            self.prune_pending_builder_questions(&pid, Some(hk)).await;
                         }
-                        if (was_active || !abort_targets.is_empty())
-                            && let Ok(Some(proj)) = self.registry().get_project(&pid).await
-                        {
-                            let fallback_wid = proj
-                                .properties
-                                .git_repo
-                                .as_acquired()
-                                .map(|b| b.worker_id.clone())
-                                .unwrap_or_else(WorkerId::local);
-                            let fallback_pair = (fallback_wid, proj.properties.preferred_harness);
-                            if abort_targets.is_empty() {
-                                abort_targets.push(fallback_pair);
-                            }
-                            for (worker_id, harness) in abort_targets {
-                                self.prune_pending_builder_questions(&pid, Some(harness))
+                        for sib_id in &sibling_active_ids {
+                            if let Ok(Some(sib)) = self.registry().get_work_item(&pid, sib_id).await
+                                && sib.status == WorkItemStatus::Active
+                            {
+                                let _ = self
+                                    .registry()
+                                    .sync_work_status(
+                                        &pid,
+                                        sib_id,
+                                        WorkItemStatus::Queued,
+                                        Some(format!(
+                                            "returned to queue after sibling `{}` was cancelled",
+                                            wi.id
+                                        )),
+                                    )
                                     .await;
-                                let _ = self.workers().abort(&pid, &worker_id, harness).await;
                             }
                         }
                         DaemonWireFrame::ok(
@@ -17362,24 +17863,114 @@ impl AnvilRuntime {
                     targets.push((wid, proj.properties.preferred_harness));
                 }
 
-                let mut last_err: Option<String> = None;
-                let mut aborted_any = false;
+                let mut slot_results: Vec<(WorkerId, HarnessKind, anvil_workers::WorkerTerminationOutcome)> =
+                    Vec::new();
+                let mut errors: Vec<String> = Vec::new();
+                let mut confirmed_any = false;
                 for (wid, harness) in targets {
                     let host_status = self.leadership.workspace_host_status(Some(&wid));
-                    if host_status.is_offline() {
-                        last_err = Some(format!(
-                            "workspace host '{}' for project '{}' is offline",
-                            wid, pid
-                        ));
+                    let term = if host_status.is_offline() {
+                        anvil_workers::WorkerTerminationOutcome {
+                            worker_id: wid.clone(),
+                            harness_kind: harness,
+                            confirmed: false,
+                            was_running: true,
+                            error: Some(format!(
+                                "workspace host '{}' for project '{}' is offline",
+                                wid, pid
+                            )),
+                        }
+                    } else {
+                        self.workers().abort_confirmed(&pid, &wid, harness).await
+                    };
+                    if term.confirmed {
+                        confirmed_any = true;
+                    } else if let Some(ref e) = term.error {
+                        errors.push(e.clone());
+                    }
+                    slot_results.push((wid, harness, term));
+                }
+
+                // H6: Only release leases, clear threads, and requeue work for targets whose
+                // termination was POSITIVELY CONFIRMED and whose lease transition durably succeeded!
+                let mut released_work_ids: Vec<WorkItemId> = Vec::new();
+                let mut protected_work_ids: HashSet<WorkItemId> = HashSet::new();
+                let mut had_confirmed_unscoped_lease = false;
+                let mut had_fenced_unscoped_lease = false;
+                let mut released_harnesses: HashSet<HarnessKind> = HashSet::new();
+
+                for mut lease in open_leases {
+                    let mut confirmed = false;
+                    let mut err_detail: Option<String> = None;
+                    for (ow, oh, term) in &slot_results {
+                        if *oh == lease.harness_kind
+                            && self.workers().is_same_worker(ow, &lease.worker_id).await
+                        {
+                            confirmed = term.confirmed;
+                            err_detail = term.error.clone();
+                            break;
+                        }
+                    }
+                    if !confirmed {
+                        let msg = err_detail
+                            .unwrap_or_else(|| "worker termination unconfirmed".to_string());
+                        if lease.claimed_work_ids.is_empty() {
+                            had_fenced_unscoped_lease = true;
+                        } else {
+                            for wid in &lease.claimed_work_ids {
+                                protected_work_ids.insert(wid.clone());
+                            }
+                        }
+                        lease.state = LeaseState::Fenced;
+                        lease.note = Some(format!("Fenced on AbortBuilder: {msg}"));
+                        lease.updated_at = Utc::now();
+                        let _ = self.registry().upsert_lease(lease).await;
                         continue;
                     }
-                    match self.workers().abort(&pid, &wid, harness).await {
-                        Ok(()) => aborted_any = true,
-                        Err(err) => last_err = Some(err.to_string()),
+
+                    let lease_claimed = lease.claimed_work_ids.clone();
+                    let lease_hk = lease.harness_kind;
+                    lease.state = LeaseState::Released;
+                    lease.note = Some("aborted by operator".to_string());
+                    lease.updated_at = Utc::now();
+                    if let Err(db_err) = self.registry().release_terminated_lease(lease).await {
+                        errors.push(format!("failed to durably release lease: {db_err}"));
+                        if lease_claimed.is_empty() {
+                            had_fenced_unscoped_lease = true;
+                        } else {
+                            for wid in lease_claimed {
+                                protected_work_ids.insert(wid);
+                            }
+                        }
+                    } else {
+                        released_harnesses.insert(lease_hk);
+                        if lease_claimed.is_empty() {
+                            had_confirmed_unscoped_lease = true;
+                        } else {
+                            for wid in lease_claimed {
+                                if !released_work_ids.contains(&wid) {
+                                    released_work_ids.push(wid);
+                                }
+                            }
+                        }
                     }
                 }
+
                 for mut t in busy_threads {
-                    if t.status.is_active_turn() {
+                    if !t.status.is_active_turn() {
+                        continue;
+                    }
+                    let mut slot_confirmed = false;
+                    for (ow, oh, term) in &slot_results {
+                        if *oh == t.harness_kind
+                            && term.confirmed
+                            && self.workers().is_same_worker(ow, &t.worker_id).await
+                        {
+                            slot_confirmed = true;
+                            break;
+                        }
+                    }
+                    if slot_confirmed && errors.is_empty() {
                         t.status = ThreadStatus::Idle;
                         t.active_tool = None;
                         t.active_turn_id = None;
@@ -17388,33 +17979,23 @@ impl AnvilRuntime {
                         let _ = self.registry().upsert_thread(t).await;
                     }
                 }
-                let mut released_work_ids: Vec<WorkItemId> = Vec::new();
-                let mut had_unscoped_lease = false;
-                for mut lease in open_leases {
-                    if lease.claimed_work_ids.is_empty() {
-                        had_unscoped_lease = true;
-                    } else {
-                        for wid in &lease.claimed_work_ids {
-                            if !released_work_ids.contains(wid) {
-                                released_work_ids.push(wid.clone());
-                            }
-                        }
-                    }
-                    lease.state = LeaseState::Released;
-                    lease.note = Some("aborted by operator".to_string());
-                    lease.updated_at = Utc::now();
-                    let _ = self.registry().upsert_lease(lease).await;
-                }
-                if had_unscoped_lease
+
+                if !had_fenced_unscoped_lease
+                    && had_confirmed_unscoped_lease
                     && let Ok(stack) = self.registry().project_stack(&pid).await
                 {
                     for item in stack.all_active() {
-                        if !released_work_ids.contains(&item.id) {
+                        if !protected_work_ids.contains(&item.id)
+                            && !released_work_ids.contains(&item.id)
+                        {
                             released_work_ids.push(item.id.clone());
                         }
                     }
                 }
                 for wid in &released_work_ids {
+                    if had_fenced_unscoped_lease || protected_work_ids.contains(wid) {
+                        continue;
+                    }
                     if let Ok(Some(item)) = self.registry().get_work_item(&pid, wid).await
                         && item.status == WorkItemStatus::Active
                     {
@@ -17429,8 +18010,10 @@ impl AnvilRuntime {
                             .await;
                     }
                 }
-                self.prune_pending_builder_questions(&pid, None).await;
-                if aborted_any || last_err.is_none() {
+                for hk in released_harnesses {
+                    self.prune_pending_builder_questions(&pid, Some(hk)).await;
+                }
+                if errors.is_empty() && confirmed_any {
                     DaemonWireFrame::ok(
                         req_id,
                         ClientResponsePayload::Ack {
@@ -17441,13 +18024,25 @@ impl AnvilRuntime {
                     DaemonWireFrame::err(
                         req_id,
                         WireError::new(
-                            WireErrorCode::InvalidRequest,
-                            last_err.unwrap_or_else(|| format!("abort failed for {pid}")),
+                            WireErrorCode::Conflict,
+                            if errors.is_empty() {
+                                format!("abort failed for {pid}")
+                            } else {
+                                format!(
+                                    "abort unconfirmed for {pid} (affected leases remain fenced): {}",
+                                    errors.join("; ")
+                                )
+                            },
                         ),
                     )
                 }
             }
             ClientRequest::TriggerFeeder { project_id } => {
+                if self.is_draining_for_update() {
+                    return DaemonWireFrame::err(req_id, WireError::new(
+                        WireErrorCode::Conflict, "daemon is draining for update",
+                    ));
+                }
                 if self.is_globally_paused() {
                     return DaemonWireFrame::err(
                         req_id,
@@ -17659,6 +18254,10 @@ impl AnvilRuntime {
                 target_node,
             } => {
                 let pid = ProjectId::new(project_id.trim());
+                let admission = match self.admit_agent_hall() {
+                    Ok(guard) => guard,
+                    Err(err) => return DaemonWireFrame::err(req_id, WireError::new(WireErrorCode::Conflict, err)),
+                };
                 let clean_profile_id = profile_id.trim().to_string();
                 if pid.as_str().is_empty() || clean_profile_id.is_empty() {
                     return DaemonWireFrame::err(
@@ -17826,6 +18425,7 @@ impl AnvilRuntime {
                     let eff_h_bg = explicit_harness;
                     let eff_m_bg = explicit_model;
                     self.spawn_tracked_agent_hall_task(async move {
+                        let _admission = admission;
                         let (ev_tx, mut ev_rx) = broadcast::channel::<CategorizerEvent>(128);
                         let rt_fwd = rt.clone();
                         let fwd_task = AbortOnDropHandle::new(tokio::spawn(async move {
@@ -17938,6 +18538,7 @@ impl AnvilRuntime {
                     let eff_h_bg = explicit_harness;
                     let eff_m_bg = explicit_model;
                     self.spawn_tracked_agent_hall_task(async move {
+                        let _admission = admission;
                         let (ev_tx, mut ev_rx) = broadcast::channel::<CategorizerEvent>(128);
                         let rt_fwd = rt.clone();
                         let fwd_task = AbortOnDropHandle::new(tokio::spawn(async move {
@@ -21668,6 +22269,7 @@ impl AnvilRuntime {
                             "active" => anvil_projects::LeaseState::Active,
                             "negotiating" => anvil_projects::LeaseState::Negotiating,
                             "waiting_for_user" => anvil_projects::LeaseState::WaitingForUser,
+                            "fenced" => anvil_projects::LeaseState::Fenced,
                             "settled" => anvil_projects::LeaseState::Settled,
                             _ => anvil_projects::LeaseState::Released,
                         };
@@ -22073,7 +22675,28 @@ impl AnvilRuntime {
                 "aborted tracked Agent Hall and control-plane tasks on shutdown"
             );
         }
-        self.workers().shutdown_all_local_projects().await;
+        let _drain = self.workers().enter_draining_for_update();
+        for (pid, stop) in self.workers().shutdown_all_local_projects().await {
+            if stop.confirmed {
+                continue;
+            }
+            tracing::error!(project = %pid, worker = %stop.worker_id, error = ?stop.error,
+                "worker shutdown unconfirmed");
+            if self.is_writable_leader()
+                && let Ok(leases) = self.registry().list_active_leases(&pid).await
+            {
+                for mut lease in leases {
+                    if lease.harness_kind == stop.harness_kind
+                        && self.workers().is_same_worker(&lease.worker_id, &stop.worker_id).await
+                    {
+                        lease.transition(LeaseState::Fenced, stop.error.clone());
+                        if let Err(err) = self.registry().upsert_lease(lease).await {
+                            tracing::error!(project = %pid, %err, "failed to persist shutdown fence");
+                        }
+                    }
+                }
+            }
+        }
         self.ops_runner.shutdown_all().await;
         self.browser.shutdown_all().await;
         let _ = self.ingress().shutdown().await;
@@ -22391,15 +23014,22 @@ impl AnvilRuntime {
                     let _goal_dispatch_guard = (wake_req.source_kind
                         == ProjectSignalSourceKind::QuotaStrategist.as_str())
                     .then(|| rt.adopt_local_goal_dispatch_in_flight(wake_req.source_id.clone()));
-                    if !rt.leadership.is_writable_leader() || rt.is_globally_paused() {
+                    if !rt.leadership.is_writable_leader()
+                        || rt.is_globally_paused()
+                        || rt.is_draining_for_update()
+                    {
                         continue;
                     }
+                    let Ok(admission) = rt.admit_agent_hall() else {
+                        continue;
+                    };
                     let org = org.clone();
                     let rt_track = rt.clone();
                     let rt = rt.clone();
                     let ev_tx = ev_tx.clone();
                     let wake_term = rt.leadership.current_term();
                     rt_track.spawn_tracked_agent_hall_task(async move {
+                        let _admission = admission;
                         let mut _sched_guard = _sched_guard;
                         let _goal_dispatch_guard = _goal_dispatch_guard;
                         let pid = wake_req.project_id.clone();
@@ -22896,7 +23526,10 @@ impl AnvilRuntime {
                     } else {
                         None
                     };
-                    if !rt.leadership.is_writable_leader() || rt.is_globally_paused() {
+                    if !rt.leadership.is_writable_leader()
+                        || rt.is_globally_paused()
+                        || rt.is_draining_for_update()
+                    {
                         continue;
                     }
                     // Check host availability before dispatching to any builder (AA-008: attempt safe
@@ -23249,6 +23882,7 @@ impl AnvilRuntime {
                                 if !is_closed_thread
                                     && let Some(mut lease) = all_leases.into_iter().find(|l| {
                                         l.state.is_open()
+                                            && !l.state.is_fenced()
                                             && l.harness_kind == harness_kind
                                             && rt.worker_ids_match(&l.worker_id, &canonical_wid)
                                     })
@@ -24546,7 +25180,10 @@ impl AnvilRuntime {
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     ticker.tick().await;
-                    if !rt.leadership.is_writable_leader() || rt.is_globally_paused() {
+                    if !rt.leadership.is_writable_leader()
+                        || rt.is_globally_paused()
+                        || rt.is_draining_for_update()
+                    {
                         continue;
                     }
                     let now_utc = Utc::now();
@@ -24555,6 +25192,11 @@ impl AnvilRuntime {
                             if !task.is_due(now_utc) {
                                 continue;
                             }
+                            let Ok(_admission) = rt.workers().try_admit_local_workload(
+                                anvil_workers::AdmittedWorkloadCategory::ScheduledTask,
+                            ) else {
+                                break;
+                            };
                             let is_interval = matches!(task.schedule, ScheduleKind::Interval { .. });
                             if task.is_system_ops() {
                                 let ops_key = schedule_in_flight_key(
@@ -24875,7 +25517,10 @@ impl AnvilRuntime {
                 let mut stale_sweep_ticks: u32 = 0;
                 loop {
                     ticker.tick().await;
-                    if !rt.leadership.is_writable_leader() || rt.is_globally_paused() {
+                    if !rt.leadership.is_writable_leader()
+                        || rt.is_globally_paused()
+                        || rt.is_draining_for_update()
+                    {
                         continue;
                     }
                     let _ = rt.process_due_pending_veto_dispatches(Utc::now()).await;
@@ -25129,7 +25774,10 @@ impl AnvilRuntime {
                 ticker.tick().await;
                 loop {
                     ticker.tick().await;
-                    if !rt.leadership.is_writable_leader() || rt.is_globally_paused() {
+                    if !rt.leadership.is_writable_leader()
+                        || rt.is_globally_paused()
+                        || rt.is_draining_for_update()
+                    {
                         continue;
                     }
                     // Continuous zero-LLM Quota Strategist emergency fleet rescue: even when
@@ -26694,7 +27342,7 @@ impl AnvilRuntime {
         &self,
         task: &ScheduledTask,
     ) -> Vec<ProjectId> {
-        if self.is_globally_paused() {
+        if self.is_globally_paused() || self.is_draining_for_update() {
             return Vec::new();
         }
         if task.is_global() {
@@ -26726,6 +27374,9 @@ impl AnvilRuntime {
                 "daemon is globally paused; resume all before firing scheduled tasks".to_string(),
             );
         }
+        let _admission = self.workers()
+            .try_admit_local_workload(anvil_workers::AdmittedWorkloadCategory::ScheduledTask)
+            .map_err(|err| err.to_string())?;
         let Some(mut task) = self
             .registry()
             .get_scheduled_task(task_id)
@@ -27230,7 +27881,10 @@ impl AnvilRuntime {
     /// Fire any configured `AgentTrigger::OnStackDrained` Event Listeners when a project's
     /// active + queued work stack is completely drained AND all open leases are settled/released.
     async fn check_stack_drained_listeners(&self, project_id: &ProjectId) {
-        if !self.leadership.is_writable_leader() || self.is_globally_paused() {
+        if !self.leadership.is_writable_leader()
+            || self.is_globally_paused()
+            || self.is_draining_for_update()
+        {
             return;
         }
         let Ok(Some(proj)) = self.registry().get_project(project_id).await else {
@@ -27467,6 +28121,13 @@ impl AnvilRuntime {
             .unwrap_or_default();
         if leases.is_empty() {
             return false;
+        }
+        // A delayed terminal event cannot resolve uncertain ownership, even for this thread.
+        if leases.iter().any(|l| {
+            l.state.is_fenced() && l.harness_kind == harness
+                && self.worker_ids_match(&l.worker_id, canonical_wid)
+        }) {
+            return true;
         }
         // 1. If this exact thread currently owns an open lease, the event is authoritative.
         if leases
@@ -36772,6 +37433,416 @@ mod builder_error_tests {
                 .unwrap_or("")
                 .contains("reset detected early")
         );
+
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wi68_h6_unconfirmed_abort_fences_lease_and_failed_lease_release_prevents_requeue() {
+        use anvil_workers::ports::WorkerHarnessAdapter;
+        use anvil_workers::{
+            BuilderLaunchScope, BuilderUserInputResolution, CanonicalThreadEvent, DispatchMode,
+            ExternalSessionSummary, HarnessCapabilities, RawHarnessEmit, Result as WorkerResult,
+            ThreadSnapshot, WorkerError, WorkspaceCheckResult, WorkspaceEvidence,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct StubbornAdapter {
+            worker_id: WorkerId,
+            pid: ProjectId,
+            fail_stop: AtomicBool,
+            ev_tx: broadcast::Sender<CanonicalThreadEvent>,
+            raw_tx: broadcast::Sender<RawHarnessEmit>,
+        }
+
+        #[async_trait::async_trait]
+        impl WorkerHarnessAdapter for StubbornAdapter {
+            fn worker_id(&self) -> &WorkerId {
+                &self.worker_id
+            }
+            fn harness_kind(&self) -> HarnessKind {
+                HarnessKind::Codex
+            }
+            fn capabilities(&self) -> HarnessCapabilities {
+                HarnessCapabilities {
+                    harness_kind: HarnessKind::Codex,
+                    transport: "mock".into(),
+                    contract_injection: "mock".into(),
+                    native_follow_up_queue: false,
+                    supports_mid_turn_steer: true,
+                    native_plan_stream: false,
+                    side_thread_strategy: "mock".into(),
+                    default_model: "gpt-5".into(),
+                    persist_external_sessions: None,
+                }
+            }
+            fn subscribe(&self) -> broadcast::Receiver<CanonicalThreadEvent> {
+                self.ev_tx.subscribe()
+            }
+            fn subscribe_raw(&self) -> broadcast::Receiver<RawHarnessEmit> {
+                self.raw_tx.subscribe()
+            }
+            async fn verify_workspace(&self, _: &str) -> WorkerResult<WorkspaceCheckResult> {
+                unimplemented!()
+            }
+            async fn inspect_workspace_diff(&self, _: &str) -> WorkerResult<WorkspaceEvidence> {
+                unimplemented!()
+            }
+            async fn init_git_workspace(&self, path: &str) -> WorkerResult<WorkspaceBinding> {
+                Ok(WorkspaceBinding::local(path))
+            }
+            async fn sync_stack_contract(&self, _: &ProjectId, _: &str) -> WorkerResult<()> {
+                Ok(())
+            }
+            async fn configure_launch_scope(
+                &self,
+                _: &ProjectId,
+                _: BuilderLaunchScope,
+            ) -> WorkerResult<()> {
+                Ok(())
+            }
+            async fn consult_side_thread(
+                &self,
+                _: &WorkspaceBinding,
+                _: &str,
+                _: &str,
+            ) -> WorkerResult<String> {
+                Ok(String::new())
+            }
+            async fn discover_external_sessions(
+                &self,
+                _: &ProjectId,
+                _: &WorkspaceBinding,
+                _: usize,
+            ) -> WorkerResult<Vec<ExternalSessionSummary>> {
+                Ok(vec![])
+            }
+            async fn ensure_managed_thread(
+                &self,
+                pid: &ProjectId,
+                _: &WorkspaceBinding,
+                model: &str,
+            ) -> WorkerResult<TrackedThread> {
+                Ok(TrackedThread::new_managed(
+                    "thr-stubborn",
+                    pid.clone(),
+                    self.worker_id.clone(),
+                    HarnessKind::Codex,
+                    "sess",
+                    model,
+                ))
+            }
+            async fn dispatch(
+                &self,
+                _: &ProjectId,
+                _: DispatchMode,
+                _: &str,
+            ) -> WorkerResult<String> {
+                Ok("ok".into())
+            }
+            async fn respond_to_user_input(
+                &self,
+                _: &ProjectId,
+                _: &str,
+                _: BuilderUserInputResolution,
+            ) -> WorkerResult<()> {
+                Ok(())
+            }
+            async fn abort(&self, _: &ProjectId) -> WorkerResult<()> {
+                if self.fail_stop.load(Ordering::SeqCst) {
+                    Err(WorkerError::Process("process group still alive".into()))
+                } else {
+                    Ok(())
+                }
+            }
+            async fn clear_queue(&self, _: &ProjectId) -> WorkerResult<()> {
+                Ok(())
+            }
+            async fn thread_snapshot(&self, pid: &ProjectId) -> WorkerResult<Option<ThreadSnapshot>> {
+                if pid != &self.pid || !self.fail_stop.load(Ordering::SeqCst) {
+                    return Ok(None);
+                }
+                Ok(Some(ThreadSnapshot {
+                    worker_id: self.worker_id.clone(),
+                    project_id: self.pid.clone(),
+                    harness_kind: HarnessKind::Codex,
+                    thread_id: "thr-stubborn".into(),
+                    model: "gpt-5".into(),
+                    requested_model: None,
+                    effective_permissions: None,
+                    session_ref: "sess".into(),
+                    is_busy: true,
+                    active_tool: Some("bash".into()),
+                    active_turn_id: None,
+                    pending_steering: 0,
+                    pending_follow_up: 0,
+                    tool_calls_since_start: 1,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cached_input_tokens: 0,
+                    rolling_summary: String::new(),
+                    last_reasoning_summary: None,
+                    last_assistant_text: None,
+                    provider_backoff: None,
+                    paired_state: None,
+                    updated_at: Utc::now(),
+                }))
+            }
+            async fn list_active_snapshots(&self) -> Vec<ThreadSnapshot> {
+                self.thread_snapshot(&self.pid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .into_iter()
+                    .collect()
+            }
+            async fn take_delta_since_last_check(
+                &self,
+                _: &ProjectId,
+            ) -> WorkerResult<Option<(String, ThreadSnapshot)>> {
+                Ok(None)
+            }
+            async fn shutdown_project(&self, pid: &ProjectId) -> WorkerResult<()> {
+                self.abort(pid).await
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("anvil-wi68-h6-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rt = AnvilRuntime::start(AnvilRuntimeConfig {
+            data_dir: Some(dir.clone()),
+            enable_live_llm: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let pid = ProjectId::new("h6-fenced");
+        rt.registry()
+            .register_project(Project::new(pid.clone(), "H6 Fenced"))
+            .await
+            .unwrap();
+        let wi = rt
+            .registry()
+            .enqueue(&pid, NewWorkItem::new("Critical edit", "Never double-run"))
+            .await
+            .unwrap();
+        rt.registry()
+            .sync_work_status(&pid, &wi.id, WorkItemStatus::Active, None)
+            .await
+            .unwrap();
+        let lease = StackLease::new(
+            "lease-h6-1",
+            pid.clone(),
+            "thr-stubborn",
+            WorkerId::local(),
+            HarnessKind::Codex,
+            1,
+            vec![wi.id.clone()],
+        );
+        rt.registry().upsert_lease(lease).await.unwrap();
+
+        let (ev_tx, _) = broadcast::channel(8);
+        let (raw_tx, _) = broadcast::channel(8);
+        let adapter = Arc::new(StubbornAdapter {
+            worker_id: WorkerId::local(),
+            pid: pid.clone(),
+            fail_stop: AtomicBool::new(true),
+            ev_tx,
+            raw_tx,
+        });
+        rt.workers().register(adapter.clone()).await;
+
+        // 1. CancelWork while termination is unconfirmed -> Conflict, lease Fenced, work stays Active!
+        let cancel_frame = rt
+            .execute_request(
+                ClientRequestFrame {
+                    request_id: "req-h6-cancel".into(),
+                    idempotency_key: None,
+                    request: ClientRequest::CancelWork {
+                        project_id: pid.to_string(),
+                        work_item_id: Some(wi.id.to_string()),
+                        reason: "cancel test".into(),
+                    },
+                },
+                true,
+            )
+            .await;
+        assert!(matches!(
+            cancel_frame,
+            DaemonWireFrame::Response {
+                ok: false,
+                error: Some(WireError {
+                    code: WireErrorCode::Conflict,
+                    ..
+                }),
+                ..
+            }
+        ));
+        let active_after_cancel = rt.registry().list_active_leases(&pid).await.unwrap();
+        assert_eq!(active_after_cancel.len(), 1);
+        assert_eq!(active_after_cancel[0].state, LeaseState::Fenced);
+        assert_eq!(
+            rt.registry().get_work_item(&pid, &wi.id).await.unwrap().unwrap().status,
+            WorkItemStatus::Active
+        );
+
+        // 2. Replacement ReadWrite lease claiming the same work item MUST be rejected while Fenced!
+        let dup_lease = StackLease::new(
+            "lease-h6-dup",
+            pid.clone(),
+            "thr-dup",
+            WorkerId::local(),
+            HarnessKind::Claude,
+            2,
+            vec![wi.id.clone()],
+        );
+        assert!(
+            rt.registry().upsert_lease(dup_lease).await.is_err(),
+            "H6: Fenced lease must block reassignment/duplicate ReadWrite lease"
+        );
+
+        // 3. Pause All while termination is unconfirmed -> attempted > confirmed == 0, leases_fenced == 1!
+        let pause_res = rt
+            .pause_all(Some("hold".into()), Some("op".into()), true)
+            .await
+            .unwrap();
+        assert!(pause_res.active_builders_abort_attempted >= 1);
+        assert_eq!(pause_res.active_builders_abort_confirmed, 0);
+        assert_eq!(pause_res.active_builders_aborted, 0);
+        assert_eq!(pause_res.leases_fenced, 1);
+        assert_eq!(pause_res.leases_released, 0);
+        assert_eq!(pause_res.work_items_requeued, 0);
+        assert!(!pause_res.termination_errors.is_empty());
+
+        // 4. Now allow termination to succeed, BUT inject a durable lease-release DB failure!
+        //    Work item MUST NOT be requeued while the lease still exists open in DB!
+        adapter.fail_stop.store(false, Ordering::SeqCst);
+        rt.set_test_fail_lease_release(Some("injected lease release storage error"));
+        let pause_db_fail = rt
+            .pause_all(Some("retry db fail".into()), Some("op".into()), true)
+            .await
+            .unwrap();
+        assert_eq!(pause_db_fail.leases_released, 0);
+        assert_eq!(pause_db_fail.work_items_requeued, 0);
+        assert!(
+            pause_db_fail
+                .termination_errors
+                .iter()
+                .any(|e| e.contains("injected lease release storage error"))
+        );
+        assert_eq!(
+            rt.registry().get_work_item(&pid, &wi.id).await.unwrap().unwrap().status,
+            WorkItemStatus::Active,
+            "H6: work item must stay Active when durable lease release fails"
+        );
+        assert_eq!(rt.registry().list_active_leases(&pid).await.unwrap().len(), 1);
+
+        // 5. Clear injected DB failure and retry -> confirmed termination + durable release -> requeued!
+        rt.set_test_fail_lease_release(None);
+        let pause_ok = rt
+            .pause_all(Some("retry ok".into()), Some("op".into()), true)
+            .await
+            .unwrap();
+        assert!(pause_ok.active_builders_abort_confirmed >= 1);
+        assert_eq!(pause_ok.leases_released, 1);
+        assert_eq!(pause_ok.leases_fenced, 0);
+        assert_eq!(pause_ok.work_items_requeued, 1);
+        assert!(rt.registry().list_active_leases(&pid).await.unwrap().is_empty());
+        assert_eq!(
+            rt.registry().get_work_item(&pid, &wi.id).await.unwrap().unwrap().status,
+            WorkItemStatus::Queued
+        );
+
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wi68_m2_drain_gate_blocks_local_ops_and_scheduled_runs_and_releases_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-wi68-m2-ops-sched-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rt = AnvilRuntime::start(AnvilRuntimeConfig {
+            data_dir: Some(dir.clone()),
+            enable_live_llm: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let pid = ProjectId::new("m2-ops-sched");
+        rt.registry()
+            .register_project(Project::new(pid.clone(), "M2 Ops Sched"))
+            .await
+            .unwrap();
+        let sched = rt
+            .registry()
+            .upsert_scheduled_task(ScheduledTask::new_interval(
+                "m2-ops-sched",
+                "Periodic check",
+                "Check repo",
+                300,
+                ScheduleTarget::PingProject,
+            ))
+            .await
+            .unwrap();
+
+        let drain_guard = rt.workers().enter_draining_for_update();
+
+        assert!(rt.admit_agent_hall().err().unwrap().contains("draining"));
+        // Scheduled tasks blocked during drain.
+        assert!(rt.resolve_schedule_target_projects(&sched).await.is_empty());
+        let sched_err = rt.fire_scheduled_task_now(&sched.id, "test").await.unwrap_err();
+        assert!(sched_err.contains("draining"), "got: {sched_err}");
+
+        // Local ops execution blocked during drain.
+        let ops_batch = rt
+            .execute_ops_code(OpsCodeExecRequest {
+                exec_id: "ops-m2-drain".into(),
+                language: OpsCodeLanguage::Sh,
+                code: "echo should_not_run".into(),
+                target_node: Some("local".into()),
+                cwd: None,
+                timeout_secs: Some(10),
+                args: Vec::new(),
+                principal: OpsCallerPrincipal::system_ops_agent(None),
+            })
+            .await;
+        assert!(!ops_batch.all_ok);
+        assert_eq!(ops_batch.results.len(), 1);
+        assert!(
+            ops_batch.results[0]
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("draining"),
+            "M2: local ops must be blocked during drain, got {:?}",
+            ops_batch.results[0]
+        );
+
+        // Dropping drain guard restores both scheduled target resolution and local ops execution!
+        drop(drain_guard);
+        let hall = rt.admit_agent_hall().unwrap();
+        assert_eq!(rt.workers().in_flight_local_workloads(), 1);
+        drop(hall);
+        assert_eq!(rt.resolve_schedule_target_projects(&sched).await, vec![pid]);
+        let ops_after = rt
+            .execute_ops_code(OpsCodeExecRequest {
+                exec_id: "ops-m2-after".into(),
+                language: OpsCodeLanguage::Sh,
+                code: "echo resumed_ok".into(),
+                target_node: Some("local".into()),
+                cwd: None,
+                timeout_secs: Some(10),
+                args: Vec::new(),
+                principal: OpsCallerPrincipal::system_ops_agent(None),
+            })
+            .await;
+        assert!(ops_after.all_ok, "ops should succeed after drain released: {ops_after:?}");
 
         rt.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);

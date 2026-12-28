@@ -807,22 +807,29 @@ async fn cmd_pause_all(args: Vec<String>, implied_all: bool) -> Result<(), Strin
     }
     if res.changed {
         println!(
-            "Global Pause All activated (projects_paused={}, builders_aborted={}, leases_released={}, work_items_requeued={}, tasks_aborted={})",
+            "Global Pause All activated (projects_paused={}, builders_aborted={}/{}, leases_released={}, leases_fenced={}, work_items_requeued={}, tasks_aborted={})",
             res.projects_affected,
-            res.active_builders_aborted,
+            res.active_builders_abort_confirmed,
+            res.active_builders_abort_attempted,
             res.leases_released,
+            res.leases_fenced,
             res.work_items_requeued,
             res.agent_hall_tasks_aborted
         );
     } else {
         println!(
-            "Global Pause All already active (saved_projects={}, builders_aborted={}, leases_released={}, work_items_requeued={}, tasks_aborted={})",
+            "Global Pause All already active (saved_projects={}, builders_aborted={}/{}, leases_released={}, leases_fenced={}, work_items_requeued={}, tasks_aborted={})",
             res.state.prior_project_paused.len(),
-            res.active_builders_aborted,
+            res.active_builders_abort_confirmed,
+            res.active_builders_abort_attempted,
             res.leases_released,
+            res.leases_fenced,
             res.work_items_requeued,
             res.agent_hall_tasks_aborted
         );
+    }
+    for err in &res.termination_errors {
+        println!("  termination_error: {err}");
     }
     if let Some(ref reason) = res.state.reason {
         println!("  reason: {reason}");

@@ -1595,3 +1595,390 @@ async fn m11_peer_worker_rpc_unifies_worker_drain_gate_and_exempts_cooperative_s
     daemon_a.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir_a);
 }
+
+#[tokio::test]
+async fn wi68_t08_disconnected_busy_remote_worker_during_pause_all_fences_lease_until_confirmed() {
+    let dir_leader = temp_dir("t08-leader");
+    let dir_worker = temp_dir("t08-worker");
+    let port_leader = free_port();
+    let port_worker = free_port();
+    let addr_leader = format!("http://127.0.0.1:{port_leader}");
+    let token = "phase2-wi68-t08-secret";
+
+    let mut cfg_leader = cluster_cfg(
+        dir_leader.clone(),
+        "node-t08-leader",
+        port_leader,
+        Vec::new(),
+        token,
+    );
+    cfg_leader.remote_lease_startup_grace = Duration::from_secs(4);
+    let daemon_leader = DaemonServer::start(cfg_leader)
+        .await
+        .expect("start leader");
+
+    let mut cfg_worker = cluster_cfg(
+        dir_worker.clone(),
+        "node-t08-worker",
+        port_worker,
+        vec![addr_leader.clone()],
+        token,
+    );
+    cfg_worker.worker_only = true;
+    let daemon_worker = DaemonServer::start(cfg_worker.clone())
+        .await
+        .expect("start remote worker");
+
+    let pid = ProjectId::new("t08-remote-app");
+    let sim_adapter = Arc::new(SimulatedBusyAdapter::new("node-t08-worker", HarnessKind::Codex));
+    sim_adapter.set_busy(pid.clone(), "thr-t08-remote");
+    daemon_worker
+        .runtime
+        .workers()
+        .register(sim_adapter.clone())
+        .await;
+
+    // Wait for remote worker to announce online & register its remote adapters on Leader.
+    let mut connected = false;
+    for _ in 0..80 {
+        if daemon_leader
+            .runtime
+            .leadership()
+            .peers_snapshot()
+            .iter()
+            .any(|p| p.node_id.as_str() == "node-t08-worker" && p.online)
+            && daemon_leader
+                .runtime
+                .workers()
+                .has_adapter(&WorkerId::new("node-t08-worker"), HarnessKind::Codex)
+                .await
+        {
+            connected = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(connected, "T08: remote worker must connect and register Codex adapter on leader");
+
+    // Seed project, Active work item, and Active ReadWrite lease owned by `node-t08-worker`.
+    daemon_leader
+        .runtime
+        .registry()
+        .register_project(Project::new(pid.clone(), "T08 Remote App"))
+        .await
+        .unwrap();
+    let wi = daemon_leader
+        .runtime
+        .registry()
+        .enqueue(
+            &pid,
+            NewWorkItem::new("Remote build task", "Must not be double-dispatched").with_priority(10),
+        )
+        .await
+        .unwrap();
+    let mut act_wi = wi.clone();
+    act_wi.status = anvil_projects::WorkItemStatus::Active;
+    act_wi.assigned_machine = Some("node-t08-worker".into());
+    daemon_leader
+        .runtime
+        .registry()
+        .store()
+        .upsert_work_item(&act_wi)
+        .await
+        .unwrap();
+    let lease = StackLease::new(
+        "lease-t08-remote",
+        pid.clone(),
+        "thr-t08-remote",
+        WorkerId::new("node-t08-worker"),
+        HarnessKind::Codex,
+        1,
+        vec![wi.id.clone()],
+    );
+    daemon_leader
+        .runtime
+        .registry()
+        .upsert_lease(lease)
+        .await
+        .unwrap();
+
+    // 1. Disconnect the busy remote worker abruptly (leader cannot reach it to confirm stop)!
+    drop(daemon_worker);
+
+    // 2. Invoke Pause All with abort_active=true on Leader.
+    let pause_res = daemon_leader
+        .runtime
+        .pause_all(
+            Some("T08 disconnected worker pause".into()),
+            Some("operator".into()),
+            true,
+        )
+        .await
+        .expect("pause_all should complete while fencing unconfirmed remote lease");
+
+    assert!(
+        pause_res.active_builders_abort_attempted == 1,
+        "T08: Pause All must report attempted cancellation"
+    );
+    assert_eq!(
+        pause_res.active_builders_abort_confirmed, 0,
+        "T08: disconnected remote worker MUST NOT be counted as confirmed cancelled"
+    );
+    assert_eq!(pause_res.active_builders_aborted, 0);
+    assert_eq!(
+        pause_res.leases_fenced, 1,
+        "T08: unconfirmed remote lease MUST be retained as Fenced"
+    );
+    assert_eq!(
+        pause_res.leases_released, 0,
+        "T08: unconfirmed remote lease MUST NOT be released"
+    );
+    assert_eq!(
+        pause_res.work_items_requeued, 0,
+        "T08: work item MUST NOT be requeued while remote worker termination is unconfirmed"
+    );
+    assert!(
+        pause_res.termination_errors.len() == 1,
+        "T08: Pause All must surface explicit termination error"
+    );
+
+    let active_leases = daemon_leader
+        .runtime
+        .registry()
+        .list_active_leases(&pid)
+        .await
+        .unwrap();
+    assert_eq!(active_leases.len(), 1);
+    assert_eq!(active_leases[0].lease_id, "lease-t08-remote");
+    assert_eq!(active_leases[0].state, LeaseState::Fenced);
+
+    let wi_still_active = daemon_leader
+        .runtime
+        .registry()
+        .get_work_item(&pid, &wi.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        wi_still_active.status,
+        anvil_projects::WorkItemStatus::Active,
+        "T08: work item must remain Active under fenced lease"
+    );
+
+    // History retention must never prune an unconfirmed owner, even past the cutoff.
+    daemon_leader.runtime.registry().store()
+        .prune_closed_leases(chrono::Utc::now() + chrono::Duration::days(1), 1)
+        .await.unwrap();
+    assert_eq!(daemon_leader.runtime.registry().list_active_leases(&pid).await.unwrap(), active_leases);
+
+
+    // 3. Reassignment / duplicate ReadWrite lease claiming `wi.id` MUST be rejected!
+    let reassignment_lease = StackLease::new(
+        "lease-t08-reassign",
+        pid.clone(),
+        "thr-t08-local",
+        WorkerId::new("node-t08-leader"),
+        HarnessKind::Codex,
+        2,
+        vec![wi.id.clone()],
+    );
+    assert!(
+        daemon_leader
+            .runtime
+            .registry()
+            .upsert_lease(reassignment_lease)
+            .await
+            .is_err(),
+        "T08: work cannot be reassigned to another worker while fenced lease is open"
+    );
+
+    // A delayed startup acknowledgement, generic release, or read-only reassignment must
+    // not be able to clear the same fence.
+    let reg = daemon_leader.runtime.registry();
+    assert!(reg.sync_work_status(&pid, &wi.id, anvil_projects::WorkItemStatus::Queued, None)
+        .await.is_err(), "a brokered status update cannot requeue a fenced claim");
+    let mut stale = active_leases[0].clone();
+    for state in [LeaseState::Active, LeaseState::Released] {
+        stale.state = state;
+        assert!(reg.upsert_lease(stale.clone()).await.is_err());
+    }
+    stale.state = LeaseState::Active;
+    stale.lease_id = "lease-t08-read-only".into();
+    stale.worker_id = WorkerId::local();
+    stale.access = anvil_projects::LeaseAccess::ReadOnly;
+    assert!(reg.upsert_lease(stale).await.is_err());
+
+    // 4. Reconnect remote worker (restarted cleanly with NO running process on `t08-remote-app`),
+    //    wait for peer mesh to mark it online AND for worker2 to follow leader (so leader fencing
+    //    accepts the ShutdownProject RPC), then re-run Pause All to confirm termination!
+    let daemon_worker2 = DaemonServer::start(cfg_worker)
+        .await
+        .expect("restart remote worker cleanly");
+    let client_worker2 = DaemonClient::unix(daemon_worker2.socket_path.as_ref().unwrap());
+    assert!(
+        wait_for_follower_of(&client_worker2, "node-t08-leader", Duration::from_secs(6)).await,
+        "T08: restarted remote worker must follow leader before fenced cleanup RPC"
+    );
+
+    let mut reconnected = false;
+    for _ in 0..80 {
+        if daemon_leader
+            .runtime
+            .leadership()
+            .peers_snapshot()
+            .iter()
+            .any(|p| p.node_id.as_str() == "node-t08-worker" && p.online)
+        {
+            reconnected = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(reconnected, "T08: restarted remote worker must reconnect to leader");
+
+    let pause_confirmed = daemon_leader
+        .runtime
+        .pause_all(
+            Some("T08 confirm after reconnect".into()),
+            Some("operator".into()),
+            true,
+        )
+        .await
+        .expect("retry pause_all after reconnect");
+    assert!(
+        pause_confirmed.active_builders_abort_confirmed >= 1,
+        "T08: reconnected worker must now positively confirm termination; res={pause_confirmed:?}"
+    );
+    assert_eq!(pause_confirmed.leases_fenced, 0);
+    assert_eq!(pause_confirmed.leases_released, 1);
+    assert_eq!(pause_confirmed.work_items_requeued, 1);
+    assert!(
+        daemon_leader
+            .runtime
+            .registry()
+            .list_active_leases(&pid)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        daemon_leader
+            .runtime
+            .registry()
+            .get_work_item(&pid, &wi.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        anvil_projects::WorkItemStatus::Queued,
+        "T08: work item may be requeued ONLY after termination is confirmed and lease durably released"
+    );
+
+    daemon_worker2.shutdown().await;
+    daemon_leader.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir_leader);
+    let _ = std::fs::remove_dir_all(&dir_worker);
+}
+
+#[tokio::test]
+async fn wi68_m2_peer_http_drain_blocks_specialist_consult_thread_agy_steer_and_ops_ws() {
+    let dir_a = temp_dir("m2-peer-http");
+    let port_a = free_port();
+    let addr_a = format!("http://127.0.0.1:{port_a}");
+    let tok = "wi68-m2-peer-token";
+
+    let daemon_a = DaemonServer::start(cluster_cfg(
+        dir_a.clone(),
+        "node-m2-peer",
+        port_a,
+        Vec::new(),
+        tok,
+    ))
+    .await
+    .expect("start daemon");
+
+    let term = daemon_a.runtime.leadership().current_term();
+    let leader_id = daemon_a.runtime.identity().node_id.to_string();
+    let http = reqwest::Client::new();
+
+    let drain_guard = daemon_a.runtime.workers().enter_draining_for_update();
+
+    let blocked_rpcs = vec![
+        PeerWorkerRpcRequest::ConsultSideThread {
+            harness: HarnessKind::Codex,
+            binding: WorkspaceBinding::local(dir_a.to_string_lossy().to_string()),
+            model: "gpt-5".into(),
+            question: "check".into(),
+        },
+        PeerWorkerRpcRequest::RunEphemeralSpecialist {
+            harness: HarnessKind::Codex,
+            binding: WorkspaceBinding::local(dir_a.to_string_lossy().to_string()),
+            spec: anvil_workers::EphemeralHarnessRunSpec {
+                model: "gpt-5".into(),
+                prompt: "audit".into(),
+                allow_web_research: false,
+                allow_browseros: false,
+                allow_shell: false,
+                timeout_secs: 30,
+            },
+        },
+        PeerWorkerRpcRequest::EnsureManagedThread {
+            harness: HarnessKind::Codex,
+            project_id: ProjectId::new("m2-peer-proj"),
+            binding: WorkspaceBinding::local(dir_a.to_string_lossy().to_string()),
+            model: "gpt-5".into(),
+            launch_scope: None,
+        },
+        PeerWorkerRpcRequest::Dispatch {
+            harness: HarnessKind::Agy,
+            project_id: ProjectId::new("m2-peer-proj"),
+            mode: DispatchMode::Steer,
+            message: "agy steer queues turn so must be blocked during drain".into(),
+        },
+    ];
+
+    for rpc in blocked_rpcs {
+        let resp = http
+            .post(format!("{addr_a}/v1/peer/worker/rpc"))
+            .header(CLUSTER_TOKEN_HEADER, tok)
+            .header(LEADER_TERM_HEADER, term.to_string())
+            .header(LEADER_ID_HEADER, &leader_id)
+            .json(&rpc)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            "M2: peer_worker_rpc must return 503 during drain for {rpc:?}"
+        );
+    }
+
+    // `/v1/peer/ops/ws` MUST also reject new remote ops WebSocket upgrades with 503 during drain!
+    let mut ws_req = format!("ws://127.0.0.1:{port_a}/v1/peer/ops/ws")
+        .into_client_request()
+        .unwrap();
+    ws_req
+        .headers_mut()
+        .insert(CLUSTER_TOKEN_HEADER, tok.parse().unwrap());
+    ws_req
+        .headers_mut()
+        .insert(LEADER_TERM_HEADER, term.to_string().parse().unwrap());
+    ws_req
+        .headers_mut()
+        .insert(LEADER_ID_HEADER, leader_id.parse().unwrap());
+    match tokio_tungstenite::connect_async(ws_req).await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                "M2: /v1/peer/ops/ws must reject with 503 during self-update drain"
+            );
+        }
+        other => panic!("M2: expected HTTP 503 rejection on /v1/peer/ops/ws during drain, got {other:?}"),
+    }
+
+    drop(drain_guard);
+    daemon_a.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir_a);
+}

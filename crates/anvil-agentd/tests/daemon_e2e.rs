@@ -5792,13 +5792,10 @@ async fn anv27_28_29_cn2_3_6_7_complete_state_replication_conflicts_replicas_and
     cfg_arch.replication_interval = Duration::from_millis(80);
     let daemon_arch = DaemonServer::start(cfg_arch.clone()).await.expect("start arch follower");
 
-    for _ in 0..80 {
-        let cluster = daemon_wsl.runtime.cluster_status().await;
-        if cluster.peers.iter().any(|p| p.label == "archlinux" && p.online) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    assert!(
+        wait_for_leader_and_follower(&daemon_wsl, &daemon_arch, "archlinux", Duration::from_secs(8)).await,
+        "cluster must converge before seeding the active builders"
+    );
 
     // Create a real Git repo on Ubuntu & sync to Arch so we test CN#7 (baseline diff capture) + ANV-29 (replicas)
     let wsl_repo = dir_wsl.join("roomledger");
@@ -6385,12 +6382,10 @@ async fn anv30_cn4_simultaneous_builders_2_1_0_consistent_across_resources_capac
     cfg_arch.replication_interval = Duration::from_millis(80);
     let daemon_arch = DaemonServer::start(cfg_arch).await.expect("start arch follower");
 
-    for _ in 0..80 {
-        if daemon_wsl.runtime.cluster_status().await.peers.iter().any(|p| p.label == "archlinux" && p.online) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    assert!(
+        wait_for_leader_and_follower(&daemon_wsl, &daemon_arch, "archlinux", Duration::from_secs(8)).await,
+        "cluster must converge before seeding the active builders"
+    );
 
     for (id, name) in [("freightmap", "Freightmap"), ("roomledger", "Roomledger"), ("rangepack", "Rangepack")] {
         daemon_wsl
@@ -6794,7 +6789,7 @@ async fn anv27_snapshot_recovery_and_active_build_failover_countable_side_effect
         "node-cold-ab",
         port_cold,
         vec!["http://127.0.0.1:49999".into()],
-        None,
+        Some("test-ab-cluster-tok".into()),
     );
     let daemon_cold = DaemonServer::start(cfg_cold).await.expect("start cold node");
     daemon_cold.runtime.apply_snapshot(snapshot).await.expect("apply snapshot to cold node");
