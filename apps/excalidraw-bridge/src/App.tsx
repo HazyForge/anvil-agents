@@ -2004,6 +2004,7 @@ export default function App() {
   const [workbenchEpoch, setWorkbenchEpoch] = useState(0);
   const [executionInbox, setExecutionInbox] = useState<ExecutionInboxDto | null>(null);
   const [inboxLoading, setInboxLoading] = useState(false);
+  const [inboxError, setInboxError] = useState<string | null>(null);
   const [inboxFilter, setInboxFilter] = useState<InboxFilter>(initialUrlParams.inboxFilter);
   const [inboxLayout, setInboxLayout] = useState<InboxLayout>(initialUrlParams.inboxLayout);
   const [inboxProject, setInboxProject] = useState(initialUrlParams.inboxProject);
@@ -2385,10 +2386,13 @@ export default function App() {
       do {
         inboxRefreshQueuedRef.current = false;
         const res = await bridgeApi.getExecutionInbox();
+        if (!res?.inbox) throw new Error("the server sent no inbox");
         setExecutionInbox(res.inbox);
+        setInboxError(null);
       } while (inboxRefreshQueuedRef.current);
-    } catch {
-      // ignore transient network errors
+    } catch (err) {
+      // Only shown while there is no earlier inbox to keep displaying.
+      setInboxError(err instanceof Error ? err.message : String(err));
     } finally {
       inboxRefreshInFlightRef.current = false;
       setInboxLoading(false);
@@ -7012,13 +7016,22 @@ export default function App() {
             </>
           ) : connectedToRustServer && daemonAttached && daemonHealth ? (
             <span
-              className="status-dot daemon-live"
-              title={`LIVE · ${daemonHealth.node.label} (${daemonHealth.role.role} t${daemonHealth.role.term})`}
+              className="status-dot daemon-live node-pill"
+              role="img"
+              aria-label={`Live on ${daemonHealth.node.label}`}
+              title={`LIVE · ${daemonHealth.node.label} (${daemonHealth.role.role} t${daemonHealth.role.term})${
+                daemonCluster && daemonCluster.peers.length > 0
+                  ? ` · ${daemonCluster.peers.filter((p) => p.online).length}/${daemonCluster.peers.length} peers online`
+                  : ""
+              }`}
             >
-              ● {daemonHealth.node.label}
-              {daemonCluster && daemonCluster.peers.length > 0
-                ? ` · ${daemonCluster.peers.filter((p) => p.online).length}/${daemonCluster.peers.length}p`
-                : ""}
+              <span className="node-pill-dot">●</span>
+              <span className="node-pill-name">{daemonHealth.node.label}</span>
+              {daemonCluster && daemonCluster.peers.length > 0 && (
+                <span className="node-pill-peers">
+                  {daemonCluster.peers.filter((p) => p.online).length}/{daemonCluster.peers.length}p
+                </span>
+              )}
             </span>
           ) : (
             <span className={`status-dot ${connectedToRustServer ? "live" : "local"}`}>
@@ -7228,7 +7241,10 @@ export default function App() {
                       void loadQuotasAndResources(false);
                     }}
                   >
-                    Quotas &amp; Resources ({formatCompactQuotaPill(quotasSnapshot)})
+                    Quotas &amp; Resources
+                    <span className="admin-dropdown-meta">
+                      {formatCompactQuotaPill(quotasSnapshot)}
+                    </span>
                   </button>
                   <button type="button" onClick={() => openClusterDoctor()}>
                     Cluster Doctor
@@ -8125,6 +8141,8 @@ export default function App() {
               <ExecutionInboxView
                 inbox={executionInbox}
                 loading={inboxLoading}
+                connected={connectedToRustServer}
+                error={inboxError}
                 onRefresh={() => void refreshExecutionInbox()}
                 onFocusIsoNode={focusIsoFromAnywhere}
                 onOpenWorkItem={openWorkItemView}

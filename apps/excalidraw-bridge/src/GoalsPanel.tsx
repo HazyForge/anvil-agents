@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { bridgeApi } from "./client";
+import { PagedRows } from "./PagedRows";
 import { truncatePreview } from "./dockWindowing";
 import { isShortBurstQuotaWindow } from "./QuotasResourcesModal";
 import { sanitizePromptCachePercentages } from "./studioFormatters";
@@ -51,6 +52,12 @@ function fmtSecs(secs?: number | null): string {
   return `${Math.max(1, m)}m`;
 }
 
+function fmtLogTime(iso: string): string {
+  const at = new Date(iso);
+  if (Number.isNaN(at.getTime())) return "time unknown";
+  return at.toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+}
+
 function fmtTokens(n: number): string {
   return formatCompactTokens(n, 1);
 }
@@ -99,6 +106,7 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
 }) => {
   const [overview, setOverview] = useState<GoalDirectorOverviewDto | null>(null);
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [sweeping, setSweeping] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [editingGoalId, setEditingGoalId] = useState<string | null>(null);
@@ -161,28 +169,29 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
     setLoading(true);
     try {
       const res = await bridgeApi.getGoalsOverview(7);
-      if (res?.overview) {
-        setOverview(res.overview);
-        setPolicyDraft(res.overview.config);
-        if (!sharesDirtyRef.current) {
-          const nextShares: Record<string, number> = {};
-          const nextProfiles: Record<string, ProjectQuotaProfileDto> = {};
-          for (const alloc of res.overview.project_allocations ?? []) {
-            nextShares[alloc.project_id] = Number(
-              (alloc.configured_share_percent ?? alloc.effective_target_percent).toFixed(1)
-            );
-            nextProfiles[alloc.project_id] = {
-              absorption: alloc.absorption ?? "standard",
-              emphasis: alloc.emphasis ?? "",
-              allow_specialist_when_queued: alloc.allow_specialist_when_queued ?? true,
-            };
-          }
-          setShareDraft(nextShares);
-          setProfileDraft(nextProfiles);
+      if (!res?.overview) throw new Error("the server sent no goals overview");
+      setOverview(res.overview);
+      setLoadError(null);
+      setPolicyDraft(res.overview.config);
+      if (!sharesDirtyRef.current) {
+        const nextShares: Record<string, number> = {};
+        const nextProfiles: Record<string, ProjectQuotaProfileDto> = {};
+        for (const alloc of res.overview.project_allocations ?? []) {
+          nextShares[alloc.project_id] = Number(
+            (alloc.configured_share_percent ?? alloc.effective_target_percent).toFixed(1)
+          );
+          nextProfiles[alloc.project_id] = {
+            absorption: alloc.absorption ?? "standard",
+            emphasis: alloc.emphasis ?? "",
+            allow_specialist_when_queued: alloc.allow_specialist_when_queued ?? true,
+          };
         }
-        onOverviewChangedRef.current?.(res.overview);
+        setShareDraft(nextShares);
+        setProfileDraft(nextProfiles);
       }
+      onOverviewChangedRef.current?.(res.overview);
     } catch (e) {
+      setLoadError(e instanceof Error ? e.message : String(e));
       onToastRef.current(`Failed to load Global Goals: ${String(e)}`);
     } finally {
       setLoading(false);
@@ -1244,7 +1253,20 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
         <div className="card-title">
           <span>Global Goals ({overview ? goals.length : "—"})</span>
         </div>
-        {goals.length === 0 ? (
+        {!overview ? (
+          connected && loadError && !loading ? (
+            <div role="alert" style={{ fontSize: 11.5, color: "#991b1b" }}>
+              Couldn&apos;t load Global Goals: {loadError}{" "}
+              <button type="button" className="mini-btn" onClick={() => void loadOverview()}>
+                Try again
+              </button>
+            </div>
+          ) : (
+            <div role="status" style={{ fontSize: 11.5, color: "#64748b" }}>
+              {connected ? "Loading Global Goals…" : "Waiting for the Studio server…"}
+            </div>
+          )
+        ) : goals.length === 0 ? (
           <div style={{ fontSize: 11.5, color: "#64748b" }}>
             No Global Goals yet. Add a Milestone or Evergreen goal (like random code/docs review
             when idle) — or just ask in Chat!
@@ -1368,11 +1390,20 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                         fontSize: 10.5,
                       }}
                     >
-                      {[...g.progress_notes].reverse().slice(0, 8).map((n) => (
-                        <div key={n.id} style={{ color: "#334155" }}>
-                          <strong>[{n.kind}]</strong> {n.summary}
-                        </div>
-                      ))}
+                      <PagedRows
+                        items={[...g.progress_notes].reverse()}
+                        pageSize={8}
+                        noun="log entries, newest first"
+                      >
+                        {(n) => (
+                          <div key={n.id} className="goal-log-row">
+                            <time dateTime={n.timestamp} title={n.timestamp}>
+                              {fmtLogTime(n.timestamp)}
+                            </time>{" "}
+                            <strong>[{n.kind}]</strong> {n.summary}
+                          </div>
+                        )}
+                      </PagedRows>
                     </div>
                   )}
                 </div>
@@ -1724,7 +1755,7 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
         </div>
         {pace.length === 0 ? (
           <div style={{ fontSize: 11, color: "#64748b" }}>
-            Waiting for live subscription quota samples…
+            {overview ? "Waiting for live subscription quota samples…" : "Loading quota pace…"}
           </div>
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 8 }}>
@@ -1775,7 +1806,9 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                       {typeof p.projected_unspent_at_reset_percent === "number" && (
                         <>
                           {" "}
-                          · Est. unused at reset:{" "}
+                          <br />
+                          {p.urgency_band === "drain_active" ? "At the last-3h pace" : "At the 7d average pace"}
+                          , unused at reset:{" "}
                           <strong
                             style={{
                               color:
@@ -1803,8 +1836,12 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                           )}
                           {typeof p.projected_remaining_at_landing_percent === "number" && (
                             <>
-                              {" "}
-                              · proj at landing:{" "}
+                              <br />
+                              At the last-3h pace, left at landing
+                              {p.urgency_band === "drain_active"
+                                ? ""
+                                : ` (${overview?.config.target_landing_buffer_hours ?? 2}h before reset)`}
+                              :{" "}
                               <strong>
                                 {p.projected_remaining_at_landing_percent.toFixed(1)}%
                               </strong>{" "}
@@ -1913,7 +1950,8 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
               Daily Per-Model Token Ledger ({modelDaily.length} rows)
             </summary>
             <div style={{ marginTop: 6, display: "flex", flexDirection: "column", gap: 3, fontSize: 10.5 }}>
-              {modelDaily.slice(0, 14).map((m, idx) => (
+              <PagedRows items={modelDaily} pageSize={14} noun="rows, newest first">
+                {(m, idx) => (
                 <div
                   key={`${m.date}-${m.provider}-${m.harness}-${m.model}-${idx}`}
                   style={{ display: "flex", justifyContent: "space-between", gap: 6 }}
@@ -1933,7 +1971,8 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                     in / {fmtTokens(m.output_tokens)} out
                   </span>
                 </div>
-              ))}
+                )}
+              </PagedRows>
             </div>
           </details>
         )}
@@ -2114,8 +2153,13 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                       max_concurrent_goal_runs: Number(e.target.value) || 1,
                     })
                   }
+                  aria-describedby="max-concurrent-runs-help"
                   style={{ width: "100%", marginTop: 2 }}
                 />
+                <span id="max-concurrent-runs-help" className="goal-field-help">
+                  A baseline shared by the whole cluster, not a hard cap. Adaptive pacing and drain
+                  campaigns can raise it to 6.
+                </span>
               </label>
               <label>
                 Pre-flight Veto (secs)
@@ -2229,7 +2273,8 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                   Empirical Model Proofs ({overview.model_expertise_kb.proofs?.length ?? 0})
                 </div>
                 <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                  {(overview.model_expertise_kb.proofs ?? []).slice(0, 12).map((pr) => (
+                  <PagedRows items={overview.model_expertise_kb.proofs ?? []} pageSize={12} noun="proofs">
+                    {(pr) => (
                     <div
                       key={pr.id}
                       style={{
@@ -2261,7 +2306,8 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                         {sanitizePromptCachePercentages(pr.evidence_summary)}
                       </div>
                     </div>
-                  ))}
+                    )}
+                  </PagedRows>
                 </div>
               </div>
             )}
@@ -2334,7 +2380,8 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                   Recent Proof-Authorized Fleet &amp; Policy Changes
                 </div>
                 <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                  {overview.model_expertise_kb.recent_changes.slice(0, 8).map((c) => (
+                  <PagedRows items={overview.model_expertise_kb.recent_changes} pageSize={8} noun="changes">
+                    {(c) => (
                     <div
                       key={c.id}
                       style={{ borderBottom: "1px solid #f1f5f9", paddingBottom: 4 }}
@@ -2373,7 +2420,8 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                         </div>
                       )}
                     </div>
-                  ))}
+                    )}
+                  </PagedRows>
                 </div>
               </div>
             )}
@@ -2388,7 +2436,8 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
             Recent Goal Dispatches ({recentDispatches.length})
           </summary>
           <div style={{ marginTop: 6, display: "flex", flexDirection: "column", gap: 5, fontSize: 11 }}>
-            {recentDispatches.slice(0, 10).map((d) => (
+            <PagedRows items={recentDispatches} pageSize={10} noun="dispatches">
+              {(d) => (
               <div
                 key={d.id}
                 style={{
@@ -2413,7 +2462,8 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                   </div>
                 )}
               </div>
-            ))}
+              )}
+            </PagedRows>
           </div>
         </details>
       )}

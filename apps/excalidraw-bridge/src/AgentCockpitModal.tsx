@@ -4,7 +4,9 @@ import { InlineCodeText } from "./InlineCodeText";
 import {
   deckEntityOriginBadge,
   deckSearchAliases,
+  deckUnitModel,
   formatCompactTokens,
+  humanTrierEngine,
   matchesDeckRosterFilter,
   reconcileDeckSelection,
 } from "./studioPolish";
@@ -299,6 +301,25 @@ export const AgentCockpitModal: React.FC<AgentCockpitModalProps> = ({
     () => directory?.entities.find((e) => e.entity_id === selectedEntityId) ?? null,
     [directory, selectedEntityId]
   );
+
+  const selectedEntityModel = selectedEntity
+    ? deckUnitModel(selectedEntity, directory?.entities ?? [])
+    : null;
+
+  // "Human Trier" appears twice in the deck: as the engine and as Agent Hall personas it runs.
+  const trierCounterpart = useMemo(() => {
+    if (!selectedEntity || selectedEntity.role_id !== "human_trier") return null;
+    const all = directory?.entities ?? [];
+    const engine = humanTrierEngine(all);
+    if (selectedEntity.entity_id !== engine?.entity_id) {
+      return engine && { entity: engine, note: "A persona run by the Human Trier engine.", action: "Open engine" };
+    }
+    const persona = all.find((e) => e.entity_id === "agent_hall:human-trier")
+      ?? all.find((e) => e.role_id === "human_trier" && e !== engine);
+    return persona
+      ? { entity: persona, note: "The engine that runs every Human Trier persona.", action: "Open persona" }
+      : null;
+  }, [selectedEntity, directory]);
 
   const refreshCore = useCallback(
     async (preferEntityId?: string | null) => {
@@ -1076,7 +1097,7 @@ export const AgentCockpitModal: React.FC<AgentCockpitModalProps> = ({
                         </div>
                         <div className="fd-unit-sub-row">
                           <span className="fd-unit-model">
-                            {unit.effective_model ?? unit.harness ?? "default"}
+                            {deckUnitModel(unit, directory?.entities ?? []) ?? unit.harness ?? "default"}
                           </span>
                           <span className="fd-unit-badges">
                             {originBadge && (
@@ -1359,6 +1380,22 @@ export const AgentCockpitModal: React.FC<AgentCockpitModalProps> = ({
                       <p className="fd-hero-desc">
                         <InlineCodeText text={selectedEntity.description} codeClassName="fd-inline-code" />
                       </p>
+                      {trierCounterpart && (
+                        <p className="fd-hero-related">
+                          {trierCounterpart.note}{" "}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              // The counterpart may be outside the current filter, which would undo this.
+                              setRosterFilter("all");
+                              setRosterSearch("");
+                              setSelectedEntityId(trierCounterpart.entity.entity_id);
+                            }}
+                          >
+                            {trierCounterpart.action}
+                          </button>
+                        </p>
+                      )}
                     </div>
                   </div>
 
@@ -1488,7 +1525,8 @@ export const AgentCockpitModal: React.FC<AgentCockpitModalProps> = ({
                           <div>
                             <div className="fd-plate-kicker">NEURAL ENGINE // MODEL ASSIGNMENT</div>
                             <div className="fd-mono fd-model-active">
-                              {selectedEntity.effective_model ?? "Inherits fleet default"}
+                              {selectedEntityModel ?? "Inherits fleet default"}
+                              {selectedEntityModel && !selectedEntity.effective_model && " (engine default)"}
                             </div>
                           </div>
                           {selectedEntity.model_slot ? (

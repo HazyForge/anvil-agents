@@ -340,7 +340,7 @@ test(
         .textContent();
       assert.ok(awaitingPillText?.includes("3"), `expected Awaiting Inspection count 3, got: ${awaitingPillText}`);
 
-      const approveAllBtn = page.locator('button:has-text("Acknowledge All (4)")');
+      const approveAllBtn = page.locator('button:has-text("Acknowledge 4 updates in 3 cards")');
       assert.equal(
         await approveAllBtn.count(),
         1,

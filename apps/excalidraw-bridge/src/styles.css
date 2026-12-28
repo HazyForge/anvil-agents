@@ -1291,6 +1291,53 @@ label.field-label {
   background: #f1f5f9;
 }
 
+.primary-btn {
+  border: 1px solid #1d4ed8;
+  background: #1d4ed8;
+  color: #ffffff;
+  padding: 6px 10px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.primary-btn:hover:not(:disabled) {
+  background: #1e40af;
+}
+
+.primary-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.paged-rows-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding-top: 4px;
+  font-size: 10.5px;
+  color: #64748b;
+}
+
+.goal-log-row {
+  color: #334155;
+  overflow-wrap: anywhere;
+}
+
+.goal-log-row time {
+  color: #64748b;
+  white-space: nowrap;
+}
+
+.goal-field-help {
+  display: block;
+  margin-top: 3px;
+  font-size: 10.5px;
+  color: #64748b;
+}
+
 .btn.primary {
   background: #1d4ed8;
   border-color: #1d4ed8;
@@ -7124,7 +7171,7 @@ label.field-label {
 @media (min-width: 721px) {
   .studio-nav-bar > .top-bar-group:first-child {
     flex: 1 1 0;
-    min-width: 60px;
+    min-width: 80px;
     overflow: hidden;
   }
 
@@ -7143,6 +7190,38 @@ label.field-label {
 
   .studio-nav-bar > .top-bar-group:last-child {
     flex: 0 0 auto;
+  }
+
+  /*
+   * The node pill never shrinks, so other pills coming and going cannot resize it. What it shows
+   * depends only on the room the group has: name and peers, then name, then just the dot.
+   */
+  .studio-nav-bar > .top-bar-group:first-child {
+    container-type: inline-size;
+  }
+
+  .studio-nav-bar > .top-bar-group:first-child .node-pill {
+    display: inline-flex;
+    flex: 0 0 auto;
+    max-width: none;
+  }
+
+  .node-pill-name {
+    max-width: 150px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  @container (max-width: 330px) {
+    .node-pill-peers {
+      display: none;
+    }
+  }
+
+  @container (max-width: 285px) {
+    .node-pill-name {
+      display: none;
+    }
   }
 }
 
@@ -7274,6 +7353,10 @@ label.field-label {
   top: calc(100% + 6px);
   right: 0;
   width: 248px;
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 60px);
+  overflow-y: auto;
+  white-space: normal;
   background: #ffffff;
   border: 1px solid #cbd5e1;
   border-radius: 10px;
@@ -7304,6 +7387,14 @@ label.field-label {
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
+}
+
+.admin-dropdown-meta {
+  display: block;
+  margin-top: 1px;
+  font-size: 10.5px;
+  color: #64748b;
+  overflow-wrap: anywhere;
 }
 
 .admin-dropdown button:hover:not(:disabled) {
@@ -8281,6 +8372,49 @@ label.field-label {
 
 .wb-inbox-card.sev-normal {
   border-left-color: #2563eb;
+}
+
+.wb-inbox-card.is-failure:not(.sev-critical) {
+  border-left-color: #ea580c;
+}
+
+.wb-failure-reasons {
+  margin: 0;
+  padding-left: 16px;
+  font-size: 12.5px;
+  color: #334155;
+}
+
+.wb-failure-reason-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.wb-inbox-pending {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.wb-inbox-pending p {
+  margin: 0;
+  font-size: 12.5px;
+}
+
+.wb-skeleton-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  background: #ffffff;
+}
+
+.wb-skeleton-card span {
+  height: 10px;
+  border-radius: 5px;
+  background: #e2e8f0;
 }
 
 .wb-inbox-card-head {
@@ -10920,6 +11054,22 @@ textarea:focus-visible,
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+.fd-hero-related {
+  margin: 6px 0 0;
+  color: #93bcb4;
+  font-size: 12px;
+}
+
+.fd-hero-related button {
+  border: none;
+  background: none;
+  padding: 0;
+  color: #5cf0b0;
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
 }
 
 .fd-roster-heading h3 {

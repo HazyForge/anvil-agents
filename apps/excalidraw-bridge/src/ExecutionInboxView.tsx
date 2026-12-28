@@ -14,6 +14,13 @@ import {
   type QuestionDraftAnswer,
 } from "./inboxQuestions";
 import { renderSpecMarkdown, studioProductSpecApi } from "./ProductSpecPanel";
+import {
+  acknowledgeAllLabel,
+  effectiveAttentionLevel,
+  failureReasons,
+  repeatsReason,
+  type FailureReason,
+} from "./inboxStatus";
 import type { InboxFilter, InboxLayout } from "./studioNavigation";
 import {
   INBOX_CARDS_PAGE_SIZE,
@@ -49,6 +56,9 @@ interface StructuredInboxQuestion {
 interface ExecutionInboxViewProps {
   inbox: ExecutionInboxDto | null;
   loading: boolean;
+  connected: boolean;
+  /** Why the last refresh failed; shown only while there is no inbox to display. */
+  error: string | null;
   onRefresh: () => void;
   onFocusIsoNode: (nodeId: string) => void;
   onOpenWorkItem: (projectId: string, workItemId: string) => void;
@@ -131,9 +141,69 @@ const QuestionBody: React.FC<{ text: string }> = React.memo(({ text }) => (
 ));
 QuestionBody.displayName = "QuestionBody";
 
+const REASON_PREVIEW_CHARS = 280;
+
+const FailureReasonText: React.FC<{ reason: FailureReason }> = ({ reason }) => {
+  const [expanded, setExpanded] = useState(false);
+  const isLong = reason.text.length > REASON_PREVIEW_CHARS;
+  return (
+    <li>
+      <span className="wb-failure-reason-text">
+        {isLong && !expanded ? truncatePreview(reason.text, REASON_PREVIEW_CHARS) : reason.text}
+        {reason.count > 1 && <strong> ({reason.count} times)</strong>}
+      </span>
+      {isLong && (
+        <button
+          type="button"
+          className="btn-ghost-xs wb-inline-expand-btn"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((v) => !v)}
+        >
+          {expanded ? "Show less" : "Show full reason"}
+        </button>
+      )}
+    </li>
+  );
+};
+
+/** Placeholder for the first load, so an unknown inbox never reads as an empty one. */
+const InboxPending: React.FC<{ connected: boolean; error: string | null; onRetry: () => void }> = ({
+  connected,
+  error,
+  onRetry,
+}) => {
+  if (connected && error) {
+    return (
+      <div className="wb-empty-hero" role="alert">
+        <h3>Couldn&apos;t load the inbox</h3>
+        <p className="wb-muted">{error}</p>
+        <button type="button" className="btn-secondary-sm" onClick={onRetry}>
+          Try again
+        </button>
+      </div>
+    );
+  }
+  return (
+    <div className="wb-inbox-pending">
+      <p className="wb-muted" role="status">
+        {connected ? "Loading inbox…" : "Waiting for the Studio server…"}
+      </p>
+      {[0, 1, 2].map((i) => (
+        <div key={i} className="wb-skeleton-card" aria-hidden="true">
+          <span style={{ width: "28%" }} />
+          <span style={{ width: "62%" }} />
+          <span style={{ width: "84%" }} />
+        </div>
+      ))}
+    </div>
+  );
+};
+
 export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
   inbox,
   loading,
+  connected,
+  error,
   onRefresh,
   onFocusIsoNode,
   onOpenWorkItem,
@@ -407,7 +477,7 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
   const projectFilter = resolveInboxProject(
     requestedProject,
     projectOptions.map(([id]) => id),
-    inbox !== null
+    Boolean(inbox)
   );
   // Drop an unknown project from the URL, but only once the project list can vouch for that.
   useEffect(() => {
@@ -495,6 +565,8 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
     let okCount = 0;
     const totalByEntry = new Map<string, number>();
     const okByEntry = new Map<string, number>();
+    const settledCards = () =>
+      Array.from(totalByEntry).filter(([eid, total]) => (okByEntry.get(eid) ?? 0) >= total).length;
     for (const target of reviewableInFilter.targets) {
       totalByEntry.set(target.entryId, (totalByEntry.get(target.entryId) ?? 0) + 1);
     }
@@ -519,7 +591,8 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
           }
           return next;
         });
-        setAddressedCount((c) => c + okCount);
+        // Progress is counted in cards, like the rest of the triage bar.
+        setAddressedCount((c) => c + settledCards());
         onNotify(`Acknowledged ${okCount} completed work item${okCount === 1 ? "" : "s"}.`);
         onRefresh();
       }
@@ -902,7 +975,11 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
     const bundleExpanded = Boolean(expandedBundles[entry.id]);
     const techExpanded = Boolean(expandedTechDetails[entry.id]);
     const brief = entry.operator_brief ?? null;
-    const attnMeta = brief ? attentionBadgeMeta(brief.attention_level) : null;
+    const attnLevel = effectiveAttentionLevel(entry);
+    const attnMeta = attnLevel ? attentionBadgeMeta(attnLevel) : null;
+    const isFailure = entry.category === "failed_task";
+    const reasons = failureReasons(entry);
+    const showWhatWasDone = Boolean(brief?.what_was_done) && !repeatsReason(brief!.what_was_done, reasons);
     const answerMissing =
       isQuestion && !hasQuestionAnswer(parsedQuestions.map((q) => q.id), entryDraft);
     const questionTexts = parsedQuestions.map((q) => q.question?.trim()).filter(Boolean);
@@ -910,7 +987,22 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
     const summaryRepeatsQuestion = isQuestion && questionTexts.includes(entry.summary.trim());
     const technicalText = hiddenTechnicalDetails(brief?.technical_details || entry.detail, [
       isQuestion || !brief ? entry.summary : brief.what_was_done,
+      ...reasons.map((r) => r.text),
     ]);
+    const failureSection = (
+      <div className="wb-op-brief-section">
+        <div className="wb-op-brief-label">Why did it fail?</div>
+        {reasons.length > 0 ? (
+          <ul className="wb-failure-reasons">
+            {reasons.map((reason) => (
+              <FailureReasonText key={reason.text} reason={reason} />
+            ))}
+          </ul>
+        ) : (
+          <p className="wb-op-brief-text">No reason was recorded for this failure.</p>
+        )}
+      </div>
+    );
     const techBodyId = `inbox-tech-${entry.id}`;
     const answerErrorId = `inbox-answer-error-${entry.id}`;
     const projectLabel =
@@ -921,12 +1013,12 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
     return (
       <article
         key={entry.id}
-        className={`wb-inbox-card sev-${entry.severity} ${brief ? `attn-${brief.attention_level}` : ""} ${focused ? "is-triage-focused" : ""}`}
+        className={`wb-inbox-card sev-${entry.severity} ${attnLevel ? `attn-${attnLevel}` : ""} ${isFailure ? "is-failure" : ""} ${focused ? "is-triage-focused" : ""}`}
       >
         <div className="wb-inbox-card-head">
           <div className="wb-chip-wrap">
             {brief && attnMeta ? (
-              <span className={`wb-attn-badge attn-${brief.attention_level}`}>
+              <span className={`wb-attn-badge attn-${attnLevel}`}>
                 {attnMeta.dot} {attnMeta.label}
               </span>
             ) : (
@@ -973,12 +1065,15 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
           />
         ) : brief && !isQuestion ? (
           <div className="wb-op-brief">
-            {brief.what_was_done && (
+            {showWhatWasDone && (
               <div className="wb-op-brief-section">
-                <div className="wb-op-brief-label">What was done?</div>
+                <div className="wb-op-brief-label">
+                  {isFailure ? "What happened?" : "What was done?"}
+                </div>
                 <p className="wb-op-brief-text">{brief.what_was_done}</p>
               </div>
             )}
+            {isFailure && failureSection}
             {brief.why_it_matters && (
               <div className="wb-op-brief-section">
                 <div className="wb-op-brief-label">Why does it matter?</div>
@@ -991,7 +1086,7 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
                 <ul className="wb-op-brief-list">
                   {brief.results!.map((item, idx) => (
                     <li key={idx}>
-                      <span>✅</span>
+                      <span>{isFailure ? "•" : "✅"}</span>
                       <span>{item}</span>
                     </li>
                   ))}
@@ -1014,7 +1109,7 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
             {brief.attention_reason && attnMeta && (
               <div className="wb-op-brief-section">
                 <div className="wb-op-brief-label">Requires your attention?</div>
-                <div className={`wb-op-brief-attn attn-${brief.attention_level}`}>
+                <div className={`wb-op-brief-attn attn-${attnLevel}`}>
                   {attnMeta.dot} {brief.attention_reason}
                 </div>
               </div>
@@ -1028,6 +1123,8 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
           </div>
         ) : isQuestion ? (
           !summaryRepeatsQuestion && <QuestionBody text={entry.summary} />
+        ) : isFailure ? (
+          failureSection
         ) : (
           <p className="wb-inbox-summary">{entry.summary}</p>
         )}
@@ -1392,15 +1489,18 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
               disabled={batchBusy}
               onClick={() => void approveAllReviewed()}
               title={
-                reviewableInFilter.hasBundledTargets
-                  ? `Acknowledge all ${reviewableInFilter.targets.length} completed work items across ${reviewableInFilter.coveredEntryIds.length} card(s) in this view`
-                  : "Acknowledge all completed work items in this view"
+                `Acknowledges only completed work matching the current filters${
+                  filteredEntries.length > INBOX_CARDS_PAGE_SIZE ? ", on every page" : ""
+                }.${reviewableInFilter.hasBundledTargets ? " Bundled cards hold more than one update." : ""}`
               }
             >
-              {batchBusy ? "Acknowledging…" : `✓ Acknowledge All (${reviewableInFilter.targets.length})`}
+              {batchBusy ? "Acknowledging…" : `✓ ${acknowledgeAllLabel(
+                    reviewableInFilter.targets.length,
+                    reviewableInFilter.coveredEntryIds.length
+                  )}`}
             </button>
           )}
-          <span className="wb-pill-muted">{liveCounts.total} total</span>
+          {inbox && <span className="wb-pill-muted">{liveCounts.total} total</span>}
           {liveCounts.critical > 0 && (
             <span className="wb-pill-danger">{liveCounts.critical} critical</span>
           )}
@@ -1513,7 +1613,7 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
                 onClick={() => setFilter(cat.id)}
               >
                 <span>{cat.label}</span>
-                <span className="wb-pill-count">{count}</span>
+                <span className="wb-pill-count">{inbox ? count : "–"}</span>
               </button>
             );
           })}
@@ -1557,9 +1657,17 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
       </div>
 
       <div ref={scrollContainerRef} className="wb-view-scroll">
-        {filteredEntries.length === 0 ? (
+        {!inbox ? (
+          <InboxPending connected={connected} error={error} onRetry={onRefresh} />
+        ) : filteredEntries.length === 0 ? (
           <div className="wb-empty-hero">
-            <h3>{hasSecondaryFilter ? "No matching inbox items" : "Inbox zero"}</h3>
+            <h3>
+              {hasSecondaryFilter
+                ? "No matching inbox items"
+                : liveCounts.total > 0
+                  ? "Nothing in this category"
+                  : "Inbox zero"}
+            </h3>
             <p className="wb-muted">
               {hasSecondaryFilter
                 ? "No open inbox entries match your current search or project filter."

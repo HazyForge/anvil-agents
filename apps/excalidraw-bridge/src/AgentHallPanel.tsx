@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { bridgeApi } from "./client";
 import { InlineCodeText } from "./InlineCodeText";
 import { resolveFocusRestoreTarget } from "./studioA11y";
-import { isProtectedBuiltinAgent } from "./studioPolish";
+import { humanTrierEngine, isProtectedBuiltinAgent } from "./studioPolish";
 import type { AgentProfileSnapshot, ProjectSnapshot } from "./types";
 
 interface AgentHallPanelProps {
@@ -153,6 +153,9 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
   onOpenForgeDeck,
 }) => {
   const [profiles, setProfiles] = useState<AgentProfileSnapshot[]>([]);
+  const [loaded, setLoaded] = useState(false);
+  /** Model of the engine that runs Human Triers without a model of their own. */
+  const [trierDefaultModel, setTrierDefaultModel] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showCreateForm, setShowCreateForm] = useState(false);
@@ -217,6 +220,7 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
     try {
       const res = await bridgeApi.listProjectAgents("*");
       setProfiles(Array.isArray(res.profiles) ? res.profiles : []);
+      setLoaded(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -227,6 +231,22 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
   useEffect(() => {
     void refresh();
   }, [refresh, refreshVersion]);
+
+  useEffect(() => {
+    if (!connected) return;
+    let cancelled = false;
+    // Optional detail: without it the card still says the default model is used.
+    bridgeApi
+      .getAgentDirectory()
+      .then((res) => {
+        if (cancelled) return;
+        setTrierDefaultModel(humanTrierEngine(res?.directory?.entities ?? [])?.effective_model ?? null);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [connected, refreshVersion]);
 
   const builtinProfiles = useMemo(
     () => profiles.filter((p) => p.origin === "builtin"),
@@ -559,6 +579,8 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
       : p.harness
         ? `${p.harness}:default`
         : "default";
+    const defaultModel =
+      isTrier && !p.model && (!p.harness || p.harness === "native") ? trierDefaultModel : null;
 
     const originKind = isBuiltin ? "builtin" : isOperator ? "operator" : "pm";
     const roleKind = isProducer ? "producer" : isTrier ? "trier" : "specialist";
@@ -602,7 +624,12 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
                     ? "HUMAN TRIER · RUNS APP AS USER"
                     : "READ-ONLY SPECIALIST"}
               </span>
-              <span className="agent-hall-pill model-pill">{modelLabel}</span>
+              <span
+                className="agent-hall-pill model-pill"
+                title={defaultModel ? "No model set on this persona, so it runs on the Human Trier default" : undefined}
+              >
+                {defaultModel ? `default: ${defaultModel}` : modelLabel}
+              </span>
             </div>
             <p className="agent-hall-desc">
               <InlineCodeText text={p.description} codeClassName="agent-hall-inline-code" />
@@ -700,7 +727,7 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
           >
             {MODEL_PRESETS.map((m) => (
               <option key={m.id} value={m.id}>
-                {m.label}
+                {m.id === "profile_default" && defaultModel ? `${m.label} (${defaultModel})` : m.label}
               </option>
             ))}
             <option value="custom">Custom / Local Ollama model…</option>
@@ -748,6 +775,8 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
       </article>
     );
   };
+
+  const pendingText = error ? "Agent Hall could not be loaded." : "Loading agents…";
 
   return (
     <div className="ctx-panel agent-hall-panel">
@@ -1116,7 +1145,7 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
       <section className="agent-hall-section">
         <div className="agent-hall-section-head">
           <h4 className="agent-hall-section-title operator">
-            Hand-Tailored by You ({operatorProfiles.length})
+            Hand-Tailored by You ({loaded ? operatorProfiles.length : "–"})
           </h4>
           <span className="agent-hall-section-sub">
             Protected from silent PM overwrites — PMs can invoke or schedule them read-only.
@@ -1124,9 +1153,15 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
         </div>
         {operatorProfiles.length === 0 ? (
           <div className="ctx-card wb-muted" style={{ fontSize: 12.5 }}>
-            No hand-tailored agents yet. Use a quick template above or click{" "}
-            <strong>+ New Hand-Tailored Agent</strong> to create a Human Trier user persona or
-            custom specialist.
+            {loaded ? (
+              <>
+                No hand-tailored agents yet. Use a quick template above or click{" "}
+                <strong>+ New Hand-Tailored Agent</strong> to create a Human Trier user persona or
+                custom specialist.
+              </>
+            ) : (
+              pendingText
+            )}
           </div>
         ) : (
           operatorProfiles.map(renderAgentCard)
@@ -1137,7 +1172,7 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
       <section className="agent-hall-section">
         <div className="agent-hall-section-head">
           <h4 className="agent-hall-section-title pm">
-            PM-Created from Project Context ({pmProfiles.length})
+            PM-Created from Project Context ({loaded ? pmProfiles.length : "–"})
           </h4>
           <span className="agent-hall-section-sub">
             Dynamically authored by Project Manager LLMs via <code className="agent-hall-inline-code">manage_agent_profile</code>.
@@ -1145,8 +1180,9 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
         </div>
         {pmProfiles.length === 0 ? (
           <div className="ctx-card wb-muted" style={{ fontSize: 12.5 }}>
-            No PM-created agents yet. Project Managers automatically create scoped specialists here
-            when ongoing web research, monitoring, or QA passes are needed.
+            {loaded
+              ? "No PM-created agents yet. Project Managers automatically create scoped specialists here when ongoing web research, monitoring, or QA passes are needed."
+              : pendingText}
           </div>
         ) : (
           pmProfiles.map(renderAgentCard)

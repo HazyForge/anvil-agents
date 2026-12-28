@@ -342,8 +342,50 @@ export function formatWorktreeCount(count: number): string {
 
 /** Disambiguates Inbox work-item jump actions from the inline `▸ Technical details` disclosure. */
 export function inboxActionDisplayLabel(action: { kind: string; label: string }): string {
+  // The header's "Acknowledge All" covers the whole view; this one covers a single bundle.
+  if (action.kind === "approve_bundle") {
+    return action.label.replace(/^acknowledge all \((\d+)\)$/i, "Acknowledge bundle ($1)");
+  }
   if (action.kind === "inspect_work" && /^technical details$/i.test(action.label.trim())) {
     return "Open work item";
   }
   return action.label;
+}
+
+/**
+ * Model names for a quota pool as its harness accepts them. Antigravity groups name Claude models
+ * without the effort suffix that `agy --model` requires, and may advertise Opus 5.6, which the
+ * daemon runs as 5.5 because the CLI does not offer it.
+ */
+export function quotaPoolModelLabels(provider: string, models: readonly string[]): string[] {
+  if (provider !== "antigravity-3p") return [...models];
+  const labels = models.map((name) => {
+    const runnable = name === "claude-opus-5-6" ? "claude-opus-5-5" : name;
+    return /^claude-(opus|sonnet)-\d+-\d+$/.test(runnable) ? `${runnable}-{low,medium,high}` : runnable;
+  });
+  return Array.from(new Set(labels));
+}
+
+interface TrierEntityLike extends DeckRosterEntityLike {
+  role_id: string;
+  effective_model?: string | null;
+}
+
+/** The control-plane engine that runs every Human Trier persona. */
+export function humanTrierEngine<T extends DeckRosterEntityLike>(entities: readonly T[]): T | null {
+  return entities.find((e) => e.entity_id === "human_trier") ?? null;
+}
+
+/**
+ * The model a Forge Deck unit runs. A Human Trier persona with no model or harness of its own runs
+ * on its engine's model, which the directory reports only on the engine.
+ */
+export function deckUnitModel(
+  unit: TrierEntityLike & { harness?: string | null },
+  entities: readonly TrierEntityLike[]
+): string | null {
+  if (unit.effective_model) return unit.effective_model;
+  const native = !unit.harness || unit.harness === "harness-core" || unit.harness === "native";
+  if (unit.role_id !== "human_trier" || !native) return null;
+  return humanTrierEngine(entities)?.effective_model ?? null;
 }

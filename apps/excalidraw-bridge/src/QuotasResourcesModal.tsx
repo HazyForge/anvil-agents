@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { bridgeApi } from "./client";
 import { harnessLoginTargetForQuota, isQuotaAuthError } from "./BrowserHandoffPanel";
 import { InlineCodeText } from "./InlineCodeText";
+import { quotaPoolModelLabels } from "./studioPolish";
 import type {
   BrowserHandoffSessionDto,
   ClusterResourcesSnapshot,
@@ -493,9 +494,12 @@ export const QuotasResourcesModal: React.FC<QuotasResourcesModalProps> = ({
                             marginTop: 2,
                           }}
                         >
-                          {Object.entries(sub.model_availability)
-                            .filter(([, ok]) => ok)
-                            .map(([modelName]) => (
+                          {quotaPoolModelLabels(
+                            sub.provider,
+                            Object.entries(sub.model_availability)
+                              .filter(([, ok]) => ok)
+                              .map(([modelName]) => modelName)
+                          ).map((modelName) => (
                               <span
                                 key={modelName}
                                 style={{
