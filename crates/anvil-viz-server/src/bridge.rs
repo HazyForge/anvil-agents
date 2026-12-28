@@ -6857,12 +6857,7 @@ impl LiveBridge {
     pub async fn claim_next(&self, project_id: String) -> Result<Option<String>, String> {
         if let Some(ref cli) = self.daemon_client {
             let val = cli.claim_next_work(&project_id).await?;
-            let claimed = val
-                .get("work_id")
-                .or_else(|| val.get("id"))
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
-            return Ok(claimed);
+            return Ok(extract_claimed_work_id(&val));
         }
         let reg = self.registry().await;
         let claimed = reg
@@ -12573,6 +12568,17 @@ pub(crate) fn map_outbound_event(ev: OutboundBusEvent) -> VizEvent {
     }
 }
 
+fn extract_claimed_work_id(val: &serde_json::Value) -> Option<String> {
+    val.get("claimed_work_id")
+        .or_else(|| val.pointer("/work_item/id"))
+        .or_else(|| val.get("work_id"))
+        .or_else(|| val.get("id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -13430,5 +13436,45 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_claimed_work_id_handles_daemon_nested_and_legacy_shapes() {
+        assert_eq!(
+            extract_claimed_work_id(&serde_json::json!({
+                "claimed_work_id": "wi-67",
+                "work_item": { "id": "wi-67" }
+            })),
+            Some("wi-67".to_string())
+        );
+        assert_eq!(
+            extract_claimed_work_id(&serde_json::json!({
+                "claimed_work_id": null,
+                "work_item": null
+            })),
+            None
+        );
+        assert_eq!(
+            extract_claimed_work_id(&serde_json::json!({
+                "work_item": { "id": "wi-68" }
+            })),
+            Some("wi-68".to_string())
+        );
+        assert_eq!(
+            extract_claimed_work_id(&serde_json::json!({
+                "work_id": "wi-69"
+            })),
+            Some("wi-69".to_string())
+        );
+        assert_eq!(
+            extract_claimed_work_id(&serde_json::json!({
+                "id": "  wi-70  "
+            })),
+            Some("wi-70".to_string())
+        );
+        assert_eq!(
+            extract_claimed_work_id(&serde_json::json!({ "claimed_work_id": "   " })),
+            None
+        );
     }
 }
