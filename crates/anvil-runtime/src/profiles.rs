@@ -19,8 +19,9 @@ use anvil_projects::{DEFAULT_BUILDER_MODEL, HarnessKind, Project};
 use anvil_protocol::{
     AuthScope, BurstConfigSnapshot, DEFAULT_PROFILE_ID, DEFAULT_PROFILE_NAME, DaemonEvent,
     DaemonEventEnvelope, EventCursor, GoalDirectorConfigDto, ModelExpertiseKbDto, NodeId,
-    PeerRuntimeSnapshot, PendingReplyItem, ProfileCatalogDto, ProfileStateSummary, ReplicatedKbDoc,
-    RuntimeProfileDto, RuntimeSnapshotDto, SubscriptionTopic, WorkspaceHostStatus,
+    PeerRuntimeSnapshot, PendingReplyItem, ProfileCatalogDto, ProfileStateSummary,
+    QuotaDrainCampaignDto, ReplicatedKbDoc, RuntimeProfileDto, RuntimeSnapshotDto,
+    SubscriptionTopic, WorkspaceHostStatus,
 };
 use chrono::{DateTime, Utc};
 use flate2::Compression;
@@ -116,6 +117,8 @@ pub struct IncrementalSnapshotDelta {
     pub goal_director_config: Option<GoalDirectorConfigDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_expertise_kb: Option<ModelExpertiseKbDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quota_drains: Vec<QuotaDrainCampaignDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub question_prompts_json: Vec<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1246,6 +1249,7 @@ pub fn build_empty_snapshot(
         goal_dispatches_json: Vec::new(),
         goal_director_config: None,
         model_expertise_kb: None,
+        quota_drains: Vec::new(),
         question_prompts_json: Vec::new(),
         idempotency_keys_json: Vec::new(),
         expected_message_count: Some(0),
@@ -1364,6 +1368,7 @@ fn build_incremental_delta(
         goal_dispatches_json: next.goal_dispatches_json.clone(),
         goal_director_config: next.goal_director_config.clone(),
         model_expertise_kb: next.model_expertise_kb.clone(),
+        quota_drains: next.quota_drains.clone(),
         question_prompts_json: next.question_prompts_json.clone(),
         idempotency_keys_json: next.idempotency_keys_json.clone(),
         expected_message_count: next.expected_message_count,
@@ -1431,6 +1436,7 @@ fn apply_incremental_delta(
         goal_dispatches_json: delta.goal_dispatches_json,
         goal_director_config: delta.goal_director_config,
         model_expertise_kb: delta.model_expertise_kb,
+        quota_drains: delta.quota_drains,
         question_prompts_json: delta.question_prompts_json,
         idempotency_keys_json: delta.idempotency_keys_json,
         expected_message_count: delta.expected_message_count,

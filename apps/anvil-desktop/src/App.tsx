@@ -583,6 +583,21 @@ export const App: React.FC = () => {
           const next = await desktopApi.refreshGoalsOverview(7);
           setSnapshot(next);
         }}
+        onStartQuotaDrain={async (request) => {
+          const next = await desktopApi.ingestQuotaResetNotice(request);
+          setSnapshot(next);
+        }}
+        onCancelQuotaDrain={async (drainId) => {
+          const next = await desktopApi.cancelQuotaDrain(
+            drainId,
+            "Stopped from Desktop Goals modal"
+          );
+          setSnapshot(next);
+        }}
+        onDeleteQuotaDrain={async (drainId) => {
+          const next = await desktopApi.deleteQuotaDrain(drainId);
+          setSnapshot(next);
+        }}
         onVetoDispatch={async (dispatchId) => {
           await desktopApi.vetoGoalDispatch(dispatchId, "Stopped from Desktop Goals modal");
           const next = await desktopApi.refreshGoalsOverview(7);

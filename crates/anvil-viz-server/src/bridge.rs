@@ -2445,6 +2445,59 @@ impl LiveBridge {
         Ok(val)
     }
 
+    pub async fn list_quota_drains(&self) -> Result<Vec<anvil_protocol::QuotaDrainCampaignDto>, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err("Quota drains require an attached anvil-agentd daemon".to_string());
+        };
+        cli.list_quota_drains().await
+    }
+
+    pub async fn upsert_quota_drain(
+        &self,
+        drain: anvil_protocol::QuotaDrainCampaignDto,
+    ) -> Result<anvil_protocol::QuotaDrainCampaignDto, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err("Quota drains require an attached anvil-agentd daemon".to_string());
+        };
+        let saved = cli.upsert_quota_drain(drain).await?;
+        let _ = self.wire_tx.send(ServerWireMsg::GoalsUpdated);
+        Ok(saved)
+    }
+
+    pub async fn ingest_quota_reset_notice(
+        &self,
+        request: anvil_protocol::QuotaResetNoticeIngestRequestDto,
+    ) -> Result<anvil_protocol::QuotaDrainCampaignDto, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err("Quota drains require an attached anvil-agentd daemon".to_string());
+        };
+        let saved = cli.ingest_quota_reset_notice(request).await?;
+        let _ = self.wire_tx.send(ServerWireMsg::GoalsUpdated);
+        Ok(saved)
+    }
+
+    pub async fn cancel_quota_drain(
+        &self,
+        drain_id: String,
+        reason: Option<String>,
+    ) -> Result<anvil_protocol::QuotaDrainCampaignDto, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err("Quota drains require an attached anvil-agentd daemon".to_string());
+        };
+        let saved = cli.cancel_quota_drain(drain_id, reason).await?;
+        let _ = self.wire_tx.send(ServerWireMsg::GoalsUpdated);
+        Ok(saved)
+    }
+
+    pub async fn delete_quota_drain(&self, drain_id: String) -> Result<String, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err("Quota drains require an attached anvil-agentd daemon".to_string());
+        };
+        let msg = cli.delete_quota_drain(drain_id).await?;
+        let _ = self.wire_tx.send(ServerWireMsg::GoalsUpdated);
+        Ok(msg)
+    }
+
     pub async fn veto_goal_dispatch(
         &self,
         dispatch_id: String,

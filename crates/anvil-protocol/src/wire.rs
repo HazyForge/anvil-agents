@@ -26,7 +26,7 @@ use crate::entities::{
 use crate::events::{DaemonEventEnvelope, WorkspaceHostStatus};
 use crate::goals::{
     DailyUsageAnalyticsDto, GlobalGoalDto, GoalDirectorConfigDto, GoalDirectorOverviewDto,
-    GoalDispatchDto, ModelExpertiseKbDto,
+    GoalDispatchDto, ModelExpertiseKbDto, QuotaDrainCampaignDto, QuotaResetNoticeIngestRequestDto,
 };
 use crate::node::{
     ClusterHealthState, ClusterStatus, DiscoveredMeshPeer, NodeId, NodeIdentity, NodePlatform,
@@ -117,6 +117,15 @@ pub struct GlobalPauseStateDto {
     /// All calls and restored cleanly on Resume All.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub prior_project_paused: BTreeMap<String, bool>,
+    /// True while `ResumeAll` is in progress restoring per-project `builder_paused` flags (`wi-67` / H2).
+    /// While `resuming == true`, `global_paused` remains `true` and `prior_project_paused` is
+    /// retained durably so crashes or per-project write errors can be retried idempotently.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resuming: bool,
+    /// Project IDs whose `builder_paused` restoration has already been durably applied during
+    /// an in-progress `ResumeAll` transition (`wi-67` / H2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resume_restored_projects: Vec<String>,
 }
 
 /// Summary returned by `PauseAll` and `ResumeAll` RPC/HTTP actions (`wi-56`).
@@ -389,6 +398,26 @@ pub enum ClientRequest {
     /// Replace/update Quota Strategist's durable Model Expertise Knowledge Base.
     UpdateModelExpertiseKb {
         kb: ModelExpertiseKbDto,
+    },
+    /// List active and recent incoming-reset Quota Drain Campaigns.
+    ListQuotaDrains,
+    /// Create or update an incoming-reset Quota Drain Campaign (starts draining immediately).
+    UpsertQuotaDrain {
+        drain: QuotaDrainCampaignDto,
+    },
+    /// Ingest a structured or raw-text incoming quota reset notice (ready for external watchers/webhooks).
+    IngestQuotaResetNotice {
+        request: QuotaResetNoticeIngestRequestDto,
+    },
+    /// Stop/cancel an active Quota Drain Campaign.
+    CancelQuotaDrain {
+        drain_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// Delete a Quota Drain Campaign record by ID.
+    DeleteQuotaDrain {
+        drain_id: String,
     },
     /// Inspect this node's active Ops code execution policy, mode, and detected script interpreters.
     GetOpsPolicy,
@@ -1583,6 +1612,12 @@ pub enum ClientResponsePayload {
     GoalDispatch(GoalDispatchDto),
     DailyUsageAnalytics(DailyUsageAnalyticsDto),
     ModelExpertiseKb(ModelExpertiseKbDto),
+    QuotaDrains {
+        drains: Vec<QuotaDrainCampaignDto>,
+    },
+    QuotaDrain {
+        drain: QuotaDrainCampaignDto,
+    },
     BuildingDebugSnapshot(BuildingDebugSnapshotDto),
     ContextComposition(ContextCompositionReportDto),
     SystemPromptCatalog(SystemPromptCatalogDto),

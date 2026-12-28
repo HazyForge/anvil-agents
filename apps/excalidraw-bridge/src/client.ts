@@ -61,6 +61,8 @@ import type {
   GoalDirectorConfigDto,
   GoalDirectorOverviewDto,
   GoalDispatchDto,
+  QuotaDrainCampaignDto,
+  QuotaResetNoticeIngestRequestDto,
   HarnessCapabilitiesSnapshot,
   HarnessEventRecordSnapshot,
   HistoricalBranchResultDto,
@@ -883,6 +885,21 @@ export const bridgeApi = {
   executeGoalDispatchNow: (dispatch_id: string) =>
     postJson<{ ok: boolean; dispatch: GoalDispatchDto }>("/api/goals/dispatches/run-now", {
       dispatch_id,
+    }),
+  listQuotaDrains: () =>
+    getJson<{ ok: boolean; drains: QuotaDrainCampaignDto[] }>("/api/quotas/drains"),
+  upsertQuotaDrain: (drain: QuotaDrainCampaignDto) =>
+    postJson<{ ok: boolean; drain: QuotaDrainCampaignDto }>("/api/quotas/drains/upsert", drain),
+  ingestQuotaResetNotice: (request: QuotaResetNoticeIngestRequestDto) =>
+    postJson<{ ok: boolean; drain: QuotaDrainCampaignDto }>("/api/quotas/drains/ingest", request),
+  cancelQuotaDrain: (drain_id: string, reason?: string) =>
+    postJson<{ ok: boolean; drain: QuotaDrainCampaignDto }>("/api/quotas/drains/cancel", {
+      drain_id,
+      reason,
+    }),
+  deleteQuotaDrain: (drain_id: string) =>
+    postJson<{ ok: boolean; message: string }>("/api/quotas/drains/delete", {
+      drain_id,
     }),
   answerQuestion: (promptId: string, answers: QuestionAnswer[], destination?: string) =>
     postJson<{ ok: boolean; prompt: QuestionPromptWidget }>(

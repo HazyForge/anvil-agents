@@ -2181,6 +2181,7 @@ export interface GoalDispatchDto {
   pm_outcome?: string | null;
   dispatch_mode?: QuotaDispatchMode;
   target_agent_profile_id?: string | null;
+  drain_campaign_id?: string | null;
 }
 
 export interface GoalDirectorConfigDto {
@@ -2284,6 +2285,71 @@ export interface ProviderPaceInsightDto {
   projected_remaining_at_landing_percent?: number | null;
   burst_guard_remaining_percent?: number | null;
   recommended_intensity?: string;
+  active_drain_id?: string | null;
+  active_drain_reset_at?: string | null;
+  active_drain_title?: string | null;
+}
+
+export type QuotaDrainSource =
+  | "operator_chat"
+  | "operator_ui"
+  | "operator_cli"
+  | "external_watcher"
+  | "api_ingest";
+
+export type QuotaDrainStatus = "active" | "completed" | "cancelled";
+
+export type QuotaDrainMode = "priorities" | "directed";
+
+export interface QuotaDrainCampaignDto {
+  id: string;
+  provider: string;
+  reset_at: string;
+  status: QuotaDrainStatus;
+  mode: QuotaDrainMode;
+  title: string;
+  focus_directive?: string;
+  target_projects?: string[];
+  excluded_projects?: string[];
+  target_goal_ids?: string[];
+  target_agent_profiles?: string[];
+  dispatch_modes?: QuotaDispatchMode[];
+  target_floor_percent: number;
+  burst_floor_percent: number;
+  max_concurrent_runs: number;
+  allow_busy_projects: boolean;
+  source: QuotaDrainSource;
+  source_label?: string | null;
+  dedupe_key?: string | null;
+  raw_notice?: string | null;
+  initial_remaining_percent?: number | null;
+  last_remaining_percent?: number | null;
+  dispatches_staged: number;
+  resolution_note?: string | null;
+  created_at: string;
+  updated_at: string;
+  completed_at?: string | null;
+}
+
+export interface QuotaResetNoticeIngestRequestDto {
+  notice_text?: string | null;
+  provider?: string | null;
+  reset_at?: string | null;
+  mode?: QuotaDrainMode | null;
+  title?: string | null;
+  focus_directive?: string | null;
+  target_projects?: string[];
+  excluded_projects?: string[];
+  target_goal_ids?: string[];
+  target_agent_profiles?: string[];
+  dispatch_modes?: QuotaDispatchMode[];
+  target_floor_percent?: number | null;
+  burst_floor_percent?: number | null;
+  max_concurrent_runs?: number | null;
+  allow_busy_projects?: boolean | null;
+  source?: QuotaDrainSource | null;
+  source_label?: string | null;
+  dedupe_key?: string | null;
 }
 
 export interface DailyUsageAnalyticsDto {
@@ -2384,6 +2450,7 @@ export interface GoalDirectorOverviewDto {
   idle_secs: number;
   active_builders_count: number;
   model_expertise_kb?: ModelExpertiseKbDto | null;
+  quota_drains?: QuotaDrainCampaignDto[];
 }
 
 export type DoctorSeverity = "pass" | "warn" | "fail";

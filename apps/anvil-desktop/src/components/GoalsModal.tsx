@@ -9,8 +9,11 @@ import type {
   ProjectOverviewDto,
   ProjectQuotaAbsorption,
   ProjectQuotaProfileDto,
+  QuotaDrainCampaignDto,
+  QuotaDrainMode,
   QuotaEntropyPosture,
   QuotaPacingMode,
+  QuotaResetNoticeIngestRequestDto,
 } from "../types";
 import { RefreshIcon, XIcon } from "./AnvilIcon";
 import { isShortBurstQuotaWindow } from "./QuotasModal";
@@ -24,6 +27,9 @@ interface GoalsModalProps {
   onDeleteGoal: (goalId: string) => Promise<void>;
   onUpdateConfig: (cfg: GoalDirectorConfigDto) => Promise<void>;
   onSweepNow: (force: boolean) => Promise<void>;
+  onStartQuotaDrain?: (request: QuotaResetNoticeIngestRequestDto) => Promise<void>;
+  onCancelQuotaDrain?: (drainId: string) => Promise<void>;
+  onDeleteQuotaDrain?: (drainId: string) => Promise<void>;
   onVetoDispatch: (dispatchId: string) => Promise<void>;
   onRunDispatchNow: (dispatchId: string) => Promise<void>;
   onSetProjectFocusOrder?: (projectIds: string[]) => Promise<void>;
@@ -71,6 +77,9 @@ export const GoalsModal: React.FC<GoalsModalProps> = ({
   onDeleteGoal,
   onUpdateConfig,
   onSweepNow,
+  onStartQuotaDrain,
+  onCancelQuotaDrain,
+  onDeleteQuotaDrain,
   onVetoDispatch,
   onRunDispatchNow,
   onSetProjectFocusOrder,
@@ -88,6 +97,19 @@ export const GoalsModal: React.FC<GoalsModalProps> = ({
   const [priority, setPriority] = useState(10);
   const [targetScope, setTargetScope] = useState("*");
   const [policyDraft, setPolicyDraft] = useState<GoalDirectorConfigDto | null>(null);
+  const [showDrainForm, setShowDrainForm] = useState(false);
+  const [drainNoticeText, setDrainNoticeText] = useState("");
+  const [drainProvider, setDrainProvider] = useState("openai-codex");
+  const [drainResetAt, setDrainResetAt] = useState("");
+  const [drainMode, setDrainMode] = useState<QuotaDrainMode>("priorities");
+  const [drainDirective, setDrainDirective] = useState("");
+  const [drainProjects, setDrainProjects] = useState("");
+  const [drainFloorPct, setDrainFloorPct] = useState(2);
+  const [drainBurstFloorPct, setDrainBurstFloorPct] = useState(5);
+  const [drainMaxSlots, setDrainMaxSlots] = useState(5);
+  const [savingDrain, setSavingDrain] = useState(false);
+  const [drainError, setDrainError] = useState<string | null>(null);
+  const [showDrainHistory, setShowDrainHistory] = useState(false);
 
   useEffect(() => {
     if (overview?.config) {
@@ -98,12 +120,57 @@ export const GoalsModal: React.FC<GoalsModalProps> = ({
   const pendingDispatches = (overview?.dispatches ?? []).filter(
     (d) => d.status === "pending_veto" || d.status === "awaiting_approval"
   );
+  const allDrains: QuotaDrainCampaignDto[] = overview?.quota_drains ?? [];
+  const activeDrains = allDrains.filter((d) => d.status === "active");
+  const recentDrains = allDrains.filter((d) => d.status !== "active");
 
   useEffect(() => {
-    if (!open || pendingDispatches.length === 0) return;
+    if (!open || (pendingDispatches.length === 0 && activeDrains.length === 0)) return;
     const t = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(t);
-  }, [open, pendingDispatches.length]);
+  }, [open, pendingDispatches.length, activeDrains.length]);
+
+  const handleStartDrain = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onStartQuotaDrain) return;
+    const notice = drainNoticeText.trim();
+    const resetVal = drainResetAt.trim();
+    if (!notice && !resetVal) {
+      setDrainError("Enter a reset time (e.g. Dec 25 21:00 UTC or in 3h) or paste a reset notice.");
+      return;
+    }
+    setDrainError(null);
+    setSavingDrain(true);
+    try {
+      const targets = drainProjects
+        .split(",")
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0 && s !== "*");
+      await onStartQuotaDrain({
+        notice_text: notice || null,
+        provider: notice ? (drainProvider === "auto" ? null : drainProvider) : drainProvider,
+        reset_at: resetVal || null,
+        mode: drainMode,
+        focus_directive: drainDirective.trim() || null,
+        target_projects: targets,
+        target_floor_percent: drainFloorPct,
+        burst_floor_percent: drainBurstFloorPct,
+        max_concurrent_runs: drainMaxSlots,
+        allow_busy_projects: true,
+        source: "operator_ui",
+        source_label: "desktop",
+      });
+      setDrainNoticeText("");
+      setDrainResetAt("");
+      setDrainDirective("");
+      setDrainProjects("");
+      setShowDrainForm(false);
+    } catch (err) {
+      setDrainError(String(err));
+    } finally {
+      setSavingDrain(false);
+    }
+  };
 
   if (!open) return null;
 
@@ -252,18 +319,292 @@ export const GoalsModal: React.FC<GoalsModalProps> = ({
                       )}%@${overview.config.target_landing_buffer_hours ?? 2}h`
                     : `${Math.round(overview.config.reserve_floor_percent)}%`}
                 </span>
-                <button
-                  type="button"
-                  className="btn-primary-sm"
-                  style={{ marginLeft: "auto" }}
-                  onClick={() => {
-                    resetForm();
-                    setShowForm((v) => !v);
-                  }}
-                >
-                  {showForm ? "Close Form" : "+ New Global Goal"}
-                </button>
+                {activeDrains.length > 0 && (
+                  <span
+                    className="mono-chip"
+                    style={{
+                      borderColor: "#f97316",
+                      color: "#fb923c",
+                      fontWeight: 700,
+                    }}
+                  >
+                    🔥 {activeDrains.length} Active {activeDrains.length === 1 ? "Drain" : "Drains"}
+                  </span>
+                )}
+                <div style={{ display: "flex", gap: 6, marginLeft: "auto" }}>
+                  {onStartQuotaDrain && (
+                    <button
+                      type="button"
+                      className="btn-ghost-sm"
+                      style={{
+                        borderColor: showDrainForm ? "#ef4444" : "#f97316",
+                        color: showDrainForm ? "#f87171" : "#fb923c",
+                      }}
+                      onClick={() => {
+                        setDrainError(null);
+                        setShowDrainForm((v) => !v);
+                      }}
+                    >
+                      {showDrainForm ? "Close Drain" : "🔥 Drain Before Reset"}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn-primary-sm"
+                    onClick={() => {
+                      resetForm();
+                      setShowForm((v) => !v);
+                    }}
+                  >
+                    {showForm ? "Close Form" : "+ New Global Goal"}
+                  </button>
+                </div>
               </div>
+            )}
+
+            {showDrainForm && onStartQuotaDrain && (
+              <form
+                className="telemetry-card"
+                style={{ borderColor: "#f97316" }}
+                onSubmit={(e) => void handleStartDrain(e)}
+              >
+                <div className="section-label" style={{ color: "#fb923c" }}>
+                  🔥 Start Incoming-Reset Quota Drain
+                </div>
+                <p style={{ margin: "4px 0 8px", fontSize: 12, opacity: 0.85 }}>
+                  Drains remaining quota immediately via <strong>Quota Strategist dispatches</strong>{" "}
+                  (PM briefs, QA passes, specialists) — project coding builder assignments remain
+                  untouched. Stops automatically at reset, target floor, or early reset detection.
+                </p>
+                {drainError && (
+                  <div style={{ color: "#f87171", fontSize: 12, marginBottom: 6 }}>
+                    {drainError}
+                  </div>
+                )}
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  <input
+                    className="field-input"
+                    type="text"
+                    placeholder="Paste reset notice (optional, e.g. Codex will reset by Dec 25 21:00 UTC)"
+                    value={drainNoticeText}
+                    onChange={(e) => setDrainNoticeText(e.target.value)}
+                  />
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                    <label style={{ fontSize: 11.5 }}>
+                      Provider Pool
+                      <select
+                        className="field-input"
+                        value={drainProvider}
+                        onChange={(e) => setDrainProvider(e.target.value)}
+                      >
+                        <option value="openai-codex">OpenAI Codex</option>
+                        <option value="anthropic-claude">Anthropic Claude</option>
+                        <option value="google-ai-ultra">Google AI Ultra (Gemini)</option>
+                        <option value="antigravity-3p">Antigravity 3P (Claude/GPT)</option>
+                        <option value="google-ai-ultra-external">Google AI Ultra External (Pi)</option>
+                        <option value="auto">Auto-detect from notice</option>
+                      </select>
+                    </label>
+                    <label style={{ fontSize: 11.5 }}>
+                      Reset Time (UTC or relative)
+                      <input
+                        className="field-input"
+                        type="text"
+                        placeholder="Dec 25 21:00 UTC or in 3h"
+                        value={drainResetAt}
+                        onChange={(e) => setDrainResetAt(e.target.value)}
+                      />
+                    </label>
+                  </div>
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                    <label style={{ fontSize: 11.5 }}>
+                      Burn Strategy
+                      <select
+                        className="field-input"
+                        value={drainMode}
+                        onChange={(e) => setDrainMode(e.target.value as QuotaDrainMode)}
+                      >
+                        <option value="priorities">Priorities (things that need to get done)</option>
+                        <option value="directed">Directed (specific projects / focus)</option>
+                      </select>
+                    </label>
+                    <label style={{ fontSize: 11.5 }}>
+                      Target Projects (optional)
+                      <input
+                        className="field-input"
+                        type="text"
+                        placeholder={`* or ${projects.map((p) => p.project_id).join(", ")}`}
+                        value={drainProjects}
+                        onChange={(e) => setDrainProjects(e.target.value)}
+                      />
+                    </label>
+                  </div>
+                  <textarea
+                    className="field-input"
+                    rows={2}
+                    placeholder="Optional burn directive (e.g. Focus on live QA and flaky auth test audits)"
+                    value={drainDirective}
+                    onChange={(e) => setDrainDirective(e.target.value)}
+                  />
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8 }}>
+                    <label style={{ fontSize: 11.5 }}>
+                      Target Floor %
+                      <input
+                        className="field-input"
+                        type="number"
+                        min={0}
+                        max={50}
+                        value={drainFloorPct}
+                        onChange={(e) => setDrainFloorPct(Number(e.target.value))}
+                      />
+                    </label>
+                    <label style={{ fontSize: 11.5 }}>
+                      5h Guard Floor %
+                      <input
+                        className="field-input"
+                        type="number"
+                        min={0}
+                        max={50}
+                        value={drainBurstFloorPct}
+                        onChange={(e) => setDrainBurstFloorPct(Number(e.target.value))}
+                      />
+                    </label>
+                    <label style={{ fontSize: 11.5 }}>
+                      Parallel Slots
+                      <input
+                        className="field-input"
+                        type="number"
+                        min={1}
+                        max={6}
+                        value={drainMaxSlots}
+                        onChange={(e) => setDrainMaxSlots(Number(e.target.value))}
+                      />
+                    </label>
+                  </div>
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <button
+                      type="submit"
+                      className="btn-primary-sm"
+                      disabled={savingDrain}
+                      style={{ background: "#ea580c", borderColor: "#ea580c" }}
+                    >
+                      {savingDrain ? "Starting…" : "🔥 Start Draining Now"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost-sm"
+                      onClick={() => setShowDrainForm(false)}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              </form>
+            )}
+
+            {(activeDrains.length > 0 || recentDrains.length > 0) && (
+              <>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                  <div className="section-label" style={{ color: activeDrains.length > 0 ? "#fb923c" : undefined }}>
+                    🔥 Quota Drain Campaigns ({activeDrains.length} active)
+                  </div>
+                  {recentDrains.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn-ghost-sm"
+                      onClick={() => setShowDrainHistory((v) => !v)}
+                    >
+                      {showDrainHistory ? "Hide History" : `History (${recentDrains.length})`}
+                    </button>
+                  )}
+                </div>
+                {activeDrains.map((d) => {
+                  const remSecs = Math.max(0, Math.floor((Date.parse(d.reset_at) - nowMs) / 1000));
+                  return (
+                    <div
+                      key={d.id}
+                      className="telemetry-card"
+                      style={{ borderColor: "#f97316" }}
+                    >
+                      <div className="telemetry-head">
+                        <div>
+                          <div className="telemetry-title">{d.title}</div>
+                          <div className="telemetry-sub">
+                            {d.provider} · {d.mode === "directed" ? "Directed" : "Priorities"} · floor{" "}
+                            {d.target_floor_percent}% · {d.max_concurrent_runs} slots ·{" "}
+                            {d.dispatches_staged} dispatches
+                            {typeof d.last_remaining_percent === "number"
+                              ? typeof d.initial_remaining_percent === "number"
+                                ? ` · ${d.initial_remaining_percent.toFixed(0)}% → ${d.last_remaining_percent.toFixed(0)}% left`
+                                : ` · ${d.last_remaining_percent.toFixed(0)}% left`
+                              : ""}
+                          </div>
+                        </div>
+                        <span
+                          className="mono-chip"
+                          style={{ borderColor: "#f97316", color: "#fb923c", fontWeight: 700 }}
+                        >
+                          resets in {fmtSecs(remSecs)}
+                        </span>
+                      </div>
+                      {d.target_projects && d.target_projects.length > 0 && (
+                        <div style={{ fontSize: 12, marginTop: 4, opacity: 0.85 }}>
+                          <strong>Targets:</strong> {d.target_projects.join(", ")}
+                        </div>
+                      )}
+                      {d.focus_directive && (
+                        <p style={{ margin: "6px 0", fontSize: 12, opacity: 0.9 }}>
+                          {d.focus_directive}
+                        </p>
+                      )}
+                      <div style={{ display: "flex", gap: 8, marginTop: 6 }}>
+                        {onCancelQuotaDrain && (
+                          <button
+                            type="button"
+                            className="btn-ghost-sm"
+                            style={{ color: "#f87171" }}
+                            onClick={() => void onCancelQuotaDrain(d.id)}
+                          >
+                            Stop Drain
+                          </button>
+                        )}
+                        {onDeleteQuotaDrain && (
+                          <button
+                            type="button"
+                            className="btn-ghost-sm"
+                            onClick={() => void onDeleteQuotaDrain(d.id)}
+                          >
+                            Delete
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+                {showDrainHistory &&
+                  recentDrains.slice(0, 8).map((d) => (
+                    <div key={d.id} className="telemetry-card" style={{ opacity: 0.8 }}>
+                      <div className="telemetry-head">
+                        <div>
+                          <div className="telemetry-title">{d.title}</div>
+                          <div className="telemetry-sub">
+                            {d.provider} · {d.status} · {d.dispatches_staged} dispatches
+                            {d.resolution_note ? ` · ${d.resolution_note}` : ""}
+                          </div>
+                        </div>
+                        {onDeleteQuotaDrain && (
+                          <button
+                            type="button"
+                            className="btn-ghost-sm"
+                            onClick={() => void onDeleteQuotaDrain(d.id)}
+                          >
+                            Delete
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+              </>
             )}
 
             {overview?.config.last_decision_summary && (
@@ -474,11 +815,32 @@ export const GoalsModal: React.FC<GoalsModalProps> = ({
               <div className="quota-grid">
                 {pace.map((p) => {
                   const isLowBurst = p.metered !== false && isShortBurstQuotaWindow(p.window_kind, p.window_id);
+                  const isDraining = Boolean(p.active_drain_id);
                   return (
-                  <div key={`${p.provider}:${p.window_id}`} className="telemetry-card">
+                  <div
+                    key={`${p.provider}:${p.window_id}`}
+                    className="telemetry-card"
+                    style={isDraining ? { borderColor: "#f97316" } : undefined}
+                  >
                     <div className="telemetry-head">
                       <div>
-                        <div className="telemetry-title">{p.display_name}</div>
+                        <div className="telemetry-title">
+                          {p.display_name}
+                          {isDraining && (
+                            <span
+                              className="mono-chip"
+                              style={{
+                                marginLeft: 6,
+                                borderColor: "#f97316",
+                                color: "#fb923c",
+                                fontWeight: 700,
+                              }}
+                              title={p.active_drain_title ?? "Active quota drain"}
+                            >
+                              🔥 DRAIN
+                            </span>
+                          )}
+                        </div>
                         <div className="telemetry-sub">
                           {p.window_label}
                           {typeof p.reset_after_secs === "number" && p.reset_after_secs > 0

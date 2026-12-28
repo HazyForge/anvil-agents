@@ -2245,3 +2245,203 @@ async fn wi56_global_pause_http_rpc_scopes_and_health_contract() {
     daemon.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn wi67_t02_forwarded_resume_from_checkpoint_rejected_with_conflict_under_global_pause() {
+    use anvil_projects::{HarnessKind, LeaseAccess, NewWorkItem, Project, ProjectId, StackLease, WorkerId};
+    use anvil_protocol::{ClientRequest, DaemonWireFrame, WireErrorCode};
+
+    let dir_leader = temp_dir("wi67-t02-leader");
+    let dir_follower = temp_dir("wi67-t02-follower");
+    let port_leader = free_port();
+    let port_follower = free_port();
+    let addr_leader = format!("http://127.0.0.1:{port_leader}");
+    let addr_follower = format!("http://127.0.0.1:{port_follower}");
+
+    let cfg_leader = DaemonConfig {
+        data_dir: Some(dir_leader.clone()),
+        socket_path: None,
+        http_bind: Some(format!("127.0.0.1:{port_leader}").parse().unwrap()),
+        advertise_addr: Some(addr_leader.clone()),
+        node_id: Some("node-t02-leader".to_string()),
+        node_label: Some("t02-leader".to_string()),
+        auth_mode: DaemonAuthMode::Strict,
+        admin_token: Some("t02-admin-tok".to_string()),
+        cluster_token: Some("t02-cluster-tok".to_string()),
+        mesh_provider: MeshProviderKind::Static,
+        peers: vec![addr_follower.clone()],
+        failover_policy: FailoverPolicy::Availability,
+        heartbeat_interval: Duration::from_millis(120),
+        checkpoint_interval_secs: 0,
+        enable_live_llm: false,
+        ..DaemonConfig::default()
+    };
+
+    let cfg_follower = DaemonConfig {
+        data_dir: Some(dir_follower.clone()),
+        socket_path: None,
+        http_bind: Some(format!("127.0.0.1:{port_follower}").parse().unwrap()),
+        advertise_addr: Some(addr_follower.clone()),
+        node_id: Some("node-t02-follower".to_string()),
+        node_label: Some("t02-follower".to_string()),
+        auth_mode: DaemonAuthMode::Strict,
+        admin_token: Some("t02-admin-tok".to_string()),
+        cluster_token: Some("t02-cluster-tok".to_string()),
+        mesh_provider: MeshProviderKind::Static,
+        peers: vec![addr_leader.clone()],
+        failover_policy: FailoverPolicy::Availability,
+        heartbeat_interval: Duration::from_millis(120),
+        checkpoint_interval_secs: 0,
+        enable_live_llm: false,
+        ..DaemonConfig::default()
+    };
+
+    let leader = DaemonServer::start(cfg_leader).await.unwrap();
+    let follower = DaemonServer::start(cfg_follower).await.unwrap();
+
+    // Wait until a leader is elected and follower discovers it.
+    let mut leader_ref = &leader;
+    let mut follower_ref = &follower;
+    let mut follower_base = addr_follower.clone();
+    for _ in 0..80 {
+        if leader.runtime.leadership().is_writable_leader()
+            && !follower.runtime.leadership().is_leader()
+            && follower.runtime.leadership().leader_addr().is_some()
+        {
+            leader_ref = &leader;
+            follower_ref = &follower;
+            follower_base = addr_follower.clone();
+            break;
+        }
+        if follower.runtime.leadership().is_writable_leader()
+            && !leader.runtime.leadership().is_leader()
+            && leader.runtime.leadership().leader_addr().is_some()
+        {
+            leader_ref = &follower;
+            follower_ref = &leader;
+            follower_base = addr_leader.clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(leader_ref.runtime.leadership().is_writable_leader());
+    assert!(!follower_ref.runtime.leadership().is_leader());
+
+    let pid = ProjectId::new("t02-fwd-proj");
+    leader_ref
+        .runtime
+        .registry()
+        .register_project(Project::new(pid.clone(), "T02 Forwarded"))
+        .await
+        .unwrap();
+    let wi = leader_ref
+        .runtime
+        .registry()
+        .enqueue(&pid, NewWorkItem::new("W1", "Body"))
+        .await
+        .unwrap();
+    let lease = StackLease::new(
+        "lease-t02-fwd",
+        pid.clone(),
+        "thr-t02-fwd",
+        WorkerId::new(leader_ref.runtime.identity().node_id.as_str()),
+        HarnessKind::Codex,
+        1,
+        vec![wi.id.clone()],
+    )
+    .with_access(LeaseAccess::ReadWrite);
+    leader_ref.runtime.registry().upsert_lease(lease).await.unwrap();
+    let cp = leader_ref
+        .runtime
+        .capture_execution_checkpoint("t02-fwd-proj", Some("thr-t02-fwd"), "manual_checkpoint")
+        .await
+        .unwrap();
+
+    // Activate Global Pause on the leader.
+    leader_ref
+        .runtime
+        .pause_all(Some("hold".to_string()), Some("operator".to_string()), false)
+        .await
+        .unwrap();
+
+    // Pair an Execute-scoped token on the follower and forward `ResumeFromCheckpoint` to the leader.
+    let exec_code = follower_ref
+        .runtime
+        .store()
+        .create_pairing_code_with_scopes(
+            "t02-fwd-exec".into(),
+            ClientSurface::Mobile,
+            300,
+            vec![AuthScope::View, AuthScope::Execute],
+            None,
+        )
+        .unwrap();
+    let exec_tok = follower_ref
+        .runtime
+        .store()
+        .claim_pairing_code(&exec_code.code, None, None)
+        .unwrap()
+        .token;
+    let client = reqwest::Client::new();
+    let frame: DaemonWireFrame = client
+        .post(format!("{follower_base}/v1/rpc"))
+        .bearer_auth(&exec_tok)
+        .json(&ClientRequestFrame {
+            request_id: "req-t02-fwd".to_string(),
+            idempotency_key: None,
+            request: ClientRequest::ResumeFromCheckpoint {
+                checkpoint_id: cp.checkpoint_id.clone(),
+                target_worker_id: None,
+                target_harness: None,
+                target_model: None,
+                extra_instructions: None,
+            },
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert!(
+        matches!(
+            frame,
+            DaemonWireFrame::Response {
+                ok: false,
+                error: Some(anvil_protocol::WireError {
+                    code: WireErrorCode::Conflict,
+                    ..
+                }),
+                ..
+            }
+        ),
+        "forwarded ResumeFromCheckpoint must return WireErrorCode::Conflict, got: {frame:?}"
+    );
+
+    // Lease and project pause flag remain completely untouched on the leader.
+    let leases_after = leader_ref
+        .runtime
+        .registry()
+        .list_active_leases(&pid)
+        .await
+        .unwrap();
+    assert_eq!(leases_after.len(), 1);
+    assert_eq!(leases_after[0].lease_id, "lease-t02-fwd");
+    assert!(
+        leader_ref
+            .runtime
+            .registry()
+            .get_project(&pid)
+            .await
+            .unwrap()
+            .unwrap()
+            .properties
+            .builder_paused
+    );
+
+    leader.shutdown().await;
+    follower.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir_leader);
+    let _ = std::fs::remove_dir_all(&dir_follower);
+}

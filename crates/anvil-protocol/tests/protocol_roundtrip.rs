@@ -378,6 +378,7 @@ fn global_goals_wire_frames_and_events_roundtrip_without_tag_collisions() {
         dispatch_mode: QuotaDispatchMode::QaPass,
         target_agent_profile_id: Some("human-trier".into()),
         origin: None,
+        drain_campaign_id: None,
     };
     for (origin, wire) in [
         (GoalDispatchOrigin::GoalDirector, "goal_director"),
@@ -456,6 +457,9 @@ fn global_goals_wire_frames_and_events_roundtrip_without_tag_collisions() {
             projected_remaining_at_landing_percent: Some(66.4),
             burst_guard_remaining_percent: Some(92.0),
             recommended_intensity: "maximum".into(),
+            active_drain_id: None,
+            active_drain_reset_at: None,
+            active_drain_title: None,
         }],
     };
     let overview = GoalDirectorOverviewDto {
@@ -486,6 +490,36 @@ fn global_goals_wire_frames_and_events_roundtrip_without_tag_collisions() {
         idle_secs: 4200,
         active_builders_count: 0,
         model_expertise_kb: Some(anvil_protocol::default_model_expertise_kb(now)),
+        quota_drains: Vec::new(),
+    };
+    let drain = anvil_protocol::QuotaDrainCampaignDto {
+        id: "qd-roundtrip1".into(),
+        provider: "openai-codex".into(),
+        reset_at: now + chrono::Duration::hours(3),
+        status: anvil_protocol::QuotaDrainStatus::Active,
+        mode: anvil_protocol::QuotaDrainMode::Directed,
+        title: "Codex Reset Drain".into(),
+        focus_directive: "Run deep QA and backend reviews".into(),
+        target_projects: vec!["hazy-trade".into()],
+        excluded_projects: Vec::new(),
+        target_goal_ids: vec![goal.id.clone()],
+        target_agent_profiles: vec!["human-trier".into()],
+        dispatch_modes: vec![QuotaDispatchMode::QaPass, QuotaDispatchMode::PmReviewBrief],
+        target_floor_percent: 2.0,
+        burst_floor_percent: 5.0,
+        max_concurrent_runs: 5,
+        allow_busy_projects: true,
+        source: anvil_protocol::QuotaDrainSource::OperatorChat,
+        source_label: Some("chat".into()),
+        dedupe_key: Some("codex:2026-12-25T21:00:00Z".into()),
+        raw_notice: Some("Codex will reset by dec 25 21:00 utc".into()),
+        initial_remaining_percent: Some(64.0),
+        last_remaining_percent: Some(58.0),
+        dispatches_staged: 2,
+        resolution_note: None,
+        created_at: now,
+        updated_at: now,
+        completed_at: None,
     };
 
     // Every ClientResponsePayload wrapped in DaemonWireFrame must roundtrip cleanly
@@ -496,6 +530,13 @@ fn global_goals_wire_frames_and_events_roundtrip_without_tag_collisions() {
         DaemonWireFrame::ok("r3", ClientResponsePayload::GoalDirectorConfig(config.clone())),
         DaemonWireFrame::ok("r4", ClientResponsePayload::GoalDispatch(dispatch.clone())),
         DaemonWireFrame::ok("r5", ClientResponsePayload::DailyUsageAnalytics(analytics)),
+        DaemonWireFrame::ok("r6", ClientResponsePayload::QuotaDrain { drain: drain.clone() }),
+        DaemonWireFrame::ok(
+            "r7",
+            ClientResponsePayload::QuotaDrains {
+                drains: vec![drain.clone()],
+            },
+        ),
     ];
     for frame in frames {
         let json = serde_json::to_string(&frame).expect("encode goal response frame");
@@ -526,6 +567,25 @@ fn global_goals_wire_frames_and_events_roundtrip_without_tag_collisions() {
             dispatch_id: dispatch.id.clone(),
         },
         ClientRequest::GetDailyUsageAnalytics { days: 7 },
+        ClientRequest::ListQuotaDrains,
+        ClientRequest::UpsertQuotaDrain {
+            drain: drain.clone(),
+        },
+        ClientRequest::IngestQuotaResetNotice {
+            request: anvil_protocol::QuotaResetNoticeIngestRequestDto {
+                notice_text: Some("Codex will reset by dec 25 21:00 utc".into()),
+                source: Some(anvil_protocol::QuotaDrainSource::ExternalWatcher),
+                source_label: Some("telegram:@alerts".into()),
+                ..Default::default()
+            },
+        },
+        ClientRequest::CancelQuotaDrain {
+            drain_id: drain.id.clone(),
+            reason: Some("done early".into()),
+        },
+        ClientRequest::DeleteQuotaDrain {
+            drain_id: drain.id.clone(),
+        },
     ];
     for req in reqs {
         let json = serde_json::to_string(&req).expect("encode goal client request");
@@ -564,6 +624,12 @@ fn global_goals_wire_frames_and_events_roundtrip_without_tag_collisions() {
             kb: anvil_protocol::default_model_expertise_kb(now),
         },
         DaemonEvent::GoalDispatchUpdated { dispatch },
+        DaemonEvent::QuotaDrainUpdated {
+            drain: drain.clone(),
+        },
+        DaemonEvent::QuotaDrainDeleted {
+            drain_id: drain.id.clone(),
+        },
         DaemonEvent::GoalDirectorRunStatus {
             run_id: "gd-sweep-1".into(),
             status: "completed".into(),

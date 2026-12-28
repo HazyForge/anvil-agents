@@ -37,6 +37,10 @@ struct LeadershipState {
     cluster_health: ClusterHealthState,
     degraded_reason: Option<String>,
     pending_reconciliation: Option<ReconciliationSummaryDto>,
+    /// Non-empty when durable Global Pause metadata failed to load or parse on startup (`wi-67` / H7).
+    /// Blocks writable leader authority and leader promotion until recovered cleanly via
+    /// authoritative replication, snapshot hydration, or explicit metadata repair.
+    unresolved_global_pause_error: Option<String>,
     /// Refcount > 0 after winning an election until takeover lease/worker ownership reconciliation
     /// finishes (ANV-27 / H2). Managed via [`TakeoverReconciliationGuard`] RAII drop guards.
     reconciling_takeover_count: usize,
@@ -156,6 +160,7 @@ impl LeadershipController {
                 cluster_health: initial_health,
                 degraded_reason: initial_degraded_reason,
                 pending_reconciliation: persisted_reconciliation,
+                unresolved_global_pause_error: None,
                 reconciling_takeover_count: 0,
                 draining_shutdown: false,
                 peers_by_id: HashMap::new(),
@@ -340,6 +345,7 @@ impl LeadershipController {
             return false;
         }
         if guard.pending_reconciliation.is_some()
+            || guard.unresolved_global_pause_error.is_some()
             || guard.reconciling_takeover_count > 0
             || guard.draining_shutdown
         {
@@ -372,6 +378,7 @@ impl LeadershipController {
         if !guard.role.is_leader()
             || guard.self_platform.is_non_voting()
             || guard.pending_reconciliation.is_some()
+            || guard.unresolved_global_pause_error.is_some()
             || guard.draining_shutdown
             || matches!(
                 guard.cluster_health,
@@ -668,9 +675,10 @@ impl LeadershipController {
         {
             let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
             guard.pending_reconciliation = None;
-            if guard.cluster_health == ClusterHealthState::Reconciling
-                || guard.role.is_leader()
-                || matches!(guard.role, NodeRole::Follower { .. })
+            if guard.unresolved_global_pause_error.is_none()
+                && (guard.cluster_health == ClusterHealthState::Reconciling
+                    || guard.role.is_leader()
+                    || matches!(guard.role, NodeRole::Follower { .. }))
             {
                 guard.cluster_health = ClusterHealthState::Healthy;
                 guard.degraded_reason = None;
@@ -681,6 +689,31 @@ impl LeadershipController {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let _ = self.store.save_pending_reconciliation(None);
+    }
+
+    /// Record or clear an unresolved Global Pause metadata error (`wi-67` / H7).
+    /// While set, writable leadership and leader promotion are refused until recovered.
+    pub fn set_unresolved_global_pause_error(&self, err: Option<String>) {
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        guard.unresolved_global_pause_error = err.clone();
+        if let Some(reason) = err {
+            guard.cluster_health = ClusterHealthState::Reconciling;
+            guard.degraded_reason = Some(reason);
+        } else if guard.pending_reconciliation.is_none()
+            && guard.cluster_health == ClusterHealthState::Reconciling
+        {
+            guard.cluster_health = ClusterHealthState::Healthy;
+            guard.degraded_reason = None;
+        }
+    }
+
+    /// Return any unresolved Global Pause metadata error blocking writable leadership (`wi-67` / H7).
+    pub fn unresolved_global_pause_error(&self) -> Option<String> {
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .unresolved_global_pause_error
+            .clone()
     }
 
     pub fn current_term(&self) -> u64 {
@@ -1144,6 +1177,7 @@ impl LeadershipController {
         if guard.self_platform.is_non_voting()
             || guard.role.is_leader()
             || guard.pending_reconciliation.is_some()
+            || guard.unresolved_global_pause_error.is_some()
         {
             return false;
         }
@@ -1214,6 +1248,7 @@ impl LeadershipController {
         if guard.self_platform.is_non_voting()
             || guard.draining_shutdown
             || guard.pending_reconciliation.is_some()
+            || guard.unresolved_global_pause_error.is_some()
         {
             return None;
         }
@@ -1614,8 +1649,9 @@ impl LeadershipController {
             && req.term > guard.term
             && cursor_is_strictly_fresher(my_applied_cursor, req.head_cursor);
 
-        let keep_self_leader_and_bump =
-            same_term_dual_leader_self_wins || stale_two_node_takeover;
+        let keep_self_leader_and_bump = (same_term_dual_leader_self_wins
+            || stale_two_node_takeover)
+            && guard.unresolved_global_pause_error.is_none();
 
         // C1: Non-voting (`--worker-only` / `--sandbox`) peers MUST enforce monotonic term
         // (`req.term > 0 && req.term >= guard.term`, matching `record_non_voting_leader_discovery`)
@@ -1888,6 +1924,7 @@ impl LeadershipController {
         if ack.term > guard.term && !ack.follower_platform.is_non_voting() {
             let stale_two_node_peer = !requires_quorum
                 && guard.role.is_leader()
+                && guard.unresolved_global_pause_error.is_none()
                 && cursor_is_strictly_fresher(my_head_cursor, ack.last_applied_cursor);
             if stale_two_node_peer {
                 let new_term = ack.term.saturating_add(1);

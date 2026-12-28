@@ -14,7 +14,8 @@ use anvil_protocol::{
     GoalDirectorConfigDto,
     GoalDirectorOverviewDto, GoalDispatchDto, InterAgentMessageDto, InterAgentRouteRequestDto,
     InterventionActionDto, PeerFsDiffResponse,
-    PeerFsTreeResponse, QuestionAnswerDto, QuestionPromptDto, ReconciliationStrategy,
+    PeerFsTreeResponse, QuestionAnswerDto, QuestionPromptDto, QuotaResetNoticeIngestRequestDto,
+    ReconciliationStrategy,
     ResolveProductSpecChangeRequestDto, StageProductSpecChangeRequestDto, StartHarnessLoginRequest,
     SystemPromptCatalogDto,
     WorkspaceSyncResolution,
@@ -1367,6 +1368,67 @@ impl DesktopEngine {
         let _ = self.refresh_goals_overview_inner(&conn, 7).await;
         self.emit_and_sync_tray(app);
         Ok(val)
+    }
+
+    pub async fn ingest_quota_reset_notice(
+        &self,
+        app: &AppHandle,
+        request: QuotaResetNoticeIngestRequestDto,
+    ) -> Result<DesktopSnapshot, String> {
+        let conn = self.active_connection()?;
+        transport::call_rpc(
+            &self.http,
+            &conn.base_url,
+            conn.bearer_token.as_deref(),
+            ClientRequest::IngestQuotaResetNotice { request },
+            None,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let _ = self.refresh_goals_overview_inner(&conn, 7).await;
+        self.emit_and_sync_tray(app);
+        Ok(self.snapshot())
+    }
+
+    pub async fn cancel_quota_drain(
+        &self,
+        app: &AppHandle,
+        drain_id: String,
+        reason: Option<String>,
+    ) -> Result<DesktopSnapshot, String> {
+        let conn = self.active_connection()?;
+        transport::call_rpc(
+            &self.http,
+            &conn.base_url,
+            conn.bearer_token.as_deref(),
+            ClientRequest::CancelQuotaDrain { drain_id, reason },
+            None,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let _ = self.refresh_goals_overview_inner(&conn, 7).await;
+        self.emit_and_sync_tray(app);
+        Ok(self.snapshot())
+    }
+
+    pub async fn delete_quota_drain(
+        &self,
+        app: &AppHandle,
+        drain_id: String,
+    ) -> Result<DesktopSnapshot, String> {
+        let conn = self.active_connection()?;
+        transport::call_rpc(
+            &self.http,
+            &conn.base_url,
+            conn.bearer_token.as_deref(),
+            ClientRequest::DeleteQuotaDrain { drain_id },
+            None,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let _ = self.refresh_goals_overview_inner(&conn, 7).await;
+        self.emit_and_sync_tray(app);
+        Ok(self.snapshot())
     }
 
     pub async fn veto_goal_dispatch(

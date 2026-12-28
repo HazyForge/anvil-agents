@@ -1535,6 +1535,20 @@ impl DesktopStateStore {
                     ov.config = config;
                 }
             }
+            DaemonEvent::QuotaDrainUpdated { drain } => {
+                if let Some(ref mut ov) = self.goals_overview {
+                    if let Some(slot) = ov.quota_drains.iter_mut().find(|d| d.id == drain.id) {
+                        *slot = drain;
+                    } else {
+                        ov.quota_drains.insert(0, drain);
+                    }
+                }
+            }
+            DaemonEvent::QuotaDrainDeleted { drain_id } => {
+                if let Some(ref mut ov) = self.goals_overview {
+                    ov.quota_drains.retain(|d| d.id != drain_id);
+                }
+            }
             DaemonEvent::GoalDispatchUpdated { dispatch } => {
                 let is_new_pending = dispatch.status == GoalDispatchStatus::PendingVeto;
                 let dispatch_id = dispatch.id.clone();

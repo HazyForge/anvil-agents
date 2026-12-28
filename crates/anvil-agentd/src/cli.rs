@@ -4426,8 +4426,193 @@ async fn cmd_goals(args: Vec<String>) -> Result<(), String> {
             );
             Ok(())
         }
+        "drain" | "drains" => {
+            let action = sub_args.first().map(String::as_str).unwrap_or("list");
+            let d_args = if sub_args.len() > 1 {
+                &sub_args[1..]
+            } else {
+                &[]
+            };
+            match action {
+                "list" | "ls" => {
+                    let drains = client.list_quota_drains().await?;
+                    if drains.is_empty() {
+                        println!("No Quota Drain Campaigns configured.");
+                    } else {
+                        for d in &drains {
+                            let rem = match (d.initial_remaining_percent, d.last_remaining_percent) {
+                                (Some(a), Some(b)) => format!("{a:.1}%->{b:.1}%"),
+                                (_, Some(b)) => format!("{b:.1}% left"),
+                                _ => "unmetered".to_string(),
+                            };
+                            let scope = if d.target_projects.is_empty() {
+                                "*".to_string()
+                            } else {
+                                d.target_projects.join(",")
+                            };
+                            println!(
+                                "{} [{}] {} | mode={} | reset={} | {} | floor={:.1}% | slots={} | dispatches={} | projects={}",
+                                d.id,
+                                d.status.as_str(),
+                                d.provider,
+                                d.mode.as_str(),
+                                d.reset_at.to_rfc3339(),
+                                rem,
+                                d.target_floor_percent,
+                                d.max_concurrent_runs,
+                                d.dispatches_staged,
+                                scope,
+                            );
+                            if !d.focus_directive.is_empty() {
+                                println!("   directive: {}", d.focus_directive);
+                            }
+                            if let Some(ref note) = d.resolution_note {
+                                println!("   note: {note}");
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+                "start" | "add" | "ingest" => {
+                    let mut req = anvil_protocol::QuotaResetNoticeIngestRequestDto {
+                        source: Some(if action == "ingest" {
+                            anvil_protocol::QuotaDrainSource::ExternalWatcher
+                        } else {
+                            anvil_protocol::QuotaDrainSource::OperatorCli
+                        }),
+                        source_label: Some("cli".to_string()),
+                        ..Default::default()
+                    };
+                    let mut positional = Vec::new();
+                    let mut i = 0usize;
+                    while i < d_args.len() {
+                        match d_args[i].as_str() {
+                            "--provider" | "-p" => {
+                                i += 1;
+                                req.provider = d_args.get(i).cloned();
+                            }
+                            "--reset-at" | "--reset" | "-r" => {
+                                i += 1;
+                                req.reset_at = d_args.get(i).cloned();
+                            }
+                            "--notice" | "--text" => {
+                                i += 1;
+                                req.notice_text = d_args.get(i).cloned();
+                            }
+                            "--mode" | "-m" => {
+                                i += 1;
+                                let raw = d_args.get(i).ok_or("--mode requires priorities|directed")?;
+                                req.mode = Some(
+                                    anvil_protocol::QuotaDrainMode::parse_loose(raw)
+                                        .ok_or("invalid --mode (expected priorities|directed)")?,
+                                );
+                            }
+                            "--title" => {
+                                i += 1;
+                                req.title = d_args.get(i).cloned();
+                            }
+                            "--directive" | "--focus" | "-d" => {
+                                i += 1;
+                                req.focus_directive = d_args.get(i).cloned();
+                            }
+                            "--projects" => {
+                                i += 1;
+                                if let Some(raw) = d_args.get(i) {
+                                    req.target_projects = raw
+                                        .split(',')
+                                        .map(|s| s.trim().to_string())
+                                        .filter(|s| !s.is_empty())
+                                        .collect();
+                                }
+                            }
+                            "--exclude" => {
+                                i += 1;
+                                if let Some(raw) = d_args.get(i) {
+                                    req.excluded_projects = raw
+                                        .split(',')
+                                        .map(|s| s.trim().to_string())
+                                        .filter(|s| !s.is_empty())
+                                        .collect();
+                                }
+                            }
+                            "--agents" => {
+                                i += 1;
+                                if let Some(raw) = d_args.get(i) {
+                                    req.target_agent_profiles = raw
+                                        .split(',')
+                                        .map(|s| s.trim().to_string())
+                                        .filter(|s| !s.is_empty())
+                                        .collect();
+                                }
+                            }
+                            "--floor" => {
+                                i += 1;
+                                req.target_floor_percent = d_args.get(i).and_then(|s| s.parse().ok());
+                            }
+                            "--burst-floor" => {
+                                i += 1;
+                                req.burst_floor_percent = d_args.get(i).and_then(|s| s.parse().ok());
+                            }
+                            "--slots" | "--max-concurrent" => {
+                                i += 1;
+                                req.max_concurrent_runs = d_args.get(i).and_then(|s| s.parse().ok());
+                            }
+                            "--source" => {
+                                i += 1;
+                                req.source_label = d_args.get(i).cloned();
+                            }
+                            "--dedupe-key" => {
+                                i += 1;
+                                req.dedupe_key = d_args.get(i).cloned();
+                            }
+                            other if !other.starts_with('-') => positional.push(other.to_string()),
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                    if req.notice_text.is_none() && !positional.is_empty() {
+                        req.notice_text = Some(positional.join(" "));
+                    }
+                    let saved = client.ingest_quota_reset_notice(req).await?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&saved).unwrap_or_else(|_| "{}".into())
+                    );
+                    Ok(())
+                }
+                "cancel" | "stop" => {
+                    let id = d_args
+                        .first()
+                        .ok_or("usage: anvil-agentd goals drain cancel <drain_id> [reason]")?
+                        .clone();
+                    let reason = if d_args.len() > 1 {
+                        Some(d_args[1..].join(" "))
+                    } else {
+                        None
+                    };
+                    let saved = client.cancel_quota_drain(id, reason).await?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&saved).unwrap_or_else(|_| "{}".into())
+                    );
+                    Ok(())
+                }
+                "delete" | "rm" => {
+                    let id = d_args
+                        .first()
+                        .ok_or("usage: anvil-agentd goals drain delete <drain_id>")?
+                        .clone();
+                    let msg = client.delete_quota_drain(id).await?;
+                    println!("{msg}");
+                    Ok(())
+                }
+                other => Err(format!(
+                    "unknown `goals drain` subcommand `{other}` (use list|start|ingest|cancel|delete)"
+                )),
+            }
+        }
         other => Err(format!(
-            "unknown goals subcommand `{other}` (use list|add|pause|resume|achieve|delete|sweep|veto|run-now|usage|shares|config)"
+            "unknown goals subcommand `{other}` (use list|add|pause|resume|achieve|delete|sweep|veto|run-now|usage|shares|config|drain)"
         )),
     }
 }

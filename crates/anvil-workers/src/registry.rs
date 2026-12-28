@@ -116,6 +116,10 @@ pub struct WorkerRegistry {
     /// prematurely clear one another, and a legacy manual flag for `set_draining_for_update`.
     draining_for_update: Arc<AtomicBool>,
     draining_for_update_count: Arc<AtomicUsize>,
+    /// Daemon-wide Global Pause All admission gate (`wi-67` / H1): blocks new builder thread
+    /// launches (`ensure_managed_thread`) and `Prompt`/`FollowUp` dispatches without mutating
+    /// saved per-project pause preferences.
+    globally_paused: Arc<AtomicBool>,
 }
 
 /// Refcounted RAII guard keeping [`WorkerRegistry::is_draining_for_update`] active until dropped (`C8`).
@@ -151,7 +155,18 @@ impl WorkerRegistry {
             launch_scope_cache: Arc::new(RwLock::new(HashMap::new())),
             draining_for_update: Arc::new(AtomicBool::new(false)),
             draining_for_update_count: Arc::new(AtomicUsize::new(0)),
+            globally_paused: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Synchronize the daemon-wide Global Pause All admission flag (`wi-67` / H1).
+    pub fn set_globally_paused(&self, paused: bool) {
+        self.globally_paused.store(paused, Ordering::SeqCst);
+    }
+
+    /// True while daemon-wide Global Pause All is active (`wi-67` / H1).
+    pub fn is_globally_paused(&self) -> bool {
+        self.globally_paused.load(Ordering::SeqCst)
     }
 
     /// Enable or disable the transient local self-update drain gate.
@@ -881,6 +896,11 @@ impl WorkerRegistry {
         harness: HarnessKind,
         model: &str,
     ) -> Result<TrackedThread> {
+        if self.is_globally_paused() {
+            return Err(WorkerError::Process(
+                "cannot start builder thread while daemon Global Pause All is active; run Resume All first".to_string(),
+            ));
+        }
         self.adapter_for(&binding.worker_id, harness)
             .await?
             .ensure_managed_thread(project_id, binding, model)
@@ -895,6 +915,13 @@ impl WorkerRegistry {
         mode: DispatchMode,
         message: &str,
     ) -> Result<String> {
+        if self.is_globally_paused()
+            && matches!(mode, DispatchMode::Prompt | DispatchMode::FollowUp)
+        {
+            return Err(WorkerError::Process(
+                "cannot dispatch builder turn while daemon Global Pause All is active; run Resume All first".to_string(),
+            ));
+        }
         if self.is_draining_for_update()
             && matches!(mode, DispatchMode::Prompt | DispatchMode::FollowUp)
             && self.is_local_worker(worker_id).await
@@ -957,6 +984,18 @@ impl WorkerRegistry {
             return Ok(None);
         };
         adapter.take_delta_since_last_check(project_id).await
+    }
+
+    /// Shut down ONLY the specific `(worker_id, harness)` adapter for `project_id`, leaving
+    /// unrelated sibling builder adapters on the same project completely untouched (`wi-67` / C1).
+    pub async fn shutdown_for_project(
+        &self,
+        project_id: &ProjectId,
+        worker_id: &WorkerId,
+        harness: HarnessKind,
+    ) -> Result<()> {
+        let adapter = self.adapter_for(worker_id, harness).await?;
+        adapter.shutdown_project(project_id).await
     }
 
     pub async fn shutdown_all_for_project(&self, project_id: &ProjectId) {

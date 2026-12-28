@@ -6235,8 +6235,52 @@ impl AnvilRuntime {
             .or_else(|| threads.iter().find(|t| t.status == ThreadStatus::Busy))
             .or_else(|| threads.first());
 
+        // C1: Match the originating StackLease strictly to the target thread/builder so
+        // checkpoint capture never conflates sibling builders' work items or drops lease scope.
+        let target_tid = thread_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                chosen_thread
+                    .map(|t| t.thread_id.as_str())
+                    .filter(|s| !s.is_empty())
+            });
+        let mut chosen_lease: Option<anvil_projects::StackLease> = target_tid.and_then(|tid| {
+            active_leases
+                .iter()
+                .find(|l| !l.thread_id.is_empty() && l.thread_id == tid)
+                .cloned()
+        });
+        if chosen_lease.is_none()
+            && let Some(t) = chosen_thread
+        {
+            for lease in &active_leases {
+                if lease.harness_kind == t.harness_kind
+                    && self
+                        .workers()
+                        .is_same_worker(&lease.worker_id, &t.worker_id)
+                        .await
+                {
+                    chosen_lease = Some(lease.clone());
+                    break;
+                }
+            }
+        }
+        if chosen_lease.is_none() && target_tid.is_none() && active_leases.len() == 1 {
+            chosen_lease = active_leases.first().cloned();
+        }
+        if chosen_lease.is_none()
+            && let Some(tid) = target_tid
+        {
+            let recent_leases = self.registry().list_leases(&pid, 24).await.unwrap_or_default();
+            chosen_lease = recent_leases
+                .into_iter()
+                .find(|l| !l.thread_id.is_empty() && l.thread_id == tid);
+        }
+
         let raw_worker_id = chosen_thread
             .map(|t| t.worker_id.to_string())
+            .or_else(|| chosen_lease.as_ref().map(|l| l.worker_id.to_string()))
             .or_else(|| {
                 project
                     .properties
@@ -6252,30 +6296,55 @@ impl AnvilRuntime {
         };
         let harness_kind = chosen_thread
             .map(|t| t.harness_kind.to_string())
+            .or_else(|| chosen_lease.as_ref().map(|l| l.harness_kind.to_string()))
             .unwrap_or_else(|| project.properties.preferred_harness.to_string());
         let model = chosen_thread
             .map(|t| t.model.clone())
             .filter(|m| !m.is_empty())
             .unwrap_or_else(|| project.properties.preferred_model.clone());
 
-        let work_item_ids: Vec<String> = stack
-            .active_items
-            .iter()
-            .map(|w| w.id.to_string())
-            .chain(stack.queued.iter().take(2).map(|w| w.id.to_string()))
-            .collect();
-        let objective = stack
-            .active_items
+        let work_item_ids: Vec<String> = if let Some(ref lease) = chosen_lease {
+            lease.claimed_work_ids.iter().map(|w| w.to_string()).collect()
+        } else {
+            stack
+                .active_items
+                .iter()
+                .map(|w| w.id.to_string())
+                .chain(stack.queued.iter().take(2).map(|w| w.id.to_string()))
+                .collect()
+        };
+        let scoped_active_items: Vec<&anvil_projects::WorkItem> = if let Some(ref lease) = chosen_lease
+            && !lease.claimed_work_ids.is_empty()
+        {
+            stack
+                .active_items
+                .iter()
+                .filter(|w| lease.claimed_work_ids.iter().any(|cid| cid == &w.id))
+                .collect()
+        } else {
+            stack.active_items.iter().collect()
+        };
+        let scoped_queued_items: Vec<&anvil_projects::WorkItem> = if let Some(ref lease) = chosen_lease
+            && !lease.claimed_work_ids.is_empty()
+        {
+            stack
+                .queued
+                .iter()
+                .filter(|w| lease.claimed_work_ids.iter().any(|cid| cid == &w.id))
+                .collect()
+        } else {
+            stack.queued.iter().take(4).collect()
+        };
+        let objective = scoped_active_items
             .first()
-            .or_else(|| stack.queued.first())
+            .or_else(|| scoped_queued_items.first())
             .map(|w| format!("{}: {} — {}", w.id, w.title, truncate_preview(&w.prompt, 240)))
             .unwrap_or_else(|| format!("Continue work on project {}", project.name));
         let progress_summary = chosen_thread
             .map(|t| truncate_preview(&t.rolling_summary, 400))
             .filter(|s| !s.is_empty())
             .or_else(|| {
-                stack
-                    .active_items
+                scoped_active_items
                     .first()
                     .and_then(|w| w.progress_note.clone())
             })
@@ -6331,17 +6400,22 @@ impl AnvilRuntime {
             }
         }
 
-        let mut outstanding_actions: Vec<String> = stack
-            .active_items
+        let mut outstanding_actions: Vec<String> = scoped_active_items
             .iter()
             .map(|w| format!("Complete active {}: {}", w.id, w.title))
             .collect();
-        for q in stack.queued.iter().take(4) {
+        for q in scoped_queued_items.iter().take(4) {
             outstanding_actions.push(format!("Queued {}: {}", q.id, q.title));
         }
 
         let checkpoint_id = format!("cp-{}-{}", project_id, &Uuid::new_v4().simple().to_string()[..8]);
-        let workspace_path = self.resolve_owner_workspace_path(&project, &worker_id, &active_leases);
+        let workspace_path = chosen_lease
+            .as_ref()
+            .and_then(|l| l.worktree_path.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| self.resolve_owner_workspace_path(&project, &worker_id, &active_leases));
         let mut git_head = None;
         let mut git_checkpoint_ref = None;
         let mut dirty_files = Vec::new();
@@ -6430,7 +6504,14 @@ impl AnvilRuntime {
             worker_id,
             harness_kind,
             model,
-            thread_id: chosen_thread.map(|t| t.thread_id.clone()),
+            thread_id: chosen_thread
+                .map(|t| t.thread_id.clone())
+                .or_else(|| {
+                    chosen_lease
+                        .as_ref()
+                        .map(|l| l.thread_id.clone())
+                        .filter(|s| !s.is_empty())
+                }),
             session_ref: chosen_thread.map(|t| t.session_ref.clone()),
             objective,
             progress_summary,
@@ -6447,6 +6528,26 @@ impl AnvilRuntime {
             status: "active".to_string(),
             resumed_by_harness: None,
             resumed_by_worker_id: None,
+            lease_id: chosen_lease.as_ref().map(|l| l.lease_id.clone()),
+            lease_access: chosen_lease
+                .as_ref()
+                .map(|l| l.access.as_str().to_string()),
+            lease_owned_paths: chosen_lease
+                .as_ref()
+                .map(|l| l.owned_paths.clone())
+                .unwrap_or_default(),
+            lease_role: chosen_lease.as_ref().and_then(|l| l.role.clone()),
+            lease_context_policy: chosen_lease
+                .as_ref()
+                .map(|l| l.context_policy.as_str().to_string()),
+            lease_skills: chosen_lease
+                .as_ref()
+                .map(|l| l.skills.clone())
+                .unwrap_or_default(),
+            lease_worktree_path: chosen_lease.as_ref().and_then(|l| l.worktree_path.clone()),
+            resumed_lease_id: None,
+            resumed_thread_id: None,
+            last_recovery_error: None,
             created_at: Utc::now(),
         };
 
@@ -6689,12 +6790,38 @@ impl AnvilRuntime {
         target_model: Option<&str>,
         extra_instructions: Option<&str>,
     ) -> Result<CheckpointResumeResultDto> {
+        // H1: Reject checkpoint recovery BEFORE any side effects while Global Pause All is active.
+        if self.is_globally_paused() {
+            return Err(RuntimeError::Conflict(
+                "cannot resume checkpoint while daemon Global Pause All is active; run Resume All first"
+                    .to_string(),
+            ));
+        }
+
         let mut cp = self
             .store()
             .get_execution_checkpoint(checkpoint_id)?
             .ok_or_else(|| {
                 RuntimeError::NotFound(format!("checkpoint '{checkpoint_id}' not found"))
             })?;
+
+        // C1: Refuse unsafe silent privilege escalation when a legacy or unleased checkpoint
+        // lacks persisted lease access/scope metadata.
+        let lease_access = cp
+            .lease_access
+            .as_deref()
+            .and_then(anvil_projects::LeaseAccess::parse_loose)
+            .ok_or_else(|| {
+                RuntimeError::Conflict(format!(
+                    "cannot safely resume checkpoint '{}': checkpoint lacks persisted lease access/scope metadata (legacy or unleased checkpoint); refusing silent ReadWrite escalation — re-dispatch explicitly via the Project Manager or capture a scoped checkpoint",
+                    cp.checkpoint_id
+                ))
+            })?;
+        let lease_context_policy = cp
+            .lease_context_policy
+            .as_deref()
+            .and_then(anvil_projects::ContextPolicy::parse_loose);
+
         let assessment = self.assess_checkpoint_recovery(checkpoint_id).await?;
         let pid = ProjectId::new(&cp.project_id);
         let mut project = self
@@ -6706,16 +6833,19 @@ impl AnvilRuntime {
                 RuntimeError::NotFound(format!("project '{}' not found", cp.project_id))
             })?;
 
+        let orig_harness = HarnessKind::parse_loose(&cp.harness_kind);
         let chosen_harness = target_harness
             .and_then(HarnessKind::parse_loose)
-            .or_else(|| HarnessKind::parse_loose(&cp.harness_kind))
+            .or(orig_harness)
             .unwrap_or(project.properties.preferred_harness);
         let chosen_model = target_model
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| {
-                if chosen_harness == project.properties.preferred_harness {
+                if !cp.model.trim().is_empty() && orig_harness == Some(chosen_harness) {
+                    cp.model.clone()
+                } else if chosen_harness == project.properties.preferred_harness {
                     project.properties.preferred_model.clone()
                 } else {
                     chosen_harness.default_model().to_string()
@@ -6727,32 +6857,74 @@ impl AnvilRuntime {
             .map(str::to_string)
             .unwrap_or_else(|| cp.worker_id.clone());
 
-        // ANV-19: Always shut down any stale worker and release prior open ReadWrite leases
-        // on this project BEFORE acquiring the new recovery lease (prevents RuntimeError::Conflict
-        // when resuming onto a different harness or different machine!).
-        let _ = self.workers().shutdown_all_for_project(&pid).await;
-        let _ = self
-            .release_open_project_leases(
-                &pid,
-                None,
-                None,
-                &format!(
-                    "Released prior lease for checkpoint {} handoff to {chosen_harness}@{chosen_worker}",
-                    cp.checkpoint_id
-                ),
-            )
-            .await;
+        // C1: Scope shutdown and lease release STRICTLY to the checkpoint's originating lease and
+        // thread — NEVER shut down or release unrelated sibling builders on the same project.
+        let active_leases = self
+            .registry()
+            .list_active_leases(&pid)
+            .await
+            .unwrap_or_default();
+        let cp_tid = cp.thread_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let (matching_leases, unrelated_leases): (Vec<_>, Vec<_>) =
+            active_leases.into_iter().partition(|l| {
+                cp.lease_id.as_deref() == Some(l.lease_id.as_str())
+                    || (cp_tid.is_some()
+                        && !l.thread_id.is_empty()
+                        && Some(l.thread_id.as_str()) == cp_tid)
+            });
 
-        // Switch project preferred builder if a different harness/model was requested
-        if chosen_harness != project.properties.preferred_harness
-            || chosen_model != project.properties.preferred_model
+        let mut shut_down_targets: Vec<(WorkerId, HarnessKind)> = Vec::new();
+        for mut lease in matching_leases {
+            let pair = (lease.worker_id.clone(), lease.harness_kind);
+            if !shut_down_targets.contains(&pair) {
+                let _ = self
+                    .workers()
+                    .shutdown_for_project(&pid, &lease.worker_id, lease.harness_kind)
+                    .await;
+                shut_down_targets.push(pair);
+            }
+            lease.state = LeaseState::Released;
+            lease.note = Some(format!(
+                "Released prior lease for checkpoint {} handoff to {chosen_harness}@{chosen_worker}",
+                cp.checkpoint_id
+            ));
+            lease.updated_at = Utc::now();
+            let _ = self.registry().upsert_lease(lease).await;
+        }
+        if shut_down_targets.is_empty()
+            && let Some(oh) = orig_harness
+        {
+            let orig_wid = WorkerId::new(&cp.worker_id);
+            let mut adapter_owned_by_unrelated = false;
+            for other in &unrelated_leases {
+                if other.harness_kind == oh
+                    && self
+                        .workers()
+                        .is_same_worker(&other.worker_id, &orig_wid)
+                        .await
+                {
+                    adapter_owned_by_unrelated = true;
+                    break;
+                }
+            }
+            if !adapter_owned_by_unrelated {
+                let _ = self.workers().shutdown_for_project(&pid, &orig_wid, oh).await;
+            }
+        }
+
+        // Only update project preferred builder on solo ReadWrite recovery (never clobber project
+        // defaults for a ReadOnly review or while unrelated sibling builders are active).
+        if lease_access.is_read_write()
+            && unrelated_leases.is_empty()
+            && (chosen_harness != project.properties.preferred_harness
+                || chosen_model != project.properties.preferred_model)
         {
             let _ = self
                 .registry()
                 .set_preferred_builder(&pid, chosen_harness, Some(chosen_model.clone()))
                 .await;
         }
-        if project.properties.builder_paused {
+        if project.properties.builder_paused && !self.is_globally_paused() {
             let _ = self.registry().set_builder_paused(&pid, false).await;
         }
 
@@ -6771,13 +6943,14 @@ impl AnvilRuntime {
                 .is_same_worker(&source_worker_id, &WorkerId::new(&chosen_worker))
                 .await
         {
+            let promote_primary = lease_access.is_read_write() && unrelated_leases.is_empty();
             match self
                 .sync_project_workspace_with_options(
                     &pid,
                     &chosen_worker,
                     Some(source_worker_id.as_str()),
                     None,
-                    true,
+                    promote_primary,
                     false,
                     false,
                 )
@@ -6793,18 +6966,20 @@ impl AnvilRuntime {
                         && !existing_rep.path.trim().is_empty()
                     {
                         let rep_path = existing_rep.path.clone();
-                        let _ = self
-                            .registry()
-                            .bind_workspace(
-                                &pid,
-                                anvil_projects::WorkspaceBinding::on_worker(
-                                    WorkerId::new(&chosen_worker),
-                                    rep_path.clone(),
-                                ),
-                            )
-                            .await;
-                        if let Ok(Some(refreshed)) = self.registry().get_project(&pid).await {
-                            project = refreshed;
+                        if promote_primary {
+                            let _ = self
+                                .registry()
+                                .bind_workspace(
+                                    &pid,
+                                    anvil_projects::WorkspaceBinding::on_worker(
+                                        WorkerId::new(&chosen_worker),
+                                        rep_path.clone(),
+                                    ),
+                                )
+                                .await;
+                            if let Ok(Some(refreshed)) = self.registry().get_project(&pid).await {
+                                project = refreshed;
+                            }
                         }
                         offline_replica_fallback_note = Some(format!(
                             "Source node `{}` unreachable ({sync_err}); resumed directly on existing replica `{rep_path}` on `{chosen_worker}`.",
@@ -6843,15 +7018,33 @@ impl AnvilRuntime {
             }
         }
 
-        // Attempt direct dispatch if workspace is bound, enforcing single-owner StackLease (AA-003);
-        // fall back to waking the PM floor only if no workspace is bound.
+        // H1: Recheck Global Pause immediately before acquiring recovery lease & dispatching.
+        if self.is_globally_paused() {
+            return Err(RuntimeError::Conflict(
+                "cannot dispatch checkpoint recovery while daemon Global Pause All is active; run Resume All first"
+                    .to_string(),
+            ));
+        }
+
+        // Attempt direct dispatch if workspace is bound, preserving exact StackLease scope (C1);
+        // fall back to waking the PM floor only if no workspace is bound or local direct dispatch failed.
         let mut dispatch_note = String::new();
         let mut direct_dispatch_error: Option<String> = None;
+        let mut resumed_lease_id: Option<String> = None;
+        let mut resumed_thread_id: Option<String> = None;
         if let Some(binding) = project.properties.git_repo.as_acquired() {
             let wid_obj = WorkerId::new(&chosen_worker);
             let mut target_binding = binding.clone();
             target_binding.worker_id = wid_obj.clone();
-            if let Some(rep) = project.properties.replica_for_worker(wid_obj.as_str())
+            if let Some(ref wt) = cp.lease_worktree_path
+                && !wt.trim().is_empty()
+                && self
+                    .workers()
+                    .is_same_worker(&WorkerId::new(&cp.worker_id), &wid_obj)
+                    .await
+            {
+                target_binding.path = wt.clone();
+            } else if let Some(rep) = project.properties.replica_for_worker(wid_obj.as_str())
                 && !rep.path.trim().is_empty()
             {
                 target_binding.path = rep.path.clone();
@@ -6861,6 +7054,22 @@ impl AnvilRuntime {
                 .iter()
                 .map(|w| WorkItemId::new(w.as_str()))
                 .collect();
+            let composed = compose_project_contexts(
+                &self.registry(),
+                Some(&pid),
+                &[],
+                &[],
+                CompositionRole::Builder,
+                Some(chosen_harness.as_str()),
+            )
+            .await;
+            let effective_context_policy =
+                lease_context_policy.unwrap_or(project.properties.default_context_policy);
+            let effective_skills = if !cp.lease_skills.is_empty() {
+                cp.lease_skills.clone()
+            } else {
+                composed.skill_names()
+            };
             let mut lease = anvil_projects::StackLease::new(
                 format!("lease-resume-{}", uuid::Uuid::new_v4().simple()),
                 pid.clone(),
@@ -6869,33 +7078,44 @@ impl AnvilRuntime {
                 chosen_harness,
                 project.stack_revision,
                 claimed_ids,
-            );
-            if !target_binding.path.trim().is_empty() {
+            )
+            .with_access(lease_access)
+            .with_context_policy(effective_context_policy)
+            .with_owned_paths(cp.lease_owned_paths.clone())
+            .with_skills(effective_skills.clone());
+            if let Some(ref role) = cp.lease_role {
+                lease = lease.with_role(role.clone());
+            }
+            if let Some(ref wt) = cp.lease_worktree_path
+                && !wt.trim().is_empty()
+            {
+                lease = lease.with_worktree_path(wt.clone());
+            } else if !target_binding.path.trim().is_empty() {
                 lease.worktree_path = Some(target_binding.path.clone());
             }
             lease.baseline_git_head = assessment.current_git_head.clone().or_else(|| cp.git_head.clone());
             lease.note = Some(format!("Resumed from checkpoint {}", cp.checkpoint_id));
             match self.registry().upsert_lease(lease.clone()).await {
                 Ok(()) => {
-                    // Enforce project's configured context_policy, skills & access scope before launch!
-                    let composed = compose_project_contexts(
-                        &self.registry(),
-                        Some(&pid),
-                        &[],
-                        &[],
-                        CompositionRole::Builder,
-                        Some(chosen_harness.as_str()),
-                    )
-                    .await;
                     let launch_scope = anvil_workers::BuilderLaunchScope {
                         access: lease.access,
-                        context_policy: project.properties.default_context_policy,
-                        skills: composed.skill_names(),
+                        context_policy: lease.context_policy,
+                        skills: effective_skills,
                         allowed_tools: Vec::new(),
                         disallowed_tools: Vec::new(),
                         owned_paths: lease.owned_paths.clone(),
                         extra_env: Default::default(),
                     };
+                    if self.is_globally_paused() {
+                        lease.state = anvil_projects::LeaseState::Released;
+                        lease.note = Some("Recovery aborted: Global Pause All active".to_string());
+                        lease.updated_at = Utc::now();
+                        let _ = self.registry().upsert_lease(lease).await;
+                        return Err(RuntimeError::Conflict(
+                            "cannot dispatch checkpoint recovery while daemon Global Pause All is active; run Resume All first"
+                                .to_string(),
+                        ));
+                    }
                     if let Err(err) = self
                         .workers()
                         .configure_launch_scope(&pid, &wid_obj, chosen_harness, launch_scope)
@@ -6916,15 +7136,47 @@ impl AnvilRuntime {
                         .await
                     {
                         Ok(tracked) => {
+                            if self.is_globally_paused() {
+                                lease.state = anvil_projects::LeaseState::Released;
+                                lease.note =
+                                    Some("Recovery aborted: Global Pause All active".to_string());
+                                lease.updated_at = Utc::now();
+                                let _ = self.registry().upsert_lease(lease).await;
+                                return Err(RuntimeError::Conflict(
+                                    "cannot dispatch checkpoint recovery while daemon Global Pause All is active; run Resume All first"
+                                        .to_string(),
+                                ));
+                            }
                             match self
                                 .workers()
                                 .dispatch(&pid, &wid_obj, chosen_harness, DispatchMode::Prompt, &prompt)
                                 .await
                             {
                                 Ok(_) => {
-                                    lease.thread_id = tracked.thread_id;
+                                    lease.thread_id = tracked.thread_id.clone();
                                     lease.updated_at = Utc::now();
-                                    let _ = self.registry().upsert_lease(lease).await;
+                                    // M6: Require durable persistence of the replacement lease + actual thread_id.
+                                    if let Err(persist_err) =
+                                        self.registry().upsert_lease(lease.clone()).await
+                                    {
+                                        let err_msg = format!(
+                                            "cannot finalize checkpoint '{}' recovery: failed to persist replacement lease '{}' thread_id '{}': {persist_err}",
+                                            cp.checkpoint_id, lease.lease_id, tracked.thread_id
+                                        );
+                                        cp.status = "recovery_failed".to_string();
+                                        cp.last_recovery_error = Some(err_msg.clone());
+                                        let _ = self.store().upsert_execution_checkpoint(&cp);
+                                        if self.leadership().is_writable_leader() {
+                                            let _ = self.emit_event(
+                                                DaemonEvent::ExecutionCheckpointUpdated {
+                                                    checkpoint: cp.clone(),
+                                                },
+                                            );
+                                        }
+                                        return Err(RuntimeError::Storage(err_msg));
+                                    }
+                                    resumed_lease_id = Some(lease.lease_id.clone());
+                                    resumed_thread_id = Some(tracked.thread_id);
                                     dispatch_note = format!(
                                         "Dispatched recovery directly to {chosen_harness} ({chosen_model}) on {chosen_worker}."
                                     );
@@ -6956,22 +7208,58 @@ impl AnvilRuntime {
             }
         }
         if dispatch_note.is_empty() {
-            if let Some(err_msg) = direct_dispatch_error
+            if self.is_globally_paused() {
+                return Err(RuntimeError::Conflict(
+                    "cannot queue checkpoint recovery while daemon Global Pause All is active; run Resume All first"
+                        .to_string(),
+                ));
+            }
+            if let Some(ref err_msg) = direct_dispatch_error
                 && !self.is_local_worker_id(&chosen_worker)
             {
-                return Err(RuntimeError::Internal(format!(
+                let full_err = format!(
                     "cannot resume checkpoint '{}' on `{chosen_worker}`: {err_msg}",
                     cp.checkpoint_id
-                )));
+                );
+                cp.status = "recovery_failed".to_string();
+                cp.last_recovery_error = Some(full_err.clone());
+                let _ = self.store().upsert_execution_checkpoint(&cp);
+                if self.leadership().is_writable_leader() {
+                    let _ = self.emit_event(DaemonEvent::ExecutionCheckpointUpdated {
+                        checkpoint: cp.clone(),
+                    });
+                }
+                return Err(RuntimeError::Internal(full_err));
             }
-            let _ = self.floor_tx().send(ProjectFloorTrigger::OutsideStackChanged {
+            // M6: Require confirmed PM floor delivery before transitioning checkpoint to `resumed`.
+            if let Err(send_err) = self.floor_tx().send(ProjectFloorTrigger::OutsideStackChanged {
                 project_id: pid,
                 reason: format!(
                     "resume_checkpoint:{}: {}",
                     cp.checkpoint_id,
                     truncate_preview(&prompt, 240)
                 ),
-            });
+            }) {
+                let err_detail = match direct_dispatch_error {
+                    Some(ref d_err) => format!(
+                        "cannot resume checkpoint '{}': direct dispatch failed ({d_err}) and PM floor fallback delivery failed ({send_err})",
+                        cp.checkpoint_id
+                    ),
+                    None => format!(
+                        "cannot resume checkpoint '{}': PM floor fallback delivery failed ({send_err})",
+                        cp.checkpoint_id
+                    ),
+                };
+                cp.status = "recovery_failed".to_string();
+                cp.last_recovery_error = Some(err_detail.clone());
+                let _ = self.store().upsert_execution_checkpoint(&cp);
+                if self.leadership().is_writable_leader() {
+                    let _ = self.emit_event(DaemonEvent::ExecutionCheckpointUpdated {
+                        checkpoint: cp.clone(),
+                    });
+                }
+                return Err(RuntimeError::Internal(err_detail));
+            }
             dispatch_note = format!(
                 "Queued checkpoint recovery via Project Manager for {chosen_harness} ({chosen_model}) on {chosen_worker}."
             );
@@ -6980,6 +7268,9 @@ impl AnvilRuntime {
         cp.status = "resumed".to_string();
         cp.resumed_by_harness = Some(chosen_harness.to_string());
         cp.resumed_by_worker_id = Some(chosen_worker.clone());
+        cp.resumed_lease_id = resumed_lease_id;
+        cp.resumed_thread_id = resumed_thread_id;
+        cp.last_recovery_error = None;
         self.store().upsert_execution_checkpoint(&cp)?;
         if self.leadership().is_writable_leader() {
             let _ = self.emit_event(DaemonEvent::ExecutionCheckpointUpdated {
@@ -7202,8 +7493,8 @@ impl AnvilRuntime {
                         })
                         .unwrap_or_else(WorkerId::local);
 
-                    // Guard: if builder is paused, persist steering note without waking a paused worker.
-                    let (ack, detail) = if proj.properties.builder_paused {
+                    // Guard: if Global Pause or project builder_paused is active, persist steering note without waking a paused worker.
+                    let (ack, detail) = if self.is_globally_paused() || proj.properties.builder_paused {
                         (
                             InterventionAckStatus::Delivered,
                             "Saved steering directive on stack contract (builder is paused; will apply on resume)."
@@ -10069,5 +10360,675 @@ mod phase1_evidence_tests {
             .as_deref()
             .unwrap_or("")
             .contains("42 passed"));
+    }
+
+    struct RecordingMockAdapter {
+        worker_id: WorkerId,
+        harness: HarnessKind,
+        events_tx: tokio::sync::broadcast::Sender<anvil_workers::CanonicalThreadEvent>,
+        raw_tx: tokio::sync::broadcast::Sender<anvil_workers::RawHarnessEmit>,
+        launch_scopes: std::sync::Arc<std::sync::Mutex<Vec<anvil_workers::BuilderLaunchScope>>>,
+        dispatches: std::sync::Arc<std::sync::Mutex<Vec<(ProjectId, DispatchMode, String)>>>,
+        shutdown_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        fail_dispatch: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        next_thread_id: String,
+    }
+
+    impl RecordingMockAdapter {
+        fn new(worker_id: WorkerId, harness: HarnessKind, next_thread_id: &str) -> Self {
+            let (events_tx, _) = tokio::sync::broadcast::channel(16);
+            let (raw_tx, _) = tokio::sync::broadcast::channel(16);
+            Self {
+                worker_id,
+                harness,
+                events_tx,
+                raw_tx,
+                launch_scopes: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                dispatches: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                shutdown_count: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                fail_dispatch: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                next_thread_id: next_thread_id.to_string(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl anvil_workers::WorkerHarnessAdapter for RecordingMockAdapter {
+        fn worker_id(&self) -> &WorkerId {
+            &self.worker_id
+        }
+
+        fn harness_kind(&self) -> HarnessKind {
+            self.harness
+        }
+
+        fn capabilities(&self) -> anvil_workers::HarnessCapabilities {
+            anvil_workers::HarnessCapabilities {
+                harness_kind: self.harness,
+                transport: "mock".into(),
+                contract_injection: "mock".into(),
+                native_follow_up_queue: false,
+                supports_mid_turn_steer: false,
+                native_plan_stream: false,
+                side_thread_strategy: "mock".into(),
+                default_model: "mock".into(),
+                persist_external_sessions: None,
+            }
+        }
+
+        async fn verify_workspace(
+            &self,
+            _path: &str,
+        ) -> anvil_workers::Result<anvil_workers::WorkspaceCheckResult> {
+            unimplemented!()
+        }
+
+        async fn inspect_workspace_diff(
+            &self,
+            _path: &str,
+        ) -> anvil_workers::Result<anvil_workers::WorkspaceEvidence> {
+            unimplemented!()
+        }
+
+        async fn init_git_workspace(
+            &self,
+            _path: &str,
+        ) -> anvil_workers::Result<anvil_projects::WorkspaceBinding> {
+            unimplemented!()
+        }
+
+        async fn sync_stack_contract(
+            &self,
+            _project_id: &ProjectId,
+            _contract: &str,
+        ) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+
+        async fn configure_launch_scope(
+            &self,
+            _project_id: &ProjectId,
+            scope: anvil_workers::BuilderLaunchScope,
+        ) -> anvil_workers::Result<()> {
+            self.launch_scopes.lock().unwrap().push(scope);
+            Ok(())
+        }
+
+        async fn consult_side_thread(
+            &self,
+            _binding: &anvil_projects::WorkspaceBinding,
+            _model: &str,
+            _prompt: &str,
+        ) -> anvil_workers::Result<String> {
+            Ok(String::new())
+        }
+
+        async fn discover_external_sessions(
+            &self,
+            _project_id: &ProjectId,
+            _binding: &anvil_projects::WorkspaceBinding,
+            _max_sessions: usize,
+        ) -> anvil_workers::Result<Vec<anvil_workers::ExternalSessionSummary>> {
+            Ok(Vec::new())
+        }
+
+        async fn ensure_managed_thread(
+            &self,
+            project_id: &ProjectId,
+            _binding: &anvil_projects::WorkspaceBinding,
+            model: &str,
+        ) -> anvil_workers::Result<anvil_projects::TrackedThread> {
+            let mut thr = anvil_projects::TrackedThread::new_managed(
+                self.next_thread_id.clone(),
+                project_id.clone(),
+                self.worker_id.clone(),
+                self.harness,
+                format!("sess-{}", self.next_thread_id),
+                model,
+            );
+            thr.status = ThreadStatus::Busy;
+            Ok(thr)
+        }
+
+        async fn dispatch(
+            &self,
+            project_id: &ProjectId,
+            mode: DispatchMode,
+            message: &str,
+        ) -> anvil_workers::Result<String> {
+            self.dispatches
+                .lock()
+                .unwrap()
+                .push((project_id.clone(), mode, message.to_string()));
+            if self.fail_dispatch.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(anvil_workers::WorkerError::Process(
+                    "injected direct dispatch failure".to_string(),
+                ));
+            }
+            Ok("dispatched".to_string())
+        }
+
+        async fn abort(&self, _project_id: &ProjectId) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+
+        async fn thread_snapshot(
+            &self,
+            _project_id: &ProjectId,
+        ) -> anvil_workers::Result<Option<anvil_workers::ThreadSnapshot>> {
+            Ok(None)
+        }
+
+        async fn take_delta_since_last_check(
+            &self,
+            _project_id: &ProjectId,
+        ) -> anvil_workers::Result<Option<(String, anvil_workers::ThreadSnapshot)>> {
+            Ok(None)
+        }
+
+        async fn clear_queue(&self, _project_id: &ProjectId) -> anvil_workers::Result<()> {
+            Ok(())
+        }
+
+        fn subscribe(
+            &self,
+        ) -> tokio::sync::broadcast::Receiver<anvil_workers::CanonicalThreadEvent> {
+            self.events_tx.subscribe()
+        }
+
+        fn subscribe_raw(
+            &self,
+        ) -> tokio::sync::broadcast::Receiver<anvil_workers::RawHarnessEmit> {
+            self.raw_tx.subscribe()
+        }
+
+        async fn shutdown_project(&self, _project_id: &ProjectId) -> anvil_workers::Result<()> {
+            self.shutdown_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn wi67_t01_checkpoint_preserves_readonly_lease_isolation_and_refuses_legacy_escalation() {
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-wi67-t01-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let _ = std::process::Command::new("git")
+            .args(["init"])
+            .current_dir(&repo)
+            .output();
+
+        let rt = AnvilRuntime::start(crate::runtime::AnvilRuntimeConfig {
+            data_dir: Some(dir.clone()),
+            node_id: Some("node-t01".to_string()),
+            enable_live_llm: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let local_wid = WorkerId::new("node-t01");
+        let ro_adapter = std::sync::Arc::new(RecordingMockAdapter::new(
+            local_wid.clone(),
+            HarnessKind::Codex,
+            "thr-ro-resumed",
+        ));
+        let rw_adapter = std::sync::Arc::new(RecordingMockAdapter::new(
+            local_wid.clone(),
+            HarnessKind::Claude,
+            "thr-rw-sibling",
+        ));
+        rt.workers().register(ro_adapter.clone()).await;
+        rt.workers().register(rw_adapter.clone()).await;
+
+        let pid = ProjectId::new("proj-t01");
+        let mut proj = anvil_projects::Project::new(pid.clone(), "Proj T01");
+        proj.properties.preferred_harness = HarnessKind::Claude;
+        proj.properties.preferred_model = "claude-opus-5-6".to_string();
+        rt.registry().register_project(proj).await.unwrap();
+        rt.registry()
+            .bind_workspace(
+                &pid,
+                anvil_projects::WorkspaceBinding::on_worker(
+                    local_wid.clone(),
+                    repo.to_string_lossy().to_string(),
+                ),
+            )
+            .await
+            .unwrap();
+
+        let wi_ro = rt
+            .registry()
+            .enqueue(
+                &pid,
+                anvil_projects::NewWorkItem::new("Read-only review", "Audit crates/anvil-runtime"),
+            )
+            .await
+            .unwrap();
+        let wi_rw = rt
+            .registry()
+            .enqueue(
+                &pid,
+                anvil_projects::NewWorkItem::new("Sibling UI work", "Implement Studio fix"),
+            )
+            .await
+            .unwrap();
+
+        // Register threads and concurrent ReadOnly (Codex) + ReadWrite (Claude) leases.
+        let mut thr_ro = anvil_projects::TrackedThread::new_managed(
+            "thr-ro-orig",
+            pid.clone(),
+            local_wid.clone(),
+            HarnessKind::Codex,
+            "sess-ro",
+            "gpt-5.4",
+        );
+        thr_ro.status = ThreadStatus::Busy;
+        rt.registry().upsert_thread(thr_ro).await.unwrap();
+
+        let mut thr_rw = anvil_projects::TrackedThread::new_managed(
+            "thr-rw-sibling",
+            pid.clone(),
+            local_wid.clone(),
+            HarnessKind::Claude,
+            "sess-rw",
+            "claude-opus-5-6",
+        );
+        thr_rw.status = ThreadStatus::Busy;
+        rt.registry().upsert_thread(thr_rw).await.unwrap();
+
+        let ro_lease = anvil_projects::StackLease::new(
+            "lease-ro-orig",
+            pid.clone(),
+            "thr-ro-orig",
+            local_wid.clone(),
+            HarnessKind::Codex,
+            1,
+            vec![wi_ro.id.clone()],
+        )
+        .with_access(anvil_projects::LeaseAccess::ReadOnly)
+        .with_owned_paths(["crates/anvil-runtime/**"])
+        .with_role("reviewer")
+        .with_context_policy(anvil_projects::ContextPolicy::ProjectOnly)
+        .with_skills(["audit-skill"]);
+        rt.registry().upsert_lease(ro_lease).await.unwrap();
+
+        let rw_lease = anvil_projects::StackLease::new(
+            "lease-rw-sibling",
+            pid.clone(),
+            "thr-rw-sibling",
+            local_wid.clone(),
+            HarnessKind::Claude,
+            1,
+            vec![wi_rw.id.clone()],
+        )
+        .with_access(anvil_projects::LeaseAccess::ReadWrite)
+        .with_owned_paths(["apps/excalidraw-bridge/**"])
+        .with_role("frontend");
+        rt.registry().upsert_lease(rw_lease).await.unwrap();
+
+        // Capture checkpoint for the ReadOnly thread.
+        let cp = rt
+            .capture_execution_checkpoint("proj-t01", Some("thr-ro-orig"), "manual_checkpoint")
+            .await
+            .unwrap();
+        assert_eq!(cp.lease_id.as_deref(), Some("lease-ro-orig"));
+        assert_eq!(cp.lease_access.as_deref(), Some("read_only"));
+        assert_eq!(cp.lease_owned_paths, vec!["crates/anvil-runtime/**".to_string()]);
+        assert_eq!(cp.lease_role.as_deref(), Some("reviewer"));
+        assert_eq!(cp.lease_context_policy.as_deref(), Some("project_only"));
+        assert_eq!(cp.lease_skills, vec!["audit-skill".to_string()]);
+        assert_eq!(cp.work_item_ids, vec![wi_ro.id.to_string()]);
+
+        // Resume the ReadOnly checkpoint.
+        let res = rt
+            .resume_from_checkpoint(&cp.checkpoint_id, None, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(res.checkpoint.status, "resumed");
+        assert_eq!(res.checkpoint.resumed_thread_id.as_deref(), Some("thr-ro-resumed"));
+        assert!(res.checkpoint.resumed_lease_id.is_some());
+
+        // Assert ReadOnly launch scope was strictly preserved.
+        let scopes = ro_adapter.launch_scopes.lock().unwrap().clone();
+        assert_eq!(scopes.len(), 1);
+        assert_eq!(scopes[0].access, anvil_projects::LeaseAccess::ReadOnly);
+        assert_eq!(scopes[0].owned_paths, vec!["crates/anvil-runtime/**".to_string()]);
+        assert_eq!(scopes[0].context_policy, anvil_projects::ContextPolicy::ProjectOnly);
+        assert_eq!(scopes[0].skills, vec!["audit-skill".to_string()]);
+
+        // Assert sibling ReadWrite builder was NEVER shut down and its lease remains Active!
+        assert_eq!(
+            rw_adapter
+                .shutdown_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "sibling ReadWrite adapter must NOT be shut down"
+        );
+        let active_leases = rt.registry().list_active_leases(&pid).await.unwrap();
+        let sibling = active_leases
+            .iter()
+            .find(|l| l.lease_id == "lease-rw-sibling")
+            .expect("sibling ReadWrite lease must remain active");
+        assert_eq!(sibling.access, anvil_projects::LeaseAccess::ReadWrite);
+        assert_eq!(sibling.claimed_work_ids, vec![wi_rw.id.clone()]);
+
+        // Assert replacement ReadOnly lease preserves access, owned_paths, claimed_work_ids, and actual thread_id!
+        let replacement = active_leases
+            .iter()
+            .find(|l| Some(l.lease_id.as_str()) == res.checkpoint.resumed_lease_id.as_deref())
+            .expect("replacement lease must be active");
+        assert_eq!(replacement.access, anvil_projects::LeaseAccess::ReadOnly);
+        assert_eq!(replacement.owned_paths, vec!["crates/anvil-runtime/**".to_string()]);
+        assert_eq!(replacement.claimed_work_ids, vec![wi_ro.id.clone()]);
+        assert_eq!(replacement.thread_id, "thr-ro-resumed");
+        assert_eq!(replacement.role.as_deref(), Some("reviewer"));
+
+        // Assert legacy checkpoint lacking scope metadata is refused (no silent ReadWrite escalation).
+        let mut legacy_cp = cp.clone();
+        legacy_cp.checkpoint_id = "cp-legacy-unscoped".to_string();
+        legacy_cp.lease_id = None;
+        legacy_cp.lease_access = None;
+        legacy_cp.lease_owned_paths.clear();
+        rt.store().upsert_execution_checkpoint(&legacy_cp).unwrap();
+        let legacy_err = rt
+            .resume_from_checkpoint("cp-legacy-unscoped", None, None, None, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(legacy_err, RuntimeError::Conflict(_)),
+            "legacy unscoped checkpoint must be rejected with Conflict, got: {legacy_err:?}"
+        );
+        assert_eq!(
+            rw_adapter
+                .shutdown_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wi67_t02_global_pause_rejects_checkpoint_resume_and_direct_launches_with_zero_side_effects() {
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-wi67-t02-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let rt = AnvilRuntime::start(crate::runtime::AnvilRuntimeConfig {
+            data_dir: Some(dir.clone()),
+            node_id: Some("node-t02".to_string()),
+            enable_live_llm: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let local_wid = WorkerId::new("node-t02");
+        let adapter = std::sync::Arc::new(RecordingMockAdapter::new(
+            local_wid.clone(),
+            HarnessKind::Codex,
+            "thr-t02-new",
+        ));
+        rt.workers().register(adapter.clone()).await;
+
+        let pid = ProjectId::new("proj-t02");
+        let mut proj = anvil_projects::Project::new(pid.clone(), "Proj T02");
+        proj.properties.preferred_harness = HarnessKind::Codex;
+        proj.properties.preferred_model = "gpt-5.4".to_string();
+        rt.registry().register_project(proj).await.unwrap();
+        let binding = anvil_projects::WorkspaceBinding::on_worker(
+            local_wid.clone(),
+            repo.to_string_lossy().to_string(),
+        );
+        rt.registry().bind_workspace(&pid, binding.clone()).await.unwrap();
+
+        let wi = rt
+            .registry()
+            .enqueue(
+                &pid,
+                anvil_projects::NewWorkItem::new("Paused work", "Do not run while globally paused"),
+            )
+            .await
+            .unwrap();
+        let lease = anvil_projects::StackLease::new(
+            "lease-t02",
+            pid.clone(),
+            "thr-t02",
+            local_wid.clone(),
+            HarnessKind::Codex,
+            1,
+            vec![wi.id.clone()],
+        )
+        .with_access(anvil_projects::LeaseAccess::ReadWrite);
+        rt.registry().upsert_lease(lease).await.unwrap();
+
+        let cp = rt
+            .capture_execution_checkpoint("proj-t02", Some("thr-t02"), "manual_checkpoint")
+            .await
+            .unwrap();
+
+        // Activate Global Pause All (without aborting so we can assert zero side effects on resume attempt).
+        rt.pause_all(Some("hold".to_string()), Some("operator".to_string()), false)
+            .await
+            .unwrap();
+        assert!(rt.is_globally_paused());
+        assert!(rt.workers().is_globally_paused());
+        assert!(
+            rt.registry()
+                .get_project(&pid)
+                .await
+                .unwrap()
+                .unwrap()
+                .properties
+                .builder_paused
+        );
+
+        // Invoke ResumeFromCheckpoint via RPC -> MUST return WireErrorCode::Conflict with ZERO side effects!
+        let frame = rt
+            .execute_request(
+                anvil_protocol::ClientRequestFrame {
+                    request_id: "req-t02".to_string(),
+                    idempotency_key: None,
+                    request: anvil_protocol::ClientRequest::ResumeFromCheckpoint {
+                        checkpoint_id: cp.checkpoint_id.clone(),
+                        target_worker_id: None,
+                        target_harness: Some("claude".to_string()),
+                        target_model: Some("claude-opus-5-6".to_string()),
+                        extra_instructions: None,
+                    },
+                },
+                true,
+            )
+            .await;
+        assert!(
+            matches!(
+                frame,
+                anvil_protocol::DaemonWireFrame::Response {
+                    ok: false,
+                    error: Some(anvil_protocol::WireError {
+                        code: anvil_protocol::WireErrorCode::Conflict,
+                        ..
+                    }),
+                    ..
+                }
+            ),
+            "ResumeFromCheckpoint while globally paused must return Conflict, got: {frame:?}"
+        );
+
+        // Verify ZERO side effects: no shutdown, no lease release, no property mutation, no dispatch.
+        assert_eq!(
+            adapter
+                .shutdown_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert!(adapter.dispatches.lock().unwrap().is_empty());
+        let active_leases = rt.registry().list_active_leases(&pid).await.unwrap();
+        assert_eq!(active_leases.len(), 1);
+        assert_eq!(active_leases[0].lease_id, "lease-t02");
+        let proj_after = rt.registry().get_project(&pid).await.unwrap().unwrap();
+        assert!(proj_after.properties.builder_paused);
+        assert_eq!(proj_after.properties.preferred_harness, HarnessKind::Codex);
+
+        // Direct WorkerRegistry launch paths must also refuse while Global Pause is active!
+        assert!(
+            rt.workers()
+                .ensure_managed_thread(&pid, &binding, HarnessKind::Codex, "gpt-5.4")
+                .await
+                .is_err()
+        );
+        assert!(
+            rt.workers()
+                .dispatch(&pid, &local_wid, HarnessKind::Codex, DispatchMode::Prompt, "hi")
+                .await
+                .is_err()
+        );
+        assert!(adapter.dispatches.lock().unwrap().is_empty());
+
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wi67_t18_checkpoint_recovery_requires_confirmed_floor_delivery_and_remains_retryable() {
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-wi67-t18-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let rt = AnvilRuntime::start(crate::runtime::AnvilRuntimeConfig {
+            data_dir: Some(dir.clone()),
+            node_id: Some("node-t18".to_string()),
+            enable_live_llm: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let local_wid = WorkerId::new("node-t18");
+        let adapter = std::sync::Arc::new(RecordingMockAdapter::new(
+            local_wid.clone(),
+            HarnessKind::Codex,
+            "thr-t18-retry",
+        ));
+        adapter
+            .fail_dispatch
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        rt.workers().register(adapter.clone()).await;
+
+        let pid = ProjectId::new("proj-t18");
+        rt.registry()
+            .register_project(anvil_projects::Project::new(pid.clone(), "Proj T18"))
+            .await
+            .unwrap();
+        rt.registry()
+            .bind_workspace(
+                &pid,
+                anvil_projects::WorkspaceBinding::on_worker(
+                    local_wid.clone(),
+                    repo.to_string_lossy().to_string(),
+                ),
+            )
+            .await
+            .unwrap();
+
+        let wi = rt
+            .registry()
+            .enqueue(
+                &pid,
+                anvil_projects::NewWorkItem::new(
+                    "Recoverable item",
+                    "Retry when floor receiver is alive",
+                ),
+            )
+            .await
+            .unwrap();
+        let lease = anvil_projects::StackLease::new(
+            "lease-t18",
+            pid.clone(),
+            "thr-t18",
+            local_wid.clone(),
+            HarnessKind::Codex,
+            1,
+            vec![wi.id.clone()],
+        )
+        .with_access(anvil_projects::LeaseAccess::ReadWrite);
+        rt.registry().upsert_lease(lease).await.unwrap();
+
+        let cp = rt
+            .capture_execution_checkpoint("proj-t18", Some("thr-t18"), "worker_error")
+            .await
+            .unwrap();
+
+        // Close the PM floor receiver so fallback delivery fails!
+        let (closed_tx, closed_rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(closed_rx);
+        rt.replace_floor_tx_for_test(closed_tx);
+
+        // Attempt recovery via RPC: direct dispatch fails AND PM floor receiver is closed -> MUST error!
+        let frame = rt
+            .execute_request(
+                anvil_protocol::ClientRequestFrame {
+                    request_id: "req-t18-fail".to_string(),
+                    idempotency_key: None,
+                    request: anvil_protocol::ClientRequest::ResumeFromCheckpoint {
+                        checkpoint_id: cp.checkpoint_id.clone(),
+                        target_worker_id: None,
+                        target_harness: None,
+                        target_model: None,
+                        extra_instructions: None,
+                    },
+                },
+                true,
+            )
+            .await;
+        assert!(
+            matches!(
+                frame,
+                anvil_protocol::DaemonWireFrame::Response {
+                    ok: false,
+                    error: Some(_),
+                    ..
+                }
+            ),
+            "RPC must report error when both direct dispatch and PM floor fail, got: {frame:?}"
+        );
+
+        // Checkpoint MUST remain retryable (`recovery_failed`, NOT `resumed`) with error recorded.
+        let stored_failed = rt
+            .store()
+            .get_execution_checkpoint(&cp.checkpoint_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored_failed.status, "recovery_failed");
+        assert!(stored_failed.last_recovery_error.is_some());
+
+        // Restore a live PM floor receiver and retry -> succeeds and transitions to `resumed`!
+        let (live_tx, mut live_rx) = tokio::sync::mpsc::unbounded_channel();
+        rt.replace_floor_tx_for_test(live_tx);
+        let retry_res = rt
+            .resume_from_checkpoint(&cp.checkpoint_id, None, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(retry_res.checkpoint.status, "resumed");
+        assert!(retry_res.checkpoint.last_recovery_error.is_none());
+        assert!(
+            live_rx.try_recv().is_ok(),
+            "confirmed PM floor trigger must be delivered on retry"
+        );
+
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

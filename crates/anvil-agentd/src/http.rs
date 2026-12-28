@@ -27,7 +27,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use serde::Deserialize;
@@ -222,6 +222,13 @@ pub fn build_http_router(state: HttpState) -> Router {
         .route("/v1/profiles", get(list_profiles))
         .route("/v1/doctor", get(get_cluster_doctor))
         .route("/v1/quotas", get(inspect_quotas))
+        .route(
+            "/v1/quotas/drains",
+            get(list_quota_drains_http).post(upsert_quota_drain_http),
+        )
+        .route("/v1/quotas/drains/ingest", post(ingest_quota_reset_notice_http))
+        .route("/v1/quotas/drains/{id}/cancel", post(cancel_quota_drain_http))
+        .route("/v1/quotas/drains/{id}", delete(delete_quota_drain_http))
         .route("/v1/resources", get(inspect_resources))
         .route("/v1/goals", get(get_goals_overview).post(upsert_goal_http))
         .route("/v1/goals/config", post(update_goal_config_http))
@@ -3858,6 +3865,119 @@ async fn update_model_expertise_kb_http(
             ClientResponsePayload::ModelExpertiseKb(saved) => {
                 Some(serde_json::to_value(saved).unwrap_or_else(|_| json!({})))
             }
+            _ => None,
+        },
+    )
+    .await
+}
+
+async fn list_quota_drains_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        "http-list-quota-drains",
+        ClientRequest::ListQuotaDrains,
+        |p| match p {
+            ClientResponsePayload::QuotaDrains { drains } => Some(json!({ "drains": drains })),
+            _ => None,
+        },
+    )
+    .await
+}
+
+async fn upsert_quota_drain_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(drain): Json<anvil_protocol::QuotaDrainCampaignDto>,
+) -> impl IntoResponse {
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        "http-upsert-quota-drain",
+        ClientRequest::UpsertQuotaDrain { drain },
+        |p| match p {
+            ClientResponsePayload::QuotaDrain { drain } => {
+                Some(serde_json::to_value(drain).unwrap_or_else(|_| json!({})))
+            }
+            _ => None,
+        },
+    )
+    .await
+}
+
+async fn ingest_quota_reset_notice_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(request): Json<anvil_protocol::QuotaResetNoticeIngestRequestDto>,
+) -> impl IntoResponse {
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        "http-ingest-quota-reset",
+        ClientRequest::IngestQuotaResetNotice { request },
+        |p| match p {
+            ClientResponsePayload::QuotaDrain { drain } => {
+                Some(serde_json::to_value(drain).unwrap_or_else(|_| json!({})))
+            }
+            _ => None,
+        },
+    )
+    .await
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct CancelQuotaDrainBody {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn cancel_quota_drain_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(drain_id): Path<String>,
+    body: Option<Json<CancelQuotaDrainBody>>,
+) -> impl IntoResponse {
+    let reason = body.and_then(|Json(b)| b.reason);
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        "http-cancel-quota-drain",
+        ClientRequest::CancelQuotaDrain { drain_id, reason },
+        |p| match p {
+            ClientResponsePayload::QuotaDrain { drain } => {
+                Some(serde_json::to_value(drain).unwrap_or_else(|_| json!({})))
+            }
+            _ => None,
+        },
+    )
+    .await
+}
+
+async fn delete_quota_drain_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(drain_id): Path<String>,
+) -> impl IntoResponse {
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        "http-delete-quota-drain",
+        ClientRequest::DeleteQuotaDrain { drain_id },
+        |p| match p {
+            ClientResponsePayload::Ack { message } => Some(json!({ "ok": true, "message": message })),
             _ => None,
         },
     )

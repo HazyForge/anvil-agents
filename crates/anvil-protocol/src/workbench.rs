@@ -1090,12 +1090,43 @@ pub struct ExecutionCheckpointDto {
     pub workspace_unavailable_reason: Option<String>,
     /// `"manual"`, `"periodic"`, `"pre_intervention"`, `"worker_error"`, `"host_offline"`, `"quota_exhausted"`.
     pub trigger_reason: String,
-    /// `"active"`, `"resumed"`, `"superseded"`.
+    /// `"active"`, `"resumed"`, `"recovery_failed"`, `"superseded"`.
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resumed_by_harness: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resumed_by_worker_id: Option<String>,
+    /// Originating `StackLease::lease_id` captured at checkpoint time (`wi-67` / C1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_id: Option<String>,
+    /// Originating `StackLease::access` (`"read_only"` or `"read_write"`).
+    /// `None` indicates a legacy checkpoint without persisted scope metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_access: Option<String>,
+    /// Exact path ownership boundaries from the originating lease (`wi-67` / C1).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lease_owned_paths: Vec<String>,
+    /// Optional builder role label from the originating lease (`wi-67` / C1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_role: Option<String>,
+    /// Context isolation policy from the originating lease (`wi-67` / C1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_context_policy: Option<String>,
+    /// Explicit skill names from the originating lease (`wi-67` / C1).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lease_skills: Vec<String>,
+    /// Optional isolated worktree checkout path from the originating lease (`wi-67` / C1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_worktree_path: Option<String>,
+    /// Replacement `StackLease::lease_id` durably created on checkpoint recovery (`wi-67` / M6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumed_lease_id: Option<String>,
+    /// Replacement thread ID durably bound on checkpoint recovery (`wi-67` / M6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumed_thread_id: Option<String>,
+    /// Last recovery error recorded when recovery failed and remains retryable (`wi-67` / M6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_recovery_error: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 

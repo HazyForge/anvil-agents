@@ -15,6 +15,8 @@ import type {
   ProjectQuotaAllocationInsightDto,
   ProjectQuotaProfileDto,
   ProjectSnapshot,
+  QuotaDrainCampaignDto,
+  QuotaDrainMode,
   QuotaEntropyPosture,
   QuotaPacingMode,
 } from "./types";
@@ -104,6 +106,20 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
   const [expandedGoalId, setExpandedGoalId] = useState<string | null>(null);
   const [latestDecisionExpanded, setLatestDecisionExpanded] = useState(false);
 
+  // Incoming Reset Quota Drain form state
+  const [showDrainForm, setShowDrainForm] = useState(false);
+  const [drainNoticeText, setDrainNoticeText] = useState("");
+  const [drainProvider, setDrainProvider] = useState("openai-codex");
+  const [drainResetAt, setDrainResetAt] = useState("");
+  const [drainMode, setDrainMode] = useState<QuotaDrainMode>("priorities");
+  const [drainDirective, setDrainDirective] = useState("");
+  const [drainProjects, setDrainProjects] = useState("");
+  const [drainFloorPct, setDrainFloorPct] = useState(2);
+  const [drainBurstFloorPct, setDrainBurstFloorPct] = useState(5);
+  const [drainMaxSlots, setDrainMaxSlots] = useState(5);
+  const [savingDrain, setSavingDrain] = useState(false);
+  const [showDrainHistory, setShowDrainHistory] = useState(false);
+
   // Create / edit goal form state
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
@@ -180,12 +196,77 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
   const pendingDispatches = (overview?.dispatches ?? []).filter(
     (d) => d.status === "pending_veto" || d.status === "awaiting_approval"
   );
+  const allDrains: QuotaDrainCampaignDto[] = overview?.quota_drains ?? [];
+  const activeDrains = allDrains.filter((d) => d.status === "active");
+  const recentDrains = allDrains.filter((d) => d.status !== "active");
 
   useEffect(() => {
-    if (pendingDispatches.length === 0) return;
+    if (pendingDispatches.length === 0 && activeDrains.length === 0) return;
     const t = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(t);
-  }, [pendingDispatches.length]);
+  }, [pendingDispatches.length, activeDrains.length]);
+
+  const handleStartDrain = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const notice = drainNoticeText.trim();
+    const resetVal = drainResetAt.trim();
+    if (!notice && !resetVal) {
+      onToast("Enter a reset time (e.g. `Dec 25 21:00 UTC` or `in 3h`) or paste a reset notice.");
+      return;
+    }
+    setSavingDrain(true);
+    try {
+      const targets = drainProjects
+        .split(",")
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0 && s !== "*");
+      const res = await bridgeApi.ingestQuotaResetNotice({
+        notice_text: notice || null,
+        provider: notice ? (drainProvider === "auto" ? null : drainProvider) : drainProvider,
+        reset_at: resetVal || null,
+        mode: drainMode,
+        focus_directive: drainDirective.trim() || null,
+        target_projects: targets,
+        target_floor_percent: drainFloorPct,
+        burst_floor_percent: drainBurstFloorPct,
+        max_concurrent_runs: drainMaxSlots,
+        allow_busy_projects: true,
+        source: "operator_ui",
+        source_label: "studio",
+      });
+      onToast(`Started drain: ${res.drain.title}`);
+      setDrainNoticeText("");
+      setDrainResetAt("");
+      setDrainDirective("");
+      setDrainProjects("");
+      setShowDrainForm(false);
+      await loadOverview();
+    } catch (err) {
+      onToast(`Start quota drain failed: ${String(err)}`);
+    } finally {
+      setSavingDrain(false);
+    }
+  };
+
+  const handleCancelDrain = async (d: QuotaDrainCampaignDto) => {
+    try {
+      await bridgeApi.cancelQuotaDrain(d.id, "Stopped from Studio Goals panel");
+      onToast(`Stopped drain "${d.title}"`);
+      await loadOverview();
+    } catch (err) {
+      onToast(`Stop drain failed: ${String(err)}`);
+    }
+  };
+
+  const handleDeleteDrain = async (d: QuotaDrainCampaignDto) => {
+    try {
+      await bridgeApi.deleteQuotaDrain(d.id);
+      onToast(`Deleted drain "${d.title}"`);
+      await loadOverview();
+    } catch (err) {
+      onToast(`Delete drain failed: ${String(err)}`);
+    }
+  };
 
   const resetForm = () => {
     setEditingGoalId(null);
@@ -498,6 +579,8 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
               className="pill-btn"
               disabled={!connected || loading}
               onClick={() => void loadOverview()}
+              title="Refresh Global Goals and Quota Strategist"
+              aria-label="Refresh Global Goals and Quota Strategist"
             >
               {loading ? "…" : "↻"}
             </button>
@@ -563,6 +646,14 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                   )}%@${overview.config.target_landing_buffer_hours ?? 2}h`
                 : `${Math.round(overview.config.reserve_floor_percent)}%`}
             </span>
+            {activeDrains.length > 0 && (
+              <span
+                className="badge"
+                style={{ background: "#fee2e2", color: "#b91c1c", fontWeight: 700 }}
+              >
+                🔥 {activeDrains.length} Active {activeDrains.length === 1 ? "Drain" : "Drains"}
+              </span>
+            )}
           </div>
         )}
         {overview?.config.last_decision_summary && (() => {
@@ -610,6 +701,20 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
           <button
             type="button"
             className="pill-btn"
+            style={{
+              borderColor: showDrainForm ? "#dc2626" : "#f97316",
+              color: showDrainForm ? "#b91c1c" : "#c2410c",
+              fontWeight: 600,
+            }}
+            disabled={!connected}
+            onClick={() => setShowDrainForm((v) => !v)}
+            title="Schedule an incoming provider quota reset and drain remaining usage immediately via Quota Strategist dispatches"
+          >
+            {showDrainForm ? "Close Drain" : "🔥 Drain Before Reset"}
+          </button>
+          <button
+            type="button"
+            className="pill-btn"
             disabled={!connected || sweeping}
             onClick={() => void handleSweep(true)}
             title="Ask the Goal Director AI to evaluate current quotas, daily usage, and goals right now"
@@ -618,6 +723,291 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Start Incoming-Reset Quota Drain Form */}
+      {showDrainForm && (
+        <form
+          className="card"
+          style={{ borderColor: "#fb923c", background: "rgba(255, 247, 237, 0.7)" }}
+          onSubmit={(e) => void handleStartDrain(e)}
+        >
+          <div className="card-title" style={{ color: "#9a3412" }}>
+            <span>🔥 Start Incoming-Reset Quota Drain</span>
+          </div>
+          <p style={{ margin: "0 0 8px", fontSize: 11, color: "#7c2d12" }}>
+            Starts draining immediately via <strong>Quota Strategist dispatches</strong> (PM briefs,
+            QA passes, specialists) — project coding builder assignments stay untouched. Stops
+            automatically at reset, target floor, or if an early provider reset is detected.
+          </p>
+          <div style={{ display: "flex", flexDirection: "column", gap: 7, fontSize: 11.5 }}>
+            <input
+              type="text"
+              placeholder="Paste reset notice (optional, e.g. Codex will reset by Dec 25 21:00 UTC)"
+              value={drainNoticeText}
+              onChange={(e) => setDrainNoticeText(e.target.value)}
+            />
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+              <label>
+                Provider Pool
+                <select
+                  value={drainProvider}
+                  onChange={(e) => setDrainProvider(e.target.value)}
+                  style={{ width: "100%", marginTop: 2 }}
+                >
+                  <option value="openai-codex">OpenAI Codex</option>
+                  <option value="anthropic-claude">Anthropic Claude</option>
+                  <option value="google-ai-ultra">Google AI Ultra (Gemini)</option>
+                  <option value="antigravity-3p">Antigravity 3P (Claude/GPT)</option>
+                  <option value="google-ai-ultra-external">Google AI Ultra External (Pi)</option>
+                  <option value="auto">Auto-detect from notice</option>
+                </select>
+              </label>
+              <label>
+                Reset Time (UTC or relative)
+                <input
+                  type="text"
+                  placeholder="Dec 25 21:00 UTC or in 3h"
+                  value={drainResetAt}
+                  onChange={(e) => setDrainResetAt(e.target.value)}
+                  style={{ width: "100%", marginTop: 2 }}
+                />
+              </label>
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+              <label>
+                Burn Strategy
+                <select
+                  value={drainMode}
+                  onChange={(e) => setDrainMode(e.target.value as QuotaDrainMode)}
+                  style={{ width: "100%", marginTop: 2 }}
+                >
+                  <option value="priorities">Priorities (things that need to get done)</option>
+                  <option value="directed">Directed (specific projects / focus)</option>
+                </select>
+              </label>
+              <label>
+                Target Projects (optional, comma-separated)
+                <input
+                  type="text"
+                  placeholder="* (all eligible) or world-economy, anvil-agents"
+                  value={drainProjects}
+                  onChange={(e) => setDrainProjects(e.target.value)}
+                  style={{ width: "100%", marginTop: 2 }}
+                />
+              </label>
+            </div>
+            <textarea
+              rows={2}
+              placeholder="Optional burn directive (e.g. Hammer live globe QA and audit flaky auth tests)"
+              value={drainDirective}
+              onChange={(e) => setDrainDirective(e.target.value)}
+            />
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 6 }}>
+              <label>
+                Target Floor %
+                <input
+                  type="number"
+                  min={0}
+                  max={50}
+                  step={1}
+                  value={drainFloorPct}
+                  onChange={(e) => setDrainFloorPct(Number(e.target.value))}
+                  style={{ width: "100%", marginTop: 2 }}
+                />
+              </label>
+              <label>
+                5h Guard Floor %
+                <input
+                  type="number"
+                  min={0}
+                  max={50}
+                  step={1}
+                  value={drainBurstFloorPct}
+                  onChange={(e) => setDrainBurstFloorPct(Number(e.target.value))}
+                  style={{ width: "100%", marginTop: 2 }}
+                />
+              </label>
+              <label>
+                Parallel Slots
+                <input
+                  type="number"
+                  min={1}
+                  max={6}
+                  step={1}
+                  value={drainMaxSlots}
+                  onChange={(e) => setDrainMaxSlots(Number(e.target.value))}
+                  style={{ width: "100%", marginTop: 2 }}
+                />
+              </label>
+            </div>
+            <div style={{ display: "flex", gap: 6, justifyContent: "flex-end" }}>
+              <button
+                type="button"
+                className="pill-btn"
+                onClick={() => setShowDrainForm(false)}
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="primary-btn"
+                style={{ fontSize: 11, padding: "5px 12px", background: "#ea580c" }}
+                disabled={savingDrain}
+              >
+                {savingDrain ? "Starting…" : "🔥 Start Draining Now"}
+              </button>
+            </div>
+          </div>
+        </form>
+      )}
+
+      {/* Active & Recent Quota Drain Campaigns */}
+      {(activeDrains.length > 0 || recentDrains.length > 0) && (
+        <div
+          className="card"
+          style={
+            activeDrains.length > 0
+              ? { borderColor: "#f97316", background: "rgba(255, 247, 237, 0.55)" }
+              : undefined
+          }
+        >
+          <div className="card-title">
+            <span style={{ color: activeDrains.length > 0 ? "#9a3412" : undefined }}>
+              🔥 Quota Drain Campaigns ({activeDrains.length} active)
+            </span>
+            {recentDrains.length > 0 && (
+              <button
+                type="button"
+                className="mini-btn"
+                onClick={() => setShowDrainHistory((v) => !v)}
+              >
+                {showDrainHistory
+                  ? "Hide History"
+                  : `History (${recentDrains.length})`}
+              </button>
+            )}
+          </div>
+          {activeDrains.map((d) => {
+            const remSecs = Math.max(0, Math.floor((Date.parse(d.reset_at) - nowMs) / 1000));
+            return (
+              <div
+                key={d.id}
+                style={{
+                  border: "1px solid #fb923c",
+                  background: "#fff7ed",
+                  borderRadius: 8,
+                  padding: 8,
+                  marginBottom: 6,
+                  fontSize: 11.5,
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    gap: 6,
+                    marginBottom: 4,
+                  }}
+                >
+                  <strong style={{ color: "#7c2d12" }}>{d.title}</strong>
+                  <span
+                    className="badge"
+                    style={{ background: "#fed7aa", color: "#9a3412", fontWeight: 700 }}
+                  >
+                    resets in {fmtSecs(remSecs)}
+                  </span>
+                </div>
+                <div
+                  style={{
+                    display: "flex",
+                    flexWrap: "wrap",
+                    gap: 5,
+                    fontSize: 10.5,
+                    color: "#7c2d12",
+                    marginBottom: 4,
+                  }}
+                >
+                  <span className="badge">{d.provider}</span>
+                  <span className="badge">
+                    {d.mode === "directed" ? "Directed" : "Priorities"}
+                  </span>
+                  <span className="badge">
+                    floor {d.target_floor_percent}% · {d.max_concurrent_runs} slots
+                  </span>
+                  <span className="badge">{d.dispatches_staged} dispatches</span>
+                  {typeof d.last_remaining_percent === "number" && (
+                    <span className="badge">
+                      {typeof d.initial_remaining_percent === "number"
+                        ? `${d.initial_remaining_percent.toFixed(0)}% → ${d.last_remaining_percent.toFixed(0)}% left`
+                        : `${d.last_remaining_percent.toFixed(0)}% left`}
+                    </span>
+                  )}
+                </div>
+                {d.target_projects && d.target_projects.length > 0 && (
+                  <div style={{ fontSize: 10.5, color: "#475569", marginBottom: 3 }}>
+                    <strong>Targets:</strong> {d.target_projects.join(", ")}
+                  </div>
+                )}
+                {d.focus_directive && (
+                  <div style={{ fontSize: 11, color: "#334155", marginBottom: 5 }}>
+                    {d.focus_directive}
+                  </div>
+                )}
+                <div style={{ display: "flex", gap: 6, justifyContent: "space-between", alignItems: "center" }}>
+                  <span style={{ fontSize: 10, color: "#64748b" }}>
+                    Reset: {new Date(d.reset_at).toUTCString().replace("GMT", "UTC")}
+                    {d.source_label ? ` · via ${d.source_label}` : ""}
+                  </span>
+                  <button
+                    type="button"
+                    className="mini-btn"
+                    style={{ borderColor: "#dc2626", color: "#b91c1c" }}
+                    onClick={() => void handleCancelDrain(d)}
+                  >
+                    Stop Drain
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+          {showDrainHistory &&
+            recentDrains.map((d) => (
+              <div
+                key={d.id}
+                style={{
+                  border: "1px solid #e2e8f0",
+                  background: "#f8fafc",
+                  borderRadius: 7,
+                  padding: "6px 8px",
+                  marginBottom: 5,
+                  fontSize: 11,
+                }}
+              >
+                <div style={{ display: "flex", justifyContent: "space-between", gap: 6 }}>
+                  <span>
+                    <strong>{d.title}</strong> ({d.provider} · {d.dispatches_staged} dispatches)
+                  </span>
+                  <div style={{ display: "flex", gap: 5, alignItems: "center" }}>
+                    <span className="badge">{d.status}</span>
+                    <button
+                      type="button"
+                      className="mini-btn"
+                      onClick={() => void handleDeleteDrain(d)}
+                    >
+                      ✕
+                    </button>
+                  </div>
+                </div>
+                {d.resolution_note && (
+                  <div style={{ fontSize: 10, color: "#64748b", marginTop: 2 }}>
+                    {d.resolution_note}
+                  </div>
+                )}
+              </div>
+            ))}
+        </div>
+      )}
 
       {/* Pending Pre-Flight Veto Queue */}
       {pendingDispatches.length > 0 && (
@@ -1125,6 +1515,7 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                           disabled={!connected || savingFocusOrder || idx === 0}
                           onClick={() => void handleMoveFocusOrder(orderedIds, idx, -1)}
                           title="Move higher in Focus Priority Order"
+                          aria-label={`Move ${a.project_name} higher in focus priority order`}
                         >
                           ↑
                         </button>
@@ -1135,6 +1526,7 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                           disabled={!connected || savingFocusOrder || idx === ordered.length - 1}
                           onClick={() => void handleMoveFocusOrder(orderedIds, idx, 1)}
                           title="Move lower in Focus Priority Order"
+                          aria-label={`Move ${a.project_name} lower in focus priority order`}
                         >
                           ↓
                         </button>
@@ -1454,21 +1846,29 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                             style={{
                               fontSize: 9.5,
                               background:
-                                p.urgency_band === "final_sprint" || p.urgency_band === "cram"
+                                p.urgency_band === "drain_active"
+                                  ? "#ffedd5"
+                                  : p.urgency_band === "final_sprint" || p.urgency_band === "cram"
                                   ? "#fef3c7"
                                   : p.urgency_band === "daily_met" || p.urgency_band === "calm"
                                   ? "#dcfce7"
                                   : "#e0f2fe",
                               color:
-                                p.urgency_band === "final_sprint" || p.urgency_band === "cram"
+                                p.urgency_band === "drain_active"
+                                  ? "#9a3412"
+                                  : p.urgency_band === "final_sprint" || p.urgency_band === "cram"
                                   ? "#92400e"
                                   : p.urgency_band === "daily_met" || p.urgency_band === "calm"
                                   ? "#166534"
                                   : "#075985",
+                              fontWeight: p.urgency_band === "drain_active" ? 700 : undefined,
                             }}
                           >
-                            {p.urgency_band.replace(/_/g, " ")} (
-                            {Math.round((p.urgency_score ?? 0) * 100)}%)
+                            {p.urgency_band === "drain_active"
+                              ? `🔥 DRAIN (${p.active_drain_title ?? "active"})`
+                              : `${p.urgency_band.replace(/_/g, " ")} (${Math.round(
+                                  (p.urgency_score ?? 0) * 100
+                                )}%)`}
                           </span>
                         )}
                         {typeof p.remaining_to_time_ratio === "number" && (

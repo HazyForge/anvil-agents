@@ -8,7 +8,7 @@ use crate::auth::AuthScope;
 use crate::chat::{ChatActivityState, PendingReplyItem};
 use crate::cursor::EventCursor;
 use crate::events::DaemonEventEnvelope;
-use crate::goals::{GoalDirectorConfigDto, ModelExpertiseKbDto};
+use crate::goals::{GoalDirectorConfigDto, ModelExpertiseKbDto, QuotaDrainCampaignDto};
 use crate::node::{MeshProviderKind, NodeId, NodePlatform, PeerInfo};
 use crate::profiles::BurstConfigSnapshot;
 use crate::update::{NodeBuildInfo, PeerUpdateNodeStatus, StagedReleaseDescriptor};
@@ -233,6 +233,9 @@ pub struct PeerRuntimeSnapshot {
     /// Replicated Quota Strategist Model Expertise KB, empirical proofs ledger, and audit trail.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_expertise_kb: Option<ModelExpertiseKbDto>,
+    /// Replicated incoming-reset Quota Drain Campaigns.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quota_drains: Vec<QuotaDrainCampaignDto>,
     /// Persisted interactive question prompts (open and resolved) so profile switches never drop them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub question_prompts_json: Vec<Value>,

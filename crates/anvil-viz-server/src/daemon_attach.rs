@@ -1050,6 +1050,40 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
             input_tokens: 0,
             output_tokens: 0,
         }],
+        DaemonEvent::QuotaDrainUpdated { drain } => vec![VizEvent::GoalDirectorStatus {
+            enabled: None,
+            active_goals: None,
+            pending_vetos: None,
+            goal_id: None,
+            goal_status: None,
+            dispatch_id: None,
+            dispatch_status: None,
+            status: format!("drain_{}", drain.status.as_str()),
+            summary: format!(
+                "Drain {} ({} · {} · resets {})",
+                drain.title,
+                drain.provider,
+                drain.status.as_str(),
+                drain.reset_at.format("%b %d %H:%M UTC")
+            ),
+            model: None,
+            input_tokens: 0,
+            output_tokens: 0,
+        }],
+        DaemonEvent::QuotaDrainDeleted { drain_id } => vec![VizEvent::GoalDirectorStatus {
+            enabled: None,
+            active_goals: None,
+            pending_vetos: None,
+            goal_id: None,
+            goal_status: None,
+            dispatch_id: None,
+            dispatch_status: None,
+            status: "drain_deleted".to_string(),
+            summary: format!("Removed Quota Drain {drain_id}"),
+            model: None,
+            input_tokens: 0,
+            output_tokens: 0,
+        }],
         DaemonEvent::GoalDirectorRunStatus {
             status,
             summary,
@@ -1728,6 +1762,8 @@ where
                                 | DaemonEvent::GlobalGoalDeleted { .. }
                                 | DaemonEvent::GoalDirectorConfigUpdated { .. }
                                 | DaemonEvent::GoalDispatchUpdated { .. }
+                                | DaemonEvent::QuotaDrainUpdated { .. }
+                                | DaemonEvent::QuotaDrainDeleted { .. }
                                 | DaemonEvent::GoalDirectorRunStatus { .. } => {
                                     if envelope.event.is_durable() && envelope.cursor.seq > cursor.seq {
                                         cursor = envelope.cursor;

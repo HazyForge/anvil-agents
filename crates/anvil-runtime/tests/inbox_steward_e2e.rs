@@ -197,6 +197,7 @@ async fn layer1_failed_goal_dispatches_fold_into_single_group_entry() {
             dispatch_mode: anvil_protocol::QuotaDispatchMode::PmReviewBrief,
             target_agent_profile_id: None,
             origin: None,
+            drain_campaign_id: None,
         };
         rt.store()
             .upsert_goal_dispatch(&dispatch)

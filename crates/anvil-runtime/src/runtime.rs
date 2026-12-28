@@ -81,10 +81,13 @@ use anvil_protocol::{
     PmInboxItemDto, ProfileCatalogDto, ProfileSeedMode, ProfileStateSummary, ProjectOverviewDto,
     ProjectPolicySummaryDto, ProjectQuotaAllocationInput, ProjectQuotaAllocationInsightDto,
     ProviderBackoffDto, QuestionAnswerDto, QuestionOptionDto, QuestionPromptDto,
-    QuestionPromptSource, QuestionPromptStatus, QuotaDispatchMode, QuotaEntropyPosture,
-    QuotaPacingMode, ReconciliationStrategy, ReconciliationSummaryDto, ReplicatedKbDoc,
-    StartHarnessLoginRequest, auth_pools_for_harness, normalize_auth_harness,
-    redact_auth_secrets, redact_sensitive_url, sanitize_oauth_initiation_url,
+    QuestionPromptSource, QuestionPromptStatus, QuotaDispatchMode, QuotaDrainCampaignDto,
+    QuotaDrainMode, QuotaDrainSource, QuotaDrainStatus, QuotaEntropyPosture, QuotaPacingMode,
+    QuotaResetNoticeIngestRequestDto, ReconciliationStrategy, ReconciliationSummaryDto,
+    ReplicatedKbDoc, StartHarnessLoginRequest, auth_pools_for_harness, normalize_auth_harness,
+    normalize_subscription_quota_pool, parse_quota_reset_notice_text, parse_reset_timestamp_loose,
+    detect_provider_in_notice_text, redact_auth_secrets, redact_sensitive_url,
+    sanitize_oauth_initiation_url,
     ReplyContextDto, RuntimePoliciesDto, RuntimeProfileDto, RuntimeSnapshotDto, SkillContentDto,
     StructuredQuestionDto, SubscriptionQuotasSnapshot,
     TelemetryThresholdBreach, TelemetryWatchConfig, WireError, WireErrorCode, WorkspaceHostStatus,
@@ -114,8 +117,8 @@ use crate::browser::{
 use crate::capabilities::{apply_capability_updates, normalize_capability_tag, probe_local_platform};
 use crate::error::{Result, RuntimeError};
 use crate::event_log::{
-    DaemonStore, GoalDispatchClaimOutcome, SpecialistReportHandoffRecord, StoredIdempotencyRow,
-    StoredQuestionPromptRow,
+    DaemonStore, GoalDispatchClaimOutcome, META_QUOTA_DRAINS, SpecialistReportHandoffRecord,
+    StoredIdempotencyRow, StoredQuestionPromptRow,
 };
 use crate::goal_director::HarnessGoalDirectorAgent;
 use crate::human_trier::{HarnessHumanTrierAgent, RuntimeProjectHumanTrierBridge};
@@ -310,7 +313,7 @@ const META_IN_FLIGHT_ONE_SHOT_TASKS: &str = "runtime:in_flight_one_shot_tasks_js
 /// restarts so timers never reset their interval back to zero on daemon restart (`M5`).
 const META_AGENT_TIMER_LAST_FIRED: &str = "runtime:agent_timer_last_fired_json";
 /// Persistent `cluster_meta` key storing daemon-wide global Pause All / Resume All state (`wi-56`).
-const META_GLOBAL_PAUSE_STATE: &str = "runtime:global_pause_state_json";
+use crate::event_log::META_GLOBAL_PAUSE_STATE;
 
 /// Maximum allowed byte length of a client-supplied `idempotency_key` (`H3`).
 const MAX_IDEMPOTENCY_KEY_LEN: usize = 256;
@@ -645,6 +648,8 @@ pub struct AnvilRuntime {
     global_pause_state: Arc<std::sync::RwLock<GlobalPauseStateDto>>,
     /// Serializes `pause_all`, `resume_all`, and concurrent `SetBuilderPaused` transitions (`wi-56`).
     global_pause_lock: Arc<Mutex<()>>,
+    #[cfg(test)]
+    test_fail_resume_project_id: Arc<std::sync::Mutex<Option<String>>>,
     inbox_steward: crate::inbox_steward::InboxStewardCoordinator,
     inbox_push: crate::push::InboxPushCoordinator,
     last_user_activity_at: Arc<std::sync::RwLock<chrono::DateTime<Utc>>>,
@@ -922,12 +927,46 @@ impl AnvilRuntime {
             .and_then(|raw| serde_json::from_str::<InboxStewardConfigDto>(&raw).ok())
             .map(InboxStewardConfigDto::clamped)
             .unwrap_or_default();
-        let persisted_global_pause = daemon_store
+        let (persisted_global_pause, unresolved_global_pause_err) = match daemon_store
             .get_meta(META_GLOBAL_PAUSE_STATE)
-            .ok()
-            .flatten()
-            .and_then(|raw| serde_json::from_str::<GlobalPauseStateDto>(&raw).ok())
-            .unwrap_or_default();
+        {
+            Ok(None) => (GlobalPauseStateDto::default(), None),
+            Ok(Some(raw)) => match serde_json::from_str::<GlobalPauseStateDto>(&raw) {
+                Ok(parsed) => (parsed, None),
+                Err(err) => {
+                    let msg = format!(
+                        "corrupt global pause metadata in cluster_meta ('{META_GLOBAL_PAUSE_STATE}'): {err}"
+                    );
+                    tracing::error!(error = %msg, "failing closed into Global Pause and blocking writable leadership");
+                    (
+                        GlobalPauseStateDto {
+                            global_paused: true,
+                            reason: Some(msg.clone()),
+                            ..Default::default()
+                        },
+                        Some(msg),
+                    )
+                }
+            },
+            Err(err) => {
+                let msg = format!(
+                    "failed to read global pause metadata from cluster_meta ('{META_GLOBAL_PAUSE_STATE}'): {err}"
+                );
+                tracing::error!(error = %msg, "failing closed into Global Pause and blocking writable leadership");
+                (
+                    GlobalPauseStateDto {
+                        global_paused: true,
+                        reason: Some(msg.clone()),
+                        ..Default::default()
+                    },
+                    Some(msg),
+                )
+            }
+        };
+        workers.set_globally_paused(persisted_global_pause.global_paused);
+        if let Some(ref err_msg) = unresolved_global_pause_err {
+            leadership.set_unresolved_global_pause_error(Some(err_msg.clone()));
+        }
 
         let live_prompt_registry = anvil_categorizer::LivePromptRegistry::new();
         let prompt_overrides = crate::prompt_overrides::PromptOverrideManager::new(
@@ -1088,6 +1127,8 @@ impl AnvilRuntime {
             goal_director_config: Arc::new(std::sync::RwLock::new(persisted_goal_director)),
             global_pause_state: Arc::new(std::sync::RwLock::new(persisted_global_pause)),
             global_pause_lock: Arc::new(Mutex::new(())),
+            #[cfg(test)]
+            test_fail_resume_project_id: Arc::new(std::sync::Mutex::new(None)),
             inbox_steward: crate::inbox_steward::InboxStewardCoordinator::new(
                 persisted_inbox_steward,
                 if config.enable_live_llm {
@@ -1432,15 +1473,51 @@ impl AnvilRuntime {
             .global_paused
     }
 
-    fn persist_global_pause_local(&self, state: &GlobalPauseStateDto) -> Result<()> {
-        let raw = serde_json::to_string(state)
-            .map_err(|e| RuntimeError::Storage(format!("serialize global pause state: {e}")))?;
-        self.daemon_store.set_meta(META_GLOBAL_PAUSE_STATE, &raw)?;
+    fn set_global_pause_in_memory(&self, state: &GlobalPauseStateDto) {
         *self
             .global_pause_state
             .write()
             .unwrap_or_else(|e| e.into_inner()) = state.clone();
+        self.workers().set_globally_paused(state.global_paused);
+        self.leadership.set_unresolved_global_pause_error(None);
+    }
+
+    fn persist_global_pause_local(&self, state: &GlobalPauseStateDto) -> Result<()> {
+        let raw = serde_json::to_string(state)
+            .map_err(|e| RuntimeError::Storage(format!("serialize global pause state: {e}")))?;
+        self.daemon_store.set_meta(META_GLOBAL_PAUSE_STATE, &raw)?;
+        self.set_global_pause_in_memory(state);
         Ok(())
+    }
+
+    /// Atomically commit `GlobalPauseChanged` + `cluster_meta[META_GLOBAL_PAUSE_STATE]` inside
+    /// ONE DB transaction via `emit_event` (when writable leader), updating the in-memory cache
+    /// and worker admission gate ONLY after commit succeeds (`wi-67` / H7).
+    fn persist_and_emit_global_pause(&self, state: &GlobalPauseStateDto) -> Result<()> {
+        self.emit_event(DaemonEvent::GlobalPauseChanged {
+            state: state.clone(),
+        })?;
+        self.set_global_pause_in_memory(state);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_fail_resume_project(&self, project_id: Option<&str>) {
+        *self
+            .test_fail_resume_project_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = project_id.map(ToString::to_string);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replace_floor_tx_for_test(
+        &self,
+        tx: mpsc::UnboundedSender<ProjectFloorTrigger>,
+    ) {
+        self.core
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .floor_tx = tx;
     }
 
     /// Cleanly abort active builder & Agent Hall child process groups (local + remote), release
@@ -1564,13 +1641,17 @@ impl AnvilRuntime {
         let mut current = self.global_pause_state();
         if current.global_paused {
             let mut state_dirty = false;
+            if current.resuming || !current.resume_restored_projects.is_empty() {
+                current.resuming = false;
+                current.resume_restored_projects.clear();
+                state_dirty = true;
+            }
             if let Some(new_reason) = clean_reason.clone()
                 && current.reason.as_deref() != Some(new_reason.as_str())
             {
                 current.reason = Some(new_reason);
                 state_dirty = true;
             }
-            let mut projects_affected = 0usize;
             for proj in &projects {
                 if !current.prior_project_paused.contains_key(proj.id.as_str()) {
                     current
@@ -1578,16 +1659,19 @@ impl AnvilRuntime {
                         .insert(proj.id.to_string(), proj.properties.builder_paused);
                     state_dirty = true;
                 }
-                if !proj.properties.builder_paused {
-                    let _ = self.registry().set_builder_paused(&proj.id, true).await;
-                    projects_affected += 1;
-                }
             }
             if state_dirty {
-                self.persist_global_pause_local(&current)?;
-                let _ = self.emit_event(DaemonEvent::GlobalPauseChanged {
-                    state: current.clone(),
-                });
+                self.persist_and_emit_global_pause(&current)?;
+            }
+            let mut projects_affected = 0usize;
+            for proj in &projects {
+                if !proj.properties.builder_paused {
+                    self.registry()
+                        .set_builder_paused(&proj.id, true)
+                        .await
+                        .map_err(|e| RuntimeError::Storage(e.to_string()))?;
+                    projects_affected += 1;
+                }
             }
             let pause_note = current
                 .reason
@@ -1630,11 +1714,10 @@ impl AnvilRuntime {
             reason: clean_reason,
             paused_by: clean_paused_by,
             prior_project_paused,
+            resuming: false,
+            resume_restored_projects: Vec::new(),
         };
-        self.persist_global_pause_local(&next_state)?;
-        let _ = self.emit_event(DaemonEvent::GlobalPauseChanged {
-            state: next_state.clone(),
-        });
+        self.persist_and_emit_global_pause(&next_state)?;
 
         let mut projects_affected = 0usize;
         for proj in &projects {
@@ -1699,8 +1782,8 @@ impl AnvilRuntime {
             ));
         }
 
-        let prev = self.global_pause_state();
-        if !prev.global_paused {
+        let mut prev = self.global_pause_state();
+        if !prev.global_paused && !prev.resuming {
             return Ok(GlobalPauseActionResultDto {
                 state: prev,
                 changed: false,
@@ -1715,24 +1798,44 @@ impl AnvilRuntime {
             });
         }
 
-        let cleared = GlobalPauseStateDto::default();
-        self.persist_global_pause_local(&cleared)?;
-        let _ = self.emit_event(DaemonEvent::GlobalPauseChanged {
-            state: cleared.clone(),
-        });
-
-        let projects = self
+        // H2: List projects BEFORE mutating durable pause state so a listing failure never
+        // discards `prior_project_paused`.
+        let mut projects = self
             .registry()
             .list_projects()
             .await
             .map_err(|e| RuntimeError::Storage(e.to_string()))?;
+        projects.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
+
+        // H2: Persist recoverable transition state (`global_paused = true`, `resuming = true`)
+        // retaining `prior_project_paused` until ALL per-project restorations succeed.
+        prev.global_paused = true;
+        if !prev.resuming {
+            prev.resuming = true;
+            self.persist_and_emit_global_pause(&prev)?;
+        }
 
         let mut projects_affected = 0usize;
         let mut projects_resumed = 0usize;
         let mut projects_kept_paused = 0usize;
-        let mut projects_woken = 0usize;
+        let mut projects_to_wake: Vec<ProjectId> = Vec::new();
 
         for proj in projects {
+            #[cfg(test)]
+            {
+                let fail_target = self
+                    .test_fail_resume_project_id
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if fail_target.as_deref() == Some(proj.id.as_str()) {
+                    let _ = self.persist_and_emit_global_pause(&prev);
+                    return Err(RuntimeError::Storage(format!(
+                        "injected resume_all restoration failure for project '{}'",
+                        proj.id
+                    )));
+                }
+            }
             let was_paused = prev
                 .prior_project_paused
                 .get(proj.id.as_str())
@@ -1740,35 +1843,51 @@ impl AnvilRuntime {
                 .unwrap_or(false);
             if was_paused {
                 if !proj.properties.builder_paused {
-                    let _ = self.registry().set_builder_paused(&proj.id, true).await;
+                    if let Err(e) = self.registry().set_builder_paused(&proj.id, true).await {
+                        let _ = self.persist_and_emit_global_pause(&prev);
+                        return Err(RuntimeError::Storage(e.to_string()));
+                    }
+                    projects_affected += 1;
                 }
                 projects_kept_paused += 1;
-                continue;
-            }
+            } else {
+                if proj.properties.builder_paused {
+                    if let Err(e) = self.registry().set_builder_paused(&proj.id, false).await {
+                        let _ = self.persist_and_emit_global_pause(&prev);
+                        return Err(RuntimeError::Storage(e.to_string()));
+                    }
+                    projects_affected += 1;
+                }
+                projects_resumed += 1;
 
-            if proj.properties.builder_paused {
-                self.registry()
-                    .set_builder_paused(&proj.id, false)
+                let has_queued = self
+                    .registry()
+                    .store()
+                    .list_work_items(&proj.id)
                     .await
-                    .map_err(|e| RuntimeError::Storage(e.to_string()))?;
-                projects_affected += 1;
+                    .ok()
+                    .is_some_and(|items| items.iter().any(|w| w.status == WorkItemStatus::Queued));
+                if has_queued {
+                    projects_to_wake.push(proj.id.clone());
+                }
             }
-            projects_resumed += 1;
+            if !prev.resume_restored_projects.iter().any(|id| id == proj.id.as_str()) {
+                prev.resume_restored_projects.push(proj.id.to_string());
+            }
+        }
 
-            let has_queued = self
-                .registry()
-                .store()
-                .list_work_items(&proj.id)
-                .await
-                .ok()
-                .is_some_and(|items| items.iter().any(|w| w.status == WorkItemStatus::Queued));
-            if has_queued {
-                let _ = self.floor_tx().send(ProjectFloorTrigger::OutsideStackChanged {
-                    project_id: proj.id.clone(),
-                    reason: "global_resume_all".to_string(),
-                });
-                projects_woken += 1;
-            }
+        // H2: Only publish/clear Global Pause completion AFTER every project's pause flag has
+        // been durably restored, then wake newly unpaused projects once (zero duplicate dispatches).
+        let cleared = GlobalPauseStateDto::default();
+        self.persist_and_emit_global_pause(&cleared)?;
+
+        let mut projects_woken = 0usize;
+        for pid in projects_to_wake {
+            let _ = self.floor_tx().send(ProjectFloorTrigger::OutsideStackChanged {
+                project_id: pid,
+                reason: "global_resume_all".to_string(),
+            });
+            projects_woken += 1;
         }
 
         tracing::info!(
@@ -1819,8 +1938,7 @@ impl AnvilRuntime {
                 .map_err(|e| RuntimeError::Storage(e.to_string()))?
                 .ok_or_else(|| RuntimeError::NotFound(format!("project '{pid}' not found")))?;
             gp.prior_project_paused.insert(pid.to_string(), paused);
-            self.persist_global_pause_local(&gp)?;
-            let _ = self.emit_event(DaemonEvent::GlobalPauseChanged { state: gp });
+            self.persist_and_emit_global_pause(&gp)?;
             if !existing.properties.builder_paused {
                 return self
                     .registry()
@@ -2967,7 +3085,7 @@ impl AnvilRuntime {
             self.stack_drained_watermarks.lock().await.clear();
             self.timer_last_fired.lock().await.clear();
             let _ = self.daemon_store.set_meta(META_AGENT_TIMER_LAST_FIRED, "{}");
-            let _ = self.persist_global_pause_local(&GlobalPauseStateDto::default());
+            self.persist_global_pause_local(&GlobalPauseStateDto::default())?;
             self.has_timer_profiles
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             self.in_flight_schedules.clear();
@@ -3387,6 +3505,7 @@ impl AnvilRuntime {
         let prev_conflicts = self.daemon_store.list_workspace_sync_conflicts(None)?;
         let prev_gd_cfg = self.goal_director_config();
         let prev_model_kb = self.model_expertise_kb();
+        let prev_quota_drains = self.list_quota_drains();
         let prev_global_pause = self.global_pause_state();
 
         let (old_ingress, old_outbound, old_registry, old_workers, default_burst, default_chk) = {
@@ -3732,8 +3851,9 @@ impl AnvilRuntime {
             if let Some(kb) = snapshot.model_expertise_kb {
                 self.persist_model_expertise_kb_local(&kb);
             }
+            self.persist_quota_drains_local(&snapshot.quota_drains);
             let next_global_pause = snapshot.global_pause.unwrap_or_default();
-            let _ = self.persist_global_pause_local(&next_global_pause);
+            self.persist_global_pause_local(&next_global_pause)?;
 
             // 5. Restore building models, burst config, and build new ingress/pipeline stack BEFORE
             //    committing the swap to `self.core` so even a respawn error rolls back cleanly (`H1`).
@@ -3829,6 +3949,7 @@ impl AnvilRuntime {
                 }
                 let _ = self.update_goal_director_config(prev_gd_cfg);
                 self.persist_model_expertise_kb_local(&prev_model_kb);
+                self.persist_quota_drains_local(&prev_quota_drains);
                 let _ = self.persist_global_pause_local(&prev_global_pause);
                 if let Ok(mut map) = self.workspace_sync_conflicts.write() {
                     map.clear();
@@ -6629,6 +6750,527 @@ impl AnvilRuntime {
         self.daemon_store.list_goal_dispatches(limit)
     }
 
+    // -------------------------------------------------------------------------
+    // Incoming Reset Quota Drain Campaigns (Quota Strategist dispatches only)
+    // -------------------------------------------------------------------------
+
+    pub fn list_quota_drains(&self) -> Vec<QuotaDrainCampaignDto> {
+        let mut list: Vec<QuotaDrainCampaignDto> = self
+            .daemon_store
+            .get_meta(META_QUOTA_DRAINS)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        list.sort_by(|a, b| {
+            b.status
+                .is_active()
+                .cmp(&a.status.is_active())
+                .then_with(|| {
+                    if a.status.is_active() && b.status.is_active() {
+                        a.reset_at.cmp(&b.reset_at)
+                    } else {
+                        b.updated_at.cmp(&a.updated_at)
+                    }
+                })
+        });
+        list
+    }
+
+    pub fn active_quota_drains(&self) -> Vec<QuotaDrainCampaignDto> {
+        let now = Utc::now();
+        self.list_quota_drains()
+            .into_iter()
+            .filter(|d| d.is_active_at(now))
+            .collect()
+    }
+
+    pub fn active_quota_drain_for_provider(&self, provider: &str) -> Option<QuotaDrainCampaignDto> {
+        let now = Utc::now();
+        let canonical = normalize_subscription_quota_pool(provider).unwrap_or(provider);
+        self.list_quota_drains()
+            .into_iter()
+            .filter(|d| d.is_active_at(now) && d.provider.eq_ignore_ascii_case(canonical))
+            .min_by_key(|d| d.reset_at)
+    }
+
+    pub fn get_quota_drain(&self, drain_id: &str) -> Option<QuotaDrainCampaignDto> {
+        self.list_quota_drains()
+            .into_iter()
+            .find(|d| d.id == drain_id)
+    }
+
+    fn persist_quota_drains_local(&self, drains: &[QuotaDrainCampaignDto]) {
+        let mut active: Vec<QuotaDrainCampaignDto> = drains
+            .iter()
+            .filter(|d| d.status.is_active())
+            .cloned()
+            .collect();
+        active.sort_by_key(|d| d.reset_at);
+        let mut terminal: Vec<QuotaDrainCampaignDto> = drains
+            .iter()
+            .filter(|d| !d.status.is_active())
+            .cloned()
+            .collect();
+        terminal.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        terminal.truncate(25);
+        active.extend(terminal);
+        if let Ok(raw) = serde_json::to_string(&active) {
+            let _ = self.daemon_store.set_meta(META_QUOTA_DRAINS, &raw);
+        }
+    }
+
+    fn upsert_quota_drain_local_only(&self, drain: &QuotaDrainCampaignDto) {
+        let mut list = self.list_quota_drains();
+        if let Some(slot) = list.iter_mut().find(|d| d.id == drain.id) {
+            *slot = drain.clone();
+        } else {
+            list.push(drain.clone());
+        }
+        self.persist_quota_drains_local(&list);
+    }
+
+    fn delete_quota_drain_local_only(&self, drain_id: &str) -> bool {
+        let mut list = self.list_quota_drains();
+        let before = list.len();
+        list.retain(|d| d.id != drain_id);
+        let removed = list.len() < before;
+        if removed {
+            self.persist_quota_drains_local(&list);
+        }
+        removed
+    }
+
+    /// Create or update a durable Quota Drain Campaign. Active drains start draining immediately
+    /// via Quota Strategist dispatches without modifying project coding builder assignments.
+    pub async fn upsert_quota_drain(
+        &self,
+        drain: QuotaDrainCampaignDto,
+    ) -> Result<QuotaDrainCampaignDto> {
+        let now = Utc::now();
+        let mut cleaned = drain.clamped();
+        let canonical = normalize_subscription_quota_pool(&cleaned.provider).ok_or_else(|| {
+            RuntimeError::InvalidArgument(format!(
+                "unknown subscription quota pool `{}` (supported: {})",
+                cleaned.provider,
+                anvil_protocol::CANONICAL_SUBSCRIPTION_QUOTA_POOLS.join(", ")
+            ))
+        })?;
+        cleaned.provider = canonical.to_string();
+        if cleaned.status.is_active() && cleaned.reset_at <= now {
+            return Err(RuntimeError::InvalidArgument(format!(
+                "reset_at ({}) is already in the past (current UTC: {})",
+                cleaned.reset_at.to_rfc3339(),
+                now.to_rfc3339()
+            )));
+        }
+
+        let mut list = self.list_quota_drains();
+        let existing_idx = if !cleaned.id.trim().is_empty() {
+            list.iter().position(|d| d.id == cleaned.id)
+        } else if let Some(ref dk) = cleaned.dedupe_key {
+            list.iter()
+                .position(|d| d.status.is_active() && d.dedupe_key.as_deref() == Some(dk.as_str()))
+        } else {
+            list.iter().position(|d| {
+                d.status.is_active()
+                    && d.provider.eq_ignore_ascii_case(&cleaned.provider)
+                    && (d.reset_at - cleaned.reset_at).num_minutes().abs() <= 15
+            })
+        };
+
+        let existing = existing_idx.map(|i| list[i].clone());
+        if let Some(ref prev) = existing {
+            cleaned.id = prev.id.clone();
+            cleaned.created_at = prev.created_at;
+            cleaned.dispatches_staged = prev.dispatches_staged.max(cleaned.dispatches_staged);
+            if cleaned.initial_remaining_percent.is_none() {
+                cleaned.initial_remaining_percent = prev.initial_remaining_percent;
+            }
+            if cleaned.last_remaining_percent.is_none() {
+                cleaned.last_remaining_percent = prev.last_remaining_percent;
+            }
+        } else if cleaned.id.trim().is_empty() {
+            cleaned.id = format!("qd-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+            cleaned.created_at = now;
+        }
+        cleaned.updated_at = now;
+
+        // Capture initial live remaining % if available in cache.
+        if cleaned.initial_remaining_percent.is_none() || cleaned.last_remaining_percent.is_none() {
+            let quotas = self.inspect_subscription_quotas_nonblocking().await;
+            if let Some(rem) = Self::primary_metered_remaining_for_provider(&quotas, &cleaned.provider)
+            {
+                if cleaned.initial_remaining_percent.is_none() {
+                    cleaned.initial_remaining_percent = Some(rem);
+                }
+                cleaned.last_remaining_percent = Some(rem);
+            }
+        }
+
+        if let Some(idx) = existing_idx {
+            list[idx] = cleaned.clone();
+        } else {
+            list.push(cleaned.clone());
+        }
+        self.persist_quota_drains_local(&list);
+
+        if !cleaned.status.is_active() {
+            let reason = cleaned
+                .resolution_note
+                .clone()
+                .unwrap_or_else(|| format!("Quota drain `{}` is {}", cleaned.id, cleaned.status.as_str()));
+            if let Ok(cancelled) = self
+                .daemon_store
+                .cancel_pending_dispatches_for_drain(&cleaned.id, &reason, now)
+            {
+                for d in cancelled {
+                    let _ = self.emit_event(DaemonEvent::GoalDispatchUpdated { dispatch: d });
+                }
+            }
+        }
+
+        let _ = self.emit_event(DaemonEvent::QuotaDrainUpdated {
+            drain: cleaned.clone(),
+        });
+
+        // Start draining immediately per operator policy: pull next evaluation forward and
+        // kick an async sweep on the writable leader if not globally paused.
+        if cleaned.status.is_active() {
+            let mut cfg = self.goal_director_config();
+            cfg.next_evaluation_at = Some(now);
+            let _ = self.update_goal_director_config(cfg);
+
+            if self.enable_live_llm
+                && self.leadership.is_writable_leader()
+                && !self.is_globally_paused()
+            {
+                let rt = self.clone();
+                let drain_id = cleaned.id.clone();
+                tokio::spawn(async move {
+                    let _ = rt
+                        .trigger_goal_director_sweep(
+                            &format!("quota_drain_activated:{drain_id}"),
+                            true,
+                            None,
+                        )
+                        .await;
+                });
+            }
+        }
+
+        Ok(cleaned)
+    }
+
+    /// Parse and immediately activate an incoming quota reset notice from structured fields or
+    /// raw announcement text (ready for CLI, HTTP API, Chat, and future channel watchers).
+    pub async fn ingest_quota_reset_notice(
+        &self,
+        req: QuotaResetNoticeIngestRequestDto,
+    ) -> Result<QuotaDrainCampaignDto> {
+        let now = Utc::now();
+        let notice = req
+            .notice_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let provider = if let Some(ref raw_p) = req.provider {
+            normalize_subscription_quota_pool(raw_p)
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    RuntimeError::InvalidArgument(format!(
+                        "unknown subscription quota pool `{raw_p}` (supported: {})",
+                        anvil_protocol::CANONICAL_SUBSCRIPTION_QUOTA_POOLS.join(", ")
+                    ))
+                })?
+        } else if let Some(txt) = notice {
+            detect_provider_in_notice_text(txt)
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    RuntimeError::InvalidArgument(
+                        "could not identify provider pool from notice_text (specify `provider` or mention Codex/Claude/Gemini/Antigravity)"
+                            .to_string(),
+                    )
+                })?
+        } else {
+            return Err(RuntimeError::InvalidArgument(
+                "either `provider` or `notice_text` is required".to_string(),
+            ));
+        };
+
+        let reset_at = if let Some(ref raw_ts) = req.reset_at {
+            parse_reset_timestamp_loose(raw_ts, now).map_err(RuntimeError::InvalidArgument)?
+        } else if let Some(txt) = notice {
+            parse_quota_reset_notice_text(txt, now)
+                .map(|p| p.reset_at)
+                .or_else(|_| parse_reset_timestamp_loose(txt, now))
+                .map_err(RuntimeError::InvalidArgument)?
+        } else {
+            return Err(RuntimeError::InvalidArgument(
+                "either `reset_at` or `notice_text` containing a reset time is required"
+                    .to_string(),
+            ));
+        };
+
+        let focus_directive = req.focus_directive.unwrap_or_default();
+        let mode = req.mode.unwrap_or_else(|| {
+            if !focus_directive.trim().is_empty()
+                || (!req.target_projects.is_empty()
+                    && !req.target_projects.iter().any(|p| p.trim() == "*"))
+                || !req.target_agent_profiles.is_empty()
+            {
+                QuotaDrainMode::Directed
+            } else {
+                QuotaDrainMode::Priorities
+            }
+        });
+        let dedupe_key = req
+            .dedupe_key
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| Some(format!("{provider}:{}", reset_at.format("%Y-%m-%dT%H:%MZ"))));
+
+        let drain = QuotaDrainCampaignDto {
+            id: String::new(),
+            provider,
+            reset_at,
+            status: QuotaDrainStatus::Active,
+            mode,
+            title: req.title.unwrap_or_default(),
+            focus_directive,
+            target_projects: req.target_projects,
+            excluded_projects: req.excluded_projects,
+            target_goal_ids: req.target_goal_ids,
+            target_agent_profiles: req.target_agent_profiles,
+            dispatch_modes: req.dispatch_modes,
+            target_floor_percent: req.target_floor_percent.unwrap_or(2.0),
+            burst_floor_percent: req.burst_floor_percent.unwrap_or(5.0),
+            max_concurrent_runs: req.max_concurrent_runs.unwrap_or(5),
+            allow_busy_projects: req.allow_busy_projects.unwrap_or(true),
+            source: req.source.unwrap_or(QuotaDrainSource::ApiIngest),
+            source_label: req.source_label,
+            dedupe_key,
+            raw_notice: notice.map(str::to_string),
+            initial_remaining_percent: None,
+            last_remaining_percent: None,
+            dispatches_staged: 0,
+            resolution_note: None,
+            created_at: now,
+            updated_at: now,
+            completed_at: None,
+        };
+        self.upsert_quota_drain(drain).await
+    }
+
+    pub fn cancel_quota_drain(
+        &self,
+        drain_id: &str,
+        reason: Option<String>,
+    ) -> Result<QuotaDrainCampaignDto> {
+        let now = Utc::now();
+        let mut list = self.list_quota_drains();
+        let Some(entry) = list.iter_mut().find(|d| d.id == drain_id) else {
+            return Err(RuntimeError::NotFound(format!(
+                "Quota Drain Campaign `{drain_id}` not found"
+            )));
+        };
+        let note = reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| "Cancelled by operator".to_string());
+        entry.status = QuotaDrainStatus::Cancelled;
+        entry.resolution_note = Some(note.clone());
+        entry.completed_at = Some(now);
+        entry.updated_at = now;
+        let saved = entry.clone();
+        self.persist_quota_drains_local(&list);
+
+        if let Ok(cancelled) = self
+            .daemon_store
+            .cancel_pending_dispatches_for_drain(&saved.id, &note, now)
+        {
+            for d in cancelled {
+                let _ = self.emit_event(DaemonEvent::GoalDispatchUpdated { dispatch: d });
+            }
+        }
+        let _ = self.emit_event(DaemonEvent::QuotaDrainUpdated {
+            drain: saved.clone(),
+        });
+        Ok(saved)
+    }
+
+    pub fn delete_quota_drain(&self, drain_id: &str) -> Result<bool> {
+        let now = Utc::now();
+        let removed = self.delete_quota_drain_local_only(drain_id);
+        if removed {
+            if let Ok(cancelled) = self.daemon_store.cancel_pending_dispatches_for_drain(
+                drain_id,
+                "Parent Quota Drain Campaign was deleted",
+                now,
+            ) {
+                for d in cancelled {
+                    let _ = self.emit_event(DaemonEvent::GoalDispatchUpdated { dispatch: d });
+                }
+            }
+            let _ = self.emit_event(DaemonEvent::QuotaDrainDeleted {
+                drain_id: drain_id.to_string(),
+            });
+        }
+        Ok(removed)
+    }
+
+    pub fn record_quota_drain_dispatch(&self, drain_id: &str) {
+        let mut list = self.list_quota_drains();
+        if let Some(entry) = list.iter_mut().find(|d| d.id == drain_id) {
+            entry.dispatches_staged = entry.dispatches_staged.saturating_add(1);
+            entry.updated_at = Utc::now();
+            let saved = entry.clone();
+            self.persist_quota_drains_local(&list);
+            let _ = self.emit_event(DaemonEvent::QuotaDrainUpdated { drain: saved });
+        }
+    }
+
+    fn primary_metered_remaining_for_provider(
+        quotas: &SubscriptionQuotasSnapshot,
+        provider: &str,
+    ) -> Option<f64> {
+        let sub = quotas
+            .subscriptions
+            .iter()
+            .find(|s| s.status == "ok" && s.provider.eq_ignore_ascii_case(provider))?;
+        let win = sub
+            .windows
+            .iter()
+            .find(|w| w.metered && w.is_weekly_reset_window())
+            .or_else(|| sub.windows.iter().find(|w| w.metered && !w.is_short_burst_window()))
+            .or_else(|| sub.windows.iter().find(|w| w.metered))?;
+        Some(win.remaining_percent)
+    }
+
+    /// Reconcile all active Quota Drain Campaigns against current wall clock, live quota telemetry,
+    /// early reset jumps, target floors, and 429 hard exhaustion latches.
+    pub async fn reconcile_quota_drains(
+        &self,
+        live_quotas: Option<&SubscriptionQuotasSnapshot>,
+    ) -> Vec<QuotaDrainCampaignDto> {
+        let mut list = self.list_quota_drains();
+        if !list.iter().any(|d| d.status.is_active()) {
+            return Vec::new();
+        }
+        let owned;
+        let quotas = match live_quotas {
+            Some(q) => q,
+            None => {
+                owned = self.inspect_subscription_quotas_nonblocking().await;
+                &owned
+            }
+        };
+        let now = Utc::now();
+        let mut changed = false;
+        let mut completed_now = Vec::new();
+
+        for drain in &mut list {
+            if !drain.status.is_active() {
+                continue;
+            }
+            let cur_rem = Self::primary_metered_remaining_for_provider(quotas, &drain.provider);
+            let prev_rem = drain.last_remaining_percent;
+
+            let hard_exhausted = anvil_categorizer::get_provider_quota_exhausted(&drain.provider)
+                .is_some_and(|r| r.severity == anvil_categorizer::ExhaustionSeverity::HardQuota);
+
+            let finish_reason: Option<String> = if now >= drain.reset_at {
+                Some(format!(
+                    "Reset deadline reached ({}); drain completed and normal pacing resumed.",
+                    drain.reset_at.format("%Y-%m-%d %H:%M UTC")
+                ))
+            } else if let (Some(prev), Some(cur)) = (prev_rem, cur_rem)
+                && prev <= 70.0
+                && cur >= prev + 25.0
+            {
+                Some(format!(
+                    "Provider quota reset detected early ({prev:.1}% -> {cur:.1}%); stopped drain to protect fresh cycle."
+                ))
+            } else if let Some(cur) = cur_rem
+                && cur <= drain.target_floor_percent
+            {
+                Some(format!(
+                    "Target drain floor reached ({cur:.1}% <= {:.1}% floor).",
+                    drain.target_floor_percent
+                ))
+            } else if hard_exhausted {
+                Some("Provider reached hard quota exhaustion (429); drain complete.".to_string())
+            } else {
+                None
+            };
+
+            if let Some(cur) = cur_rem {
+                if drain.initial_remaining_percent.is_none() {
+                    drain.initial_remaining_percent = Some(cur);
+                    changed = true;
+                }
+                if drain.last_remaining_percent.is_none_or(|p| (p - cur).abs() >= 0.05) {
+                    drain.last_remaining_percent = Some(cur);
+                    changed = true;
+                }
+            }
+
+            if let Some(reason) = finish_reason {
+                drain.status = QuotaDrainStatus::Completed;
+                drain.resolution_note = Some(reason);
+                drain.completed_at = Some(now);
+                drain.updated_at = now;
+                changed = true;
+                completed_now.push(drain.clone());
+            }
+        }
+
+        if changed {
+            self.persist_quota_drains_local(&list);
+            for drain in &list {
+                if drain.updated_at == now {
+                    let _ = self.emit_event(DaemonEvent::QuotaDrainUpdated {
+                        drain: drain.clone(),
+                    });
+                }
+            }
+        }
+
+        for done in &completed_now {
+            let progress = match (done.initial_remaining_percent, done.last_remaining_percent) {
+                (Some(start), Some(end)) => format!(" ({start:.1}% → {end:.1}%)"),
+                (_, Some(end)) => format!(" ({end:.1}% left)"),
+                _ => String::new(),
+            };
+            let msg = format!(
+                "Quota Drain **{}** (`{}`{}) finished after {} dispatch(es): {}",
+                done.title,
+                done.provider,
+                progress,
+                done.dispatches_staged,
+                done.resolution_note
+                    .as_deref()
+                    .unwrap_or("completed"),
+            );
+            let item = OutboundItem::progress_report("quota_strategist:drain_completed", msg)
+                .with_lane("quota_strategist");
+            let _ = self.outbound_bus().publish(item).await;
+            if let Ok(cancelled) = self.daemon_store.cancel_pending_dispatches_for_drain(
+                &done.id,
+                done.resolution_note.as_deref().unwrap_or("Quota drain completed"),
+                now,
+            ) {
+                for d in cancelled {
+                    let _ = self.emit_event(DaemonEvent::GoalDispatchUpdated { dispatch: d });
+                }
+            }
+        }
+
+        completed_now
+    }
+
     /// Snapshot of whether the cluster is currently idle (`cluster_idle`, `idle_secs`, `active_builders_count`).
     pub async fn cluster_idle_snapshot(&self) -> (bool, u64, usize) {
         let now = Utc::now();
@@ -6705,6 +7347,8 @@ impl AnvilRuntime {
     /// project currently has an active builder!) or because it permits parallel read-only
     /// research/QA specialists (`allow_specialist_when_queued = true`).
     pub async fn has_quota_sweep_eligible_project(&self, cfg: &GoalDirectorConfigDto) -> bool {
+        let active_drains = self.active_quota_drains();
+        let drain_allows_busy = active_drains.iter().any(|d| d.allow_busy_projects);
         if cfg.allow_busy_projects {
             return true;
         }
@@ -6725,6 +7369,13 @@ impl AnvilRuntime {
                 if p.builder_paused || is_sandbox_host(p.workspace_host.as_ref()) {
                     return false;
                 }
+                if drain_allows_busy
+                    && active_drains
+                        .iter()
+                        .any(|d| d.allow_busy_projects && d.applies_to_project(&p.project_id))
+                {
+                    return true;
+                }
                 let coding_idle = p.active_work_title.is_none() && p.queued_count == 0;
                 coding_idle || cfg.profile_for_project(&p.project_id).allow_specialist_when_queued
             })
@@ -6744,8 +7395,9 @@ impl AnvilRuntime {
             }
         };
         let cfg = self.goal_director_config();
+        let active_drains = self.active_quota_drains();
         self.daemon_store
-            .build_daily_usage_analytics_with_config(quotas, &cfg, days)
+            .build_daily_usage_analytics_with_drains(quotas, &cfg, &active_drains, days)
             .unwrap_or_else(|_| DailyUsageAnalyticsDto {
                 generated_at: Utc::now(),
                 days: days.clamp(1, 90),
@@ -6832,8 +7484,15 @@ impl AnvilRuntime {
         cfg: &GoalDirectorConfigDto,
     ) -> usize {
         let base = cfg.max_concurrent_goal_runs.max(1) as usize;
+        let drain_cap = self
+            .active_quota_drains()
+            .iter()
+            .map(|d| d.max_concurrent_runs as usize)
+            .max()
+            .unwrap_or(0)
+            .min(6);
         if cfg.pacing_mode != QuotaPacingMode::ResetRatioRamp {
-            return base;
+            return base.max(drain_cap).min(6);
         }
         let mut has_maximum = false;
         let mut has_heavy = false;
@@ -6841,7 +7500,10 @@ impl AnvilRuntime {
         let mut has_lagging_ramp = false;
         let mut cramming_providers: HashSet<String> = HashSet::new();
         for p in &analytics.pace_insights {
-            if !p.metered || !p.is_weekly_reset_window() || !p.above_reserve_floor {
+            if !p.above_reserve_floor {
+                continue;
+            }
+            if p.active_drain_id.is_none() && (!p.metered || !p.is_weekly_reset_window()) {
                 continue;
             }
             if matches!(p.recommended_intensity.as_str(), "brake" | "throttle") {
@@ -6882,11 +7544,12 @@ impl AnvilRuntime {
             base
         };
         let scaled = ((raw_slots as f64) * ramp_scale).round().clamp(1.0, 6.0) as usize;
-        if ramp_scale >= 1.0 {
+        let normal_cap = if ramp_scale >= 1.0 {
             scaled.max(base).min(6)
         } else {
             scaled.min(raw_slots).max(1)
-        }
+        };
+        normal_cap.max(drain_cap).min(6)
     }
 
     /// Adaptive sweep interval driven by live short-horizon landing velocity so `final_sprint`
@@ -6898,15 +7561,30 @@ impl AnvilRuntime {
         cfg: &GoalDirectorConfigDto,
     ) -> u64 {
         let base = cfg.evaluation_interval_secs.clamp(60, 14_400);
+        let now = Utc::now();
+        let active_drains = self.active_quota_drains();
+        let drain_delay = active_drains
+            .iter()
+            .map(|d| {
+                let rem = d.seconds_remaining_at(now);
+                if rem <= 2 * 3600 {
+                    60u64
+                } else if rem <= 6 * 3600 {
+                    90u64
+                } else {
+                    120u64
+                }
+            })
+            .min();
         if cfg.pacing_mode != QuotaPacingMode::ResetRatioRamp {
-            return base;
+            return drain_delay.map(|d| d.min(base)).unwrap_or(base).clamp(60, base);
         }
         let ramp_scale = if cfg.ramp_speed_multiplier.is_finite() {
             cfg.ramp_speed_multiplier.clamp(0.25, 2.0)
         } else {
             1.0
         };
-        let mut best = base;
+        let mut best = drain_delay.map(|d| d.min(base)).unwrap_or(base);
         for p in &analytics.pace_insights {
             if !p.metered || !p.is_weekly_reset_window() || !p.above_reserve_floor {
                 continue;
@@ -6936,38 +7614,48 @@ impl AnvilRuntime {
     }
 
     /// Event-driven fast slot refill: when a Quota Strategist run finishes while any weekly pool
-    /// is under-burning at `"maximum"` or `"heavy"` intensity (and 5h burst guard is healthy),
-    /// pull `next_evaluation_at` forward to `now + 45s` so empty slots refill promptly!
+    /// is under-burning at `"maximum"` or `"heavy"` intensity (or an active Quota Drain Campaign
+    /// is running), pull `next_evaluation_at` forward so empty slots refill promptly!
     async fn schedule_fast_quota_refill_if_cramming(&self) {
-        if !self.leadership.is_writable_leader() {
+        if !self.leadership.is_writable_leader() || self.is_globally_paused() {
             return;
         }
+        let active_drains = self.active_quota_drains();
+        let has_active_drain = !active_drains.is_empty();
         let mut cfg = self.goal_director_config();
-        if !cfg.enabled || cfg.pacing_mode != QuotaPacingMode::ResetRatioRamp {
+        if !has_active_drain && (!cfg.enabled || cfg.pacing_mode != QuotaPacingMode::ResetRatioRamp)
+        {
             return;
         }
         let analytics = self.daily_usage_analytics(7, None).await;
         let needs_fast_refill = analytics.pace_insights.iter().any(|p| {
-            p.metered
-                && p.is_weekly_reset_window()
-                && p.above_reserve_floor
+            p.above_reserve_floor
                 && matches!(p.recommended_intensity.as_str(), "maximum" | "heavy")
+                && (p.active_drain_id.is_some() || (p.metered && p.is_weekly_reset_window()))
         });
         if !needs_fast_refill {
             return;
         }
-        let refill_at = Utc::now() + chrono::Duration::seconds(45);
+        let refill_secs = if has_active_drain { 30 } else { 45 };
+        let refill_at = Utc::now() + chrono::Duration::seconds(refill_secs);
         if cfg.next_evaluation_at.is_none_or(|t| t > refill_at) {
             cfg.next_evaluation_at = Some(refill_at);
             let _ = self.update_goal_director_config(cfg);
         }
     }
 
-    fn window_reserve_floor(
+    fn window_reserve_floor_with_drain(
         w: &anvil_protocol::QuotaWindowDto,
         cfg: &GoalDirectorConfigDto,
+        active_drain: Option<&QuotaDrainCampaignDto>,
     ) -> f64 {
-        if w.is_short_burst_window() {
+        if let Some(drain) = active_drain {
+            if w.is_short_burst_window() {
+                drain.burst_floor_percent
+            } else {
+                drain.target_floor_percent
+            }
+        } else if w.is_short_burst_window() {
             cfg.reserve_floor_percent
         } else if w.is_weekly_reset_window() {
             effective_weekly_reserve_floor(w.reset_after_secs, cfg)
@@ -6976,35 +7664,54 @@ impl AnvilRuntime {
         }
     }
 
-    fn lowest_window_below_config_reserve_floor<'a>(
+    fn lowest_window_below_config_reserve_floor_with_drain<'a>(
         sub: &'a anvil_protocol::SubscriptionQuotaDto,
         cfg: &GoalDirectorConfigDto,
+        active_drain: Option<&QuotaDrainCampaignDto>,
     ) -> Option<&'a anvil_protocol::QuotaWindowDto> {
         sub.windows
             .iter()
-            .filter(|w| w.metered && w.remaining_percent < Self::window_reserve_floor(w, cfg))
+            .filter(|w| {
+                w.metered
+                    && w.remaining_percent
+                        < Self::window_reserve_floor_with_drain(w, cfg, active_drain)
+            })
             .min_by(|a, b| a.remaining_percent.total_cmp(&b.remaining_percent))
     }
 
-    fn sub_has_consumable_headroom_for_config(
+    fn sub_has_consumable_headroom_for_config_with_drain(
         sub: &anvil_protocol::SubscriptionQuotaDto,
         cfg: &GoalDirectorConfigDto,
+        active_drain: Option<&QuotaDrainCampaignDto>,
     ) -> bool {
         if sub.status != "ok" || sub.windows.is_empty() {
             return false;
         }
-        if Self::lowest_window_below_config_reserve_floor(sub, cfg).is_some() {
+        if Self::lowest_window_below_config_reserve_floor_with_drain(sub, cfg, active_drain)
+            .is_some()
+        {
             return false;
+        }
+        if let Some(drain) = active_drain {
+            return sub.windows.iter().any(|w| {
+                if !w.metered {
+                    w.remaining_percent > 0.0
+                } else {
+                    let floor = Self::window_reserve_floor_with_drain(w, cfg, Some(drain));
+                    w.remaining_percent > floor
+                }
+            });
         }
         sub.windows.iter().any(|w| {
             (w.metered
                 && w.is_weekly_reset_window()
-                && w.remaining_percent >= Self::window_reserve_floor(w, cfg))
+                && w.remaining_percent >= Self::window_reserve_floor_with_drain(w, cfg, None))
                 || (!w.metered && w.remaining_percent > 0.0)
         })
     }
 
     pub async fn goal_director_overview(&self, days: u32) -> GoalDirectorOverviewDto {
+        let _ = self.reconcile_quota_drains(None).await;
         let config = self.goal_director_config();
         let goals = self.daemon_store.list_global_goals().unwrap_or_default();
         let dispatches = self.daemon_store.list_goal_dispatches(50).unwrap_or_default();
@@ -7014,6 +7721,7 @@ impl AnvilRuntime {
             .await;
         let (cluster_idle, idle_secs, active_builders_count) = self.cluster_idle_snapshot().await;
         let model_expertise_kb = Some(self.model_expertise_kb());
+        let quota_drains = self.list_quota_drains();
         GoalDirectorOverviewDto {
             config,
             goals,
@@ -7024,6 +7732,7 @@ impl AnvilRuntime {
             idle_secs,
             active_builders_count,
             model_expertise_kb,
+            quota_drains,
         }
     }
 
@@ -7131,6 +7840,7 @@ impl AnvilRuntime {
             None,
             None,
             GoalDispatchOrigin::GoalDirector,
+            None,
         )
         .await
     }
@@ -7169,6 +7879,47 @@ impl AnvilRuntime {
             target_agent_profile_id,
             entropy_posture_override,
             GoalDispatchOrigin::QuotaStrategist,
+            None,
+        )
+        .await
+    }
+
+    /// Stage a Quota Strategist dispatch explicitly linked to an active [`QuotaDrainCampaignDto`]
+    /// (optional `goal_id`, immediate execution without veto countdown, honors drain floor & scope).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn stage_quota_dispatch_with_drain(
+        &self,
+        goal_id: Option<String>,
+        project_id: String,
+        title: String,
+        prompt: String,
+        provider: String,
+        window_id: Option<String>,
+        required_harness: String,
+        required_model: Option<String>,
+        rationale: String,
+        veto_window_secs_override: Option<u64>,
+        dispatch_mode: QuotaDispatchMode,
+        target_agent_profile_id: Option<String>,
+        entropy_posture_override: Option<QuotaEntropyPosture>,
+        drain_campaign_id: Option<String>,
+    ) -> Result<GoalDispatchDto> {
+        self.stage_dispatch_with_origin(
+            goal_id.unwrap_or_default(),
+            project_id,
+            title,
+            prompt,
+            provider,
+            window_id,
+            required_harness,
+            required_model,
+            rationale,
+            veto_window_secs_override,
+            dispatch_mode,
+            target_agent_profile_id,
+            entropy_posture_override,
+            GoalDispatchOrigin::QuotaStrategist,
+            drain_campaign_id,
         )
         .await
     }
@@ -7192,25 +7943,84 @@ impl AnvilRuntime {
         target_agent_profile_id: Option<String>,
         entropy_posture_override: Option<QuotaEntropyPosture>,
         origin: GoalDispatchOrigin,
+        drain_campaign_id: Option<String>,
     ) -> Result<GoalDispatchDto> {
-        let mut goal = self
-            .daemon_store
-            .get_global_goal(&goal_id)?
-            .ok_or_else(|| RuntimeError::NotFound(format!("Global Goal `{goal_id}` not found")))?;
-        if goal.status != GlobalGoalStatus::Active {
-            return Err(RuntimeError::InvalidArgument(format!(
-                "Global Goal `{}` is `{}` (must be active)",
-                goal.title,
-                goal.status.as_str()
-            )));
-        }
+        let now_check = Utc::now();
+        let canonical_provider = normalize_subscription_quota_pool(&provider)
+            .map(str::to_string)
+            .unwrap_or_else(|| provider.trim().to_ascii_lowercase());
+        let active_drain: Option<QuotaDrainCampaignDto> = match drain_campaign_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(did) => {
+                let d = self.get_quota_drain(did).ok_or_else(|| {
+                    RuntimeError::NotFound(format!("Quota Drain Campaign `{did}` not found"))
+                })?;
+                if !d.is_active_at(now_check) {
+                    return Err(RuntimeError::InvalidArgument(format!(
+                        "Quota Drain Campaign `{}` is `{}` or past reset_at (cannot stage dispatch)",
+                        d.title,
+                        d.status.as_str()
+                    )));
+                }
+                if !d.provider.eq_ignore_ascii_case(&canonical_provider) {
+                    return Err(RuntimeError::InvalidArgument(format!(
+                        "Quota Drain Campaign `{}` targets provider `{}`, not `{canonical_provider}`",
+                        d.title, d.provider
+                    )));
+                }
+                Some(d)
+            }
+            None => self.active_quota_drain_for_provider(&canonical_provider),
+        };
         let pid = ProjectId::new(project_id.trim());
-        if !goal.applies_to_project(pid.as_str()) {
+        if let Some(ref drain) = active_drain
+            && drain_campaign_id.is_some()
+            && !drain.applies_to_project(pid.as_str())
+        {
             return Err(RuntimeError::InvalidArgument(format!(
-                "Global Goal `{}` does not apply to project `{pid}`",
-                goal.title
+                "Quota Drain Campaign `{}` does not target project `{pid}`",
+                drain.title
             )));
         }
+
+        let trimmed_goal_id = goal_id.trim();
+        let mut goal_opt: Option<GlobalGoalDto> =
+            if !trimmed_goal_id.is_empty() && !trimmed_goal_id.starts_with("drain:") {
+                let g = self.daemon_store.get_global_goal(trimmed_goal_id)?.ok_or_else(|| {
+                    RuntimeError::NotFound(format!("Global Goal `{trimmed_goal_id}` not found"))
+                })?;
+                if g.status != GlobalGoalStatus::Active {
+                    return Err(RuntimeError::InvalidArgument(format!(
+                        "Global Goal `{}` is `{}` (must be active)",
+                        g.title,
+                        g.status.as_str()
+                    )));
+                }
+                if !g.applies_to_project(pid.as_str()) {
+                    return Err(RuntimeError::InvalidArgument(format!(
+                        "Global Goal `{}` does not apply to project `{pid}`",
+                        g.title
+                    )));
+                }
+                Some(g)
+            } else if active_drain.is_some() {
+                None
+            } else {
+                return Err(RuntimeError::NotFound(format!(
+                    "Global Goal `{trimmed_goal_id}` not found"
+                )));
+            };
+
+        let (resolved_goal_id, resolved_goal_title, goal_autonomy) = match &goal_opt {
+            Some(g) => (g.id.clone(), g.title.clone(), g.autonomy),
+            None => {
+                let d = active_drain.as_ref().expect("checked active_drain.is_some()");
+                (d.synthetic_goal_id(), d.title.clone(), GoalAutonomyMode::Immediate)
+            }
+        };
         let proj = self
             .registry()
             .store()
@@ -7220,7 +8030,7 @@ impl AnvilRuntime {
             .ok_or_else(|| RuntimeError::NotFound(format!("project `{pid}` not found")))?;
 
         // Never auto-dispatch wildcard Global Goals onto a project whose workspace lives on an
-        // isolated Sandbox Node unless the goal explicitly names that project_id.
+        // isolated Sandbox Node unless the goal or drain explicitly names that project_id.
         if let Some(ws) = proj.properties.git_repo.as_acquired() {
             let nodes = self.cluster_node_summaries().await;
             if let Some(sandbox_node) = nodes.iter().find(|n| {
@@ -7228,13 +8038,18 @@ impl AnvilRuntime {
                     && (n.node_id.eq_ignore_ascii_case(ws.worker_id.as_str())
                         || n.label.eq_ignore_ascii_case(ws.worker_id.as_str()))
             }) {
-                let explicitly_named = goal
-                    .target_projects
-                    .iter()
-                    .any(|tp| tp.trim().eq_ignore_ascii_case(proj.id.as_str()));
+                let explicitly_named = goal_opt.as_ref().is_some_and(|g| {
+                    g.target_projects
+                        .iter()
+                        .any(|tp| tp.trim().eq_ignore_ascii_case(proj.id.as_str()))
+                }) || active_drain.as_ref().is_some_and(|d| {
+                    d.target_projects
+                        .iter()
+                        .any(|tp| tp.trim().eq_ignore_ascii_case(proj.id.as_str()))
+                });
                 if !explicitly_named {
                     return Err(RuntimeError::InvalidArgument(format!(
-                        "project `{}` is hosted on isolated Sandbox Node `{}` — excluded from wildcard Global Goal dispatches (explicitly list `{}` in goal.target_projects to target it)",
+                        "project `{}` is hosted on isolated Sandbox Node `{}` — excluded from wildcard Global Goal dispatches (explicitly list `{}` in target_projects to target it)",
                         proj.id, sandbox_node.label, proj.id
                     )));
                 }
@@ -7322,7 +8137,7 @@ impl AnvilRuntime {
         // `unlimited` projects like `world-economy` can run web research + live QA simultaneously!
         let active_or_pending = self.daemon_store.active_or_pending_goal_dispatches()?;
         if let Some(existing) = active_or_pending.iter().find(|d| {
-            d.goal_id == goal.id
+            d.goal_id == resolved_goal_id
                 && d.project_id == proj.id.as_str()
                 && d.dispatch_mode == dispatch_mode
                 && (!dispatch_mode.is_direct_agent_pass()
@@ -7330,7 +8145,7 @@ impl AnvilRuntime {
         }) {
             return Err(RuntimeError::Conflict(format!(
                 "Goal `{}` already has a `{}` `{}` dispatch (`{}`) for project `{}`",
-                goal.title,
+                resolved_goal_title,
                 existing.status.as_str(),
                 existing.dispatch_mode.as_str(),
                 existing.id,
@@ -7351,18 +8166,19 @@ impl AnvilRuntime {
                 "max concurrent quota runs ({effective_max_concurrent}) already active"
             )));
         }
-        let matching_sub = quotas
-            .subscriptions
-            .iter()
-            .find(|s| s.status == "ok" && s.provider.eq_ignore_ascii_case(&provider));
+        let matching_sub = quotas.subscriptions.iter().find(|s| {
+            s.status == "ok" && s.provider.eq_ignore_ascii_case(&canonical_provider)
+        });
+        let sub_has_long_window = matching_sub
+            .is_some_and(|s| s.windows.iter().any(|w| !w.is_short_burst_window()));
         if let Some(ref wid) = window_id {
             let explicit_burst = matching_sub
                 .and_then(|s| s.windows.iter().find(|w| w.id == *wid))
                 .map(|w| w.is_short_burst_window())
                 .unwrap_or_else(|| anvil_protocol::is_short_burst_quota_window_id(wid));
-            if explicit_burst {
+            if explicit_burst && !(active_drain.is_some() && !sub_has_long_window) {
                 return Err(RuntimeError::InvalidArgument(format!(
-                    "window `{wid}` on provider `{provider}` is a short-burst (5h) rate-limit guardrail, not a weekly resetting quota to consume — target a weekly window instead"
+                    "window `{wid}` on provider `{canonical_provider}` is a short-burst (5h) rate-limit guardrail, not a weekly resetting quota to consume — target a weekly window instead"
                 )));
             }
         }
@@ -7373,12 +8189,14 @@ impl AnvilRuntime {
                         .iter()
                         .find(|w| w.is_weekly_reset_window())
                         .or_else(|| s.windows.iter().find(|w| !w.is_short_burst_window()))
+                        .or_else(|| active_drain.as_ref().and_then(|_| s.windows.first()))
                 })
             } else {
                 s.windows
                     .iter()
                     .find(|w| w.is_weekly_reset_window())
                     .or_else(|| s.windows.iter().find(|w| !w.is_short_burst_window()))
+                    .or_else(|| active_drain.as_ref().and_then(|_| s.windows.first()))
             }
         });
         if let Some(sub) = matching_sub
@@ -7386,26 +8204,31 @@ impl AnvilRuntime {
             && matching_window.is_none()
         {
             return Err(RuntimeError::InvalidArgument(format!(
-                "provider `{provider}` only reports short-burst (5h) rate-limit windows and has no weekly resetting quota to consume"
+                "provider `{canonical_provider}` only reports short-burst (5h) rate-limit windows and has no weekly resetting quota to consume"
             )));
         }
         if let Some(sub) = matching_sub
-            && let Some(depleted) = Self::lowest_window_below_config_reserve_floor(sub, &cfg)
+            && let Some(depleted) = Self::lowest_window_below_config_reserve_floor_with_drain(
+                sub,
+                &cfg,
+                active_drain.as_ref(),
+            )
         {
-            let floor_used = Self::window_reserve_floor(depleted, &cfg);
+            let floor_used =
+                Self::window_reserve_floor_with_drain(depleted, &cfg, active_drain.as_ref());
             if depleted.is_short_burst_window() {
                 return Err(RuntimeError::InvalidArgument(format!(
-                    "provider `{provider}` short-window rate limit `{}` is running low at {:.1}% remaining (below reserve floor {:.1}%) — switch to another provider",
+                    "provider `{canonical_provider}` short-window rate limit `{}` is running low at {:.1}% remaining (below reserve floor {:.1}%) — switch to another provider",
                     depleted.id, depleted.remaining_percent, floor_used
                 )));
             }
             return Err(RuntimeError::InvalidArgument(format!(
-                "provider `{provider}` window `{}` is at {:.1}% remaining (below effective reserve floor {:.1}%)",
+                "provider `{canonical_provider}` window `{}` is at {:.1}% remaining (below effective reserve floor {:.1}%)",
                 depleted.id, depleted.remaining_percent, floor_used
             )));
         }
 
-        let norm_provider = provider.trim().to_ascii_lowercase();
+        let norm_provider = canonical_provider.clone();
         let mut norm_harness = required_harness.trim().to_ascii_lowercase();
         let mut norm_model = required_model
             .map(|m| m.trim().to_string())
@@ -7456,7 +8279,13 @@ impl AnvilRuntime {
         let veto_secs = veto_window_secs_override
             .unwrap_or(cfg.veto_window_secs)
             .clamp(15, 3600);
-        let (status, execute_at, immediate_mode) = match goal.autonomy {
+        // Active Quota Drain Campaigns start draining immediately (no veto countdown wait).
+        let effective_autonomy = if active_drain.is_some() {
+            GoalAutonomyMode::Immediate
+        } else {
+            goal_autonomy
+        };
+        let (status, execute_at, immediate_mode) = match effective_autonomy {
             GoalAutonomyMode::PreFlightVeto => (
                 GoalDispatchStatus::PendingVeto,
                 Some(now + chrono::Duration::seconds(veto_secs as i64)),
@@ -7468,14 +8297,26 @@ impl AnvilRuntime {
             GoalAutonomyMode::Immediate => (GoalDispatchStatus::PendingVeto, None, true),
         };
 
+        let effective_reset_secs_at_plan = active_drain
+            .as_ref()
+            .map(|d| {
+                let ds = d.seconds_remaining_at(now);
+                matching_window
+                    .and_then(|w| w.reset_after_secs)
+                    .map(|api_s| api_s.min(ds))
+                    .unwrap_or(ds)
+            })
+            .or_else(|| matching_window.and_then(|w| w.reset_after_secs));
+        let linked_drain_id = active_drain.as_ref().map(|d| d.id.clone());
+
         let dispatch = GoalDispatchDto {
             id: format!("gd-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
-            goal_id: goal.id.clone(),
-            goal_title: goal.title.clone(),
+            goal_id: resolved_goal_id,
+            goal_title: resolved_goal_title,
             project_id: proj.id.to_string(),
             title: title.trim().to_string(),
             prompt: prompt.trim().to_string(),
-            provider: provider.trim().to_string(),
+            provider: norm_provider,
             window_id: window_id.or_else(|| matching_window.map(|w| w.id.clone())),
             required_harness: norm_harness,
             required_model: norm_model,
@@ -7489,7 +8330,7 @@ impl AnvilRuntime {
             signal_id: None,
             work_item_id: None,
             remaining_percent_at_plan: matching_window.filter(|w| w.metered).map(|w| w.remaining_percent),
-            reset_after_secs_at_plan: matching_window.and_then(|w| w.reset_after_secs),
+            reset_after_secs_at_plan: effective_reset_secs_at_plan,
             pacing_mode: Some(cfg.pacing_mode),
             urgency_score,
             entropy_posture: Some(entropy_posture),
@@ -7497,6 +8338,7 @@ impl AnvilRuntime {
             dispatch_mode,
             target_agent_profile_id: resolved_profile_id,
             origin: Some(origin),
+            drain_campaign_id: linked_drain_id.clone(),
         };
 
         self.daemon_store.stage_goal_dispatch_atomic(
@@ -7504,24 +8346,29 @@ impl AnvilRuntime {
             effective_max_concurrent,
             now,
         )?;
-        goal.push_note(GoalProgressNoteDto {
-            id: format!("gn-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
-            timestamp: now,
-            kind: "planned".to_string(),
-            project_id: Some(dispatch.project_id.clone()),
-            provider: Some(dispatch.provider.clone()),
-            harness: Some(dispatch.required_harness.clone()),
-            model: dispatch.required_model.clone(),
-            summary: format!(
-                "Staged [{}] `{}` on `{}` ({})",
-                dispatch.dispatch_mode.as_str(),
-                dispatch.title,
-                dispatch.project_id,
-                dispatch.rationale
-            ),
-        });
-        let saved_goal = self.daemon_store.upsert_global_goal(goal)?;
-        let _ = self.emit_event(DaemonEvent::GlobalGoalUpdated { goal: saved_goal });
+        if let Some(ref did) = linked_drain_id {
+            self.record_quota_drain_dispatch(did);
+        }
+        if let Some(mut goal) = goal_opt.take() {
+            goal.push_note(GoalProgressNoteDto {
+                id: format!("gn-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+                timestamp: now,
+                kind: "planned".to_string(),
+                project_id: Some(dispatch.project_id.clone()),
+                provider: Some(dispatch.provider.clone()),
+                harness: Some(dispatch.required_harness.clone()),
+                model: dispatch.required_model.clone(),
+                summary: format!(
+                    "Staged [{}] `{}` on `{}` ({})",
+                    dispatch.dispatch_mode.as_str(),
+                    dispatch.title,
+                    dispatch.project_id,
+                    dispatch.rationale
+                ),
+            });
+            let saved_goal = self.daemon_store.upsert_global_goal(goal)?;
+            let _ = self.emit_event(DaemonEvent::GlobalGoalUpdated { goal: saved_goal });
+        }
         let _ = self.emit_event(DaemonEvent::GoalDispatchUpdated {
             dispatch: dispatch.clone(),
         });
@@ -7757,21 +8604,40 @@ impl AnvilRuntime {
                 latest.status.as_str()
             )));
         }
-        let parent_active = self
-            .daemon_store
-            .get_global_goal(&latest.goal_id)?
-            .is_some_and(|g| g.status == GlobalGoalStatus::Active);
+        let now_pre = Utc::now();
+        let active_drain = latest
+            .drain_campaign_id
+            .as_deref()
+            .and_then(|did| self.get_quota_drain(did))
+            .filter(|d| d.is_active_at(now_pre))
+            .or_else(|| self.active_quota_drain_for_provider(&latest.provider));
+        let parent_active = if let Some(drain_id) = latest.goal_id.strip_prefix("drain:") {
+            self.get_quota_drain(drain_id)
+                .is_some_and(|d| d.is_active_at(now_pre))
+        } else {
+            self.daemon_store
+                .get_global_goal(&latest.goal_id)?
+                .is_some_and(|g| g.status == GlobalGoalStatus::Active)
+        };
         if !parent_active {
-            let cancelled = self.daemon_store.cancel_pending_dispatches_for_goal(
-                &latest.goal_id,
-                "Parent Global Goal was deleted or is no longer active",
-                Utc::now(),
-            )?;
+            let cancelled = if let Some(drain_id) = latest.goal_id.strip_prefix("drain:") {
+                self.daemon_store.cancel_pending_dispatches_for_drain(
+                    drain_id,
+                    "Parent Quota Drain Campaign is no longer active",
+                    now_pre,
+                )?
+            } else {
+                self.daemon_store.cancel_pending_dispatches_for_goal(
+                    &latest.goal_id,
+                    "Parent Global Goal was deleted or is no longer active",
+                    now_pre,
+                )?
+            };
             for d in &cancelled {
                 let _ = self.emit_event(DaemonEvent::GoalDispatchUpdated { dispatch: d.clone() });
             }
             return Err(RuntimeError::Conflict(format!(
-                "Goal dispatch `{}` cancelled: parent Global Goal `{}` was deleted or deactivated",
+                "Goal dispatch `{}` cancelled: parent `{}` was deleted or deactivated",
                 latest.id, latest.goal_id
             )));
         }
@@ -7781,6 +8647,10 @@ impl AnvilRuntime {
 
         if !manual_override {
             let proj_profile = cfg.profile_for_project(pid.as_str());
+            let allow_busy = cfg.allow_busy_projects
+                || active_drain
+                    .as_ref()
+                    .is_some_and(|d| d.allow_busy_projects && d.applies_to_project(pid.as_str()));
             // Re-verify project is still eligible unless allow_busy_projects is enabled.
             // Direct read-only QA / research specialist runs don't collide with queued coding items!
             if let Ok(Some(snap)) = self.registry().project_snapshot(&pid).await {
@@ -7797,7 +8667,7 @@ impl AnvilRuntime {
                     QuotaDispatchMode::SpecialistRun => {
                         // Read-only research specialists do not touch coding leases or git worktrees,
                         // so they run safely in parallel alongside active/queued coding waves.
-                        !cfg.allow_busy_projects
+                        !allow_busy
                             && coding_busy
                             && !proj_profile.allow_specialist_when_queued
                     }
@@ -7805,9 +8675,9 @@ impl AnvilRuntime {
                         // Live browser QA avoids testing a repo mid-mutation while a coding wave
                         // actively rewrites it (unless allow_busy_projects=true), while running
                         // freely when coding items are merely queued or idle.
-                        !cfg.allow_busy_projects && coding_busy
+                        !allow_busy && coding_busy
                     }
-                    QuotaDispatchMode::PmReviewBrief => !cfg.allow_busy_projects && coding_busy,
+                    QuotaDispatchMode::PmReviewBrief => !allow_busy && coding_busy,
                 };
                 if blocked_by_busy {
                     return self
@@ -7820,16 +8690,20 @@ impl AnvilRuntime {
                 }
             }
             // Re-verify ALL metered windows on this provider remain above their effective floor
-            // (5h burst guards ALWAYS keep the full untapered reserve_floor_percent).
+            // (or active Quota Drain floor when draining).
             let quotas = self.inspect_subscription_quotas(false).await;
             if let Some(sub) = quotas
                 .subscriptions
                 .iter()
                 .find(|s| s.status == "ok" && s.provider.eq_ignore_ascii_case(&latest.provider))
-                && let Some(depleted) =
-                    Self::lowest_window_below_config_reserve_floor(sub, &cfg)
+                && let Some(depleted) = Self::lowest_window_below_config_reserve_floor_with_drain(
+                    sub,
+                    &cfg,
+                    active_drain.as_ref(),
+                )
             {
-                let floor_used = Self::window_reserve_floor(depleted, &cfg);
+                let floor_used =
+                    Self::window_reserve_floor_with_drain(depleted, &cfg, active_drain.as_ref());
                 let skip_msg = if depleted.is_short_burst_window() {
                     format!(
                         "Provider `{}` short-window rate limit `{}` dropped to {:.1}% remaining (below {:.1}% reserve floor) — switch to another provider",
@@ -8793,17 +9667,20 @@ impl AnvilRuntime {
             .iter()
             .filter(|g| g.status == GlobalGoalStatus::Active)
             .collect();
-        if active_goals.is_empty() {
+
+        // Refresh quotas so daily usage history, live reset countdowns, active drains, and cram concurrency are fresh.
+        let quotas = self.inspect_subscription_quotas(true).await;
+        let _ = self.reconcile_quota_drains(Some(&quotas)).await;
+        let active_drains = self.active_quota_drains();
+        if active_goals.is_empty() && active_drains.is_empty() {
             return Ok(json!({
                 "ran": false,
-                "reason": "No active Global Goals configured yet",
+                "reason": "No active Global Goals or Quota Drain Campaigns configured yet",
             }));
         }
 
         let _ = self.reconcile_stale_or_blocked_goal_dispatches().await;
 
-        // Refresh quotas so daily usage history, live reset countdowns, and cram concurrency are fresh.
-        let quotas = self.inspect_subscription_quotas(true).await;
         let analytics = self.daily_usage_analytics(7, Some(&quotas)).await;
         let effective_max_concurrent = self.effective_max_concurrent_goal_runs(&analytics, &cfg);
 
@@ -8836,12 +9713,14 @@ impl AnvilRuntime {
 
         // A provider has usable Quota Strategist headroom ONLY when ALL its metered windows
         // remain at or above their effective floor (full floor for 5h burst guards, tapered floor
-        // for weekly windows inside cram_window_hours) AND it has a consumable weekly window or
-        // active unmetered external pool.
-        let has_headroom = quotas
-            .subscriptions
-            .iter()
-            .any(|sub| Self::sub_has_consumable_headroom_for_config(sub, &cfg));
+        // for weekly windows inside cram_window_hours, or active Quota Drain floor when draining)
+        // AND it has a consumable weekly window, active drain window, or active unmetered external pool.
+        let has_headroom = quotas.subscriptions.iter().any(|sub| {
+            let drain = active_drains
+                .iter()
+                .find(|d| d.provider.eq_ignore_ascii_case(&sub.provider));
+            Self::sub_has_consumable_headroom_for_config_with_drain(sub, &cfg, drain)
+        });
         if !force && !has_headroom {
             let mut next_cfg = self.goal_director_config();
             next_cfg.last_evaluation_at = Some(Utc::now());
@@ -14089,6 +14968,11 @@ impl AnvilRuntime {
             | ClientRequest::UpdateGoalDirectorConfig { .. }
             | ClientRequest::GetModelExpertiseKb
             | ClientRequest::UpdateModelExpertiseKb { .. }
+            | ClientRequest::ListQuotaDrains
+            | ClientRequest::UpsertQuotaDrain { .. }
+            | ClientRequest::IngestQuotaResetNotice { .. }
+            | ClientRequest::CancelQuotaDrain { .. }
+            | ClientRequest::DeleteQuotaDrain { .. }
             | ClientRequest::TriggerGoalDirectorSweep { .. }
             | ClientRequest::VetoGoalDispatch { .. }
             | ClientRequest::ExecuteGoalDispatchNow { .. }
@@ -15645,6 +16529,52 @@ impl AnvilRuntime {
                 let saved = self.update_model_expertise_kb(kb);
                 DaemonWireFrame::ok(req_id, ClientResponsePayload::ModelExpertiseKb(saved))
             }
+            ClientRequest::ListQuotaDrains => {
+                let _ = self.reconcile_quota_drains(None).await;
+                let drains = self.list_quota_drains();
+                DaemonWireFrame::ok(req_id, ClientResponsePayload::QuotaDrains { drains })
+            }
+            ClientRequest::UpsertQuotaDrain { drain } => match self.upsert_quota_drain(drain).await {
+                Ok(saved) => {
+                    DaemonWireFrame::ok(req_id, ClientResponsePayload::QuotaDrain { drain: saved })
+                }
+                Err(err) => DaemonWireFrame::err(req_id, runtime_err_to_wire(err)),
+            },
+            ClientRequest::IngestQuotaResetNotice { request } => {
+                match self.ingest_quota_reset_notice(request).await {
+                    Ok(saved) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::QuotaDrain { drain: saved },
+                    ),
+                    Err(err) => DaemonWireFrame::err(req_id, runtime_err_to_wire(err)),
+                }
+            }
+            ClientRequest::CancelQuotaDrain { drain_id, reason } => {
+                match self.cancel_quota_drain(&drain_id, reason) {
+                    Ok(saved) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::QuotaDrain { drain: saved },
+                    ),
+                    Err(err) => DaemonWireFrame::err(req_id, runtime_err_to_wire(err)),
+                }
+            }
+            ClientRequest::DeleteQuotaDrain { drain_id } => match self.delete_quota_drain(&drain_id)
+            {
+                Ok(true) => DaemonWireFrame::ok(
+                    req_id,
+                    ClientResponsePayload::Ack {
+                        message: format!("deleted Quota Drain Campaign `{drain_id}`"),
+                    },
+                ),
+                Ok(false) => DaemonWireFrame::err(
+                    req_id,
+                    WireError::new(
+                        WireErrorCode::NotFound,
+                        format!("Quota Drain Campaign `{drain_id}` not found"),
+                    ),
+                ),
+                Err(err) => DaemonWireFrame::err(req_id, runtime_err_to_wire(err)),
+            },
             ClientRequest::TriggerGoalDirectorSweep { reason, force } => {
                 let why = reason.as_deref().unwrap_or("manual_trigger");
                 match self.trigger_goal_director_sweep(why, force, None).await {
@@ -19241,9 +20171,26 @@ impl AnvilRuntime {
                     req_id,
                     ClientResponsePayload::CheckpointResumeResult(res),
                 ),
+                Err(RuntimeError::Conflict(msg)) => {
+                    DaemonWireFrame::err(req_id, WireError::new(WireErrorCode::Conflict, msg))
+                }
+                Err(RuntimeError::NotFound(msg)) => {
+                    DaemonWireFrame::err(req_id, WireError::new(WireErrorCode::NotFound, msg))
+                }
+                Err(RuntimeError::NotLeader(msg)) => {
+                    DaemonWireFrame::err(req_id, WireError::new(WireErrorCode::NotLeader, msg))
+                }
+                Err(RuntimeError::Unauthorized(msg)) => DaemonWireFrame::err(
+                    req_id,
+                    WireError::new(WireErrorCode::Unauthorized, msg),
+                ),
+                Err(RuntimeError::InvalidArgument(msg)) => DaemonWireFrame::err(
+                    req_id,
+                    WireError::new(WireErrorCode::InvalidRequest, msg),
+                ),
                 Err(err) => DaemonWireFrame::err(
                     req_id,
-                    WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
+                    WireError::new(WireErrorCode::Internal, err.to_string()),
                 ),
             },
             ClientRequest::ExecuteIntervention { action } => {
@@ -19840,6 +20787,7 @@ impl AnvilRuntime {
             goal_dispatches_json,
             goal_director_config: Some(self.goal_director_config()),
             model_expertise_kb: Some(self.model_expertise_kb()),
+            quota_drains: self.list_quota_drains(),
             global_pause: Some(self.global_pause_state()),
             question_prompts_json,
             idempotency_keys_json,
@@ -20098,8 +21046,9 @@ impl AnvilRuntime {
         if let Some(kb) = snapshot.model_expertise_kb {
             self.persist_model_expertise_kb_local(&kb);
         }
+        self.persist_quota_drains_local(&snapshot.quota_drains);
         if let Some(gp) = snapshot.global_pause {
-            let _ = self.persist_global_pause_local(&gp);
+            self.persist_global_pause_local(&gp)?;
         }
         if !snapshot.building_models.is_empty() {
             let restored = self.apply_building_models_state(snapshot.building_models);
@@ -21016,6 +21965,12 @@ impl AnvilRuntime {
             DaemonEvent::GoalDispatchUpdated { dispatch } => {
                 let _ = self.daemon_store.upsert_goal_dispatch(dispatch);
             }
+            DaemonEvent::QuotaDrainUpdated { drain } => {
+                self.upsert_quota_drain_local_only(drain);
+            }
+            DaemonEvent::QuotaDrainDeleted { drain_id } => {
+                let _ = self.delete_quota_drain_local_only(drain_id);
+            }
             DaemonEvent::BuildingModelsUpdated { models } => {
                 let _ = self.apply_building_models_state(models.clone());
             }
@@ -21023,7 +21978,9 @@ impl AnvilRuntime {
                 self.persist_model_expertise_kb_local(kb);
             }
             DaemonEvent::GlobalPauseChanged { state } => {
-                let _ = self.persist_global_pause_local(state);
+                // H7: `cluster_meta[META_GLOBAL_PAUSE_STATE]` was already committed atomically
+                // inside `insert_replicated_event`; update the in-memory cache + worker gate now.
+                self.set_global_pause_in_memory(state);
             }
             DaemonEvent::AgentProfileChanged {
                 project_id,
@@ -24194,8 +25151,11 @@ impl AnvilRuntime {
                             );
                         }
                     }
+                    let _ = rt.reconcile_quota_drains(None).await;
+                    let active_drains = rt.active_quota_drains();
+                    let has_active_drains = !active_drains.is_empty();
                     let cfg = rt.goal_director_config();
-                    if !cfg.enabled {
+                    if !cfg.enabled && !has_active_drains {
                         continue;
                     }
                     let now = Utc::now();
@@ -24217,7 +25177,7 @@ impl AnvilRuntime {
                         .list_global_goals()
                         .ok()
                         .is_some_and(|gs| gs.iter().any(|g| g.status == GlobalGoalStatus::Active));
-                    if !has_active_goals {
+                    if !has_active_goals && !has_active_drains {
                         continue;
                     }
                     let _ = rt.reconcile_stale_or_blocked_goal_dispatches().await;
@@ -27070,6 +28030,7 @@ pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
         | ClientRequest::GetGoalDirectorOverview { .. }
         | ClientRequest::GetDailyUsageAnalytics { .. }
         | ClientRequest::GetModelExpertiseKb
+        | ClientRequest::ListQuotaDrains
         | ClientRequest::GetOpsPolicy
         | ClientRequest::ListBrowserHandoffs
         | ClientRequest::CaptureBrowserHandoffFrame { .. }
@@ -27167,6 +28128,9 @@ pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
         | ClientRequest::VetoGoalDispatch { .. }
         | ClientRequest::ExecuteGoalDispatchNow { .. }
         | ClientRequest::TriggerGoalDirectorSweep { .. }
+        | ClientRequest::UpsertQuotaDrain { .. }
+        | ClientRequest::IngestQuotaResetNotice { .. }
+        | ClientRequest::CancelQuotaDrain { .. }
         | ClientRequest::DispatchBrowserHandoffInput { .. }
         | ClientRequest::RelayBrowserOAuthCallback { .. }
         | ClientRequest::CompleteBrowserHandoff { .. }
@@ -27235,6 +28199,7 @@ pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
         | ClientRequest::DeleteGlobalGoal { .. }
         | ClientRequest::UpdateGoalDirectorConfig { .. }
         | ClientRequest::UpdateModelExpertiseKb { .. }
+        | ClientRequest::DeleteQuotaDrain { .. }
         | ClientRequest::UpdateInboxStewardConfig { .. }
         | ClientRequest::CreatePairingCode { .. }
         | ClientRequest::ListDevices
@@ -27368,6 +28333,11 @@ pub fn request_requires_leader(req: &ClientRequest) -> bool {
             | ClientRequest::GetGoalDirectorOverview { .. }
             | ClientRequest::GetModelExpertiseKb
             | ClientRequest::UpdateModelExpertiseKb { .. }
+            | ClientRequest::ListQuotaDrains
+            | ClientRequest::UpsertQuotaDrain { .. }
+            | ClientRequest::IngestQuotaResetNotice { .. }
+            | ClientRequest::CancelQuotaDrain { .. }
+            | ClientRequest::DeleteQuotaDrain { .. }
             | ClientRequest::UpsertGlobalGoal { .. }
             | ClientRequest::DeleteGlobalGoal { .. }
             | ClientRequest::UpdateGoalDirectorConfig { .. }
@@ -30604,6 +31574,7 @@ mod builder_error_tests {
             dispatch_mode: QuotaDispatchMode::PmReviewBrief,
             target_agent_profile_id: None,
             origin: None,
+            drain_campaign_id: None,
         };
         rt.daemon_store.upsert_goal_dispatch(&failed_dispatch).unwrap();
 
@@ -31169,6 +32140,7 @@ mod builder_error_tests {
             dispatch_mode: QuotaDispatchMode::PmReviewBrief,
             target_agent_profile_id: None,
             origin: None,
+            drain_campaign_id: None,
         };
 
         // 1. wi-4 regression: 5h = 90%, weekly = 19%, floor = 20% with triggering window set to
@@ -31360,6 +32332,9 @@ mod builder_error_tests {
                 projected_remaining_at_landing_percent: Some(48.7),
                 burst_guard_remaining_percent: Some(92.0),
                 recommended_intensity: intensity.to_string(),
+                active_drain_id: None,
+                active_drain_reset_at: None,
+                active_drain_title: None,
             }],
         };
 
@@ -32051,6 +33026,7 @@ mod builder_error_tests {
                 target_agent_profile_id: Some("code-auditor".into()),
                 goal_title: "Specialist test".into(),
                 origin: None,
+                drain_campaign_id: None,
                 window_id: None,
                 signal_id: None,
                 remaining_percent_at_plan: None,
@@ -32384,6 +33360,7 @@ mod builder_error_tests {
                 target_agent_profile_id: Some("code-auditor".into()),
                 goal_title: "Specialist test".into(),
                 origin: None,
+                drain_campaign_id: None,
                 window_id: None,
                 signal_id: None,
                 remaining_percent_at_plan: None,
@@ -32700,6 +33677,7 @@ mod builder_error_tests {
                 target_agent_profile_id: Some("code-auditor".into()),
                 goal_title: "Specialist test".into(),
                 origin: None,
+                drain_campaign_id: None,
                 window_id: None,
                 signal_id: None,
                 remaining_percent_at_plan: None,
@@ -33754,6 +34732,7 @@ mod builder_error_tests {
             target_agent_profile_id: Some("code-auditor".into()),
             goal_title: "M2 Goal".into(),
             origin: None,
+            drain_campaign_id: None,
             window_id: None,
             signal_id: None,
             remaining_percent_at_plan: None,
@@ -34380,6 +35359,7 @@ mod builder_error_tests {
             dispatch_mode: anvil_protocol::QuotaDispatchMode::PmReviewBrief,
             target_agent_profile_id: None,
             origin: None,
+            drain_campaign_id: None,
         };
 
         // 1. Atomic Failed -> PendingVeto CAS allows strictly ONE winner across concurrent retries!
@@ -34790,6 +35770,7 @@ mod builder_error_tests {
             dispatch_mode: QuotaDispatchMode::PmReviewBrief,
             target_agent_profile_id: None,
             origin: Some(GoalDispatchOrigin::GoalDirector),
+            drain_campaign_id: None,
             window_id: None,
             title: "C5 Brief".into(),
             prompt: "Run post-failover review".into(),
@@ -35121,6 +36102,7 @@ mod builder_error_tests {
             dispatch_mode: QuotaDispatchMode::default(),
             target_agent_profile_id: None,
             origin: Some(GoalDispatchOrigin::GoalDirector),
+            drain_campaign_id: None,
         };
         rt.store().upsert_goal_dispatch(&dispatch).unwrap();
 
@@ -35339,6 +36321,460 @@ mod builder_error_tests {
         // Single unspaced token falls back to exact scalar-value slice + ellipsis.
         let token = "x".repeat(50);
         assert_eq!(truncate_summary_clean(&token, 20), format!("{}…", "x".repeat(20)));
+    }
+
+    #[tokio::test]
+    async fn wi67_t03_resume_all_recovers_after_mid_transition_failure_and_restart_without_duplicate_dispatch() {
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-wi67-t03-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make_cfg = |node_id: &str, data_dir: PathBuf| AnvilRuntimeConfig {
+            data_dir: Some(data_dir),
+            node_id: Some(node_id.to_string()),
+            node_label: Some("t03-host".to_string()),
+            enable_live_llm: false,
+            ..Default::default()
+        };
+
+        let rt = AnvilRuntime::start(make_cfg("wi67-t03-leader", dir.clone()))
+            .await
+            .unwrap();
+
+        let p1 = ProjectId::new("proj-1");
+        let p2 = ProjectId::new("proj-2");
+        let p3 = ProjectId::new("proj-3");
+        rt.registry()
+            .register_project(Project::new(p1.clone(), "Proj 1"))
+            .await
+            .unwrap();
+        rt.registry()
+            .register_project(Project::new(p2.clone(), "Proj 2"))
+            .await
+            .unwrap();
+        let mut proj3 = Project::new(p3.clone(), "Proj 3");
+        proj3.properties.builder_paused = true;
+        rt.registry().register_project(proj3).await.unwrap();
+
+        // Queue work on proj-1 and proj-2 so we can verify wake triggers fire ONLY once on completion.
+        rt.registry()
+            .enqueue(&p1, NewWorkItem::new("Work 1", "Do 1"))
+            .await
+            .unwrap();
+        rt.registry()
+            .enqueue(&p2, NewWorkItem::new("Work 2", "Do 2"))
+            .await
+            .unwrap();
+
+        // Pause All captures exact prior states: proj-1=false, proj-2=false, proj-3=true.
+        let pause_res = rt
+            .pause_all(Some("maintenance".to_string()), Some("operator".to_string()), true)
+            .await
+            .unwrap();
+        assert!(pause_res.changed);
+        assert!(rt.is_globally_paused());
+        assert!(rt.workers().is_globally_paused());
+
+        // Intercept floor_tx to prove ZERO wakes fire on failed mid-transition resume_all.
+        let (wake_tx1, mut wake_rx1) = mpsc::unbounded_channel();
+        rt.replace_floor_tx_for_test(wake_tx1);
+
+        // Inject failure on the 2nd project ("proj-2") during resume_all.
+        rt.set_test_fail_resume_project(Some("proj-2"));
+        let err = rt.resume_all().await.unwrap_err();
+        assert!(
+            err.to_string().contains("proj-2"),
+            "expected injected failure for proj-2, got: {err}"
+        );
+
+        // Global pause MUST remain active in recoverable `resuming` state with full prior snapshot!
+        let gp_mid = rt.global_pause_state();
+        assert!(gp_mid.global_paused, "global_paused must remain true until all restorations succeed");
+        assert!(gp_mid.resuming, "resuming flag must be persisted for crash/retry recovery");
+        assert_eq!(gp_mid.prior_project_paused.get("proj-1"), Some(&false));
+        assert_eq!(gp_mid.prior_project_paused.get("proj-2"), Some(&false));
+        assert_eq!(gp_mid.prior_project_paused.get("proj-3"), Some(&true));
+        assert!(
+            wake_rx1.try_recv().is_err(),
+            "zero projects may be woken before all restorations succeed"
+        );
+
+        // Simulate daemon restart from the same SQLite data_dir.
+        rt.shutdown().await;
+        let rt2 = AnvilRuntime::start(make_cfg("wi67-t03-leader", dir.clone()))
+            .await
+            .unwrap();
+        let gp_restarted = rt2.global_pause_state();
+        assert!(gp_restarted.global_paused);
+        assert!(gp_restarted.resuming);
+        assert_eq!(gp_restarted.prior_project_paused.get("proj-1"), Some(&false));
+        assert_eq!(gp_restarted.prior_project_paused.get("proj-2"), Some(&false));
+        assert_eq!(gp_restarted.prior_project_paused.get("proj-3"), Some(&true));
+        assert!(rt2.workers().is_globally_paused());
+
+        // Capture wakes on retry.
+        let (wake_tx2, mut wake_rx2) = mpsc::unbounded_channel();
+        rt2.replace_floor_tx_for_test(wake_tx2);
+
+        // Retry resume_all without fault -> completes cleanly!
+        let resume_res = rt2.resume_all().await.unwrap();
+        assert!(resume_res.changed);
+        assert!(!resume_res.state.global_paused);
+        assert!(!resume_res.state.resuming);
+        assert!(!rt2.is_globally_paused());
+        assert!(!rt2.workers().is_globally_paused());
+        assert_eq!(resume_res.projects_resumed, 2);
+        assert_eq!(resume_res.projects_kept_paused, 1);
+        assert_eq!(resume_res.projects_woken, 2);
+
+        // Exact original per-project pause flags restored.
+        assert!(!rt2.registry().get_project(&p1).await.unwrap().unwrap().properties.builder_paused);
+        assert!(!rt2.registry().get_project(&p2).await.unwrap().unwrap().properties.builder_paused);
+        assert!(rt2.registry().get_project(&p3).await.unwrap().unwrap().properties.builder_paused);
+
+        // Exactly 2 wakes (proj-1 and proj-2), zero duplicates.
+        let mut woken_ids = Vec::new();
+        while let Ok(trigger) = wake_rx2.try_recv() {
+            if let ProjectFloorTrigger::OutsideStackChanged { project_id, .. } = trigger {
+                woken_ids.push(project_id.to_string());
+            }
+        }
+        woken_ids.sort();
+        assert_eq!(woken_ids, vec!["proj-1".to_string(), "proj-2".to_string()]);
+
+        // Subsequent retry is a clean no-op with zero extra wakes.
+        let noop = rt2.resume_all().await.unwrap();
+        assert!(!noop.changed);
+        assert!(wake_rx2.try_recv().is_err());
+
+        rt2.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wi67_t09_replicated_global_pause_is_atomic_and_corrupt_startup_blocks_promotion() {
+        let dir_follower = std::env::temp_dir().join(format!(
+            "anvil-wi67-t09-follower-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let dir_corrupt = std::env::temp_dir().join(format!(
+            "anvil-wi67-t09-corrupt-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir_follower).unwrap();
+        std::fs::create_dir_all(&dir_corrupt).unwrap();
+
+        // Part A: Follower replicated event admission rolls back atomically on pause metadata write failure.
+        let follower = AnvilRuntime::start(AnvilRuntimeConfig {
+            data_dir: Some(dir_follower.clone()),
+            node_id: Some("node-t09-follower".to_string()),
+            static_peers: vec!["http://127.0.0.1:19999".to_string()],
+            enable_live_llm: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(!follower.leadership().is_leader());
+        assert_eq!(follower.head_cursor().seq, 0);
+        assert!(!follower.is_globally_paused());
+
+        let paused_state = GlobalPauseStateDto {
+            global_paused: true,
+            paused_at: Some(Utc::now()),
+            reason: Some("cluster drain".to_string()),
+            paused_by: Some("leader".to_string()),
+            prior_project_paused: BTreeMap::from([("p1".to_string(), false)]),
+            resuming: false,
+            resume_restored_projects: Vec::new(),
+        };
+        let gp_env = DaemonEventEnvelope {
+            cursor: EventCursor::new(2, 1),
+            origin_node: NodeId::new("node-t09-leader"),
+            timestamp: Utc::now(),
+            topic: anvil_protocol::SubscriptionTopic::Cluster,
+            destination: None,
+            event: DaemonEvent::GlobalPauseChanged {
+                state: paused_state.clone(),
+            },
+        };
+
+        // Inject failure in cluster_meta projection inside the event-admission transaction.
+        follower.store().set_test_fail_global_pause_meta_write(true);
+        let err = follower
+            .apply_replicated_event(gp_env.clone())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("injected global pause metadata"));
+
+        // Cursor MUST NOT advance, event log MUST NOT contain seq=1, and in-memory pause MUST stay unchanged.
+        assert_eq!(
+            follower.head_cursor().seq,
+            0,
+            "failed pause metadata persistence must roll back daemon_events cursor"
+        );
+        assert_eq!(follower.store().count_events().unwrap(), 0);
+        assert!(!follower.is_globally_paused());
+        assert!(!follower.workers().is_globally_paused());
+        assert!(follower.store().get_meta(META_GLOBAL_PAUSE_STATE).unwrap().is_none());
+
+        // Clear fault and replay -> commits event + metadata atomically and updates cache.
+        follower.store().set_test_fail_global_pause_meta_write(false);
+        assert!(follower.apply_replicated_event(gp_env).await.unwrap());
+        assert_eq!(follower.head_cursor().seq, 1);
+        assert!(follower.is_globally_paused());
+        assert!(follower.workers().is_globally_paused());
+        let raw_meta = follower
+            .store()
+            .get_meta(META_GLOBAL_PAUSE_STATE)
+            .unwrap()
+            .expect("global pause metadata persisted atomically");
+        let parsed_meta: GlobalPauseStateDto = serde_json::from_str(&raw_meta).unwrap();
+        assert_eq!(parsed_meta.reason.as_deref(), Some("cluster drain"));
+        follower.shutdown().await;
+
+        // Part B: Corrupt startup metadata fails closed into Global Pause and refuses writable promotion.
+        {
+            let store = DaemonStore::open(dir_corrupt.join("daemon.db")).unwrap();
+            store
+                .set_meta(META_GLOBAL_PAUSE_STATE, "{corrupt-global-pause-json")
+                .unwrap();
+        }
+        let corrupt_rt = AnvilRuntime::start(AnvilRuntimeConfig {
+            data_dir: Some(dir_corrupt.clone()),
+            node_id: Some("node-t09-corrupt".to_string()),
+            static_peers: vec!["http://127.0.0.1:19998".to_string()],
+            enable_live_llm: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(
+            corrupt_rt.is_globally_paused(),
+            "corrupt startup metadata MUST fail closed into paused state"
+        );
+        assert!(corrupt_rt.workers().is_globally_paused());
+        assert!(corrupt_rt.leadership().unresolved_global_pause_error().is_some());
+        assert!(
+            !corrupt_rt.leadership().is_writable_leader(),
+            "node with corrupt global pause metadata must not be writable leader"
+        );
+        assert!(
+            !corrupt_rt
+                .leadership()
+                .election_timeout_elapsed(std::time::Duration::ZERO),
+            "node with corrupt global pause metadata must refuse starting elections"
+        );
+        let vote_req = corrupt_rt.leadership().begin_election(corrupt_rt.head_cursor());
+        assert_eq!(
+            corrupt_rt.leadership().complete_election(vote_req.term, 2, 1, vote_req.term),
+            None,
+            "node with corrupt global pause metadata must refuse leader promotion"
+        );
+
+        // Authoritative replicated GlobalPauseChanged recovers and clears the unresolved block.
+        let recovery_env = DaemonEventEnvelope {
+            cursor: EventCursor::new(vote_req.term + 1, 1),
+            origin_node: NodeId::new("node-t09-leader"),
+            timestamp: Utc::now(),
+            topic: anvil_protocol::SubscriptionTopic::Cluster,
+            destination: None,
+            event: DaemonEvent::GlobalPauseChanged {
+                state: GlobalPauseStateDto::default(),
+            },
+        };
+        assert!(corrupt_rt.apply_replicated_event(recovery_env).await.unwrap());
+        assert!(!corrupt_rt.is_globally_paused());
+        assert!(!corrupt_rt.workers().is_globally_paused());
+        assert!(corrupt_rt.leadership().unresolved_global_pause_error().is_none());
+
+        corrupt_rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir_follower);
+        let _ = std::fs::remove_dir_all(&dir_corrupt);
+    }
+
+    #[tokio::test]
+    async fn quota_drain_overrides_midweek_conserve_stages_without_global_goal_and_reconciles_early_reset() {
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-quota-drain-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let rt = AnvilRuntime::start(AnvilRuntimeConfig {
+            data_dir: Some(dir.clone()),
+            node_id: Some("node-drain-test".to_string()),
+            node_label: Some("drain-test".to_string()),
+            enable_live_llm: false,
+            ..AnvilRuntimeConfig::default()
+        })
+        .await
+        .expect("persistent runtime");
+        rt.registry()
+            .register_project(Project::new("world-economy", "World Economy"))
+            .await
+            .expect("register project");
+
+        let now = Utc::now();
+        let make_codex_snap = |weekly_rem: f64, burst_rem: f64, api_reset_hours: u64| {
+            SubscriptionQuotasSnapshot {
+                fetched_at: now.to_rfc3339(),
+                cached: false,
+                subscriptions: vec![anvil_protocol::SubscriptionQuotaDto {
+                    provider: "openai-codex".into(),
+                    display_name: "OpenAI Codex".into(),
+                    harnesses: vec!["codex".into()],
+                    plan: Some("pro".into()),
+                    account: Some("test@example.com".into()),
+                    source_node: "drain-test".into(),
+                    status: "ok".into(),
+                    windows: vec![
+                        anvil_protocol::QuotaWindowDto {
+                            id: "codex-primary-5h".into(),
+                            label: "5-Hour Limit".into(),
+                            window: "5h".into(),
+                            remaining_percent: burst_rem,
+                            used_percent: 100.0 - burst_rem,
+                            metered: true,
+                            resets_at: Some((now + chrono::Duration::hours(4)).to_rfc3339()),
+                            reset_after_secs: Some(4 * 3600),
+                            limit_dollars: None,
+                            used_dollars: None,
+                            remaining_dollars: None,
+                            note: None,
+                        },
+                        anvil_protocol::QuotaWindowDto {
+                            id: "codex-secondary-weekly".into(),
+                            label: "7-Day Limit".into(),
+                            window: "weekly".into(),
+                            remaining_percent: weekly_rem,
+                            used_percent: 100.0 - weekly_rem,
+                            metered: true,
+                            resets_at: Some(
+                                (now + chrono::Duration::hours(api_reset_hours as i64))
+                                    .to_rfc3339(),
+                            ),
+                            reset_after_secs: Some(api_reset_hours * 3600),
+                            limit_dollars: None,
+                            used_dollars: None,
+                            remaining_dollars: None,
+                            note: None,
+                        },
+                    ],
+                    credits_balance: None,
+                    model_availability: BTreeMap::new(),
+                    pool_note: None,
+                    error: None,
+                    fetched_at: now.to_rfc3339(),
+                }],
+            }
+        };
+
+        // Mid-week Codex at 30% with 5 days (120h) left normally panics into `conserve`.
+        let midweek_snap = make_codex_snap(30.0, 80.0, 120);
+        let baseline = rt.daily_usage_analytics(7, Some(&midweek_snap)).await;
+        let base_codex = baseline
+            .pace_insights
+            .iter()
+            .find(|p| p.provider == "openai-codex" && p.window_id == "codex-secondary-weekly")
+            .expect("baseline codex insight");
+        assert_eq!(base_codex.recommended_intensity, "conserve");
+        assert_eq!(base_codex.active_drain_id, None);
+
+        // Ingest an incoming reset notice 2h from now -> immediately activates Drain Campaign,
+        // overrides `conserve` into `drain_active` / `maximum`, drops floor to 2%, and boosts slots.
+        let drain = rt
+            .ingest_quota_reset_notice(QuotaResetNoticeIngestRequestDto {
+                notice_text: Some("Codex resets in 2h".into()),
+                focus_directive: Some("Run deep live QA and backend reliability audits".into()),
+                target_projects: vec!["world-economy".into()],
+                source: Some(QuotaDrainSource::ExternalWatcher),
+                source_label: Some("telegram:@codex_alerts".into()),
+                ..Default::default()
+            })
+            .await
+            .expect("ingest reset notice");
+        assert_eq!(drain.provider, "openai-codex");
+        assert_eq!(drain.status, QuotaDrainStatus::Active);
+        assert_eq!(drain.mode, QuotaDrainMode::Directed);
+
+        // Idempotent watcher retry with same dedupe window updates in place instead of duplicating.
+        let dup = rt
+            .ingest_quota_reset_notice(QuotaResetNoticeIngestRequestDto {
+                notice_text: Some("Codex resets in 2h".into()),
+                source: Some(QuotaDrainSource::ExternalWatcher),
+                dedupe_key: drain.dedupe_key.clone(),
+                ..Default::default()
+            })
+            .await
+            .expect("deduped ingest");
+        assert_eq!(dup.id, drain.id);
+        assert_eq!(rt.list_quota_drains().len(), 1);
+
+        let drained_analytics = rt.daily_usage_analytics(7, Some(&midweek_snap)).await;
+        let drained_codex = drained_analytics
+            .pace_insights
+            .iter()
+            .find(|p| p.provider == "openai-codex" && p.window_id == "codex-secondary-weekly")
+            .expect("drained codex insight");
+        assert_eq!(drained_codex.urgency_band, "drain_active");
+        assert_eq!(drained_codex.recommended_intensity, "maximum");
+        assert_eq!(drained_codex.active_drain_id.as_deref(), Some(drain.id.as_str()));
+        assert!((drained_codex.effective_reserve_floor_percent - 2.0).abs() < 0.05);
+        assert!(drained_codex.reset_after_secs.unwrap_or(u64::MAX) <= 2 * 3600 + 5);
+
+        let cfg = rt.goal_director_config();
+        assert!(rt.effective_max_concurrent_goal_runs(&drained_analytics, &cfg) >= 5);
+        assert!(rt.adaptive_next_evaluation_delay_secs(&drained_analytics, &cfg) <= 60);
+
+        // Stage a drain-backed dispatch with ZERO Global Goals configured: must succeed immediately
+        // without veto wait, use synthetic `drain:<id>` goal_id, and increment `dispatches_staged`.
+        let staged = rt
+            .stage_quota_dispatch_with_drain(
+                None,
+                "world-economy".into(),
+                "Deep reliability review".into(),
+                "Audit backend error handling and edge cases.".into(),
+                "openai-codex".into(),
+                Some("codex-secondary-weekly".into()),
+                "codex".into(),
+                Some("gpt-6.3-astra:xhigh".into()),
+                "Draining Codex before reset.".into(),
+                None,
+                QuotaDispatchMode::PmReviewBrief,
+                None,
+                Some(QuotaEntropyPosture::Liberal),
+                Some(drain.id.clone()),
+            )
+            .await
+            .expect("stage drain-backed dispatch");
+        assert_eq!(staged.goal_id, format!("drain:{}", drain.id));
+        assert_eq!(staged.drain_campaign_id.as_deref(), Some(drain.id.as_str()));
+        assert_eq!(staged.status, GoalDispatchStatus::Dispatched);
+        let refreshed = rt.get_quota_drain(&drain.id).expect("drain exists");
+        assert_eq!(refreshed.dispatches_staged, 1);
+
+        // Reconcile records live % (30%), then detects an early provider reset jump (30% -> 100%)
+        // and immediately stops the drain so post-reset quota is protected!
+        let none_done = rt.reconcile_quota_drains(Some(&midweek_snap)).await;
+        assert!(none_done.is_empty());
+        assert_eq!(
+            rt.get_quota_drain(&drain.id).unwrap().last_remaining_percent,
+            Some(30.0)
+        );
+        let reset_snap = make_codex_snap(100.0, 100.0, 168);
+        let done = rt.reconcile_quota_drains(Some(&reset_snap)).await;
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].status, QuotaDrainStatus::Completed);
+        assert!(
+            done[0]
+                .resolution_note
+                .as_deref()
+                .unwrap_or("")
+                .contains("reset detected early")
+        );
+
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

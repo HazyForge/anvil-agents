@@ -444,6 +444,11 @@ pub fn build_router_with_static_dir(bridge: LiveBridge, static_dir: Option<PathB
         .route("/api/goals/sweep", post(trigger_goal_director_sweep_api))
         .route("/api/goals/dispatches/veto", post(veto_goal_dispatch_api))
         .route("/api/goals/dispatches/run-now", post(execute_goal_dispatch_now_api))
+        .route("/api/quotas/drains", get(list_quota_drains_api))
+        .route("/api/quotas/drains/upsert", post(upsert_quota_drain_api))
+        .route("/api/quotas/drains/ingest", post(ingest_quota_reset_notice_api))
+        .route("/api/quotas/drains/cancel", post(cancel_quota_drain_api))
+        .route("/api/quotas/drains/delete", post(delete_quota_drain_api))
         .route("/api/usage/daily", get(get_daily_usage_api))
         .route("/api/projects/fs-tree", get(project_fs_tree))
         .route("/api/projects/file-diff", get(project_file_diff))
@@ -3271,6 +3276,83 @@ async fn trigger_goal_director_sweep_api(
         Ok(result) => (StatusCode::OK, Json(json!({ "ok": true, "result": result }))),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
+async fn list_quota_drains_api(State(bridge): State<LiveBridge>) -> impl IntoResponse {
+    match bridge.list_quota_drains().await {
+        Ok(drains) => (StatusCode::OK, Json(json!({ "ok": true, "drains": drains }))),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
+async fn upsert_quota_drain_api(
+    State(bridge): State<LiveBridge>,
+    Json(drain): Json<anvil_protocol::QuotaDrainCampaignDto>,
+) -> impl IntoResponse {
+    match bridge.upsert_quota_drain(drain).await {
+        Ok(saved) => (StatusCode::OK, Json(json!({ "ok": true, "drain": saved }))),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
+async fn ingest_quota_reset_notice_api(
+    State(bridge): State<LiveBridge>,
+    Json(request): Json<anvil_protocol::QuotaResetNoticeIngestRequestDto>,
+) -> impl IntoResponse {
+    match bridge.ingest_quota_reset_notice(request).await {
+        Ok(saved) => (StatusCode::OK, Json(json!({ "ok": true, "drain": saved }))),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CancelDrainReqBody {
+    drain_id: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn cancel_quota_drain_api(
+    State(bridge): State<LiveBridge>,
+    Json(body): Json<CancelDrainReqBody>,
+) -> impl IntoResponse {
+    match bridge.cancel_quota_drain(body.drain_id, body.reason).await {
+        Ok(saved) => (StatusCode::OK, Json(json!({ "ok": true, "drain": saved }))),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct DeleteDrainReqBody {
+    drain_id: String,
+}
+
+async fn delete_quota_drain_api(
+    State(bridge): State<LiveBridge>,
+    Json(body): Json<DeleteDrainReqBody>,
+) -> impl IntoResponse {
+    match bridge.delete_quota_drain(body.drain_id).await {
+        Ok(message) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "message": message })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": err })),
         ),
     }

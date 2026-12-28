@@ -58,7 +58,7 @@ pub fn normalize_subscription_quota_pool(raw: &str) -> Option<&'static str> {
         | "pi-external"
         | "pi" => Some("google-ai-ultra-external"),
         "antigravity-3p" | "agy-3p" | "antigravity3p" | "agy3p" => Some("antigravity-3p"),
-        "openai-codex" | "codex" | "openai" => Some("openai-codex"),
+        "openai-codex" | "codex" | "openai" | "chatgpt" | "chatgpt-codex" => Some("openai-codex"),
         "anthropic-claude" | "claude" | "claude-cli" | "anthropic" => Some("anthropic-claude"),
         _ => None,
     }

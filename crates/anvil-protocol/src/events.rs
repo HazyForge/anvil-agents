@@ -11,7 +11,10 @@ use crate::chat::{
     ReplyContextDto,
 };
 use crate::cursor::{ClientSurface, EventCursor, SubscriptionTopic};
-use crate::goals::{GlobalGoalDto, GoalDirectorConfigDto, GoalDispatchDto, ModelExpertiseKbDto};
+use crate::goals::{
+    GlobalGoalDto, GoalDirectorConfigDto, GoalDispatchDto, ModelExpertiseKbDto,
+    QuotaDrainCampaignDto,
+};
 use crate::node::{
     ClusterHealthState, NodeId, NodeRole, PeerInfo, ReconciliationSummaryDto,
 };
@@ -711,6 +714,12 @@ pub enum DaemonEvent {
     GoalDispatchUpdated {
         dispatch: GoalDispatchDto,
     },
+    QuotaDrainUpdated {
+        drain: QuotaDrainCampaignDto,
+    },
+    QuotaDrainDeleted {
+        drain_id: String,
+    },
     GoalDirectorRunStatus {
         run_id: String,
         status: String,
@@ -798,6 +807,8 @@ impl DaemonEvent {
             | Self::GoalDirectorConfigUpdated { .. }
             | Self::ModelExpertiseKbUpdated { .. }
             | Self::GoalDispatchUpdated { .. }
+            | Self::QuotaDrainUpdated { .. }
+            | Self::QuotaDrainDeleted { .. }
             | Self::GoalDirectorRunStatus { .. }
             | Self::SpecialistReportHandoffUpdated { .. }
             | Self::ExecutionCheckpointUpdated { .. }
@@ -884,6 +895,8 @@ impl DaemonEvent {
             | Self::GoalDirectorConfigUpdated { .. }
             | Self::ModelExpertiseKbUpdated { .. }
             | Self::GoalDispatchUpdated { .. }
+            | Self::QuotaDrainUpdated { .. }
+            | Self::QuotaDrainDeleted { .. }
             | Self::SpecialistReportHandoffUpdated { .. }
             | Self::ExecutionCheckpointUpdated { .. }
             | Self::InterventionUpdated { .. }

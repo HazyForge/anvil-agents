@@ -1536,6 +1536,81 @@ impl DaemonClient {
         .await
     }
 
+    pub async fn list_quota_drains(&self) -> Result<Vec<anvil_protocol::QuotaDrainCampaignDto>, String> {
+        self.call_expect(
+            ClientRequest::ListQuotaDrains,
+            None,
+            "list quota drains",
+            true,
+            |p| match p {
+                ClientResponsePayload::QuotaDrains { drains } => Ok(drains),
+                other => Err(other),
+            },
+        )
+        .await
+    }
+
+    pub async fn upsert_quota_drain(
+        &self,
+        drain: anvil_protocol::QuotaDrainCampaignDto,
+    ) -> Result<anvil_protocol::QuotaDrainCampaignDto, String> {
+        self.call_expect(
+            ClientRequest::UpsertQuotaDrain { drain },
+            None,
+            "upsert quota drain",
+            true,
+            |p| match p {
+                ClientResponsePayload::QuotaDrain { drain: saved } => Ok(saved),
+                other => Err(other),
+            },
+        )
+        .await
+    }
+
+    pub async fn ingest_quota_reset_notice(
+        &self,
+        request: anvil_protocol::QuotaResetNoticeIngestRequestDto,
+    ) -> Result<anvil_protocol::QuotaDrainCampaignDto, String> {
+        self.call_expect(
+            ClientRequest::IngestQuotaResetNotice { request },
+            None,
+            "ingest quota reset notice",
+            true,
+            |p| match p {
+                ClientResponsePayload::QuotaDrain { drain: saved } => Ok(saved),
+                other => Err(other),
+            },
+        )
+        .await
+    }
+
+    pub async fn cancel_quota_drain(
+        &self,
+        drain_id: String,
+        reason: Option<String>,
+    ) -> Result<anvil_protocol::QuotaDrainCampaignDto, String> {
+        self.call_expect(
+            ClientRequest::CancelQuotaDrain { drain_id, reason },
+            None,
+            "cancel quota drain",
+            true,
+            |p| match p {
+                ClientResponsePayload::QuotaDrain { drain: saved } => Ok(saved),
+                other => Err(other),
+            },
+        )
+        .await
+    }
+
+    pub async fn delete_quota_drain(&self, drain_id: String) -> Result<String, String> {
+        self.call_ack(
+            ClientRequest::DeleteQuotaDrain { drain_id },
+            "delete quota drain",
+            true,
+        )
+        .await
+    }
+
     pub async fn trigger_goal_director_sweep(
         &self,
         reason: Option<String>,

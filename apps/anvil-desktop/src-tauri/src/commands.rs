@@ -9,7 +9,7 @@ use anvil_protocol::{
     ContextCompositionReportDto, DiscoveredMeshPeer, GlobalGoalDto, GoalDirectorConfigDto,
     GoalDispatchDto, InterAgentMessageDto, InterAgentRouteRequestDto, InterventionActionDto,
     PeerFsDiffResponse, PeerFsTreeResponse,
-    QuestionAnswerDto, ReconciliationStrategy, ReplyContextDto,
+    QuestionAnswerDto, QuotaResetNoticeIngestRequestDto, ReconciliationStrategy, ReplyContextDto,
     ResolveProductSpecChangeRequestDto, StageProductSpecChangeRequestDto, StartHarnessLoginRequest,
     SystemPromptCatalogDto,
     WorkspaceSyncResolution,
@@ -458,6 +458,34 @@ pub async fn trigger_goal_director_sweep(
     engine
         .trigger_goal_director_sweep(&app, reason, force.unwrap_or(false))
         .await
+}
+
+#[tauri::command]
+pub async fn ingest_quota_reset_notice(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+    request: QuotaResetNoticeIngestRequestDto,
+) -> Result<DesktopSnapshot, String> {
+    engine.ingest_quota_reset_notice(&app, request).await
+}
+
+#[tauri::command]
+pub async fn cancel_quota_drain(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+    drain_id: String,
+    reason: Option<String>,
+) -> Result<DesktopSnapshot, String> {
+    engine.cancel_quota_drain(&app, drain_id, reason).await
+}
+
+#[tauri::command]
+pub async fn delete_quota_drain(
+    app: AppHandle,
+    engine: State<'_, Arc<DesktopEngine>>,
+    drain_id: String,
+) -> Result<DesktopSnapshot, String> {
+    engine.delete_quota_drain(&app, drain_id).await
 }
 
 #[tauri::command]

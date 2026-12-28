@@ -481,6 +481,9 @@ pub struct GoalDispatchDto {
     /// to the Quota Strategist (see [`GoalDispatchDto::effective_origin`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<GoalDispatchOrigin>,
+    /// Optional ID of the active [`QuotaDrainCampaignDto`] that motivated this dispatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain_campaign_id: Option<String>,
 }
 
 impl GoalDispatchDto {
@@ -1190,6 +1193,15 @@ pub struct ProviderPaceInsightDto {
     /// Closed-loop throttle recommendation (`"brake"`, `"throttle"`, `"idle"`, `"light"`, `"moderate"`, `"heavy"`, `"maximum"`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub recommended_intensity: String,
+    /// Active Quota Drain Campaign ID overriding this provider's effective reset deadline & floor (if any).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_drain_id: Option<String>,
+    /// Effective reset timestamp imposed by the active Quota Drain Campaign (if any).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_drain_reset_at: Option<DateTime<Utc>>,
+    /// Short title of the active Quota Drain Campaign (if any).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_drain_title: Option<String>,
 }
 
 impl ProviderPaceInsightDto {
@@ -2248,6 +2260,746 @@ pub fn default_model_expertise_kb(now: DateTime<Utc>) -> ModelExpertiseKbDto {
     }
 }
 
+/// How an incoming-reset Quota Drain Campaign was registered.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaDrainSource {
+    #[default]
+    OperatorChat,
+    OperatorUi,
+    OperatorCli,
+    ExternalWatcher,
+    ApiIngest,
+}
+
+impl QuotaDrainSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OperatorChat => "operator_chat",
+            Self::OperatorUi => "operator_ui",
+            Self::OperatorCli => "operator_cli",
+            Self::ExternalWatcher => "external_watcher",
+            Self::ApiIngest => "api_ingest",
+        }
+    }
+
+    pub fn parse_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "operator_chat" | "chat" => Some(Self::OperatorChat),
+            "operator_ui" | "ui" | "studio" | "desktop" => Some(Self::OperatorUi),
+            "operator_cli" | "cli" => Some(Self::OperatorCli),
+            "external_watcher" | "watcher" | "telegram" | "feed" => Some(Self::ExternalWatcher),
+            "api_ingest" | "api" | "ingest" | "webhook" => Some(Self::ApiIngest),
+            _ => None,
+        }
+    }
+}
+
+/// Lifecycle state of a Quota Drain Campaign.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaDrainStatus {
+    /// Armed and actively draining quota via Quota Strategist dispatches until `reset_at`
+    /// (or target floor / early provider reset / operator cancellation).
+    #[default]
+    Active,
+    /// Automatically finished when `reset_at` arrived, provider reset early, or target floor reached.
+    Completed,
+    /// Explicitly stopped by the operator or Quota Strategist.
+    Cancelled,
+}
+
+impl QuotaDrainStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Completed => "completed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Active)
+    }
+}
+
+/// How an active Quota Drain Campaign chooses work to burn usage on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaDrainMode {
+    /// Go hard on prioritized work across eligible projects ("things that need to get done":
+    /// focus-ranked projects, pending reviews/QA/specialists, active Global Goals).
+    #[default]
+    Priorities,
+    /// Direct the burn specifically toward named projects, goals, agent profiles, and/or
+    /// an explicit `focus_directive` objective.
+    Directed,
+}
+
+impl QuotaDrainMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Priorities => "priorities",
+            Self::Directed => "directed",
+        }
+    }
+
+    pub fn parse_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "priorities" | "priority" | "general" | "backlog" | "default" | "all" => {
+                Some(Self::Priorities)
+            }
+            "directed" | "specific" | "focused" | "targeted" | "custom" => Some(Self::Directed),
+            _ => None,
+        }
+    }
+}
+
+fn default_drain_target_floor_percent() -> f64 {
+    2.0
+}
+
+fn default_drain_burst_floor_percent() -> f64 {
+    5.0
+}
+
+fn default_drain_max_concurrent() -> u32 {
+    5
+}
+
+/// Durable incoming-reset Quota Drain Campaign.
+///
+/// Overrides a provider pool's effective reset deadline (`min(api_reset_at, reset_at)`), drops
+/// the pool's reserve floor to `target_floor_percent`, ramps Quota Strategist dispatch concurrency
+/// & refill speed immediately, and steers `pm_review_brief` / `qa_pass` / `specialist_run`
+/// dispatches without mutating project coding builder assignments.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuotaDrainCampaignDto {
+    #[serde(default)]
+    pub id: String,
+    /// Canonical subscription quota pool (`openai-codex`, `anthropic-claude`, `google-ai-ultra`,
+    /// `antigravity-3p`, `google-ai-ultra-external`).
+    pub provider: String,
+    /// Known incoming reset timestamp (UTC).
+    pub reset_at: DateTime<Utc>,
+    #[serde(default)]
+    pub status: QuotaDrainStatus,
+    #[serde(default)]
+    pub mode: QuotaDrainMode,
+    /// Short human-readable title (auto-generated if omitted).
+    #[serde(default)]
+    pub title: String,
+    /// Optional free-form directive steering what to burn quota on.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub focus_directive: String,
+    /// Optional target project IDs (empty or `["*"]` means all eligible non-paused projects).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_projects: Vec<String>,
+    /// Optional excluded project IDs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_projects: Vec<String>,
+    /// Optional Global Goal IDs prioritized during this drain.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_goal_ids: Vec<String>,
+    /// Optional preferred Agent Hall profile IDs (e.g. `human-trier`, `world-economy-web-research`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_agent_profiles: Vec<String>,
+    /// Optional allowed dispatch modes (`pm_review_brief`, `qa_pass`, `specialist_run`).
+    /// Empty means all modes are eligible.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dispatch_modes: Vec<QuotaDispatchMode>,
+    /// Target remaining % floor to drain down to (0.0..=50.0, default 2.0%).
+    #[serde(default = "default_drain_target_floor_percent")]
+    pub target_floor_percent: f64,
+    /// Short-window (5h) burst guard floor during this drain (0.0..=50.0, default 5.0%;
+    /// `0.0` allows draining straight through the 5h window into a full reset).
+    #[serde(default = "default_drain_burst_floor_percent")]
+    pub burst_floor_percent: f64,
+    /// Target parallel Quota Strategist dispatch slots while active (1..=6, default 5).
+    #[serde(default = "default_drain_max_concurrent")]
+    pub max_concurrent_runs: u32,
+    /// Whether this drain may dispatch onto projects with active/queued work (default: true).
+    #[serde(default = "default_true")]
+    pub allow_busy_projects: bool,
+    /// How this drain was registered.
+    #[serde(default)]
+    pub source: QuotaDrainSource,
+    /// Optional provenance label (e.g. `"chat"`, `"studio"`, `"telegram:@codex_alerts"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_label: Option<String>,
+    /// Optional idempotency / deduplication key for future watchers & webhook forwarders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedupe_key: Option<String>,
+    /// Optional raw announcement text captured at ingest time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_notice: Option<String>,
+    /// Remaining % observed when the drain started (if metered).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_remaining_percent: Option<f64>,
+    /// Latest remaining % observed while active (if metered).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_remaining_percent: Option<f64>,
+    /// Count of Quota Strategist dispatches staged for this drain campaign.
+    #[serde(default)]
+    pub dispatches_staged: u64,
+    /// Completion or cancellation reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_note: Option<String>,
+    #[serde(default = "Utc::now")]
+    pub created_at: DateTime<Utc>,
+    #[serde(default = "Utc::now")]
+    pub updated_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<DateTime<Utc>>,
+}
+
+impl QuotaDrainCampaignDto {
+    pub fn clamped(mut self) -> Self {
+        let canonical_pool = crate::normalize_subscription_quota_pool(&self.provider)
+            .map(str::to_string)
+            .unwrap_or_else(|| self.provider.trim().to_ascii_lowercase());
+        self.provider = canonical_pool;
+        self.target_floor_percent = if self.target_floor_percent.is_finite() {
+            (self.target_floor_percent.clamp(0.0, 50.0) * 10.0).round() / 10.0
+        } else {
+            default_drain_target_floor_percent()
+        };
+        self.burst_floor_percent = if self.burst_floor_percent.is_finite() {
+            (self.burst_floor_percent.clamp(0.0, 50.0) * 10.0).round() / 10.0
+        } else {
+            default_drain_burst_floor_percent()
+        };
+        self.max_concurrent_runs = self.max_concurrent_runs.clamp(1, 6);
+        self.title = self.title.trim().chars().take(140).collect();
+        self.focus_directive = self.focus_directive.trim().chars().take(1600).collect();
+        self.target_projects = self
+            .target_projects
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        self.excluded_projects = self
+            .excluded_projects
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        self.target_goal_ids = self
+            .target_goal_ids
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        self.target_agent_profiles = self
+            .target_agent_profiles
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        self.source_label = self
+            .source_label
+            .map(|s| s.trim().chars().take(120).collect::<String>())
+            .filter(|s| !s.is_empty());
+        self.dedupe_key = self
+            .dedupe_key
+            .map(|s| s.trim().chars().take(160).collect::<String>())
+            .filter(|s| !s.is_empty());
+        self.raw_notice = self
+            .raw_notice
+            .map(|s| s.trim().chars().take(1000).collect::<String>())
+            .filter(|s| !s.is_empty());
+        if self.mode == QuotaDrainMode::Priorities
+            && (!self.focus_directive.is_empty()
+                || (!self.target_projects.is_empty()
+                    && !self.target_projects.iter().any(|p| p == "*"))
+                || !self.target_agent_profiles.is_empty())
+        {
+            self.mode = QuotaDrainMode::Directed;
+        }
+        if self.title.is_empty() {
+            let short_pool = match self.provider.as_str() {
+                "openai-codex" => "Codex",
+                "anthropic-claude" => "Claude",
+                "google-ai-ultra" => "Gemini Ultra",
+                "antigravity-3p" => "Antigravity 3P",
+                "google-ai-ultra-external" => "Google External",
+                other => other,
+            };
+            self.title = format!(
+                "{short_pool} Reset Drain ({})",
+                self.reset_at.format("%b %d %H:%M UTC")
+            );
+        }
+        self
+    }
+
+    pub fn is_active_at(&self, now: DateTime<Utc>) -> bool {
+        self.status == QuotaDrainStatus::Active && self.reset_at > now
+    }
+
+    pub fn seconds_remaining_at(&self, now: DateTime<Utc>) -> u64 {
+        self.reset_at
+            .signed_duration_since(now)
+            .num_seconds()
+            .max(0) as u64
+    }
+
+    pub fn applies_to_project(&self, project_id: &str) -> bool {
+        if self
+            .excluded_projects
+            .iter()
+            .any(|p| p.trim().eq_ignore_ascii_case(project_id))
+        {
+            return false;
+        }
+        if self.target_projects.is_empty()
+            || self.target_projects.iter().any(|p| p.trim() == "*")
+        {
+            return true;
+        }
+        self.target_projects
+            .iter()
+            .any(|p| p.trim().eq_ignore_ascii_case(project_id))
+    }
+
+    /// Synthetic `goal_id` used when a drain-backed dispatch has no parent Global Goal.
+    pub fn synthetic_goal_id(&self) -> String {
+        format!("drain:{}", self.id)
+    }
+}
+
+/// Watcher- & API-friendly request payload for ingesting an incoming quota reset notice
+/// (accepts either structured fields OR a raw announcement `notice_text` such as a Telegram alert).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct QuotaResetNoticeIngestRequestDto {
+    /// Optional raw announcement text (e.g. `"Codex will reset by Dec 25 21:00 UTC"`).
+    /// Parsed deterministically when `provider` or `reset_at` is omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice_text: Option<String>,
+    /// Optional explicit provider pool or alias (`codex`, `claude`, `google-ai-ultra`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// Optional explicit reset deadline (RFC3339 or human UTC string such as `"Dec 25 21:00 UTC"` or `"in 3h"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<QuotaDrainMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_directive: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_projects: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_projects: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_goal_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_agent_profiles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dispatch_modes: Vec<QuotaDispatchMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_floor_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burst_floor_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_runs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_busy_projects: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<QuotaDrainSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedupe_key: Option<String>,
+}
+
+/// Result of deterministically parsing a human or watcher-forwarded reset announcement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedQuotaResetNotice {
+    pub provider: String,
+    pub reset_at: DateTime<Utc>,
+}
+
+fn parse_month_name(tok: &str) -> Option<u32> {
+    match tok.trim().trim_end_matches('.').to_ascii_lowercase().as_str() {
+        "jan" | "january" => Some(1),
+        "feb" | "february" => Some(2),
+        "mar" | "march" => Some(3),
+        "apr" | "april" => Some(4),
+        "may" => Some(5),
+        "jun" | "june" => Some(6),
+        "jul" | "july" => Some(7),
+        "aug" | "august" => Some(8),
+        "sep" | "sept" | "september" => Some(9),
+        "oct" | "october" => Some(10),
+        "nov" | "november" => Some(11),
+        "dec" | "december" => Some(12),
+        _ => None,
+    }
+}
+
+fn parse_clock_hms(raw: &str) -> Option<(u32, u32, u32)> {
+    let cleaned = raw.trim().trim_end_matches(|c: char| matches!(c, ',' | '.' | ';' | ')'));
+    let lower = cleaned.to_ascii_lowercase();
+    let (base, is_pm, is_am) = if let Some(b) = lower.strip_suffix("pm") {
+        (b.trim(), true, false)
+    } else if let Some(b) = lower.strip_suffix("am") {
+        (b.trim(), false, true)
+    } else {
+        (lower.as_str(), false, false)
+    };
+    let mut parts = base.split(':');
+    let h_raw = parts.next()?.parse::<u32>().ok()?;
+    let m = match parts.next() {
+        Some(ms) => ms.parse::<u32>().ok()?,
+        None if is_am || is_pm => 0,
+        None => return None,
+    };
+    let s = match parts.next() {
+        Some(ss) => ss.parse::<u32>().ok()?,
+        None => 0,
+    };
+    if parts.next().is_some() || m > 59 || s > 59 {
+        return None;
+    }
+    let h = if is_pm {
+        if h_raw == 0 || h_raw > 12 {
+            return None;
+        }
+        if h_raw == 12 { 12 } else { h_raw + 12 }
+    } else if is_am {
+        if h_raw == 0 || h_raw > 12 {
+            return None;
+        }
+        if h_raw == 12 { 0 } else { h_raw }
+    } else {
+        if h_raw > 23 {
+            return None;
+        }
+        h_raw
+    };
+    Some((h, m, s))
+}
+
+fn make_utc_datetime(year: i32, month: u32, day: u32, h: u32, m: u32, s: u32) -> Option<DateTime<Utc>> {
+    let date = chrono::NaiveDate::from_ymd_opt(year, month, day)?;
+    let dt = date.and_hms_opt(h, m, s)?;
+    Some(DateTime::<Utc>::from_naive_utc_and_offset(dt, Utc))
+}
+
+fn resolve_month_day_year(month: u32, day: u32, h: u32, m: u32, s: u32, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    use chrono::Datelike;
+    let cur_year = now.year();
+    let cand = make_utc_datetime(cur_year, month, day, h, m, s)?;
+    // If the month/day already passed by more than 12 hours this year, roll forward to next year
+    // (e.g. announcing "Jan 2 00:00 UTC" on Dec 28).
+    if cand < now - chrono::Duration::hours(12) {
+        make_utc_datetime(cur_year + 1, month, day, h, m, s)
+    } else {
+        Some(cand)
+    }
+}
+
+fn parse_relative_duration_secs(raw: &str) -> Option<i64> {
+    let lower = raw.trim().to_ascii_lowercase();
+    let body = lower.strip_prefix("in ").unwrap_or(&lower).trim();
+    if body.is_empty() {
+        return None;
+    }
+    let mut total_secs: i64 = 0;
+    let mut matched = false;
+    let tokens: Vec<&str> = body.split_whitespace().collect();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = tokens[i].trim_matches(|c: char| matches!(c, ',' | '.' | ';'));
+        if tok.is_empty() || tok == "and" {
+            i += 1;
+            continue;
+        }
+        // Compact form: `2h30m`, `90m`, `3h`, `1d`
+        if tok.chars().next().is_some_and(|c| c.is_ascii_digit())
+            && tok.chars().any(|c| c.is_ascii_alphabetic())
+        {
+            let bytes = tok.as_bytes();
+            let mut pos = 0usize;
+            while pos < bytes.len() {
+                let num_start = pos;
+                while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+                    pos += 1;
+                }
+                if pos == num_start {
+                    break;
+                }
+                let val = tok[num_start..pos].parse::<i64>().ok()?;
+                let unit_start = pos;
+                while pos < bytes.len() && bytes[pos].is_ascii_alphabetic() {
+                    pos += 1;
+                }
+                let unit = &tok[unit_start..pos];
+                let mult = match unit {
+                    "d" | "day" | "days" => 86_400,
+                    "h" | "hr" | "hrs" | "hour" | "hours" => 3600,
+                    "m" | "min" | "mins" | "minute" | "minutes" => 60,
+                    "s" | "sec" | "secs" | "second" | "seconds" => 1,
+                    _ => return None,
+                };
+                total_secs = total_secs.saturating_add(val.saturating_mul(mult));
+                matched = true;
+            }
+            i += 1;
+            continue;
+        }
+        // Spaced form: `3 hours`, `45 mins`, `2 days`
+        if let Ok(val) = tok.parse::<i64>()
+            && i + 1 < tokens.len()
+        {
+            let unit = tokens[i + 1].trim_matches(|c: char| matches!(c, ',' | '.' | ';'));
+            let mult = match unit {
+                "d" | "day" | "days" => 86_400,
+                "h" | "hr" | "hrs" | "hour" | "hours" => 3600,
+                "m" | "min" | "mins" | "minute" | "minutes" => 60,
+                "s" | "sec" | "secs" | "second" | "seconds" => 1,
+                _ => break,
+            };
+            total_secs = total_secs.saturating_add(val.saturating_mul(mult));
+            matched = true;
+            i += 2;
+            continue;
+        }
+        break;
+    }
+    if matched && total_secs > 0 {
+        Some(total_secs)
+    } else {
+        None
+    }
+}
+
+/// Deterministically parse a reset timestamp from RFC3339 or common human/announcement formats:
+/// - RFC3339 (`2026-12-25T21:00:00Z`, `2026-12-25T15:00:00-06:00`)
+/// - ISO date + time (`2026-12-25 21:00 UTC`, `2026-12-25 21:00`)
+/// - Month + Day + Time (`Dec 25 21:00 UTC`, `Dec 25, 2026 at 21:00 UTC`, `December 25th 9pm UTC`)
+/// - Relative (`in 3 hours`, `in 2h30m`, `in 45m`, `today 21:00 UTC`, `tomorrow 00:00 UTC`)
+pub fn parse_reset_timestamp_loose(raw: &str, now: DateTime<Utc>) -> Result<DateTime<Utc>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("reset_at timestamp is required".to_string());
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Ok(dt.with_timezone(&Utc));
+    }
+    if let Ok(epoch) = trimmed.parse::<i64>()
+        && epoch > 1_700_000_000
+        && let Some(dt) = DateTime::<Utc>::from_timestamp(epoch, 0)
+    {
+        return Ok(dt);
+    }
+
+    // Relative duration (`in 2h`, `in 90 minutes`, `3h30m`)
+    if let Some(secs) = parse_relative_duration_secs(trimmed) {
+        return Ok(now + chrono::Duration::seconds(secs));
+    }
+
+    // Strip common filler words and scan tokens cleanly.
+    let norm = trimmed.replace([',', '(', ')'], " ");
+    let tokens: Vec<&str> = norm.split_whitespace().collect();
+
+    // 1. ISO date `YYYY-MM-DD` followed by optional `T`/`at` and clock `HH:MM[:SS]`.
+    for (i, tok) in tokens.iter().enumerate() {
+        let candidate = tok.trim_end_matches(|c: char| matches!(c, ',' | '.'));
+        if let Ok(dt) = DateTime::parse_from_rfc3339(candidate) {
+            return Ok(dt.with_timezone(&Utc));
+        }
+        if candidate.len() == 10
+            && candidate.as_bytes()[4] == b'-'
+            && candidate.as_bytes()[7] == b'-'
+            && let Ok(date) = chrono::NaiveDate::parse_from_str(candidate, "%Y-%m-%d")
+        {
+            let mut time_opt = None;
+            for next in tokens.iter().skip(i + 1).take(3) {
+                let nlow = next.to_ascii_lowercase();
+                if matches!(nlow.as_str(), "at" | "by" | "on" | "around" | "utc" | "gmt" | "z") {
+                    continue;
+                }
+                if let Some(hms) = parse_clock_hms(next) {
+                    time_opt = Some(hms);
+                    break;
+                }
+            }
+            let (h, m, s) = time_opt.unwrap_or((0, 0, 0));
+            if let Some(dt) = date.and_hms_opt(h, m, s) {
+                return Ok(DateTime::<Utc>::from_naive_utc_and_offset(dt, Utc));
+            }
+        }
+    }
+
+    // 2. `today` / `tomorrow` + clock time (UTC)
+    for (i, tok) in tokens.iter().enumerate() {
+        let low = tok.to_ascii_lowercase();
+        if low == "today" || low == "tomorrow" {
+            let base_date = if low == "tomorrow" {
+                (now + chrono::Duration::days(1)).date_naive()
+            } else {
+                now.date_naive()
+            };
+            for next in tokens.iter().skip(i + 1).take(3) {
+                if let Some((h, m, s)) = parse_clock_hms(next)
+                    && let Some(dt) = base_date.and_hms_opt(h, m, s)
+                {
+                    return Ok(DateTime::<Utc>::from_naive_utc_and_offset(dt, Utc));
+                }
+            }
+        }
+    }
+
+    // 3. `Dec 25 [2026] [at] 21:00 [UTC]` or `25 Dec [2026] 21:00 [UTC]`
+    let strip_day = |s: &str| -> Option<u32> {
+        let lower = s.trim().to_ascii_lowercase();
+        let trimmed_ord = lower
+            .trim_end_matches("st")
+            .trim_end_matches("nd")
+            .trim_end_matches("rd")
+            .trim_end_matches("th");
+        let d = trimmed_ord.parse::<u32>().ok()?;
+        (1..=31).contains(&d).then_some(d)
+    };
+    for (i, tok) in tokens.iter().enumerate() {
+        if let Some(month) = parse_month_name(tok) {
+            // Check `Month Day` first, then `Day Month`
+            let (day_opt, scan_start) = if let Some(d) = tokens.get(i + 1).and_then(|s| strip_day(s)) {
+                (Some(d), i + 2)
+            } else if i > 0
+                && let Some(d) = strip_day(tokens[i - 1])
+            {
+                (Some(d), i + 1)
+            } else {
+                (None, i + 1)
+            };
+            if let Some(day) = day_opt {
+                let mut explicit_year: Option<i32> = None;
+                let mut clock_hms: Option<(u32, u32, u32)> = None;
+                for next in tokens.iter().skip(scan_start).take(5) {
+                    let nclean = next.trim_matches(|c: char| matches!(c, ',' | '.' | ';'));
+                    if explicit_year.is_none()
+                        && nclean.len() == 4
+                        && let Ok(yr) = nclean.parse::<i32>()
+                        && (2024..=2100).contains(&yr)
+                    {
+                        explicit_year = Some(yr);
+                        continue;
+                    }
+                    if clock_hms.is_none()
+                        && let Some(hms) = parse_clock_hms(nclean)
+                    {
+                        clock_hms = Some(hms);
+                        continue;
+                    }
+                }
+                let (h, m, s) = clock_hms.unwrap_or((0, 0, 0));
+                let dt_opt = match explicit_year {
+                    Some(yr) => make_utc_datetime(yr, month, day, h, m, s),
+                    None => resolve_month_day_year(month, day, h, m, s, now),
+                };
+                if let Some(dt) = dt_opt {
+                    return Ok(dt);
+                }
+            }
+        }
+    }
+
+    // 4. Bare clock time with UTC (`21:00 UTC` -> today if still ahead, else tomorrow)
+    for (i, tok) in tokens.iter().enumerate() {
+        if let Some((h, m, s)) = parse_clock_hms(tok) {
+            let next_is_tz = tokens
+                .get(i + 1)
+                .is_some_and(|t| matches!(t.to_ascii_lowercase().as_str(), "utc" | "gmt" | "z"));
+            let has_utc_anywhere = tokens
+                .iter()
+                .any(|t| matches!(t.to_ascii_lowercase().as_str(), "utc" | "gmt" | "z"));
+            if next_is_tz || has_utc_anywhere {
+                let today_dt = now
+                    .date_naive()
+                    .and_hms_opt(h, m, s)
+                    .map(|dt| DateTime::<Utc>::from_naive_utc_and_offset(dt, Utc));
+                if let Some(dt) = today_dt {
+                    if dt <= now {
+                        return Ok(dt + chrono::Duration::days(1));
+                    }
+                    return Ok(dt);
+                }
+            }
+        }
+    }
+
+    // 5. Embedded relative phrase inside longer prose (`... resets in 3 hours ...`)
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(idx) = lower.find("in ")
+        && let Some(secs) = parse_relative_duration_secs(&lower[idx..])
+    {
+        return Ok(now + chrono::Duration::seconds(secs));
+    }
+
+    Err(format!(
+        "could not parse reset timestamp `{trimmed}` (use RFC3339 like `2026-12-25T21:00:00Z`, `Dec 25 21:00 UTC`, or `in 3h`)"
+    ))
+}
+
+/// Detect canonical subscription quota pool mentioned in a raw announcement or notice string.
+pub fn detect_provider_in_notice_text(text: &str) -> Option<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("antigravity-3p") || lower.contains("antigravity 3p") || lower.contains("agy-3p")
+    {
+        return Some("antigravity-3p");
+    }
+    if lower.contains("google-ai-ultra-external")
+        || lower.contains("external harness")
+        || lower.contains("pi-external")
+    {
+        return Some("google-ai-ultra-external");
+    }
+    if lower.contains("openai-codex")
+        || lower.contains("codex")
+        || lower.contains("chatgpt")
+        || lower.contains("openai")
+    {
+        return Some("openai-codex");
+    }
+    if lower.contains("anthropic-claude")
+        || lower.contains("claude")
+        || lower.contains("anthropic")
+    {
+        return Some("anthropic-claude");
+    }
+    if lower.contains("google-ai-ultra")
+        || lower.contains("google ai ultra")
+        || lower.contains("antigravity")
+        || lower.contains("gemini")
+    {
+        return Some("google-ai-ultra");
+    }
+    None
+}
+
+/// Deterministically extract `(provider, reset_at)` from a raw incoming reset notice
+/// (e.g. a Telegram alert or operator chat line like `"Codex will reset by Dec 25 21:00 UTC"`).
+pub fn parse_quota_reset_notice_text(
+    text: &str,
+    now: DateTime<Utc>,
+) -> Result<ParsedQuotaResetNotice, String> {
+    let provider = detect_provider_in_notice_text(text).ok_or_else(|| {
+        format!(
+            "could not identify subscription provider in notice (mention one of: {})",
+            crate::CANONICAL_SUBSCRIPTION_QUOTA_POOLS.join(", ")
+        )
+    })?;
+    let reset_at = parse_reset_timestamp_loose(text, now)?;
+    Ok(ParsedQuotaResetNotice {
+        provider: provider.to_string(),
+        reset_at,
+    })
+}
+
 /// Unified overview returned by `GetGoalDirectorOverview` for Studio, Desktop, CLI, and Goal Director.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GoalDirectorOverviewDto {
@@ -2266,6 +3018,9 @@ pub struct GoalDirectorOverviewDto {
     /// Quota Strategist's durable, transparent Model Expertise Knowledge Base.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_expertise_kb: Option<ModelExpertiseKbDto>,
+    /// Active and recent incoming-reset Quota Drain Campaigns.
+    #[serde(default)]
+    pub quota_drains: Vec<QuotaDrainCampaignDto>,
 }
 
 #[cfg(test)]
@@ -2858,5 +3613,77 @@ mod tests {
             "slowed ramp (0.55x) must suppress maximum spike intensity (got {})",
             slowed_vel.recommended_intensity
         );
+    }
+
+    #[test]
+    fn parses_quota_reset_notices_and_clamps_drain_campaigns() {
+        let now = DateTime::parse_from_rfc3339("2026-12-25T18:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let parsed_codex =
+            parse_quota_reset_notice_text("Codex will reset by dec 25 21:00 utc", now)
+                .expect("parse codex dec 25 notice");
+        assert_eq!(parsed_codex.provider, "openai-codex");
+        assert_eq!(parsed_codex.reset_at.to_rfc3339(), "2026-12-25T21:00:00+00:00");
+
+        let parsed_iso = parse_quota_reset_notice_text(
+            "Anthropic Claude weekly limit resets at 2026-12-26T00:00:00Z",
+            now,
+        )
+        .expect("parse claude rfc3339 notice");
+        assert_eq!(parsed_iso.provider, "anthropic-claude");
+        assert_eq!(parsed_iso.reset_at.to_rfc3339(), "2026-12-26T00:00:00+00:00");
+
+        let parsed_rel = parse_quota_reset_notice_text("Gemini Ultra resets in 2h30m", now)
+            .expect("parse relative reset");
+        assert_eq!(parsed_rel.provider, "google-ai-ultra");
+        assert_eq!(parsed_rel.reset_at.to_rfc3339(), "2026-12-25T20:30:00+00:00");
+
+        // Year rollover when announcing Jan 2 on Dec 25.
+        let rolled = parse_reset_timestamp_loose("Jan 2 15:00 UTC", now).expect("year rollover");
+        assert_eq!(rolled.to_rfc3339(), "2027-01-02T15:00:00+00:00");
+
+        // Campaign clamping normalizes alias pool, promotes to Directed when focus_directive is set,
+        // and generates a descriptive title.
+        let drain = QuotaDrainCampaignDto {
+            id: "qd-test1".into(),
+            provider: "codex".into(),
+            reset_at: parsed_codex.reset_at,
+            status: QuotaDrainStatus::Active,
+            mode: QuotaDrainMode::Priorities,
+            title: String::new(),
+            focus_directive: "Hammer auth E2E tests and live QA".into(),
+            target_projects: vec!["world-economy".into()],
+            excluded_projects: Vec::new(),
+            target_goal_ids: Vec::new(),
+            target_agent_profiles: Vec::new(),
+            dispatch_modes: Vec::new(),
+            target_floor_percent: -5.0,
+            burst_floor_percent: 3.0,
+            max_concurrent_runs: 12,
+            allow_busy_projects: true,
+            source: QuotaDrainSource::OperatorChat,
+            source_label: Some("chat".into()),
+            dedupe_key: None,
+            raw_notice: None,
+            initial_remaining_percent: None,
+            last_remaining_percent: None,
+            dispatches_staged: 0,
+            resolution_note: None,
+            created_at: now,
+            updated_at: now,
+            completed_at: None,
+        }
+        .clamped();
+        assert_eq!(drain.provider, "openai-codex");
+        assert_eq!(drain.mode, QuotaDrainMode::Directed);
+        assert_eq!(drain.target_floor_percent, 0.0);
+        assert_eq!(drain.max_concurrent_runs, 6);
+        assert!(drain.title.contains("Codex"));
+        assert!(drain.applies_to_project("world-economy"));
+        assert!(!drain.applies_to_project("hazy-trade"));
+        assert!(drain.is_active_at(now));
+        assert!(!drain.is_active_at(parsed_codex.reset_at));
     }
 }

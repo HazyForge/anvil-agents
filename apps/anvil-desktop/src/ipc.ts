@@ -32,6 +32,7 @@ import type {
   PeerFsDiffResponse,
   PeerFsTreeResponse,
   QuestionAnswerDto,
+  QuotaResetNoticeIngestRequestDto,
   ReconciliationStrategy,
   ReplyContextDto,
   SystemPromptCatalogDto,
@@ -240,6 +241,18 @@ export const desktopApi = {
       reason: reason ?? null,
       force,
     }),
+
+  ingestQuotaResetNotice: (request: QuotaResetNoticeIngestRequestDto) =>
+    invoke<DesktopSnapshot>("ingest_quota_reset_notice", { request }),
+
+  cancelQuotaDrain: (drainId: string, reason?: string | null) =>
+    invoke<DesktopSnapshot>("cancel_quota_drain", {
+      drainId,
+      reason: reason ?? null,
+    }),
+
+  deleteQuotaDrain: (drainId: string) =>
+    invoke<DesktopSnapshot>("delete_quota_drain", { drainId }),
 
   vetoGoalDispatch: (dispatchId: string, reason?: string | null) =>
     invoke<GoalDispatchDto>("veto_goal_dispatch", {

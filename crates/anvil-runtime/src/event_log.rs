@@ -20,8 +20,8 @@ use anvil_protocol::{
     InboxCurationDecisionKind, InboxCurationRecordDto, InboxSeverity, InterventionRecordDto,
     NodeId, NotificationHookDto, NotificationHookTarget, PairedDeviceDto, PairingCodeDto,
     PendingReplyItem, PlacementDecisionRecordDto, ProviderPaceInsightDto, PushPlatform,
-    PushPreferencesDto, QuestionPromptDto, QuestionPromptStatus, SubscriptionQuotasSnapshot,
-    SubscriptionTopic,
+    PushPreferencesDto, QuestionPromptDto, QuestionPromptStatus, QuotaDrainCampaignDto,
+    QuotaEntropyPosture, SubscriptionQuotasSnapshot, SubscriptionTopic,
 };
 use chrono::{DateTime, Duration, Timelike, Utc};
 use sha2::{Digest, Sha256};
@@ -653,6 +653,12 @@ impl OperationalPruneSummary {
 /// Minimum interval between `paired_devices.last_used_at` DB updates per device (`H16`).
 const DEVICE_LAST_USED_DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// `cluster_meta` key storing the durable JSON [`anvil_protocol::GlobalPauseStateDto`] (`wi-56` / `wi-67` H7).
+pub const META_GLOBAL_PAUSE_STATE: &str = "runtime:global_pause_state_json";
+
+/// `cluster_meta` key storing durable JSON `Vec<QuotaDrainCampaignDto>`.
+pub const META_QUOTA_DRAINS: &str = "runtime:quota_drains_json";
+
 /// Thread-safe durable ledger backing `AnvilRuntime` (SQLite by default, or PostgreSQL when
 /// configured via `--database-url` / `ANVIL_DATABASE_URL`).
 #[derive(Clone)]
@@ -660,6 +666,8 @@ pub struct DaemonStore {
     backend: DbBackend,
     pair_claim_failures: Arc<Mutex<HashMap<String, VecDeque<Instant>>>>,
     device_last_used_throttle: Arc<Mutex<HashMap<String, Instant>>>,
+    #[cfg(test)]
+    test_fail_global_pause_meta_write: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl DaemonStore {
@@ -684,6 +692,8 @@ impl DaemonStore {
             backend: DbBackend::Postgres(Arc::new(pool)),
             pair_claim_failures: Arc::new(Mutex::new(HashMap::new())),
             device_last_used_throttle: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(test)]
+            test_fail_global_pause_meta_write: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         store.with_conn(|conn| {
             conn.execute_batch(POSTGRES_SCHEMA_SQL).map_err(sqlite_err)?;
@@ -1123,7 +1133,27 @@ impl DaemonStore {
             backend: DbBackend::Sqlite(Arc::new(Mutex::new(conn))),
             pair_claim_failures: Arc::new(Mutex::new(HashMap::new())),
             device_last_used_throttle: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(test)]
+            test_fail_global_pause_meta_write: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
+    }
+
+    #[cfg(test)]
+    pub fn set_test_fail_global_pause_meta_write(&self, fail: bool) {
+        self.test_fail_global_pause_meta_write
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn should_fail_global_pause_meta_write(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.test_fail_global_pause_meta_write
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
     }
 
     fn with_conn<F, R>(&self, f: F) -> Result<R>
@@ -1816,7 +1846,7 @@ impl DaemonStore {
                 )
                 .map_err(sqlite_err)?;
             }
-            insert_envelope_tx(tx, envelope)?;
+            insert_envelope_tx(tx, envelope, false)?;
         }
 
         let restored_ev_count: i64 = tx
@@ -2453,7 +2483,7 @@ impl DaemonStore {
                 destination: destination.clone(),
                 event,
             };
-            insert_envelope_tx(&tx, &envelope)?;
+            insert_envelope_tx(&tx, &envelope, self.should_fail_global_pause_meta_write())?;
             tx.commit().map_err(sqlite_err)?;
             Ok(envelope)
         })
@@ -2464,6 +2494,7 @@ impl DaemonStore {
     /// before failover), the higher-term Leader event authoritatively replaces it.
     /// Returns `Ok(true)` if newly inserted or replaced, `Ok(false)` if already present at `>= term`.
     pub fn insert_replicated_event(&self, envelope: &DaemonEventEnvelope) -> Result<bool> {
+        let fail_gp_meta = self.should_fail_global_pause_meta_write();
         self.with_conn(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -2486,7 +2517,7 @@ impl DaemonStore {
                 )
                 .map_err(sqlite_err)?;
             }
-            insert_envelope_tx(&tx, envelope)?;
+            insert_envelope_tx(&tx, envelope, fail_gp_meta)?;
             tx.commit().map_err(sqlite_err)?;
             Ok(true)
         })
@@ -2501,6 +2532,7 @@ impl DaemonStore {
         if envelopes.is_empty() {
             return Ok(Vec::new());
         }
+        let fail_gp_meta = self.should_fail_global_pause_meta_write();
         self.with_conn(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -2525,7 +2557,7 @@ impl DaemonStore {
                     )
                     .map_err(sqlite_err)?;
                 }
-                insert_envelope_tx(&tx, envelope)?;
+                insert_envelope_tx(&tx, envelope, fail_gp_meta)?;
                 inserted.push(envelope.clone());
             }
             tx.commit().map_err(sqlite_err)?;
@@ -4718,6 +4750,58 @@ impl DaemonStore {
         })
     }
 
+    pub fn cancel_pending_dispatches_for_drain(
+        &self,
+        drain_id: &str,
+        reason: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<GoalDispatchDto>> {
+        let synthetic_goal_id = format!("drain:{drain_id}");
+        self.with_conn(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
+            let mut stmt = tx
+                .prepare(
+                    "SELECT dispatch_json FROM goal_dispatches
+                     WHERE status IN ('pending_veto', 'awaiting_approval')",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(sqlite_err)?;
+            let mut targets = Vec::new();
+            for row in rows {
+                let raw = row.map_err(sqlite_err)?;
+                if let Ok(d) = serde_json::from_str::<GoalDispatchDto>(&raw)
+                    && (d.drain_campaign_id.as_deref() == Some(drain_id)
+                        || d.goal_id == synthetic_goal_id)
+                {
+                    targets.push(d);
+                }
+            }
+            drop(stmt);
+            let mut updated = Vec::with_capacity(targets.len());
+            for mut d in targets {
+                d.status = GoalDispatchStatus::Vetoed;
+                d.execute_at = None;
+                d.resolved_at = Some(now);
+                d.resolution_note = Some(reason.to_string());
+                let json = serde_json::to_string(&d)?;
+                tx.execute(
+                    "UPDATE goal_dispatches
+                     SET status = 'vetoed', execute_at = NULL, dispatch_json = ?2, updated_at = ?3
+                     WHERE id = ?1",
+                    params![&d.id, json, format_ts(&now)],
+                )
+                .map_err(sqlite_err)?;
+                updated.push(d);
+            }
+            tx.commit().map_err(sqlite_err)?;
+            Ok(updated)
+        })
+    }
+
     /// Atomically veto a pending dispatch inside a `BEGIN IMMEDIATE` transaction so concurrent
     /// dispatchers cannot overwrite the veto (`ANV-06`).
     pub fn atomic_veto_goal_dispatch(
@@ -4801,25 +4885,17 @@ impl DaemonStore {
                 return Ok(GoalDispatchClaimOutcome::AlreadyResolved(dispatch));
             }
 
-            // Revalidate parent Global Goal exists and is still Active.
-            let parent_raw: Option<String> = tx
-                .query_row(
-                    "SELECT goal_json FROM global_goals WHERE id = ?1",
-                    params![&dispatch.goal_id],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(sqlite_err)?;
-            let parent_active = parent_raw
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<GlobalGoalDto>(s).ok())
-                .is_some_and(|g| g.status == GlobalGoalStatus::Active);
+            // Revalidate parent Global Goal (or active Quota Drain campaign for synthetic `drain:<id>` dispatches).
+            let parent_active = parent_goal_or_drain_active_tx(&tx, &dispatch, now)?;
             if !parent_active {
                 dispatch.status = GoalDispatchStatus::Vetoed;
                 dispatch.execute_at = None;
                 dispatch.resolved_at = Some(now);
-                dispatch.resolution_note =
-                    Some("Parent Global Goal was deleted or is no longer active".to_string());
+                dispatch.resolution_note = Some(if dispatch.goal_id.starts_with("drain:") {
+                    "Parent Quota Drain Campaign is no longer active".to_string()
+                } else {
+                    "Parent Global Goal was deleted or is no longer active".to_string()
+                });
                 let json = serde_json::to_string(&dispatch)?;
                 tx.execute(
                     "UPDATE goal_dispatches
@@ -5019,21 +5095,10 @@ impl DaemonStore {
                     dispatch.status.as_str()
                 )));
             }
-            let parent_raw: Option<String> = tx
-                .query_row(
-                    "SELECT goal_json FROM global_goals WHERE id = ?1",
-                    params![&dispatch.goal_id],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(sqlite_err)?;
-            let parent_active = parent_raw
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<GlobalGoalDto>(s).ok())
-                .is_some_and(|g| g.status == GlobalGoalStatus::Active);
+            let parent_active = parent_goal_or_drain_active_tx(&tx, &dispatch, now)?;
             if !parent_active {
                 return Err(RuntimeError::InvalidArgument(format!(
-                    "Parent Global Goal `{}` was deleted or is no longer active",
+                    "Parent `{}` was deleted or is no longer active",
                     dispatch.goal_id
                 )));
             }
@@ -5076,21 +5141,10 @@ impl DaemonStore {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_err)?;
-            let parent_raw: Option<String> = tx
-                .query_row(
-                    "SELECT goal_json FROM global_goals WHERE id = ?1",
-                    params![&dispatch.goal_id],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(sqlite_err)?;
-            let parent_active = parent_raw
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<GlobalGoalDto>(s).ok())
-                .is_some_and(|g| g.status == GlobalGoalStatus::Active);
+            let parent_active = parent_goal_or_drain_active_tx(&tx, dispatch, now)?;
             if !parent_active {
                 return Err(RuntimeError::InvalidArgument(format!(
-                    "Parent Global Goal `{}` was deleted or is no longer active",
+                    "Parent `{}` was deleted or is no longer active",
                     dispatch.goal_id
                 )));
             }
@@ -5683,12 +5737,23 @@ impl DaemonStore {
         cfg: &anvil_protocol::GoalDirectorConfigDto,
         days: u32,
     ) -> Result<DailyUsageAnalyticsDto> {
+        self.build_daily_usage_analytics_with_drains(live_quotas, cfg, &[], days)
+    }
+
+    pub fn build_daily_usage_analytics_with_drains(
+        &self,
+        live_quotas: &SubscriptionQuotasSnapshot,
+        cfg: &anvil_protocol::GoalDirectorConfigDto,
+        active_drains: &[QuotaDrainCampaignDto],
+        days: u32,
+    ) -> Result<DailyUsageAnalyticsDto> {
+        let now = Utc::now();
         let reserve_floor_percent = cfg.reserve_floor_percent;
         let days = days.clamp(1, 90);
         let provider_daily = self.query_daily_provider_usage(days)?;
         let model_daily = self.query_daily_model_usage(days)?;
-        let today = Utc::now().format("%Y-%m-%d").to_string();
-        let last_7d_cutoff = (Utc::now() - Duration::days(6))
+        let today = now.format("%Y-%m-%d").to_string();
+        let last_7d_cutoff = (now - Duration::days(6))
             .format("%Y-%m-%d")
             .to_string();
 
@@ -5697,6 +5762,15 @@ impl DaemonStore {
             if sub.status != "ok" {
                 continue;
             }
+            let active_drain = active_drains
+                .iter()
+                .filter(|d| d.is_active_at(now) && d.provider.eq_ignore_ascii_case(&sub.provider))
+                .min_by_key(|d| d.reset_at);
+            let effective_burst_guard_floor = active_drain
+                .map(|d| d.burst_floor_percent)
+                .unwrap_or(reserve_floor_percent);
+            let has_long_window = sub.windows.iter().any(|w| !w.is_short_burst_window());
+
             // Capture the lowest live remaining % across any companion 5-hour burst guardrail on
             // this subscription so weekly windows immediately know how much 5h headroom exists.
             let companion_burst_remaining: Option<f64> = sub
@@ -5708,9 +5782,16 @@ impl DaemonStore {
 
             for w in &sub.windows {
                 // Short-burst (5h) windows are strictly low-headroom switch-away guardrails —
-                // NEVER consumption targets. Omit healthy 5h windows from pace insights entirely,
-                // and surface a 5h window ONLY when it drops below the full untapered reserve floor.
-                if w.metered && w.is_short_burst_window() && w.remaining_percent >= reserve_floor_percent {
+                // NEVER consumption targets (unless an explicit active drain targets a provider
+                // that ONLY reports a short-burst window). Omit healthy 5h windows from pace
+                // insights and surface a 5h window ONLY when it drops below its active guard floor.
+                let drain_targets_sole_burst =
+                    active_drain.is_some() && !has_long_window && w.is_short_burst_window();
+                if w.metered
+                    && w.is_short_burst_window()
+                    && !drain_targets_sole_burst
+                    && w.remaining_percent >= effective_burst_guard_floor
+                {
                     continue;
                 }
 
@@ -5722,6 +5803,14 @@ impl DaemonStore {
                 let mut projected_remaining_at_landing_percent: Option<f64> = None;
                 let mut burst_guard_remaining_percent: Option<f64> = None;
                 let mut recommended_intensity = String::new();
+                let mut effective_resets_at = w.resets_at.clone();
+                let mut effective_reset_after_secs = w.reset_after_secs;
+                let mut active_drain_id: Option<String> = None;
+                let mut active_drain_reset_at: Option<DateTime<Utc>> = None;
+                let mut active_drain_title: Option<String> = None;
+
+                let drain_applies_to_window = active_drain.is_some()
+                    && (!w.is_short_burst_window() || drain_targets_sole_burst);
 
                 let (
                     today_burn,
@@ -5736,20 +5825,70 @@ impl DaemonStore {
                     urgency_band,
                     recommended_entropy,
                 ) = if !w.metered {
-                    recommended_intensity = "light".to_string();
-                    (
-                        0.0,
-                        0.0,
-                        None,
-                        w.remaining_percent > 0.0,
-                        0.0,
-                        None,
-                        None,
-                        None,
-                        0.25,
-                        "unmetered_pool".to_string(),
-                        anvil_protocol::QuotaEntropyPosture::Balanced.min(cfg.entropy_ceiling),
-                    )
+                    if let Some(drain) = active_drain.filter(|_| drain_applies_to_window) {
+                        let drain_secs = drain.seconds_remaining_at(now);
+                        let runway_hrs = ((drain_secs as f64 / 3600.0) * 10.0).round() / 10.0;
+                        effective_reset_after_secs = Some(match w.reset_after_secs {
+                            Some(api_s) => api_s.min(drain_secs),
+                            None => drain_secs,
+                        });
+                        effective_resets_at = match (&w.resets_at, w.reset_after_secs) {
+                            (Some(api_iso), Some(api_s)) if api_s < drain_secs => {
+                                Some(api_iso.clone())
+                            }
+                            _ => Some(drain.reset_at.to_rfc3339()),
+                        };
+                        active_drain_id = Some(drain.id.clone());
+                        active_drain_reset_at = Some(drain.reset_at);
+                        active_drain_title = Some(drain.title.clone());
+                        landing_runway_hours = Some(runway_hrs);
+                        let burst_blocked = companion_burst_remaining
+                            .is_some_and(|b| b < drain.burst_floor_percent);
+                        let above = w.remaining_percent > 0.0 && !burst_blocked;
+                        recommended_intensity = if !above {
+                            "brake".to_string()
+                        } else if runway_hrs <= 6.0 {
+                            "maximum".to_string()
+                        } else {
+                            "heavy".to_string()
+                        };
+                        (
+                            0.0,
+                            0.0,
+                            None,
+                            above,
+                            0.0,
+                            None,
+                            None,
+                            None,
+                            if above { 1.0 } else { 0.0 },
+                            if above {
+                                "drain_active".to_string()
+                            } else {
+                                "low_5h_guard".to_string()
+                            },
+                            if above {
+                                QuotaEntropyPosture::Liberal
+                            } else {
+                                QuotaEntropyPosture::Focused
+                            },
+                        )
+                    } else {
+                        recommended_intensity = "light".to_string();
+                        (
+                            0.0,
+                            0.0,
+                            None,
+                            w.remaining_percent > 0.0,
+                            0.0,
+                            None,
+                            None,
+                            None,
+                            0.25,
+                            "unmetered_pool".to_string(),
+                            QuotaEntropyPosture::Balanced.min(cfg.entropy_ceiling),
+                        )
+                    }
                 } else {
                     let matching_7d: Vec<&DailyProviderUsageDto> = provider_daily
                         .iter()
@@ -5785,21 +5924,138 @@ impl DaemonStore {
                     };
                     let today_burn = (today_burn_raw * 10.0).round() / 10.0;
 
-                    if w.is_short_burst_window() {
+                    if let Some(drain) = active_drain.filter(|_| drain_applies_to_window) {
+                        // Incoming reset override: use `min(api_reset_at, drain.reset_at)`, drop
+                        // floor to `drain.target_floor_percent`, suppress false mid-week `conserve`
+                        // panic, and compute direct runway velocity toward the reset deadline.
+                        let drain_secs = drain.seconds_remaining_at(now);
+                        let eff_secs = match w.reset_after_secs {
+                            Some(api_s) => api_s.min(drain_secs),
+                            None => drain_secs,
+                        };
+                        effective_reset_after_secs = Some(eff_secs);
+                        effective_resets_at = match (&w.resets_at, w.reset_after_secs) {
+                            (Some(api_iso), Some(api_s)) if api_s < drain_secs => {
+                                Some(api_iso.clone())
+                            }
+                            _ => Some(drain.reset_at.to_rfc3339()),
+                        };
+                        active_drain_id = Some(drain.id.clone());
+                        active_drain_reset_at = Some(drain.reset_at);
+                        active_drain_title = Some(drain.title.clone());
+
+                        let eff_floor = if drain_targets_sole_burst {
+                            drain.burst_floor_percent.min(drain.target_floor_percent)
+                        } else {
+                            drain.target_floor_percent
+                        };
+                        let burst_rem = if drain_targets_sole_burst {
+                            Some(w.remaining_percent)
+                        } else {
+                            companion_burst_remaining
+                        };
+                        burst_guard_remaining_percent = burst_rem;
+                        let burst_blocked = !drain_targets_sole_burst
+                            && companion_burst_remaining
+                                .is_some_and(|b| b < drain.burst_floor_percent);
+                        let surplus = (w.remaining_percent - eff_floor).max(0.0);
+                        let above = w.remaining_percent > eff_floor && !burst_blocked;
+                        let runway_hrs = (eff_secs as f64 / 3600.0).max(0.0);
+                        let req_per_hr = if surplus <= 0.05 {
+                            0.0
+                        } else {
+                            surplus / runway_hrs.max(0.25)
+                        };
+                        let hours_today =
+                            (now.hour() as f64 + now.minute() as f64 / 60.0).max(1.0);
+                        let fallback_recent_per_hr = if today_burn > 0.0 {
+                            today_burn / hours_today
+                        } else {
+                            avg_daily_burn / 24.0
+                        };
+                        let recent_per_hr = self
+                            .query_recent_window_burn_per_hour(
+                                &sub.provider,
+                                &w.id,
+                                3,
+                                w.remaining_percent,
+                                w.resets_at.as_deref(),
+                            )
+                            .ok()
+                            .flatten()
+                            .unwrap_or(fallback_recent_per_hr)
+                            .max(0.0);
+                        let vel_ratio = if req_per_hr <= 0.01 {
+                            1.5
+                        } else {
+                            recent_per_hr / req_per_hr
+                        };
+                        let proj_at_reset =
+                            (w.remaining_percent - recent_per_hr * runway_hrs).clamp(0.0, 100.0);
+                        let projected_unspent = Some((proj_at_reset * 10.0).round() / 10.0);
+
+                        landing_target_percent = Some((eff_floor * 10.0).round() / 10.0);
+                        landing_runway_hours = Some((runway_hrs * 10.0).round() / 10.0);
+                        required_burn_per_hour_percent =
+                            Some((req_per_hr * 100.0).round() / 100.0);
+                        recent_burn_per_hour_percent =
+                            Some((recent_per_hr * 100.0).round() / 100.0);
+                        burn_velocity_ratio = Some((vel_ratio * 100.0).round() / 100.0);
+                        projected_remaining_at_landing_percent = projected_unspent;
+                        recommended_intensity = if !above || surplus <= 0.05 {
+                            "brake".to_string()
+                        } else if runway_hrs <= 6.0 || req_per_hr >= 1.5 || vel_ratio < 0.90 {
+                            "maximum".to_string()
+                        } else {
+                            "heavy".to_string()
+                        };
+                        let t_ratio = Some(
+                            (((eff_secs as f64 / (7.0 * 86_400.0)).clamp(0.0, 1.0)) * 1000.0)
+                                .round()
+                                / 1000.0,
+                        );
+                        let rem_to_time = t_ratio.map(|tr| {
+                            let denom = (100.0 * tr).max(2.0);
+                            ((w.remaining_percent / denom) * 100.0).round() / 100.0
+                        });
+                        (
+                            today_burn,
+                            avg_daily_burn,
+                            projected_unspent,
+                            above,
+                            (eff_floor * 10.0).round() / 10.0,
+                            t_ratio,
+                            rem_to_time,
+                            Some((surplus * 10.0).round() / 10.0),
+                            if above { 1.0 } else { 0.0 },
+                            if above {
+                                "drain_active".to_string()
+                            } else if burst_blocked {
+                                "low_5h_guard".to_string()
+                            } else {
+                                "at_floor".to_string()
+                            },
+                            if above {
+                                QuotaEntropyPosture::Liberal
+                            } else {
+                                QuotaEntropyPosture::Focused
+                            },
+                        )
+                    } else if w.is_short_burst_window() {
                         burst_guard_remaining_percent = Some(w.remaining_percent);
                         recommended_intensity = "brake".to_string();
                         (
                             today_burn,
                             avg_daily_burn,
                             None,
-                            w.remaining_percent >= reserve_floor_percent,
-                            reserve_floor_percent,
+                            w.remaining_percent >= effective_burst_guard_floor,
+                            effective_burst_guard_floor,
                             None,
                             None,
                             None,
                             0.0,
                             "low_5h_guard".to_string(),
-                            anvil_protocol::QuotaEntropyPosture::Focused,
+                            QuotaEntropyPosture::Focused,
                         )
                     } else if w.is_weekly_reset_window() {
                         let projected_unspent = w.reset_after_secs.map(|secs| {
@@ -5815,9 +6071,8 @@ impl DaemonStore {
                             cfg,
                         );
                         burst_guard_remaining_percent = companion_burst_remaining;
-                        let hours_today = (Utc::now().hour() as f64
-                            + Utc::now().minute() as f64 / 60.0)
-                            .max(1.0);
+                        let hours_today =
+                            (now.hour() as f64 + now.minute() as f64 / 60.0).max(1.0);
                         let fallback_recent_per_hr = if today_burn > 0.0 {
                             today_burn / hours_today
                         } else {
@@ -5878,7 +6133,7 @@ impl DaemonStore {
                             None,
                             0.0,
                             "other_window".to_string(),
-                            anvil_protocol::QuotaEntropyPosture::Focused,
+                            QuotaEntropyPosture::Focused,
                         )
                     }
                 };
@@ -5893,8 +6148,8 @@ impl DaemonStore {
                     remaining_percent: w.remaining_percent,
                     used_percent: w.used_percent,
                     metered: w.metered,
-                    resets_at: w.resets_at.clone(),
-                    reset_after_secs: w.reset_after_secs,
+                    resets_at: effective_resets_at,
+                    reset_after_secs: effective_reset_after_secs,
                     today_burn_percent: today_burn,
                     avg_daily_burn_percent_7d: avg_daily_burn,
                     projected_unspent_at_reset_percent: projected_unspent,
@@ -5915,6 +6170,9 @@ impl DaemonStore {
                     projected_remaining_at_landing_percent,
                     burst_guard_remaining_percent,
                     recommended_intensity,
+                    active_drain_id,
+                    active_drain_reset_at,
+                    active_drain_title,
                 });
             }
         }
@@ -7763,6 +8021,8 @@ fn event_kind_name(event: &DaemonEvent) -> &'static str {
         DaemonEvent::GlobalGoalDeleted { .. } => "global_goal_deleted",
         DaemonEvent::GoalDirectorConfigUpdated { .. } => "goal_director_config_updated",
         DaemonEvent::GoalDispatchUpdated { .. } => "goal_dispatch_updated",
+        DaemonEvent::QuotaDrainUpdated { .. } => "quota_drain_updated",
+        DaemonEvent::QuotaDrainDeleted { .. } => "quota_drain_deleted",
         DaemonEvent::GoalDirectorRunStatus { .. } => "goal_director_run_status",
         DaemonEvent::InboxEntryDismissed { .. } => "inbox_entry_dismissed",
         DaemonEvent::InboxCurationUpdated { .. } => "inbox_curation_updated",
@@ -7772,6 +8032,44 @@ fn event_kind_name(event: &DaemonEvent) -> &'static str {
         DaemonEvent::DeviceScopesUpdated { .. } => "device_scopes_updated",
         DaemonEvent::GlobalPauseChanged { .. } => "global_pause_changed",
     }
+}
+
+fn parent_goal_or_drain_active_tx(
+    tx: &Transaction<'_>,
+    dispatch: &GoalDispatchDto,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    if let Some(drain_id) = dispatch
+        .goal_id
+        .strip_prefix("drain:")
+        .or(dispatch.drain_campaign_id.as_deref().filter(|_| dispatch.goal_id.is_empty()))
+    {
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT value FROM cluster_meta WHERE key = ?1",
+                params![META_QUOTA_DRAINS],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sqlite_err)?;
+        let active = raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Vec<QuotaDrainCampaignDto>>(s).ok())
+            .is_some_and(|list| list.iter().any(|d| d.id == drain_id && d.is_active_at(now)));
+        return Ok(active);
+    }
+    let parent_raw: Option<String> = tx
+        .query_row(
+            "SELECT goal_json FROM global_goals WHERE id = ?1",
+            params![&dispatch.goal_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sqlite_err)?;
+    Ok(parent_raw
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<GlobalGoalDto>(s).ok())
+        .is_some_and(|g| g.status == GlobalGoalStatus::Active))
 }
 
 fn cancel_pending_dispatches_tx(
@@ -7845,7 +8143,11 @@ fn clear_runtime_tables_on_tx(tx: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
-fn insert_envelope_tx(tx: &Transaction<'_>, envelope: &DaemonEventEnvelope) -> Result<()> {
+fn insert_envelope_tx(
+    tx: &Transaction<'_>,
+    envelope: &DaemonEventEnvelope,
+    fail_global_pause_meta: bool,
+) -> Result<()> {
     let json = serde_json::to_string(envelope)?;
     tx.execute(
         "INSERT INTO daemon_events (
@@ -8145,6 +8447,20 @@ fn insert_envelope_tx(tx: &Transaction<'_>, envelope: &DaemonEventEnvelope) -> R
                     &created,
                     &dec_json,
                 ],
+            )
+            .map_err(sqlite_err)?;
+        }
+        DaemonEvent::GlobalPauseChanged { state } => {
+            if fail_global_pause_meta {
+                return Err(RuntimeError::Storage(
+                    "injected global pause metadata persistence failure".to_string(),
+                ));
+            }
+            let raw = serde_json::to_string(state)?;
+            tx.execute(
+                "INSERT INTO cluster_meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![META_GLOBAL_PAUSE_STATE, raw],
             )
             .map_err(sqlite_err)?;
         }
@@ -9422,5 +9738,143 @@ mod quota_burn_tests {
             ),
             "M8: corrupt dispatch_json must fail closed with Serde/Storage error, got: {err:?}"
         );
+    }
+
+    fn run_t21_parity_assertions(store: &super::DaemonStore, reopen: Option<&std::path::Path>) {
+        use anvil_protocol::{
+            DaemonEvent, DaemonEventEnvelope, EventCursor, ExecutionCheckpointDto,
+            GlobalPauseStateDto, NodeId, SubscriptionTopic,
+        };
+        use std::collections::BTreeMap;
+
+        // 1. Atomic GlobalPauseChanged event + cluster_meta projection rollback on fault.
+        let gp_transition = GlobalPauseStateDto {
+            global_paused: true,
+            paused_at: Some(Utc::now()),
+            reason: Some("t21 parity".to_string()),
+            paused_by: Some("operator".to_string()),
+            prior_project_paused: BTreeMap::from([
+                ("p-a".to_string(), false),
+                ("p-b".to_string(), true),
+            ]),
+            resuming: true,
+            resume_restored_projects: vec!["p-a".to_string()],
+        };
+        let env = DaemonEventEnvelope {
+            cursor: EventCursor::new(3, 1),
+            origin_node: NodeId::new("node-t21-leader"),
+            timestamp: Utc::now(),
+            topic: SubscriptionTopic::Cluster,
+            destination: None,
+            event: DaemonEvent::GlobalPauseChanged {
+                state: gp_transition.clone(),
+            },
+        };
+        store.set_test_fail_global_pause_meta_write(true);
+        assert!(store.insert_replicated_event(&env).is_err());
+        assert_eq!(store.head_cursor().unwrap().seq, 0);
+        assert!(store.get_meta(super::META_GLOBAL_PAUSE_STATE).unwrap().is_none());
+
+        store.set_test_fail_global_pause_meta_write(false);
+        assert!(store.insert_replicated_event(&env).unwrap());
+        assert_eq!(store.head_cursor().unwrap().seq, 1);
+
+        // 2. ExecutionCheckpointDto with C1 lease scope & M6 recovery fields round-trips durably.
+        let cp = ExecutionCheckpointDto {
+            checkpoint_id: "cp-t21-1".to_string(),
+            project_id: "p-a".to_string(),
+            work_item_ids: vec!["wi-1".to_string()],
+            worker_id: "node-t21-leader".to_string(),
+            harness_kind: "codex".to_string(),
+            model: "gpt-5.4".to_string(),
+            thread_id: Some("thr-orig".to_string()),
+            session_ref: Some("sess-orig".to_string()),
+            objective: "Audit".to_string(),
+            progress_summary: "Halfway".to_string(),
+            completed_actions: vec!["read".to_string()],
+            outstanding_actions: vec!["verify".to_string()],
+            workspace_path: Some("/tmp/repo".to_string()),
+            git_head: Some("abcdef1".to_string()),
+            git_checkpoint_ref: None,
+            dirty_files: Vec::new(),
+            workspace_fingerprint: "fp".to_string(),
+            workspace_available: true,
+            workspace_unavailable_reason: None,
+            trigger_reason: "manual".to_string(),
+            status: "recovery_failed".to_string(),
+            resumed_by_harness: None,
+            resumed_by_worker_id: None,
+            lease_id: Some("lease-orig".to_string()),
+            lease_access: Some("read_only".to_string()),
+            lease_owned_paths: vec!["crates/anvil-runtime/**".to_string()],
+            lease_role: Some("reviewer".to_string()),
+            lease_context_policy: Some("project_only".to_string()),
+            lease_skills: vec!["audit".to_string()],
+            lease_worktree_path: Some("/tmp/wt-1".to_string()),
+            resumed_lease_id: Some("lease-resumed".to_string()),
+            resumed_thread_id: Some("thr-resumed".to_string()),
+            last_recovery_error: Some("floor receiver closed".to_string()),
+            created_at: Utc::now(),
+        };
+        store.upsert_execution_checkpoint(&cp).unwrap();
+
+        // 3. Verify persistence (and restart from existing DB when `reopen` is provided).
+        let check_store = if let Some(path) = reopen {
+            super::DaemonStore::open(path).unwrap()
+        } else {
+            store.clone()
+        };
+        let raw_gp = check_store
+            .get_meta(super::META_GLOBAL_PAUSE_STATE)
+            .unwrap()
+            .expect("global pause persisted across reopen");
+        let parsed_gp: GlobalPauseStateDto = serde_json::from_str(&raw_gp).unwrap();
+        assert_eq!(parsed_gp.global_paused, true);
+        assert_eq!(parsed_gp.resuming, true);
+        assert_eq!(parsed_gp.resume_restored_projects, vec!["p-a".to_string()]);
+        assert_eq!(parsed_gp.prior_project_paused.get("p-b"), Some(&true));
+
+        let loaded_cp = check_store
+            .get_execution_checkpoint("cp-t21-1")
+            .unwrap()
+            .expect("checkpoint persisted across reopen");
+        assert_eq!(loaded_cp.lease_id.as_deref(), Some("lease-orig"));
+        assert_eq!(loaded_cp.lease_access.as_deref(), Some("read_only"));
+        assert_eq!(loaded_cp.lease_owned_paths, vec!["crates/anvil-runtime/**".to_string()]);
+        assert_eq!(loaded_cp.lease_role.as_deref(), Some("reviewer"));
+        assert_eq!(loaded_cp.lease_context_policy.as_deref(), Some("project_only"));
+        assert_eq!(loaded_cp.lease_skills, vec!["audit".to_string()]);
+        assert_eq!(loaded_cp.lease_worktree_path.as_deref(), Some("/tmp/wt-1"));
+        assert_eq!(loaded_cp.resumed_lease_id.as_deref(), Some("lease-resumed"));
+        assert_eq!(loaded_cp.resumed_thread_id.as_deref(), Some("thr-resumed"));
+        assert_eq!(loaded_cp.last_recovery_error.as_deref(), Some("floor receiver closed"));
+    }
+
+    #[test]
+    fn wi67_t21_global_pause_and_checkpoint_scope_persistence_sqlite_and_postgres_parity() {
+        // SQLite on-disk + restart parity (always runs).
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-wi67-t21-sqlite-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("daemon.db");
+        let sqlite_store = super::DaemonStore::open(&db_path).unwrap();
+        run_t21_parity_assertions(&sqlite_store, Some(&db_path));
+        drop(sqlite_store);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Verify Postgres DDL contains cluster_meta, daemon_events, and execution_checkpoints tables.
+        assert!(super::POSTGRES_SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS cluster_meta"));
+        assert!(super::POSTGRES_SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS daemon_events"));
+        assert!(super::POSTGRES_SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS execution_checkpoints"));
+
+        // Live PostgreSQL parity when ANVIL_TEST_POSTGRES_URL is provided.
+        if let Ok(pg_url) = std::env::var("ANVIL_TEST_POSTGRES_URL")
+            && !pg_url.trim().is_empty()
+        {
+            let pg_store = super::DaemonStore::open_postgres(pg_url.trim()).unwrap();
+            run_t21_parity_assertions(&pg_store, None);
+        }
     }
 }

@@ -330,7 +330,7 @@ fn build_questions_spec(
         ("general", "General knowledge question or casual chat that does NOT reference any project in `registered_projects`, host ops, global goals, or quota/model strategy."),
         ("system_ops", "Host/cluster health, node CPU/RAM/disk, subscription quota readout, daemon logs, services, or host operations."),
         ("goal_director", "Creating, editing, listing, or reprioritizing studio-wide Global Goals (even when naming a project to prioritize)."),
-        ("quota_strategist", "Subscription quota pacing, cram mode, model selection or swapping across buildings/builders, model expertise KB, or vetoing/running quota dispatches."),
+        ("quota_strategist", "Subscription quota pacing, incoming reset quota drains / burning expiring usage (even when naming target projects), cram mode, model selection or swapping across buildings/builders, model expertise KB, or vetoing/running quota dispatches."),
         ("human_trier", "Requesting live black-box exploratory QA testing of a running app or UI."),
         ("new_project", "Asking to create a brand-new project or adopt/register an existing local repo path into Anvil."),
         ("discover_project", "Asking to search the machine/filesystem to find an untracked project."),
@@ -345,7 +345,7 @@ fn build_questions_spec(
         format_choice_question(
             backend,
             "lane",
-            "Select the single best Anvil Agents routing lane for `incoming_messages`. Check specialized lanes first: requests about studio-wide Global Goals go to `goal_director` (even if a project is mentioned as a priority); requests about subscription quota pacing, cram mode, or changing/swapping models go to `quota_strategist`; requests for live exploratory QA go to `human_trier`; host/cluster ops go to `system_ops`. Otherwise, check `registered_projects`: if the message names or asks about any project in `registered_projects` (even if its name looks like a common phrase such as 'world-economy' or 'wishlist'), choose `project`, NEVER `general`.",
+            "Select the single best Anvil Agents routing lane for `incoming_messages`. Check specialized lanes first: requests about studio-wide Global Goals go to `goal_director` (even if a project is mentioned as a priority); requests about subscription quota pacing, incoming quota resets or draining/burning usage before reset, cram mode, or changing/swapping models go to `quota_strategist` (even when naming a project to direct the burn toward); requests for live exploratory QA go to `human_trier`; host/cluster ops go to `system_ops`. Otherwise, check `registered_projects`: if the message names or asks about any project in `registered_projects` (even if its name looks like a common phrase such as 'world-economy' or 'wishlist'), choose `project`, NEVER `general`.",
             &lane_options,
         ),
     ));

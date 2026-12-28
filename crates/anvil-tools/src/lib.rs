@@ -1277,6 +1277,30 @@ pub enum QuotaStrategistTool {
         desc = "Send a structured interactive question card to Chat & Execution Inbox asking the operator to approve or choose between model/provider options whenever conserving quota involves an intelligence trade-off or flagship builder change."
     )]
     AskOperatorModelDecision,
+
+    // Row 4 — Incoming Reset Quota Drain Campaigns (2 cols)
+    #[tool(
+        name = "upsert_quota_drain",
+        label = "drn+",
+        group = Control,
+        target = RuntimeConfig,
+        row = 4,
+        col = 0,
+        mutates_stack = true,
+        desc = "Arm or update an active incoming-reset Quota Drain Campaign for a subscription pool (e.g. Codex resetting at Dec 25 21:00 UTC). Overrides effective reset deadline, lowers drain floor, starts draining immediately via Quota Strategist dispatches (priorities or directed burn), and auto-completes at reset without changing project builder assignments."
+    )]
+    UpsertQuotaDrain,
+    #[tool(
+        name = "manage_quota_drain",
+        label = "drnX",
+        group = Control,
+        target = RuntimeConfig,
+        row = 4,
+        col = 1,
+        mutates_stack = true,
+        desc = "List active/recent Quota Drain Campaigns or cancel/delete an active drain campaign early."
+    )]
+    ManageQuotaDrain,
 }
 
 /// Authoritative tool catalog for the Human Trier AI (`human_trier`).
@@ -1895,13 +1919,13 @@ mod tests {
             QuotaStrategistTool::ALL.len(),
             QuotaStrategistTool::CATALOG.len()
         );
-        assert_eq!(QuotaStrategistTool::ALL.len(), 16);
+        assert_eq!(QuotaStrategistTool::ALL.len(), 18);
         assert_catalog_well_formed(QuotaStrategistTool::CATALOG);
         assert_eq!(
             HarnessFactoryId::parse("quota_strategist"),
             Some(HarnessFactoryId::QuotaStrategist)
         );
-        assert_eq!(HarnessFactoryId::QuotaStrategist.catalog().len(), 16);
+        assert_eq!(HarnessFactoryId::QuotaStrategist.catalog().len(), 18);
         for tool in QuotaStrategistTool::ALL {
             assert_eq!(tool.kind(), CapabilityKind::Tool);
             assert_eq!(QuotaStrategistTool::from_name(tool.name()), Some(*tool));
@@ -1913,6 +1937,8 @@ mod tests {
         assert!(QuotaStrategistTool::UpdateProjectBuilderModel.mutates_stack());
         assert!(QuotaStrategistTool::UpdateAgentProfileModel.mutates_stack());
         assert!(QuotaStrategistTool::AskOperatorModelDecision.mutates_stack());
+        assert!(QuotaStrategistTool::UpsertQuotaDrain.mutates_stack());
+        assert!(QuotaStrategistTool::ManageQuotaDrain.mutates_stack());
         assert!(!QuotaStrategistTool::InspectQuotaPacing.mutates_stack());
         assert!(!QuotaStrategistTool::InspectFleetModels.mutates_stack());
         assert!(!QuotaStrategistTool::ReadModelExpertiseKb.mutates_stack());

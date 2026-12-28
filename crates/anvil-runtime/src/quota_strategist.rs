@@ -42,10 +42,11 @@ use anvil_protocol::{
     AutonomyTier, ChangeEvidence, DailyUsageAnalyticsDto, GoalDirectorConfigDto,
     ModelExpertiseChangeRecordDto, ModelExpertiseEntryDto, ModelExpertiseKbDto,
     ModelIntelligenceTier, ModelProofKind, ModelProofRecordDto, ProjectQuotaAbsorption,
-    ProjectQuotaProfileDto, QuestionOptionDto, QuotaDispatchMode, QuotaEntropyPosture,
-    QuotaPacingMode, SettingActor, SettingAddress, SettingScope, SubscriptionQuotasSnapshot,
+    ProjectQuotaProfileDto, QuestionOptionDto, QuotaDispatchMode, QuotaDrainCampaignDto,
+    QuotaDrainMode, QuotaDrainSource, QuotaDrainStatus, QuotaEntropyPosture, QuotaPacingMode,
+    SettingActor, SettingAddress, SettingScope, SubscriptionQuotasSnapshot,
     canonical_patch_hash, canonical_proof_model_key, infer_model_intelligence_tier,
-    normalize_proof_role,
+    normalize_proof_role, normalize_subscription_quota_pool, parse_reset_timestamp_loose,
 };
 use anvil_tools::{HarnessFactoryId, QuotaStrategistTool};
 use async_trait::async_trait;
@@ -138,8 +139,15 @@ Core Principles:
    - NEVER defer the entire cluster just because one project has an active coding wave (`active_builders > 0`)! Idle sibling projects (`coding_idle == true`) and read-only research specialists (`research_specialist_eligible == true`, e.g. `world-economy-web-research`) run immediately in parallel!
    - NEVER mention quota percentages, burn velocity, or reset math inside `stage_quota_dispatch.prompt`!
    - NEVER target projects hosted on an isolated Sandbox Node (`sandbox_host == true`) for wildcard goals.
-8. **HANDLE USER CHAT REQUESTS DIRECTLY:**
-   - Veto / execute pending dispatches (`manage_quota_dispatch`), reorder project importance (`set_project_focus_order`), tune pacing/ramp/shares/absorption (`update_quota_strategy`), inspect/update models on ANY building, builder, or agent profile (`inspect_fleet_models`, `update_building_model`, `update_project_builder_model`, `update_agent_profile_model`), or update your Model Expertise KB (`read_model_expertise_kb`, `update_model_expertise_kb`).
+8. **INCOMING RESET QUOTA DRAIN CAMPAIGNS (`upsert_quota_drain`, `manage_quota_drain` — DISPATCHES ONLY!):**
+   - Whenever the operator tells you about an incoming/announced quota reset (e.g. *"Codex will reset by Dec 25 21:00 UTC, go hard on things that need to get done"* or *"Codex resets at 21:00 UTC — direct the burn toward world-economy live QA"*):
+     1. Immediately call **`upsert_quota_drain`** with the canonical pool (`openai-codex`, `anthropic-claude`, `google-ai-ultra`, `antigravity-3p`, `google-ai-ultra-external`), the UTC `reset_at` timestamp (using `Current UTC time` provided in the prompt!), `mode` (`"priorities"` for general high-value work vs. `"directed"` for a specific target/topic), optional `target_projects`, `focus_directive`, `target_agent_profiles`, `target_floor_percent` (default `2%`), `burst_floor_percent` (default `5%`), and `max_concurrent_runs` (default `5`).
+     2. **Start draining immediately in the SAME turn!** Call `inspect_projects_and_agents` and `stage_quota_dispatch(..., drain_campaign_id=drain.id)` right away to fill parallel open slots across distinct tracks (`pm_review_brief`, `qa_pass`, `specialist_run`) pinned to the draining pool's flagship frontier harness/model (`codex` + `gpt-6.3-astra:xhigh`, `claude` + `claude-opus-5-6`, `agy` + `gemini-4-neon-xhigh`, etc.). When a drain has no matching Global Goal, you may omit `goal_id` when passing `drain_campaign_id`!
+     3. **STRICT DISPATCH-ONLY RULE:** Active Quota Drain Campaigns execute **STRICTLY via `stage_quota_dispatch`** (`pm_review_brief`, `qa_pass`, `specialist_run`). **NEVER** modify project coding builder assignments (`update_project_builder_model`) to run a drain!
+     4. For `"priorities"` mode ("things that need to get done"), prioritize highest `focus_rank` projects, projects with pending/queued work or active goals, and `unlimited`/`high` absorption tracks. For `"directed"` mode, keep every drain dispatch strictly focused on the drain's `target_projects`, `target_agent_profiles`, `dispatch_modes`, and `focus_directive` (still writing clean, quota-math-free prompts for downstream PMs/agents).
+     5. Use **`manage_quota_drain`** to list active/recent drains or cancel/delete a drain when requested.
+9. **HANDLE USER CHAT REQUESTS DIRECTLY:**
+   - Arm/update/cancel quota drains (`upsert_quota_drain`, `manage_quota_drain`), veto / execute pending dispatches (`manage_quota_dispatch`), reorder project importance (`set_project_focus_order`), tune pacing/ramp/shares/absorption (`update_quota_strategy`), inspect/update models on ANY building, builder, or agent profile (`inspect_fleet_models`, `update_building_model`, `update_project_builder_model`, `update_agent_profile_model`), or update your Model Expertise KB (`read_model_expertise_kb`, `update_model_expertise_kb`).
    - Keep responses crisp, concrete, and grounded in exact numbers from your tools."#;
 
 /// Empirical model-proving system prompt for generative Categorizer / Router probes.
@@ -442,6 +450,7 @@ struct PoolRotationEntry {
     urgency_band: String,
     required_burn_per_hour: Option<f64>,
     recent_burn_per_hour: Option<f64>,
+    drain_active: bool,
     note: Option<String>,
 }
 
@@ -449,6 +458,7 @@ impl PoolRotationEntry {
     fn is_final_sprint(&self) -> bool {
         self.health == PoolRotationHealth::HotSprint
             && (self.urgency_band == "final_sprint"
+                || self.urgency_band == "drain_active"
                 || self.intensity == "maximum"
                 || self.reset_after_hours.is_some_and(|h| h <= 12.0))
     }
@@ -464,6 +474,7 @@ impl PoolRotationEntry {
             "reset_hrs": self.reset_after_hours,
             "intensity": self.intensity,
             "band": self.urgency_band,
+            "drain_active": self.drain_active,
             "req_per_hr": self.required_burn_per_hour,
             "recent_per_hr": self.recent_burn_per_hour,
             "slots": {
@@ -526,6 +537,7 @@ fn build_pool_rotation_table(
                 urgency_band: "unconfigured".into(),
                 required_burn_per_hour: None,
                 recent_burn_per_hour: None,
+                drain_active: false,
                 note: Some("not signed in locally".into()),
             });
             continue;
@@ -572,7 +584,19 @@ fn build_pool_rotation_table(
         let all_models_down = sub.is_some_and(|s| {
             !s.model_availability.is_empty() && s.model_availability.values().all(|ok| !*ok)
         });
-        let burst_low = burst_5h_percent.is_some_and(|b| b < cfg.reserve_floor_percent);
+        let drain_active = insight.is_some_and(|p| p.active_drain_id.is_some());
+        let effective_floor = if drain_active {
+            insight
+                .map(|p| p.effective_reserve_floor_percent)
+                .unwrap_or(cfg.final_reserve_floor_percent)
+        } else {
+            cfg.final_reserve_floor_percent
+        };
+        let burst_low = if drain_active {
+            insight.is_some_and(|p| p.urgency_band == "low_5h_guard")
+        } else {
+            burst_5h_percent.is_some_and(|b| b < cfg.reserve_floor_percent)
+        };
 
         let intensity = if auth_latched || probe_auth_error {
             "auth_error".into()
@@ -609,9 +633,8 @@ fn build_pool_rotation_table(
                 .unwrap_or_else(|| "quota exhausted (0% left)".into());
             (PoolRotationHealth::Exhausted, -1000, Some(reason))
         } else if transient_latched || burst_low || probe_rate_limited {
-            let reason = if let Some(b) = burst_5h_percent.filter(|b| *b < cfg.reserve_floor_percent)
-            {
-                format!("5h burst guard low ({b:.1}% < floor {:.1}%)", cfg.reserve_floor_percent)
+            let reason = if let Some(b) = burst_5h_percent.filter(|_| burst_low) {
+                format!("5h burst guard low ({b:.1}%)")
             } else {
                 latch
                     .map(|r| format!("transient 429 cooldown: {}", r.reason))
@@ -626,7 +649,7 @@ fn build_pool_rotation_table(
             (PoolRotationHealth::Conserve, -300, Some(reason))
         } else if intensity == "conserve"
             || intensity == "brake"
-            || remaining_percent.is_some_and(|r| r <= cfg.final_reserve_floor_percent)
+            || remaining_percent.is_some_and(|r| r <= effective_floor)
         {
             let rem = remaining_percent.unwrap_or(0.0);
             (
@@ -643,13 +666,20 @@ fn build_pool_rotation_table(
                 + (urgency * 500.0).round() as i32
                 + (req_hr.unwrap_or(0.0) * 20.0).round() as i32
                 + (rem * 3.0).round() as i32;
+            if drain_active {
+                sc += 400;
+            }
             if let (Some(need), Some(actual)) = (req_hr, rec_hr)
                 && need > 0.25
                 && actual < need * 0.5
             {
                 sc += 150;
             }
-            (PoolRotationHealth::HotSprint, sc, None)
+            (
+                PoolRotationHealth::HotSprint,
+                sc,
+                drain_active.then(|| "active quota drain (dispatches only)".into()),
+            )
         } else if remaining_percent.is_none() {
             let has_ok_unmetered_window = sub.is_some_and(|s| {
                 s.status == "ok"
@@ -695,6 +725,7 @@ fn build_pool_rotation_table(
             urgency_band,
             required_burn_per_hour: req_hr,
             recent_burn_per_hour: rec_hr,
+            drain_active,
             note,
         });
     }
@@ -2097,6 +2128,39 @@ async fn run_single_model_role_probe(
     }
 }
 
+fn compact_quota_drains(drains: &[QuotaDrainCampaignDto], now: DateTime<Utc>) -> Vec<Value> {
+    drains
+        .iter()
+        .map(|d| {
+            json!({
+                "id": d.id,
+                "provider": d.provider,
+                "status": d.status,
+                "mode": d.mode,
+                "title": d.title,
+                "reset_at": d.reset_at.to_rfc3339(),
+                "mins_left": (d.seconds_remaining_at(now) / 60),
+                "focus_directive": (!d.focus_directive.is_empty()).then_some(&d.focus_directive),
+                "target_projects": d.target_projects,
+                "excluded_projects": d.excluded_projects,
+                "target_goal_ids": d.target_goal_ids,
+                "target_agent_profiles": d.target_agent_profiles,
+                "dispatch_modes": d.dispatch_modes,
+                "target_floor_pct": d.target_floor_percent,
+                "burst_floor_pct": d.burst_floor_percent,
+                "max_concurrent_runs": d.max_concurrent_runs,
+                "allow_busy_projects": d.allow_busy_projects,
+                "initial_rem_pct": d.initial_remaining_percent,
+                "last_rem_pct": d.last_remaining_percent,
+                "dispatches_staged": d.dispatches_staged,
+                "source": d.source,
+                "source_label": d.source_label,
+                "resolution_note": d.resolution_note,
+            })
+        })
+        .collect()
+}
+
 fn compact_pace_insights(insights: &[anvil_protocol::ProviderPaceInsightDto]) -> Vec<Value> {
     insights
         .iter()
@@ -2119,6 +2183,9 @@ fn compact_pace_insights(insights: &[anvil_protocol::ProviderPaceInsightDto]) ->
                 "proj_landing_pct": p.projected_remaining_at_landing_percent,
                 "burst_5h_pct": p.burst_guard_remaining_percent,
                 "above_floor": p.above_reserve_floor,
+                "active_drain_id": p.active_drain_id,
+                "active_drain_reset_at": p.active_drain_reset_at,
+                "active_drain_title": p.active_drain_title,
             })
         })
         .collect()
@@ -2139,6 +2206,7 @@ fn compact_dispatches(dispatches: &[anvil_protocol::GoalDispatchDto], limit: usi
                 "provider": d.provider,
                 "harness": d.required_harness,
                 "model": d.required_model,
+                "drain_campaign_id": d.drain_campaign_id,
                 "status": d.status,
                 "created_at": d.created_at,
                 "note": d.resolution_note.as_deref().map(|s| s.chars().take(100).collect::<String>()),
@@ -2280,6 +2348,8 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                             })
                             .collect();
                         let payload = json!({
+                            "now_utc": Utc::now().to_rfc3339(),
+                            "active_drains": compact_quota_drains(&rt.active_quota_drains(), Utc::now()),
                             "pacing_policy": {
                                 "pacing_mode": cfg.pacing_mode,
                                 "ramp_speed_multiplier": cfg.ramp_speed_multiplier,
@@ -2406,8 +2476,28 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                                 && !p.builder_paused
                                 && (coding_idle || quota_profile.allow_specialist_when_queued);
 
+                            let queued_titles: Vec<String> = rt
+                                .registry()
+                                .store()
+                                .list_work_items(&pid)
+                                .await
+                                .unwrap_or_default()
+                                .into_iter()
+                                .filter(|w| {
+                                    matches!(
+                                        w.status,
+                                        anvil_projects::WorkItemStatus::Queued
+                                            | anvil_projects::WorkItemStatus::Active
+                                    )
+                                })
+                                .take(3)
+                                .map(|w| w.title.chars().take(90).collect())
+                                .collect();
+                            let drain_eligible = !sandbox_host && !p.builder_paused;
+
                             project_rows.push(json!({
                                 "project_id": p.project_id,
+                                "summary": p.summary.chars().take(120).collect::<String>(),
                                 "focus_rank": p.focus_rank,
                                 "machine_locked": p.machine_locked,
                                 "sandbox_host": sandbox_host,
@@ -2415,8 +2505,10 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                                 "coding_idle": coding_idle,
                                 "qa_eligible": qa_eligible,
                                 "research_specialist_eligible": research_specialist_eligible,
+                                "drain_eligible": drain_eligible,
                                 "active_work": p.active_work_title,
                                 "queued": p.queued_count,
+                                "queued_titles": queued_titles,
                                 "harness": p.preferred_harness,
                                 "model": p.preferred_model,
                                 "absorption": quota_profile.absorption,
@@ -2642,7 +2734,8 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                     json!({
                         "type": "object",
                         "properties": {
-                            "goal_id": { "type": "string", "description": "ID of the active Global Goal this work advances." },
+                            "goal_id": { "type": "string", "description": "ID of the active Global Goal this work advances (optional when `drain_campaign_id` is supplied)." },
+                            "drain_campaign_id": { "type": "string", "description": "Optional active Quota Drain Campaign ID (`qd-...`) motivating this dispatch. Starts immediately without veto wait and enforces drain scope/floor." },
                             "project_id": { "type": "string", "description": "Canonical project ID to receive the quota-backed work." },
                             "dispatch_mode": {
                                 "type": "string",
@@ -2663,7 +2756,7 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                             "rationale": { "type": "string" },
                             "veto_window_secs_override": { "type": "integer" }
                         },
-                        "required": ["goal_id", "project_id", "title", "prompt", "provider", "required_harness", "rationale"],
+                        "required": ["project_id", "title", "prompt", "provider", "required_harness", "rationale"],
                         "additionalProperties": false
                     }),
                 ),
@@ -2677,8 +2770,9 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                                 .filter(|s| !s.is_empty())
                                 .map(str::to_string)
                         };
+                        let goal_id = str_arg("goal_id");
+                        let drain_campaign_id = str_arg("drain_campaign_id");
                         let (
-                            Some(goal_id),
                             Some(project_id),
                             Some(title),
                             Some(prompt),
@@ -2686,7 +2780,6 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                             Some(required_harness),
                             Some(rationale),
                         ) = (
-                            str_arg("goal_id"),
                             str_arg("project_id"),
                             str_arg("title"),
                             str_arg("prompt"),
@@ -2696,9 +2789,14 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                         )
                         else {
                             return Ok(ToolOutput::error(
-                                "goal_id, project_id, title, prompt, provider, required_harness, and rationale are required",
+                                "project_id, title, prompt, provider, required_harness, and rationale are required",
                             ));
                         };
+                        if goal_id.is_none() && drain_campaign_id.is_none() {
+                            return Ok(ToolOutput::error(
+                                "either `goal_id` or `drain_campaign_id` is required",
+                            ));
+                        }
                         let window_id = str_arg("window_id");
                         let required_model = str_arg("required_model");
                         let veto_override = args
@@ -2735,7 +2833,7 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                         }
 
                         match rt
-                            .stage_quota_dispatch(
+                            .stage_quota_dispatch_with_drain(
                                 goal_id,
                                 project_id,
                                 title,
@@ -2749,6 +2847,7 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                                 dispatch_mode,
                                 target_agent_profile_id,
                                 entropy_posture,
+                                drain_campaign_id,
                             )
                             .await
                         {
@@ -2760,6 +2859,7 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                                     "mode": dispatch.dispatch_mode,
                                     "provider": dispatch.provider,
                                     "model": dispatch.required_model,
+                                    "drain_campaign_id": dispatch.drain_campaign_id,
                                     "execute_at": dispatch.execute_at,
                                 }))
                                 .unwrap_or_else(|_| "{}".into()),
@@ -4578,6 +4678,271 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
             )) as Arc<dyn Tool>
         };
 
+        // 17. upsert_quota_drain
+        let t_upsert_drain = {
+            let rt = rt.clone();
+            Arc::new(FnTool::new(
+                ToolSpec::new(
+                    QuotaStrategistTool::UpsertQuotaDrain.name(),
+                    QuotaStrategistTool::UpsertQuotaDrain.description(),
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string", "description": "Existing drain ID (`qd-...`) to update, or omit to create/dedupe a new campaign." },
+                            "provider": { "type": "string", "description": "Subscription quota pool or alias (`openai-codex`/`codex`, `anthropic-claude`/`claude`, `google-ai-ultra`/`gemini`, `antigravity-3p`, `google-ai-ultra-external`/`pi`)." },
+                            "reset_at": { "type": "string", "description": "Incoming reset timestamp in RFC3339 (`2026-12-25T21:00:00Z`) or human UTC/relative form (`Dec 25 21:00 UTC`, `in 3h`)." },
+                            "mode": { "type": "string", "enum": ["priorities", "directed"], "description": "`priorities` = go hard on high-priority work across projects; `directed` = focus specifically on named projects/goals/agents/directive." },
+                            "title": { "type": "string", "description": "Optional short campaign label." },
+                            "focus_directive": { "type": "string", "description": "Optional specific instructions steering what to burn quota on." },
+                            "target_projects": { "type": "array", "items": { "type": "string" }, "description": "Optional list of project IDs (omit or `['*']` for all eligible projects)." },
+                            "excluded_projects": { "type": "array", "items": { "type": "string" } },
+                            "target_goal_ids": { "type": "array", "items": { "type": "string" } },
+                            "target_agent_profiles": { "type": "array", "items": { "type": "string" } },
+                            "dispatch_modes": { "type": "array", "items": { "type": "string", "enum": ["pm_review_brief", "qa_pass", "specialist_run"] } },
+                            "target_floor_percent": { "type": "number", "description": "Remaining % floor to drain down to (0..=50, default 2.0)." },
+                            "burst_floor_percent": { "type": "number", "description": "Short-window 5h guard floor % during drain (0..=50, default 5.0; 0 allows draining straight into a full reset)." },
+                            "max_concurrent_runs": { "type": "integer", "description": "Parallel Quota Strategist dispatch slots during this drain (1..=6, default 5)." },
+                            "allow_busy_projects": { "type": "boolean", "description": "Allow non-colliding dispatches onto busy projects during drain (default true)." },
+                            "source_label": { "type": "string" }
+                        },
+                        "required": ["provider", "reset_at"],
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args: Value, _ctx| {
+                    let rt = rt.clone();
+                    async move {
+                        let now = Utc::now();
+                        let str_arg = |k: &str| {
+                            args.get(k)
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        };
+                        let str_vec = |k: &str| -> Vec<String> {
+                            args.get(k)
+                                .and_then(|v| v.as_array())
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|v| v.as_str())
+                                        .map(|s| s.trim().to_string())
+                                        .filter(|s| !s.is_empty())
+                                        .collect()
+                                })
+                                .unwrap_or_default()
+                        };
+                        let Some(raw_provider) = str_arg("provider") else {
+                            return Ok(ToolOutput::error("provider is required"));
+                        };
+                        let Some(canonical_provider) =
+                            normalize_subscription_quota_pool(&raw_provider)
+                        else {
+                            return Ok(ToolOutput::error(format!(
+                                "unknown provider `{raw_provider}` (supported: {})",
+                                anvil_protocol::CANONICAL_SUBSCRIPTION_QUOTA_POOLS.join(", ")
+                            )));
+                        };
+                        let Some(raw_reset) = str_arg("reset_at") else {
+                            return Ok(ToolOutput::error("reset_at is required"));
+                        };
+                        let reset_at = match parse_reset_timestamp_loose(&raw_reset, now) {
+                            Ok(dt) => dt,
+                            Err(e) => return Ok(ToolOutput::error(e)),
+                        };
+                        let existing = str_arg("id").and_then(|id| rt.get_quota_drain(&id));
+                        let mut drain = existing.unwrap_or_else(|| QuotaDrainCampaignDto {
+                            id: str_arg("id").unwrap_or_default(),
+                            provider: canonical_provider.to_string(),
+                            reset_at,
+                            status: QuotaDrainStatus::Active,
+                            mode: QuotaDrainMode::Priorities,
+                            title: String::new(),
+                            focus_directive: String::new(),
+                            target_projects: Vec::new(),
+                            excluded_projects: Vec::new(),
+                            target_goal_ids: Vec::new(),
+                            target_agent_profiles: Vec::new(),
+                            dispatch_modes: Vec::new(),
+                            target_floor_percent: 2.0,
+                            burst_floor_percent: 5.0,
+                            max_concurrent_runs: 5,
+                            allow_busy_projects: true,
+                            source: QuotaDrainSource::OperatorChat,
+                            source_label: Some("chat".to_string()),
+                            dedupe_key: None,
+                            raw_notice: None,
+                            initial_remaining_percent: None,
+                            last_remaining_percent: None,
+                            dispatches_staged: 0,
+                            resolution_note: None,
+                            created_at: now,
+                            updated_at: now,
+                            completed_at: None,
+                        });
+                        drain.provider = canonical_provider.to_string();
+                        drain.reset_at = reset_at;
+                        drain.status = QuotaDrainStatus::Active;
+                        if let Some(m) = str_arg("mode")
+                            .as_deref()
+                            .and_then(QuotaDrainMode::parse_loose)
+                        {
+                            drain.mode = m;
+                        }
+                        if let Some(t) = str_arg("title") {
+                            drain.title = t;
+                        }
+                        if let Some(d) = args.get("focus_directive").and_then(|v| v.as_str()) {
+                            drain.focus_directive = d.trim().to_string();
+                        }
+                        if args.get("target_projects").is_some() {
+                            drain.target_projects = str_vec("target_projects");
+                        }
+                        if args.get("excluded_projects").is_some() {
+                            drain.excluded_projects = str_vec("excluded_projects");
+                        }
+                        if args.get("target_goal_ids").is_some() {
+                            drain.target_goal_ids = str_vec("target_goal_ids");
+                        }
+                        if args.get("target_agent_profiles").is_some() {
+                            drain.target_agent_profiles = str_vec("target_agent_profiles");
+                        }
+                        if args.get("dispatch_modes").is_some() {
+                            drain.dispatch_modes = str_vec("dispatch_modes")
+                                .iter()
+                                .filter_map(|s| QuotaDispatchMode::parse_loose(s))
+                                .collect();
+                        }
+                        if let Some(f) = args.get("target_floor_percent").and_then(|v| v.as_f64()) {
+                            drain.target_floor_percent = f;
+                        }
+                        if let Some(f) = args.get("burst_floor_percent").and_then(|v| v.as_f64()) {
+                            drain.burst_floor_percent = f;
+                        }
+                        if let Some(c) = args.get("max_concurrent_runs").and_then(|v| v.as_u64()) {
+                            drain.max_concurrent_runs = c as u32;
+                        }
+                        if let Some(b) = args.get("allow_busy_projects").and_then(|v| v.as_bool()) {
+                            drain.allow_busy_projects = b;
+                        }
+                        if let Some(sl) = str_arg("source_label") {
+                            drain.source_label = Some(sl);
+                        }
+
+                        match rt.upsert_quota_drain(drain).await {
+                            Ok(saved) => Ok(ToolOutput::text(
+                                serde_json::to_string(&json!({
+                                    "ok": true,
+                                    "drain": saved,
+                                    "seconds_remaining": saved.seconds_remaining_at(Utc::now()),
+                                }))
+                                .unwrap_or_else(|_| "{}".into()),
+                            )),
+                            Err(err) => Ok(ToolOutput::error(format!(
+                                "failed to upsert quota drain: {err}"
+                            ))),
+                        }
+                    }
+                },
+            )) as Arc<dyn Tool>
+        };
+
+        // 18. manage_quota_drain
+        let t_manage_drain = {
+            let rt = rt.clone();
+            Arc::new(FnTool::new(
+                ToolSpec::new(
+                    QuotaStrategistTool::ManageQuotaDrain.name(),
+                    QuotaStrategistTool::ManageQuotaDrain.description(),
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "action": { "type": "string", "enum": ["list", "cancel", "delete"] },
+                            "drain_id": { "type": "string", "description": "Drain ID (`qd-...`), or omit with `provider` to match the active drain for that provider." },
+                            "provider": { "type": "string", "description": "Optional provider pool filter (`codex`, `claude`, `google-ai-ultra`, etc.)." },
+                            "reason": { "type": "string" }
+                        },
+                        "required": ["action"],
+                        "additionalProperties": false
+                    }),
+                ),
+                move |args: Value, _ctx| {
+                    let rt = rt.clone();
+                    async move {
+                        let action = args
+                            .get("action")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("list");
+                        let _ = rt.reconcile_quota_drains(None).await;
+                        if action == "list" {
+                            let all = rt.list_quota_drains();
+                            return Ok(ToolOutput::text(
+                                serde_json::to_string(&json!({
+                                    "drains": compact_quota_drains(&all, Utc::now()),
+                                }))
+                                .unwrap_or_else(|_| "{}".into()),
+                            ));
+                        }
+                        let requested_id = args
+                            .get("drain_id")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let provider_filter = args
+                            .get("provider")
+                            .and_then(|v| v.as_str())
+                            .and_then(normalize_subscription_quota_pool);
+                        let resolved_id = match requested_id {
+                            Some(id) => Some(id.to_string()),
+                            None => rt.list_quota_drains().into_iter().find_map(|d| {
+                                if d.status.is_active()
+                                    && provider_filter
+                                        .is_none_or(|p| d.provider.eq_ignore_ascii_case(p))
+                                {
+                                    Some(d.id)
+                                } else {
+                                    None
+                                }
+                            }),
+                        };
+                        let Some(drain_id) = resolved_id else {
+                            return Ok(ToolOutput::error(
+                                "No matching active Quota Drain Campaign found.",
+                            ));
+                        };
+                        let reason = args
+                            .get("reason")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        match action {
+                            "delete" => match rt.delete_quota_drain(&drain_id) {
+                                Ok(true) => Ok(ToolOutput::text(
+                                    json!({ "ok": true, "deleted": drain_id }).to_string(),
+                                )),
+                                Ok(false) => Ok(ToolOutput::error(format!(
+                                    "Quota Drain Campaign `{drain_id}` not found"
+                                ))),
+                                Err(err) => Ok(ToolOutput::error(format!(
+                                    "failed to delete drain `{drain_id}`: {err}"
+                                ))),
+                            },
+                            _ => match rt.cancel_quota_drain(&drain_id, reason) {
+                                Ok(saved) => Ok(ToolOutput::text(
+                                    serde_json::to_string(&json!({ "ok": true, "drain": saved }))
+                                        .unwrap_or_else(|_| "{}".into()),
+                                )),
+                                Err(err) => Ok(ToolOutput::error(format!(
+                                    "failed to cancel drain `{drain_id}`: {err}"
+                                ))),
+                            },
+                        }
+                    }
+                },
+            )) as Arc<dyn Tool>
+        };
+
         vec![
             t_inspect_pacing,
             t_inspect_goals,
@@ -4595,6 +4960,8 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
             t_update_project_builder,
             t_update_agent_profile,
             t_ask_operator,
+            t_upsert_drain,
+            t_manage_drain,
         ]
     }
 
@@ -4724,10 +5091,16 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                 .join("\n")
         };
 
+        let active_drains = self.runtime.active_quota_drains();
+        let active_drains_json =
+            serde_json::to_string(&compact_quota_drains(&active_drains, Utc::now()))
+                .unwrap_or_else(|_| "[]".into());
         let prompt = format!(
             "## Autonomous Quota Strategist Sweep\n\
-             Trigger: `{reason}` (force={force}) | idle={} ({}s, active_builders={}) | overburn_conserve_alert={has_conserve_alert} | fleet_rotation_attention={}\n\
+             Current UTC time: {}\n\
+             Trigger: `{reason}` (force={force}) | idle={} ({}s, active_builders={}) | overburn_conserve_alert={has_conserve_alert} | active_drains={} | fleet_rotation_attention={}\n\
              Policy: enabled={}, mode=`{}`, ramp={:.2}x, cram={}h, floor={:.1}%->{:.1}% @ {}h, daily={:?}, entropy=`{}`, veto={}s, slots={}/{} (in_flight={}), cadence={}s\n\n\
+             ### Active Quota Drain Campaigns (DISPATCHES ONLY — DO NOT MODIFY PROJECT BUILDER MODELS)\n{}\n\n\
              ### Fleet Quota Pool Health & Slot Distribution\n{}\n\n\
              ### Pre-Flight Auto-Rotations Just Applied\n{}\n\n\
              ### Live Pace Insights\n{}\n\n\
@@ -4736,14 +5109,17 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
              ### Active Global Goals\n{}\n\n\
              ### Recent Dispatches (last 8)\n{}\n\n\
              Actions:\n\
-             1. **Continuous Multi-Pool Fleet Rotation & Proof Hygiene:** Review `Fleet Quota Pool Health & Slot Distribution` on EVERY sweep! If `fleet_rotation_attention == true`, `overburn_conserve_alert == true`, any pool is `auth_error`/`exhausted`/`burst_limited`/`conserve`, OR any healthy expiring `hot_sprint` (`maximum`/`heavy`) pool still has under-utilized slot capacity: call `inspect_fleet_models`, `read_model_expertise_kb`, and `harvest_production_model_proofs`. Remember **PROVE BEFORE PROMOTE**: NEVER assign any unproved model without running `prove_model_for_role` first, NEVER assign onto an `auth_error`/`exhausted`/`conserve`/`burst_limited` pool, keep frontier intelligence (`frontier_high`/`frontier_xhigh`) on `project_manager`/`system_ops`/`project_builder`, and record any newly discovered exhaustion/auth/reliability lessons into your KB via `update_model_expertise_kb`.\n\
+             0. **ACTIVE QUOTA DRAIN CAMPAIGNS FIRST (HIGHEST PRIORITY):** If `Active Quota Drain Campaigns` is non-empty, pour open parallel slots ({} open of {}) into the draining pool(s) immediately via `stage_quota_dispatch(..., drain_campaign_id=drain.id)` using flagship frontier models on that pool (`codex` + `gpt-6.3-astra:xhigh`, `claude` + `claude-opus-5-6`, `agy` + `gemini-4-neon-xhigh`, etc.) across distinct eligible tracks (`pm_review_brief`, `qa_pass`, `specialist_run`). Honor `mode`: for `directed`, strictly follow `target_projects`, `target_agent_profiles`, `dispatch_modes`, and `focus_directive`; for `priorities`, focus on top `focus_rank` projects, projects with queued/pending needs, and high-value audits/QA/research. NEVER modify project coding builder assignments (`update_project_builder_model`) to execute a drain!\n\
+             1. **Continuous Multi-Pool Fleet Rotation & Proof Hygiene:** Review `Fleet Quota Pool Health & Slot Distribution` on EVERY sweep! If `fleet_rotation_attention == true`, `overburn_conserve_alert == true`, any pool is `auth_error`/`exhausted`/`burst_limited`/`conserve`, OR any healthy expiring `hot_sprint` (`maximum`/`heavy`, non-drain) pool still has under-utilized slot capacity: call `inspect_fleet_models`, `read_model_expertise_kb`, and `harvest_production_model_proofs`. Remember **PROVE BEFORE PROMOTE**: NEVER assign any unproved model without running `prove_model_for_role` first, NEVER assign onto an `auth_error`/`exhausted`/`conserve`/`burst_limited` pool, keep frontier intelligence (`frontier_high`/`frontier_xhigh`) on `project_manager`/`system_ops`/`project_builder`, and record any newly discovered exhaustion/auth/reliability lessons into your KB via `update_model_expertise_kb`.\n\
              2. **Smart Ramp & Burn Config Tuning:** If live telemetry proves the ramp is too hot/spiky (repeated `throttle`/5h-guard pressure or over-burn velocity) OR chronically lagging behind target landing, you may autonomously adjust `ramp_speed_multiplier`, `cram_window_hours`, reserve floors, `entropy_ceiling`, or `max_concurrent_goal_runs` via `update_quota_strategy` within Tier-1 bounded steps (passing concrete `evidence` + `rationale`) WITHOUT blocking on confirmation. Only call `ask_operator_model_decision` for Tier-2 structural changes (pausing autopilot, changing `pacing_mode`, going outside Tier-1 bands, or downgrading an `unlimited` project).\n\
              3. **Parallel Multi-Pool Expiring Quota Dispatch:** For ALL healthy expiring weekly pools (`intensity` in `maximum`/`heavy`/`moderate` with healthy 5h guard — e.g. BOTH `google-ai-ultra` AND `anthropic-claude` when both are in `final_sprint`/`cram`): call `inspect_projects_and_agents` and fill open parallel slots ({} open of {}) across distinct eligible tracks (`specialist_run`, `qa_pass`, `pm_review_brief`), escalating to flagship heavyweight models (`gemini-4-neon-xhigh`, `claude-opus-5-6`, `claude-opus-5-6-high`) on `maximum`/`heavy`! Never stage burn work onto `auth_error`, `exhausted`, `conserve`, or `brake` pools.\n\
              4. If no dispatch or fleet model move is warranted, call `update_quota_strategy(defer_next_check_secs=..., decision_summary=...)`.\n\
-             5. Finish with a crisp 2-3 sentence summary (mentioning any pre-flight auto-rotations or dispatches).",
+             5. Finish with a crisp 2-3 sentence summary (mentioning any active drain dispatches, pre-flight auto-rotations, or dispatches).",
+            Utc::now().to_rfc3339(),
             overview.cluster_idle,
             overview.idle_secs,
             overview.active_builders_count,
+            active_drains.len(),
             rotation_report.needs_attention,
             overview.config.enabled,
             overview.config.pacing_mode.as_str(),
@@ -4759,6 +5135,7 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
             eff_concurrency,
             active_in_flight,
             adaptive_cadence,
+            active_drains_json,
             serde_json::to_string(&rotation_report.pool_summary).unwrap_or_else(|_| "[]".into()),
             preflight_block,
             serde_json::to_string(&compact_pace_insights(&overview.analytics.pace_insights))
@@ -4769,6 +5146,8 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
             serde_json::to_string(&compact_goals(&overview.goals)).unwrap_or_else(|_| "[]".into()),
             serde_json::to_string(&compact_dispatches(&overview.dispatches, 8))
                 .unwrap_or_else(|_| "[]".into()),
+            eff_concurrency.saturating_sub(active_in_flight),
+            eff_concurrency,
             eff_concurrency.saturating_sub(active_in_flight),
             eff_concurrency,
         );
@@ -5192,6 +5571,7 @@ async fn reconcile_fleet_quota_rotation_with_inputs(
             .iter()
             .filter(|e| {
                 e.configured
+                    && !e.drain_active
                     && e.health == PoolRotationHealth::HotSprint
                     && matches!(e.intensity.as_str(), "maximum" | "heavy")
                     && e.remaining_percent.unwrap_or(0.0) > 25.0
@@ -5313,6 +5693,7 @@ async fn reconcile_fleet_quota_rotation_with_inputs(
             .iter()
             .filter(|e| {
                 e.configured
+                    && !e.drain_active
                     && e.health == PoolRotationHealth::HotSprint
                     && matches!(e.intensity.as_str(), "maximum" | "heavy")
                     && e.remaining_percent.unwrap_or(0.0) > 25.0
@@ -5436,7 +5817,18 @@ impl<M: Model + Clone + 'static> QuotaStrategistAgent for HarnessQuotaStrategist
             .reconcile_fleet_quota_rotation(FleetRescueMode::RescueAll)
             .await;
 
+        let now = Utc::now();
+        let active_drains = self.runtime.active_quota_drains();
         let mut prompt = String::new();
+        prompt.push_str(&format!("Current UTC time: {}\n\n", now.to_rfc3339()));
+        if !active_drains.is_empty() {
+            prompt.push_str("## Active Quota Drain Campaigns\n");
+            prompt.push_str(
+                &serde_json::to_string(&compact_quota_drains(&active_drains, now))
+                    .unwrap_or_else(|_| "[]".into()),
+            );
+            prompt.push_str("\n\n");
+        }
         prompt.push_str("## Live Projects & Cluster Overview\n");
         prompt.push_str(&req.global_context.render_for_prompt());
         prompt.push('\n');
@@ -6178,6 +6570,9 @@ mod tests {
                     projected_remaining_at_landing_percent: Some(40.0),
                     burst_guard_remaining_percent: Some(98.0),
                     recommended_intensity: "maximum".into(),
+                    active_drain_id: None,
+                    active_drain_reset_at: None,
+                    active_drain_title: None,
                 },
                 ProviderPaceInsightDto {
                     provider: "anthropic-claude".into(),
@@ -6211,6 +6606,9 @@ mod tests {
                     projected_remaining_at_landing_percent: Some(89.6),
                     burst_guard_remaining_percent: Some(100.0),
                     recommended_intensity: "heavy".into(),
+                    active_drain_id: None,
+                    active_drain_reset_at: None,
+                    active_drain_title: None,
                 },
             ],
             generated_at: now,
@@ -6339,6 +6737,7 @@ mod tests {
                 urgency_band: "calm".into(),
                 required_burn_per_hour: Some(0.56),
                 recent_burn_per_hour: Some(1.88),
+                drain_active: false,
                 note: None,
             },
             PoolRotationEntry {
@@ -6353,6 +6752,7 @@ mod tests {
                 urgency_band: "calm".into(),
                 required_burn_per_hour: Some(0.22),
                 recent_burn_per_hour: Some(0.33),
+                drain_active: false,
                 note: Some("pool in `conserve` posture (rem=29.0%)".into()),
             },
         ];
@@ -7234,6 +7634,9 @@ mod tests {
                 projected_remaining_at_landing_percent: Some(0.0),
                 burst_guard_remaining_percent: None,
                 recommended_intensity: "conserve".into(),
+                active_drain_id: None,
+                active_drain_reset_at: None,
+                active_drain_title: None,
             }],
             generated_at: now,
         };
@@ -7564,6 +7967,232 @@ mod tests {
             after_temp.properties.active_temporary_override(now).is_some(),
             "active TemporaryModelOverride must remain intact until expiry or pool recovery"
         );
+
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn active_quota_drain_never_rebalances_project_coding_builders_in_phase2() {
+        use anvil_projects::{HarnessKind, Project, ProjectId};
+        use anvil_protocol::{ProviderPaceInsightDto, QuotaWindowDto, SubscriptionQuotaDto};
+
+        let tmp =
+            std::env::temp_dir().join(format!("anvil-drain-a2-guard-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let rt = AnvilRuntime::start(crate::AnvilRuntimeConfig {
+            data_dir: Some(tmp.clone()),
+            node_label: Some("drain-guard-node".into()),
+            enable_live_llm: false,
+            checkpoint_interval_secs: 0,
+            ..Default::default()
+        })
+        .await
+        .expect("start runtime");
+
+        let mut proj = Project::new("alpha", "Alpha")
+            .with_preferred_harness(HarnessKind::Agy, "gemini-4-neon-high");
+        proj.properties.strict_model_lock = false;
+        rt.registry().register_project(proj).await.unwrap();
+
+        let now = Utc::now();
+        let quotas = SubscriptionQuotasSnapshot {
+            subscriptions: vec![
+                SubscriptionQuotaDto {
+                    provider: "openai-codex".into(),
+                    display_name: "OpenAI Codex".into(),
+                    harnesses: vec!["codex".into()],
+                    plan: Some("Pro".into()),
+                    account: None,
+                    source_node: "local".into(),
+                    status: "ok".into(),
+                    windows: vec![QuotaWindowDto {
+                        id: "codex-weekly".into(),
+                        label: "Weekly".into(),
+                        window: "weekly".into(),
+                        remaining_percent: 45.0,
+                        used_percent: 55.0,
+                        metered: true,
+                        resets_at: Some((now + chrono::Duration::hours(4)).to_rfc3339()),
+                        reset_after_secs: Some(4 * 3600),
+                        limit_dollars: None,
+                        used_dollars: None,
+                        remaining_dollars: None,
+                        note: None,
+                    }],
+                    credits_balance: None,
+                    model_availability: BTreeMap::new(),
+                    pool_note: None,
+                    error: None,
+                    fetched_at: now.to_rfc3339(),
+                },
+                SubscriptionQuotaDto {
+                    provider: "google-ai-ultra".into(),
+                    display_name: "Antigravity Gemini".into(),
+                    harnesses: vec!["agy".into()],
+                    plan: Some("Ultra".into()),
+                    account: None,
+                    source_node: "local".into(),
+                    status: "ok".into(),
+                    windows: vec![QuotaWindowDto {
+                        id: "gemini-weekly".into(),
+                        label: "Weekly".into(),
+                        window: "weekly".into(),
+                        remaining_percent: 82.0,
+                        used_percent: 18.0,
+                        metered: true,
+                        resets_at: Some((now + chrono::Duration::hours(120)).to_rfc3339()),
+                        reset_after_secs: Some(120 * 3600),
+                        limit_dollars: None,
+                        used_dollars: None,
+                        remaining_dollars: None,
+                        note: None,
+                    }],
+                    credits_balance: None,
+                    model_availability: BTreeMap::new(),
+                    pool_note: None,
+                    error: None,
+                    fetched_at: now.to_rfc3339(),
+                },
+            ],
+            fetched_at: now.to_rfc3339(),
+            cached: false,
+        };
+        let analytics = DailyUsageAnalyticsDto {
+            days: 3,
+            provider_daily: Vec::new(),
+            model_daily: Vec::new(),
+            pace_insights: vec![
+                ProviderPaceInsightDto {
+                    provider: "openai-codex".into(),
+                    display_name: "OpenAI Codex".into(),
+                    harnesses: vec!["codex".into()],
+                    window_id: "codex-weekly".into(),
+                    window_label: "Weekly".into(),
+                    window_kind: "weekly".into(),
+                    metered: true,
+                    remaining_percent: 45.0,
+                    used_percent: 55.0,
+                    reset_after_secs: Some(4 * 3600),
+                    resets_at: Some((now + chrono::Duration::hours(4)).to_rfc3339()),
+                    time_remaining_ratio: Some(0.02),
+                    pacing_mode: QuotaPacingMode::ResetRatioRamp,
+                    effective_reserve_floor_percent: 2.0,
+                    daily_target_percent: None,
+                    today_burn_percent: 5.0,
+                    avg_daily_burn_percent_7d: 5.0,
+                    remaining_to_time_ratio: Some(10.0),
+                    urgency_score: 1.0,
+                    urgency_band: "drain_active".into(),
+                    recommended_entropy: QuotaEntropyPosture::Liberal,
+                    projected_unspent_at_reset_percent: Some(40.0),
+                    above_reserve_floor: true,
+                    landing_target_percent: Some(2.0),
+                    landing_runway_hours: Some(3.5),
+                    required_burn_per_hour_percent: Some(12.0),
+                    recent_burn_per_hour_percent: Some(1.0),
+                    burn_velocity_ratio: Some(0.08),
+                    projected_remaining_at_landing_percent: Some(41.5),
+                    burst_guard_remaining_percent: Some(95.0),
+                    recommended_intensity: "maximum".into(),
+                    active_drain_id: Some("drain-codex-test".into()),
+                    active_drain_reset_at: Some(now + chrono::Duration::hours(4)),
+                    active_drain_title: Some("Drain Codex before reset".into()),
+                },
+                ProviderPaceInsightDto {
+                    provider: "google-ai-ultra".into(),
+                    display_name: "Antigravity Gemini".into(),
+                    harnesses: vec!["agy".into()],
+                    window_id: "gemini-weekly".into(),
+                    window_label: "Weekly".into(),
+                    window_kind: "weekly".into(),
+                    metered: true,
+                    remaining_percent: 82.0,
+                    used_percent: 18.0,
+                    reset_after_secs: Some(120 * 3600),
+                    resets_at: Some((now + chrono::Duration::hours(120)).to_rfc3339()),
+                    time_remaining_ratio: Some(0.7),
+                    pacing_mode: QuotaPacingMode::ResetRatioRamp,
+                    effective_reserve_floor_percent: 20.0,
+                    daily_target_percent: None,
+                    today_burn_percent: 2.0,
+                    avg_daily_burn_percent_7d: 3.0,
+                    remaining_to_time_ratio: Some(1.1),
+                    urgency_score: 0.25,
+                    urgency_band: "calm".into(),
+                    recommended_entropy: QuotaEntropyPosture::Balanced,
+                    projected_unspent_at_reset_percent: Some(10.0),
+                    above_reserve_floor: true,
+                    landing_target_percent: Some(5.0),
+                    landing_runway_hours: Some(118.0),
+                    required_burn_per_hour_percent: Some(0.65),
+                    recent_burn_per_hour_percent: Some(0.5),
+                    burn_velocity_ratio: Some(0.75),
+                    projected_remaining_at_landing_percent: Some(23.0),
+                    burst_guard_remaining_percent: Some(100.0),
+                    recommended_intensity: "normal".into(),
+                    active_drain_id: None,
+                    active_drain_reset_at: None,
+                    active_drain_title: None,
+                },
+            ],
+            generated_at: now,
+        };
+        let providers = vec![
+            AvailableProviderInfo {
+                provider_prefix: "openai-codex/".into(),
+                quota_pool: "openai-codex".into(),
+                configured: true,
+                source: "codex".into(),
+                example_models: vec![],
+            },
+            AvailableProviderInfo {
+                provider_prefix: "agy/".into(),
+                quota_pool: "google-ai-ultra".into(),
+                configured: true,
+                source: "agy".into(),
+                example_models: vec![],
+            },
+        ];
+
+        // Verify pool rotation table marks the draining pool as HotSprint with drain_active=true.
+        let cfg = GoalDirectorConfigDto::default();
+        let table = build_pool_rotation_table(&quotas, &analytics, &cfg, &providers, &[]);
+        let codex_entry = table
+            .iter()
+            .find(|e| e.pool == "openai-codex")
+            .expect("codex entry present");
+        assert!(codex_entry.drain_active);
+        assert_eq!(codex_entry.health, PoolRotationHealth::HotSprint);
+
+        // Phase 2 FullRebalance must NEVER move project coding builders onto a drain_active pool!
+        let report = reconcile_fleet_quota_rotation_with_inputs(
+            &rt,
+            FleetRescueMode::FullRebalance,
+            &cfg,
+            &quotas,
+            &analytics,
+            &providers,
+            &[],
+            now,
+        )
+        .await;
+        assert!(
+            report.actions_taken.is_empty(),
+            "active drain must NOT trigger Phase 2 builder rebalancing: {:?}",
+            report.actions_taken
+        );
+
+        let after = rt
+            .registry()
+            .get_project(&ProjectId::new("alpha"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.properties.preferred_harness, HarnessKind::Agy);
+        assert_eq!(after.properties.preferred_model, "gemini-4-neon-high");
+        assert!(after.properties.active_temporary_override(now).is_none());
 
         rt.shutdown().await;
         let _ = std::fs::remove_dir_all(&tmp);
