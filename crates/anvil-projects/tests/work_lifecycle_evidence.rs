@@ -184,3 +184,75 @@ async fn work_item_lifecycle_and_evidence_sqlite() {
     run_work_lifecycle_suite(Arc::new(store)).await;
     let _ = std::fs::remove_file(&db_path);
 }
+
+#[tokio::test]
+async fn cancel_warns_on_open_dependents_and_superseder_remaps_deduplicated() {
+    let reg = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(NoopGitLogReader),
+    );
+    reg.register_project(Project::new("atlas", "Atlas").with_default_agent("codex"))
+        .await
+        .expect("register project");
+    let pid = ProjectId::new("atlas");
+
+    let old_dep = reg
+        .enqueue(&pid, NewWorkItem::new("Old wave", "old"))
+        .await
+        .expect("enqueue old");
+    let replacement = reg
+        .enqueue(&pid, NewWorkItem::new("Replacement wave", "new"))
+        .await
+        .expect("enqueue replacement");
+
+    let mut downstream_warn = NewWorkItem::new("Downstream warn", "d1");
+    downstream_warn.depends_on = vec![old_dep.id.clone()];
+    let d1 = reg
+        .enqueue(&pid, downstream_warn)
+        .await
+        .expect("enqueue d1");
+
+    let cancelled_warn = reg
+        .cancel(&pid, Some(&old_dep.id), "superseded")
+        .await
+        .expect("cancel without superseder");
+    let warn_summary = cancelled_warn.result_summary.unwrap_or_default();
+    assert!(
+        warn_summary.contains("WARNING: open dependent(s)")
+            && warn_summary.contains(&d1.id.to_string()),
+        "expected deadlock warning in summary, got: {warn_summary}"
+    );
+
+    let old_dep2 = reg
+        .enqueue(&pid, NewWorkItem::new("Old wave 2", "old2"))
+        .await
+        .expect("enqueue old2");
+    let mut downstream_remap = NewWorkItem::new("Downstream remap", "d2");
+    downstream_remap.depends_on = vec![old_dep2.id.clone(), replacement.id.clone()];
+    let d2 = reg
+        .enqueue(&pid, downstream_remap)
+        .await
+        .expect("enqueue d2");
+
+    let cancelled_remap = reg
+        .cancel_with_superseder(&pid, Some(&old_dep2.id), "continued", Some(&replacement.id))
+        .await
+        .expect("cancel with superseder");
+    assert!(
+        cancelled_remap
+            .result_summary
+            .unwrap_or_default()
+            .contains(&replacement.id.to_string())
+    );
+    let updated_d2 = reg
+        .get_work_item(&pid, &d2.id)
+        .await
+        .expect("get d2")
+        .expect("d2 exists");
+    assert_eq!(updated_d2.depends_on, vec![replacement.id]);
+    assert!(updated_d2
+        .lifecycle_history
+        .iter()
+        .any(|e| e.kind == "dependency_remapped"));
+}

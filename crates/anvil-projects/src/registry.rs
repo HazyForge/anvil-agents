@@ -1669,6 +1669,19 @@ impl ProjectRegistry {
         target_id: Option<&WorkItemId>,
         reason: impl Into<String>,
     ) -> Result<WorkItem> {
+        self.cancel_with_superseder(project_id, target_id, reason, None)
+            .await
+    }
+
+    /// Cancel an `Active` or `Queued` work item, optionally remapping any open downstream items
+    /// that `depends_on` it to `superseded_by` (preventing permanent dependency deadlocks).
+    pub async fn cancel_with_superseder(
+        &self,
+        project_id: &ProjectId,
+        target_id: Option<&WorkItemId>,
+        reason: impl Into<String>,
+        superseded_by: Option<&WorkItemId>,
+    ) -> Result<WorkItem> {
         let reason = reason.into();
         let mut item = match target_id {
             Some(id) => self.require_item(project_id, id).await?,
@@ -1688,11 +1701,76 @@ impl ProjectRegistry {
                 item.status.as_str()
             )));
         }
+        if let Some(rep) = superseded_by {
+            if rep == &item.id {
+                return Err(ProjectError::InvalidTransition(format!(
+                    "cannot supersede work item {} with itself",
+                    item.id
+                )));
+            }
+            self.require_item(project_id, rep).await?;
+        }
+
+        let all_items = self.list_work_items(project_id).await.unwrap_or_default();
+        let mut dependents: Vec<WorkItem> = all_items
+            .into_iter()
+            .filter(|w| w.status.is_open() && w.id != item.id && w.depends_on.contains(&item.id))
+            .collect();
+
+        let mut dep_note: Option<String> = None;
+        if let Some(rep) = superseded_by {
+            let mut remapped_ids = Vec::new();
+            for dep in &mut dependents {
+                let mut next_deps: Vec<WorkItemId> = Vec::with_capacity(dep.depends_on.len());
+                for existing in &dep.depends_on {
+                    let mapped = if existing == &item.id {
+                        rep.clone()
+                    } else {
+                        existing.clone()
+                    };
+                    if !next_deps.contains(&mapped) {
+                        next_deps.push(mapped);
+                    }
+                }
+                dep.depends_on = next_deps;
+                dep.updated_at = Utc::now();
+                dep.push_lifecycle(
+                    "dependency_remapped",
+                    "operator",
+                    format!("Remapped dependency {} -> {}", item.id, rep),
+                    None,
+                );
+                self.store.update_work_item(dep).await?;
+                let _ = self.events.send(ProjectEvent::WorkAmended {
+                    project_id: project_id.clone(),
+                    work_item: dep.clone(),
+                });
+                remapped_ids.push(dep.id.to_string());
+            }
+            if !remapped_ids.is_empty() {
+                dep_note = Some(format!(
+                    "Remapped open dependent(s) [{}] from {} -> {}",
+                    remapped_ids.join(", "),
+                    item.id,
+                    rep
+                ));
+            }
+        } else if !dependents.is_empty() {
+            let dep_ids: Vec<String> = dependents.iter().map(|w| w.id.to_string()).collect();
+            dep_note = Some(format!(
+                "WARNING: open dependent(s) [{}] still depend on cancelled {}",
+                dep_ids.join(", "),
+                item.id
+            ));
+        }
 
         item.status = WorkItemStatus::Cancelled;
-        item.result_summary = Some(format!("Cancelled: {reason}"));
+        item.result_summary = Some(match &dep_note {
+            Some(note) => format!("Cancelled: {reason} ({note})"),
+            None => format!("Cancelled: {reason}"),
+        });
         item.updated_at = Utc::now();
-        item.push_lifecycle("cancelled", "operator", reason.clone(), None);
+        item.push_lifecycle("cancelled", "operator", reason.clone(), dep_note);
         self.store.update_work_item(&item).await?;
         let _ = self.store.touch_project(project_id).await;
         let _ = self.events.send(ProjectEvent::WorkCancelled {
