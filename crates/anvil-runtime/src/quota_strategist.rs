@@ -2839,7 +2839,10 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                             .as_deref()
                             .and_then(QuotaEntropyPosture::parse_loose);
 
-                        if let Some(rec) = get_provider_quota_exhausted(&provider) {
+                        if !(dispatch_mode == QuotaDispatchMode::QaPass
+                            && rt.registry().model_routing().active())
+                            && let Some(rec) = get_provider_quota_exhausted(&provider)
+                        {
                             if rec.severity == ExhaustionSeverity::AuthError {
                                 return Ok(ToolOutput::error(format!(
                                     "POOL AUTH ERROR BLOCKED: Cannot stage quota dispatch onto `{provider}` because it has an active authentication/login failure ({}). Target a healthy signed-in pool instead.",
@@ -3571,6 +3574,11 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                         };
                         let target_role = normalize_proof_role(&target_role_raw);
                         let compare_against = str_arg("compare_against_model");
+                        // Reject the entire comparison before starting either probe or
+                        // recording evidence. A policy veto is not a failed model proof.
+                        if rt.registry().model_routing().blocks(&model_id, compare_against.as_deref().unwrap_or_default()) {
+                            return Ok(ToolOutput::error("Claude is excluded from automatic role probes by model policy"));
+                        }
                         let custom_prompt = str_arg("custom_test_prompt");
 
                         let now = Utc::now();
@@ -3814,6 +3822,12 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                                 }))
                                 .unwrap_or_else(|_| "{}".into()),
                             ));
+                        }
+                        if let Some(m) = model
+                            && let Err(reason) =
+                                check_rotation_target(&rt, slot == SLOT_HUMAN_TRIER, "", m).await
+                        {
+                            return Ok(ToolOutput::error(reason));
                         }
                         match rt.set_building_model(&slot, model) {
                             Ok(_) => {
@@ -4142,6 +4156,21 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                             };
                         }
 
+                        if !clear_temporary_override
+                            && let Err(reason) = check_rotation_target(
+                                &rt,
+                                false,
+                                harness_opt
+                                    .as_deref()
+                                    .unwrap_or(proj.properties.preferred_harness.as_str()),
+                                model_opt
+                                    .as_deref()
+                                    .unwrap_or(&proj.properties.preferred_model),
+                            )
+                            .await
+                        {
+                            return Ok(ToolOutput::error(reason));
+                        }
                         let pass_harness = (!clear_temporary_override)
                             .then_some(harness_opt.as_deref())
                             .flatten();
@@ -4378,16 +4407,36 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                         let now = Utc::now();
                         let autonomy = AutonomyEngine::new(rt.store().clone());
                         let mut authorized_proof: Option<(String, String)> = None;
-                        let effective_spec: Option<String> = match (&profile.harness, &profile.model) {
-                            (Some(h), Some(m)) if !m.contains('/') => Some(format!("{}/{m}", h.as_str())),
-                            (_, Some(m)) => Some(m.clone()),
-                            (Some(h), None) => Some(format!(
-                                "{}/{}",
-                                h.as_str(),
-                                anvil_projects::default_specialist_model_for_harness(*h)
-                            )),
-                            (None, None) => None,
-                        };
+                        let effective_spec: Option<String> =
+                            match (&profile.harness, &profile.model) {
+                                (Some(h), Some(m)) if !m.contains('/') => {
+                                    Some(format!("{}/{m}", h.as_str()))
+                                }
+                                (_, Some(m)) => Some(m.clone()),
+                                (Some(h), None) => Some(format!(
+                                    "{}/{}",
+                                    h.as_str(),
+                                    anvil_projects::default_specialist_model_for_harness(*h)
+                                )),
+                                (None, None) => None,
+                            };
+                        if rt.registry().model_routing().active() && profile.is_protected_from_pm()
+                        {
+                            return Ok(ToolOutput::error(
+                                "Protected profiles cannot be changed by Quota Strategist",
+                            ));
+                        }
+                        if let Some(model) = effective_spec.as_deref()
+                            && let Err(reason) = check_rotation_target(
+                                &rt,
+                                profile.is_human_trier(),
+                                profile.harness.map(|h| h.as_str()).unwrap_or_default(),
+                                model,
+                            )
+                            .await
+                        {
+                            return Ok(ToolOutput::error(reason));
+                        }
                         if let Some(ref model_for_proof) = effective_spec {
                             let kb = rt.model_expertise_kb();
                             let quotas = rt.inspect_subscription_quotas(false).await;
@@ -5006,11 +5055,14 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
 
         let active_model = self.models.resolve_slot(SLOT_QUOTA_STRATEGIST);
         let fallback_name = active_model.name().trim().to_string();
+        let mut system_prompt = self
+            .runtime
+            .resolve_live_prompt("quota_strategist", QUOTA_STRATEGIST_SYSTEM_PROMPT);
+        if self.runtime.registry().model_routing().active() {
+            system_prompt.push_str("\n\nBinding global guardrail (overrides all pacing examples): never recommend, prove, rotate or dispatch Claude, including via AGY, for automatic work. Claude is reserved for individual frontend UI tasks or an explicit operator request for that run. QA uses AGY Gemini first, then Codex, otherwise defer. Surplus and expiring headroom do not override this rule.");
+        }
         let mut builder = Harness::builder(active_model)
-            .system_prompt(
-                self.runtime
-                    .resolve_live_prompt("quota_strategist", QUOTA_STRATEGIST_SYSTEM_PROMPT),
-            )
+            .system_prompt(system_prompt)
             .hook(cached_hook)
             .hook(hook)
             .max_turns(QUOTA_STRATEGIST_MAX_TURNS)
@@ -5219,6 +5271,43 @@ pub(crate) async fn reconcile_fleet_quota_rotation_for_runtime(
     .await
 }
 
+// This applies to model-generated tool calls even if the model supplied operator_approved.
+// An operator exception is scoped to one invocation, never a persistent baseline change.
+async fn check_rotation_target(
+    rt: &AnvilRuntime,
+    qa: bool,
+    harness: &str,
+    model: &str,
+) -> std::result::Result<(), &'static str> {
+    let registry = rt.registry();
+    let policy = registry.model_routing();
+    if policy.blocks(harness, model) {
+        return Err(
+            "Claude is restricted to individual frontend UI tasks by claude-ui-only-qa-model-policy",
+        );
+    }
+    if policy.active() && qa {
+        let target = rt
+            .qa_target(None, None, false)
+            .await
+            .ok_or(crate::human_trier::QA_DEFERRED)?;
+        let slug = model
+            .strip_prefix(&format!("{}/", target.harness))
+            .unwrap_or(model);
+        if (!harness.is_empty() && harness != target.harness.as_str())
+            || (harness.is_empty() && !model.starts_with(&format!("{}/", target.harness)))
+            || !slug.starts_with(if target == crate::human_trier::QaTarget::GEMINI {
+                "gemini-"
+            } else {
+                "gpt-"
+            })
+        {
+            return Err("QA rotation must use available AGY Gemini first, then Codex");
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn reconcile_fleet_quota_rotation_with_inputs(
     runtime: &AnvilRuntime,
@@ -5233,6 +5322,34 @@ async fn reconcile_fleet_quota_rotation_with_inputs(
     let table = build_pool_rotation_table(quotas, analytics, cfg, providers, exhausted_latches);
     let pool_health_map: BTreeMap<&'static str, &PoolRotationEntry> =
         table.iter().map(|e| (e.pool, e)).collect();
+
+    // Keep full health information to evacuate stale assignments. Filter *destinations*
+    // before proof bonuses, relative scores, hot-sprint balancing or drain preferences.
+    let policy = runtime.registry().model_routing().clone();
+    let eligible: Vec<_> = table
+        .iter()
+        .filter(|entry| {
+            canonical_builder_for_pool(entry.pool).is_some_and(|(h, m)| !policy.blocks(h, m))
+        })
+        .cloned()
+        .collect();
+    let qa: Vec<_> = ["google-ai-ultra", "openai-codex"]
+        .into_iter()
+        .find_map(|pool| {
+            eligible
+                .iter()
+                .find(|e| e.pool == pool && e.configured && !e.health.avoid_new_work())
+        })
+        .cloned()
+        .into_iter()
+        .collect();
+    let destinations = |is_qa: bool| {
+        if policy.active() && is_qa {
+            &qa
+        } else {
+            &eligible
+        }
+    };
 
     let should_evacuate = |health: PoolRotationHealth| match mode {
         FleetRescueMode::EmergencyOnly => health.is_hard_unusable(),
@@ -5285,8 +5402,12 @@ async fn reconcile_fleet_quota_rotation_with_inputs(
     let mut building_pool_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut building_effective: Vec<(String, String, Option<&'static str>)> = Vec::new();
     for slot in &building_slots {
-        let eff = runtime
-            .effective_building_model_name(slot)
+        // Inspect persisted overrides too. The live resolver may already have masked
+        // a forbidden primary while the saved assignment still needs evacuation.
+        let eff = overrides
+            .get(slot)
+            .cloned()
+            .or_else(|| runtime.effective_building_model_name(slot))
             .unwrap_or_default();
         let pool = pool_for_model_spec(&eff);
         if let Some(p) = pool {
@@ -5304,13 +5425,17 @@ async fn reconcile_fleet_quota_rotation_with_inputs(
         let Some(cur_entry) = pool_health_map.get(cur_pool) else {
             continue;
         };
-        if !should_evacuate(cur_entry.health) {
+        let is_qa = slot == SLOT_HUMAN_TRIER;
+        if !should_evacuate(cur_entry.health)
+            && !policy.blocks("", prev_model)
+            && !(policy.active() && is_qa && qa.first().is_some_and(|q| q.pool != cur_pool))
+        {
             continue;
         }
         if let Some(cand) = select_best_building_candidate(
             slot,
             Some(cur_pool),
-            &table,
+            destinations(is_qa),
             &kb,
             &building_pool_counts,
             false,
@@ -5376,7 +5501,7 @@ async fn reconcile_fleet_quota_rotation_with_inputs(
         }
     }
     for mut prof in profiles {
-        if !prof.enabled {
+        if !prof.enabled || (policy.active() && prof.is_protected_from_pm()) {
             continue;
         }
         let Some(h) = prof.harness else {
@@ -5388,14 +5513,19 @@ async fn reconcile_fleet_quota_rotation_with_inputs(
         let Some(cur_entry) = pool_health_map.get(cur_pool) else {
             continue;
         };
-        if !should_evacuate(cur_entry.health) {
+        if !should_evacuate(cur_entry.health)
+            && !policy.blocks(h.as_str(), prof.model.as_deref().unwrap_or_default())
+            && !(policy.active()
+                && prof.is_human_trier()
+                && qa.first().is_some_and(|q| q.pool != cur_pool))
+        {
             continue;
         }
         if let Some(cand) = select_best_agent_profile_candidate(
             &prof.id,
             prof.agent_kind,
             Some(cur_pool),
-            &table,
+            destinations(prof.is_human_trier()),
             &kb,
             &agent_pool_counts,
             now,
@@ -5516,14 +5646,16 @@ async fn reconcile_fleet_quota_rotation_with_inputs(
         let Some(cur_entry) = pool_health_map.get(cur_pool) else {
             continue;
         };
-        if !should_evacuate(cur_entry.health) {
+        if !should_evacuate(cur_entry.health)
+            && !policy.blocks(&p.preferred_harness, &p.preferred_model)
+        {
             continue;
         }
         let proj_min_tier = project_min_tiers.get(&p.project_id).copied();
         if let Some(cand) = select_best_builder_candidate(
             &p.project_id,
             Some(cur_pool),
-            &table,
+            &eligible,
             &kb,
             &builder_pool_counts,
             false,
@@ -5531,7 +5663,7 @@ async fn reconcile_fleet_quota_rotation_with_inputs(
             now,
         ) && enforce_relative_pool_headroom_guard(
             &p.project_id,
-            Some(cur_pool),
+            (!policy.blocks(&p.preferred_harness, &p.preferred_model)).then_some(cur_pool),
             Some(cand.pool),
             &table,
             false,
@@ -5590,7 +5722,7 @@ async fn reconcile_fleet_quota_rotation_with_inputs(
     // has ZERO coding builders OR ZERO buildings assigned, gradually move up to 2 proved idle
     // slots onto it (strictly requiring a fresh passing proof + 120m anti-thrash cooldown!).
     if mode == FleetRescueMode::FullRebalance {
-        let unserved_hot_builder_pools: Vec<&PoolRotationEntry> = table
+        let unserved_hot_builder_pools: Vec<&PoolRotationEntry> = eligible
             .iter()
             .filter(|e| {
                 e.configured
@@ -5712,7 +5844,7 @@ async fn reconcile_fleet_quota_rotation_with_inputs(
 
         // Rebalance up to 2 proved control-plane buildings if a healthy `HotSprint` pool has
         // zero buildings assigned and another pool is `Calm` or over-concentrated (>=4 slots).
-        let unserved_hot_building_pools: Vec<PoolRotationEntry> = table
+        let unserved_hot_building_pools: Vec<PoolRotationEntry> = eligible
             .iter()
             .filter(|e| {
                 e.configured
@@ -5727,6 +5859,9 @@ async fn reconcile_fleet_quota_rotation_with_inputs(
         if !unserved_hot_building_pools.is_empty() {
             let mut rebalanced_buildings = 0usize;
             for (slot, prev_model, cur_pool_opt) in &mut building_effective {
+                if policy.active() && slot == SLOT_HUMAN_TRIER {
+                    continue;
+                }
                 if rebalanced_buildings >= 2 {
                     break;
                 }
@@ -7995,31 +8130,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
-    #[tokio::test]
-    async fn active_quota_drain_never_rebalances_project_coding_builders_in_phase2() {
-        use anvil_projects::{HarnessKind, Project, ProjectId};
+    fn rotation_fixture(
+        now: DateTime<Utc>,
+    ) -> (
+        SubscriptionQuotasSnapshot,
+        DailyUsageAnalyticsDto,
+        Vec<AvailableProviderInfo>,
+    ) {
         use anvil_protocol::{ProviderPaceInsightDto, QuotaWindowDto, SubscriptionQuotaDto};
-
-        let tmp =
-            std::env::temp_dir().join(format!("anvil-drain-a2-guard-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&tmp).unwrap();
-
-        let rt = AnvilRuntime::start(crate::AnvilRuntimeConfig {
-            data_dir: Some(tmp.clone()),
-            node_label: Some("drain-guard-node".into()),
-            enable_live_llm: false,
-            checkpoint_interval_secs: 0,
-            ..Default::default()
-        })
-        .await
-        .expect("start runtime");
-
-        let mut proj = Project::new("alpha", "Alpha")
-            .with_preferred_harness(HarnessKind::Agy, "gemini-4-neon-high");
-        proj.properties.strict_model_lock = false;
-        rt.registry().register_project(proj).await.unwrap();
-
-        let now = Utc::now();
         let quotas = SubscriptionQuotasSnapshot {
             subscriptions: vec![
                 SubscriptionQuotaDto {
@@ -8178,6 +8296,236 @@ mod tests {
                 example_models: vec![],
             },
         ];
+
+        (quotas, analytics, providers)
+    }
+
+    #[tokio::test]
+    async fn wi71_heavy_cram_and_fresh_proofs_cannot_rotate_non_ui_roles_to_claude() {
+        use anvil_projects::{AgentKind, AgentOrigin, AgentProfile, Project};
+        let now = Utc::now();
+        let (mut quotas, mut analytics, mut providers) = rotation_fixture(now);
+        let cfg = GoalDirectorConfigDto::default();
+        let tmp = std::env::temp_dir().join(format!("anvil-rotation-{}", uuid::Uuid::new_v4()));
+        let rt = AnvilRuntime::start_with_overrides(
+            crate::AnvilRuntimeConfig {
+                data_dir: Some(tmp.clone()),
+                enable_live_llm: false,
+                checkpoint_interval_secs: 0,
+                ..Default::default()
+            },
+            crate::runtime::AnvilRuntimeOverrides {
+                local_subscription_quotas: Some(vec![].into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        rt.registry()
+            .upsert_composable_context(anvil_tools::ComposableContext::new(
+                anvil_projects::model_routing::POLICY_ID,
+                "UI",
+                anvil_tools::ContextKind::Guardrail,
+                "UI only",
+            ))
+            .await
+            .unwrap();
+        for (id, h, m) in [
+            ("backend", HarnessKind::Claude, "claude-opus-5-6"),
+            ("general", HarnessKind::Agy, "claude-opus-5-6-high"),
+            ("stable", HarnessKind::Agy, "gemini-4-neon-xhigh"),
+        ] {
+            rt.registry()
+                .register_project(Project::new(id, id).with_preferred_harness(h, m))
+                .await
+                .unwrap();
+        }
+        for (slot, model) in [
+            ("project_manager", "claude-cli/opus"),
+            (SLOT_SYSTEM_OPS, "agy/claude-opus-5-6-high"),
+            (SLOT_HUMAN_TRIER, "codex/gpt-6.3-astra"),
+        ] {
+            rt.set_building_model(slot, Some(model)).unwrap();
+        }
+        for (id, origin) in [
+            ("auto-review", AgentOrigin::ProjectManager),
+            ("protected", AgentOrigin::Operator),
+        ] {
+            let mut profile = AgentProfile::new_global(id, id, "QA", "QA")
+                .with_agent_kind(AgentKind::HumanTrier)
+                .with_origin(origin, None);
+            profile.harness = Some(HarnessKind::Claude);
+            profile.model = Some("claude-opus-5-6".into());
+            rt.registry().upsert_agent_profile(profile).await.unwrap();
+        }
+        for (pool, h, m) in [
+            ("anthropic-claude", "claude", "claude-opus-5-6"),
+            ("antigravity-3p", "agy", "claude-opus-5-6-high"),
+        ] {
+            let mut sub = quotas.subscriptions[0].clone();
+            sub.provider = pool.into();
+            sub.harnesses = vec![h.into()];
+            sub.windows[0].remaining_percent = 99.;
+            quotas.subscriptions.push(sub);
+            providers.push(AvailableProviderInfo {
+                provider_prefix: format!("{h}/"),
+                quota_pool: pool.into(),
+                configured: true,
+                source: h.into(),
+                example_models: vec![m.into()],
+            });
+            let mut pace = analytics.pace_insights[0].clone();
+            pace.provider = pool.into();
+            pace.remaining_percent = 99.;
+            pace.active_drain_id = None;
+            pace.urgency_band = "final_sprint".into();
+            pace.recommended_intensity = "heavy".into();
+            analytics.pace_insights.push(pace);
+            for (role, model) in [
+                ("project_builder", format!("{h}/{m}")),
+                (
+                    "project_manager",
+                    canonical_building_model_for_pool(pool, "project_manager")
+                        .unwrap()
+                        .into(),
+                ),
+            ] {
+                rt.record_model_proof(ModelProofRecordDto {
+                    id: format!("proof-{role}-{pool}"),
+                    model_id: model,
+                    target_role: role.into(),
+                    proof_kind: ModelProofKind::ProductionTelemetry,
+                    passed: true,
+                    score_percent: 100,
+                    checks_passed: 3,
+                    checks_total: 3,
+                    latency_ms: 50,
+                    input_tokens: 100,
+                    output_tokens: 20,
+                    cached_input_tokens: 0,
+                    compared_against_model: None,
+                    evidence_summary: "offline fixture".into(),
+                    verified_at: now,
+                    expires_at: Some(now + ChronoDuration::days(1)),
+                });
+            }
+            assert!(check_rotation_target(&rt, false, h, m).await.is_err());
+            assert!(check_rotation_target(&rt, true, h, m).await.is_err());
+        }
+        let table = build_pool_rotation_table(&quotas, &analytics, &cfg, &providers, &[]);
+        assert_eq!(
+            table
+                .iter()
+                .filter(|e| e.intensity == "heavy" && e.health == PoolRotationHealth::HotSprint)
+                .count(),
+            2
+        );
+        let report = reconcile_fleet_quota_rotation_with_inputs(
+            &rt,
+            FleetRescueMode::FullRebalance,
+            &cfg,
+            &quotas,
+            &analytics,
+            &providers,
+            &[],
+            now,
+        )
+        .await;
+        for slot in ["project_manager", SLOT_SYSTEM_OPS, SLOT_HUMAN_TRIER] {
+            let expected = if slot == SLOT_HUMAN_TRIER {
+                "agy/gemini-4-neon-xhigh"
+            } else {
+                "codex/gpt-6.3-astra:xhigh"
+            };
+            assert_eq!(
+                rt.effective_building_model_name(slot).as_deref(),
+                Some(expected),
+                "{slot}: {:?}",
+                report.actions_taken
+            );
+        }
+        for id in ["backend", "general", "stable"] {
+            let project = rt
+                .registry()
+                .get_project(&ProjectId::new(id))
+                .await
+                .unwrap()
+                .unwrap();
+            let (h, m) = project.properties.effective_coding_builder(now);
+            let expected = if id == "stable" {
+                (HarnessKind::Agy, "gemini-4-neon-xhigh")
+            } else {
+                (HarnessKind::Codex, "gpt-6.3-astra:xhigh")
+            };
+            assert_eq!((h, m), expected, "{id}: {:?}", report.actions_taken);
+        }
+        for (id, expected) in [
+            ("auto-review", (HarnessKind::Agy, "gemini-4-neon-xhigh")),
+            ("protected", (HarnessKind::Claude, "claude-opus-5-6")),
+        ] {
+            let prof = rt
+                .registry()
+                .get_agent_profile(&ProjectId::new("backend"), id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (prof.harness.unwrap(), prof.model.as_deref().unwrap()),
+                expected
+            );
+        }
+        quotas.subscriptions[1].windows[0].remaining_percent = 0.;
+        analytics.pace_insights[1].remaining_percent = 0.;
+        reconcile_fleet_quota_rotation_with_inputs(
+            &rt,
+            FleetRescueMode::FullRebalance,
+            &cfg,
+            &quotas,
+            &analytics,
+            &providers,
+            &[],
+            now,
+        )
+        .await;
+        let prof = rt
+            .registry()
+            .get_agent_profile(&ProjectId::new("backend"), "auto-review")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (prof.harness.unwrap(), prof.model.as_deref().unwrap()),
+            (HarnessKind::Codex, "gpt-6.3-astra:xhigh")
+        );
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn active_quota_drain_never_rebalances_project_coding_builders_in_phase2() {
+        use anvil_projects::{HarnessKind, Project, ProjectId};
+
+        let tmp =
+            std::env::temp_dir().join(format!("anvil-drain-a2-guard-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let rt = AnvilRuntime::start(crate::AnvilRuntimeConfig {
+            data_dir: Some(tmp.clone()),
+            node_label: Some("drain-guard-node".into()),
+            enable_live_llm: false,
+            checkpoint_interval_secs: 0,
+            ..Default::default()
+        })
+        .await
+        .expect("start runtime");
+
+        let mut proj = Project::new("alpha", "Alpha")
+            .with_preferred_harness(HarnessKind::Agy, "gemini-4-neon-high");
+        proj.properties.strict_model_lock = false;
+        rt.registry().register_project(proj).await.unwrap();
+
+        let now = Utc::now();
+        let (quotas, analytics, providers) = rotation_fixture(now);
 
         // Verify pool rotation table marks the draining pool as HotSprint with drain_active=true.
         let cfg = GoalDirectorConfigDto::default();

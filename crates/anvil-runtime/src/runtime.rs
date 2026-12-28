@@ -967,6 +967,10 @@ impl AnvilRuntime {
 
         let git = Arc::new(LocalGitLogReader::new());
         let registry = ProjectRegistry::new(project_store, kb, git);
+        registry
+            .reload_model_routing()
+            .await
+            .map_err(|e| RuntimeError::Storage(e.to_string()))?;
         let (ingress, burst_rx) =
             MessageIngress::spawn(Arc::clone(&history), config.burst_config.clone())
                 .map_err(|e| RuntimeError::Internal(format!("spawn ingress: {e}")))?;
@@ -1076,6 +1080,7 @@ impl AnvilRuntime {
 
         // Resolve live LLM components or injected test overrides once (reused across fast resets).
         let ai_components = resolve_ai_components(
+            registry.model_routing().clone(),
             config.enable_live_llm,
             overrides.categorizer,
             overrides.responder,
@@ -1384,6 +1389,17 @@ impl AnvilRuntime {
 
     pub fn building_models_registry(&self) -> Option<BuildingModelRegistry> {
         self.ai_components.building_models.clone()
+    }
+
+    // A provider can become configured after startup. Attach the same live policy
+    // even when building a late resolver without an initial shared model.
+    fn registry_for_model(&self, model: &harness::prelude::FallbackModel) -> BuildingModelRegistry {
+        self.building_models_registry().unwrap_or_else(|| {
+            let registry = BuildingModelRegistry::new(model.clone(), "")
+                .with_model_routing(self.registry().model_routing().clone());
+            registry.replace_all(self.building_models_snapshot());
+            registry
+        })
     }
 
     pub fn effective_building_model_name(&self, slot: &str) -> Option<String> {
@@ -3319,7 +3335,8 @@ impl AnvilRuntime {
                 None => Arc::new(InMemoryKnowledgeBase::new()),
             };
             let git = Arc::new(LocalGitLogReader::new());
-            let registry = ProjectRegistry::new(project_store, kb, git);
+            let registry = ProjectRegistry::new(project_store, kb, git)
+                .with_model_routing(old_registry.model_routing().clone());
             let (ingress, burst_rx) =
                 MessageIngress::spawn(Arc::clone(&history), burst_cfg.clone())
                     .map_err(|e| RuntimeError::Internal(format!("respawn ingress: {e}")))?;
@@ -3385,6 +3402,7 @@ impl AnvilRuntime {
                                 Arc::new(MarkdownKb::new(dir)),
                                 Arc::new(LocalGitLogReader::new()),
                             )
+                            .with_model_routing(old_registry.model_routing().clone())
                         }
                         None => old_registry.clone(),
                     }
@@ -3426,6 +3444,7 @@ impl AnvilRuntime {
                 return Err(reset_err);
             }
         };
+        registry.model_routing().observe(None);
         let (floor_tx, floor_rx) = mpsc::unbounded_channel();
         let (agent_wake_tx, agent_wake_rx) = mpsc::unbounded_channel();
 
@@ -3576,6 +3595,11 @@ impl AnvilRuntime {
             })?;
             parsed_contexts.push(ctx);
         }
+        let restored_policy = parsed_contexts
+            .iter()
+            .rev()
+            .find(|ctx| ctx.id == anvil_projects::model_routing::POLICY_ID)
+            .cloned();
         let mut parsed_goals = Vec::with_capacity(snapshot.global_goals_json.len());
         for (idx, v) in snapshot.global_goals_json.into_iter().enumerate() {
             let goal = serde_json::from_value::<GlobalGoalDto>(v).map_err(|e| {
@@ -4195,6 +4219,7 @@ impl AnvilRuntime {
                 (history, registry, effective_conflicts)
             };
 
+            let registry = registry.with_model_routing(old_registry.model_routing().clone());
             if let Ok(mut map) = self.workspace_sync_conflicts.write() {
                 map.clear();
                 for conflict in &effective_conflicts {
@@ -4377,6 +4402,7 @@ impl AnvilRuntime {
                                 Arc::new(MarkdownKb::new(dir)),
                                 Arc::new(LocalGitLogReader::new()),
                             )
+                            .with_model_routing(old_registry.model_routing().clone())
                         }
                         None => old_registry.clone(),
                     }
@@ -4430,6 +4456,7 @@ impl AnvilRuntime {
         } else if let Some(ref rdir) = rollback_dir {
             let _ = std::fs::remove_dir_all(rdir);
         }
+        registry.model_routing().observe(restored_policy.as_ref());
         let (floor_tx, floor_rx) = mpsc::unbounded_channel();
         let (agent_wake_tx, agent_wake_rx) = mpsc::unbounded_channel();
 
@@ -6027,6 +6054,46 @@ impl AnvilRuntime {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) async fn set_test_quotas(&self, quotas: SubscriptionQuotasSnapshot) {
+        *self.quota_cache.write().await = Some((std::time::Instant::now(), quotas));
+    }
+
+    /// QA reuses the scheduler's cached windows and latches without starting network probes.
+    pub(crate) async fn qa_pool_available(&self, pool: &str) -> bool {
+        if anvil_categorizer::get_provider_quota_exhausted(pool).is_some() {
+            return false;
+        }
+        let cfg = self.goal_director_config();
+        let drain = self.active_quota_drain_for_provider(pool);
+        let cache = self.quota_cache.read().await;
+        let sub = cache
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < Duration::from_secs(25))
+            .and_then(|(_, snap)| {
+                snap.subscriptions
+                    .iter()
+                    .find(|s| s.provider.eq_ignore_ascii_case(pool))
+            });
+        sub.is_none_or(|s| {
+            s.status == "ok"
+                && s.model_availability.get(if pool == "google-ai-ultra" {
+                    "gemini-4-neon"
+                } else {
+                    "gpt-6.3-astra"
+                }) != Some(&false)
+                && s.windows
+                    .iter()
+                    .all(|w| !w.metered || w.remaining_percent > 0.0)
+                && Self::lowest_window_below_config_reserve_floor_with_drain(
+                    s,
+                    &cfg,
+                    drain.as_ref(),
+                )
+                .is_none()
+        })
+    }
+
     /// Inspect live read-only remaining quota percentages across all configured AI subscriptions
     /// on this node and all online cluster peers, returning BOTH the cluster-merged summary AND
     /// truthful per-node subscription probe results (`ANV-22`).
@@ -7015,10 +7082,9 @@ impl AnvilRuntime {
                     .clone()
                     .or_else(|| build_live_openai_model().ok().map(|(m, _)| m))
                     .map(|model| {
-                        let mut agent = HarnessSystemOpsAgent::new(model, self.clone());
-                        if let Some(ref bm) = self.ai_components.building_models {
-                            agent = agent.with_building_models(bm.clone());
-                        }
+                        let bm = self.registry_for_model(&model);
+                        let agent = HarnessSystemOpsAgent::new(model, self.clone())
+                            .with_building_models(bm);
                         Arc::new(agent) as Arc<dyn SystemOpsAgent>
                     })
             } else {
@@ -8151,10 +8217,9 @@ impl AnvilRuntime {
             .clone()
             .or_else(|| build_live_openai_model().ok().map(|(m, _)| m))
             .map(|model| {
-                let mut agent = HarnessGoalDirectorAgent::new(model, self.clone());
-                if let Some(ref bm) = self.ai_components.building_models {
-                    agent = agent.with_building_models(bm.clone());
-                }
+                let bm = self.registry_for_model(&model);
+                let agent =
+                    HarnessGoalDirectorAgent::new(model, self.clone()).with_building_models(bm);
                 Arc::new(agent)
             })
     }
@@ -8178,10 +8243,9 @@ impl AnvilRuntime {
             .clone()
             .or_else(|| build_live_openai_model().ok().map(|(m, _)| m))
             .map(|model| {
-                let mut agent = HarnessQuotaStrategistAgent::new(model, self.clone());
-                if let Some(ref bm) = self.ai_components.building_models {
-                    agent = agent.with_building_models(bm.clone());
-                }
+                let bm = self.registry_for_model(&model);
+                let agent =
+                    HarnessQuotaStrategistAgent::new(model, self.clone()).with_building_models(bm);
                 Arc::new(agent)
             })
     }
@@ -8197,10 +8261,9 @@ impl AnvilRuntime {
                 .clone()
                 .or_else(|| build_live_openai_model().ok().map(|(m, _)| m))
                 .map(|model| {
-                    let mut agent = HarnessHumanTrierAgent::new(model, self.clone());
-                    if let Some(ref bm) = self.ai_components.building_models {
-                        agent = agent.with_building_models(bm.clone());
-                    }
+                    let bm = self.registry_for_model(&model);
+                    let agent =
+                        HarnessHumanTrierAgent::new(model, self.clone()).with_building_models(bm);
                     Arc::new(agent) as Arc<dyn HumanTrierAgent>
                 })
         })
@@ -8341,6 +8404,28 @@ impl AnvilRuntime {
         origin: GoalDispatchOrigin,
         drain_campaign_id: Option<String>,
     ) -> Result<GoalDispatchDto> {
+        let guarded_qa =
+            dispatch_mode == QuotaDispatchMode::QaPass && self.registry().model_routing().active();
+        let (provider, window_id, required_harness, required_model) = if guarded_qa {
+            // Resolve before validating or attributing a drain. A campaign for an ineligible
+            // provider cannot claim the redirected run or waive its reserve floor.
+            self.inspect_subscription_quotas(false).await;
+            let target = self
+                .qa_target(Some(project_id.trim()), None, false)
+                .await
+                .ok_or_else(|| {
+                    RuntimeError::InvalidArgument(crate::human_trier::QA_DEFERRED.into())
+                })?;
+            let window = window_id.filter(|_| provider.eq_ignore_ascii_case(target.pool));
+            (
+                target.pool.to_owned(),
+                window,
+                target.harness.to_string(),
+                Some(target.model.to_owned()),
+            )
+        } else {
+            (provider, window_id, required_harness, required_model)
+        };
         let now_check = Utc::now();
         let canonical_provider = normalize_subscription_quota_pool(&provider)
             .map(str::to_string)
@@ -8681,6 +8766,13 @@ impl AnvilRuntime {
             if norm_model.is_none() {
                 norm_model = Some("google-ai-ultra/gemini-4-hydrogen".to_string());
             }
+        }
+
+        let policy = self.registry().model_routing().clone();
+        if policy.blocks(&norm_harness, norm_model.as_deref().unwrap_or_default())
+            || policy.blocks(&norm_provider, "")
+        {
+            return Err(RuntimeError::InvalidArgument("claude-ui-only-qa-model-policy forbids Claude for automatic goal and quota dispatches".into()));
         }
 
         let matching_pace = analytics.pace_insights.iter().find(|p| {
@@ -9047,13 +9139,47 @@ impl AnvilRuntime {
                 latest.status.as_str()
             )));
         }
+        // A veto countdown or approval may outlive the policy or quota that selected
+        // the original target. Operator approval of a goal is not a per-run model override.
+        let policy = self.registry().model_routing().clone();
+        let qa_target = if policy.active() && latest.dispatch_mode == QuotaDispatchMode::QaPass {
+            self.inspect_subscription_quotas(false).await;
+            let Some(target) = self.qa_target(Some(&latest.project_id), None, false).await else {
+                return self
+                    .mark_goal_dispatch_skipped(latest, crate::human_trier::QA_DEFERRED.into())
+                    .await;
+            };
+            if latest.drain_campaign_id.is_some() && latest.provider != target.pool {
+                return self
+                    .mark_goal_dispatch_skipped(
+                        latest,
+                        "QA route no longer matches the quota drain".into(),
+                    )
+                    .await;
+            }
+            Some(target)
+        } else if policy.blocks(
+            &latest.required_harness,
+            latest.required_model.as_deref().unwrap_or_default(),
+        ) || policy.blocks(&latest.provider, "")
+        {
+            return self
+                .mark_goal_dispatch_skipped(
+                    latest,
+                    "Claude is restricted to frontend work by model policy".into(),
+                )
+                .await;
+        } else {
+            None
+        };
+        let effective_pool = qa_target.map_or(latest.provider.as_str(), |q| q.pool);
         let now_pre = Utc::now();
         let active_drain = latest
             .drain_campaign_id
             .as_deref()
             .and_then(|did| self.get_quota_drain(did))
             .filter(|d| d.is_active_at(now_pre))
-            .or_else(|| self.active_quota_drain_for_provider(&latest.provider));
+            .or_else(|| self.active_quota_drain_for_provider(effective_pool));
         let parent_active = if let Some(drain_id) = latest.goal_id.strip_prefix("drain:") {
             self.get_quota_drain(drain_id)
                 .is_some_and(|d| d.is_active_at(now_pre))
@@ -9138,7 +9264,7 @@ impl AnvilRuntime {
             if let Some(sub) = quotas
                 .subscriptions
                 .iter()
-                .find(|s| s.status == "ok" && s.provider.eq_ignore_ascii_case(&latest.provider))
+                .find(|s| s.status == "ok" && s.provider.eq_ignore_ascii_case(effective_pool))
                 && let Some(depleted) = Self::lowest_window_below_config_reserve_floor_with_drain(
                     sub,
                     &cfg,
@@ -9182,7 +9308,7 @@ impl AnvilRuntime {
         let signal_id = format!("sig-gd-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
         let dispatch = match self
             .daemon_store
-            .claim_goal_dispatch_for_execution(&latest.id, now, &signal_id)?
+            .claim_routed_goal_dispatch(&latest.id, now, &signal_id, qa_target)?
         {
             GoalDispatchClaimOutcome::Claimed(claimed) => claimed,
             GoalDispatchClaimOutcome::NotFound => {
@@ -9568,8 +9694,10 @@ impl AnvilRuntime {
             && (pm_outcome == "qa_auth_blocked"
                 || (!succeeded && crate::idle_review::qa_auth_wall(summary, true)));
         let status = if auth_blocked
-            || matches!(pm_outcome, "qa_blocked" | "pm_error" | "agent_wake_skipped")
-        {
+            || matches!(
+                pm_outcome,
+                "qa_blocked" | "qa_deferred" | "pm_error" | "agent_wake_skipped"
+            ) {
             GoalDispatchStatus::Skipped
         } else if succeeded {
             GoalDispatchStatus::Completed
@@ -18572,7 +18700,9 @@ impl AnvilRuntime {
                             history_tail: Vec::new(),
                             global_context: scoped_context,
                         };
-                        if let Err(err) = trier_agent.handle(req, Some(&ev_tx)).await {
+                        if let Err(err) =
+                            trier_agent.handle_operator_request(req, Some(&ev_tx)).await
+                        {
                             let signal = ProjectSignalPacket::new(
                                 rid.clone(),
                                 pid_bg.clone(),
@@ -21617,7 +21747,15 @@ impl AnvilRuntime {
         }
         for raw_ctx in snapshot.composable_contexts_json {
             if let Ok(ctx) = serde_json::from_value::<ComposableContext>(raw_ctx) {
-                let _ = self.registry().store().upsert_composable_context(&ctx).await;
+                let registry = self.registry();
+                if registry
+                    .store()
+                    .upsert_composable_context(&ctx)
+                    .await
+                    .is_ok()
+                {
+                    registry.model_routing().observe(Some(&ctx));
+                }
             }
         }
         for (pid, wid) in snapshot.watermarks {
@@ -22702,19 +22840,28 @@ impl AnvilRuntime {
                 ..
             } => {
                 if action == "deleted" {
-                    let _ = self
-                        .registry()
+                    let registry = self.registry();
+                    if registry
                         .store()
                         .delete_composable_context(context_id)
-                        .await;
+                        .await
+                        .is_ok()
+                        && context_id == anvil_projects::model_routing::POLICY_ID
+                    {
+                        registry.model_routing().observe(None);
+                    }
                 } else if let Some(raw) = context_json
                     && let Ok(parsed) = serde_json::from_value::<ComposableContext>(raw.clone())
                 {
-                    let _ = self
-                        .registry()
+                    let registry = self.registry();
+                    if registry
                         .store()
                         .upsert_composable_context(&parsed)
-                        .await;
+                        .await
+                        .is_ok()
+                    {
+                        registry.model_routing().observe(Some(&parsed));
+                    }
                 }
             }
             DaemonEvent::IdempotencyRecorded { key, response_json } => {
@@ -23156,6 +23303,17 @@ impl AnvilRuntime {
                                     .map(str::trim)
                                     .filter(|s| !s.is_empty())
                                     .map(ToString::to_string);
+                                let (explicit_h, explicit_m) = if rt.registry().model_routing().active() {
+                                    let Some(target) = rt.qa_target(Some(pid.as_str()), wake_req.target_node.as_deref(), false).await else {
+                                        let reason = crate::human_trier::QA_DEFERRED;
+                                        tracing::info!(wake_id = %wake_req.wake_id, "{reason}");
+                                        if let Some(ref did) = quota_dispatch_id {
+                                            rt.reconcile_goal_dispatch_from_agent_wake(did, false, "qa_deferred", reason).await;
+                                        }
+                                        return;
+                                    };
+                                    (Some(target.harness.to_string()), Some(target.model.to_string()))
+                                } else { (explicit_h, explicit_m) };
                                 let proj_tuning = proj_opt
                                     .as_ref()
                                     .and_then(|p| p.properties.tuning_for_agent(&profile.id));
@@ -23236,6 +23394,14 @@ impl AnvilRuntime {
                                     }
                                     Err(err) => {
                                         let err_str = err.to_string();
+                                        if err_str == crate::human_trier::QA_DEFERRED {
+                                            // An unavailable provider isn't a login wall on the product.
+                                            tracing::info!(wake_id = %wake_req.wake_id, "{err_str}");
+                                            if let Some(ref did) = quota_dispatch_id {
+                                                rt.reconcile_goal_dispatch_from_agent_wake(did, false, "qa_deferred", &err_str).await;
+                                            }
+                                            return;
+                                        }
                                         let _ = crate::human_trier::record_trier_outcome_on_linked_work_items(
                                             &rt,
                                             &pid,
@@ -28343,7 +28509,9 @@ fn build_pipeline_on_existing_bus(
                     .clone()
                     .or_else(|| build_live_openai_model().ok().map(|(m, _)| m))
                     .map(|model| {
+                        let bm = runtime.registry_for_model(&model);
                         let mut org = HarnessProjectOrganizer::new(model)
+                            .with_building_models(bm)
                             .with_workers(workers)
                             .with_history(Arc::clone(&history))
                             .with_prompt_registry(runtime.prompt_overrides().live_registry())
@@ -28357,9 +28525,6 @@ fn build_pipeline_on_existing_bus(
                             .with_outbound(
                                 Arc::new(outbound_bus.clone()) as Arc<dyn OutboundPublisher>
                             );
-                        if let Some(ref bm) = ai.building_models {
-                            org = org.with_building_models(bm.clone());
-                        }
                         if let Some(ref bridge) = pm_ops_bridge {
                             org = org.with_system_ops(Arc::clone(bridge));
                         }
@@ -28458,6 +28623,7 @@ fn build_pipeline_stack(
 
 #[allow(clippy::too_many_arguments)]
 fn resolve_ai_components(
+    routing: anvil_projects::model_routing::ModelRoutingPolicy,
     enable_live_llm: bool,
     cat_ov: Option<Arc<dyn BurstCategorizer>>,
     resp_ov: Option<Arc<dyn ResponseSpeaker>>,
@@ -28499,7 +28665,8 @@ fn resolve_ai_components(
 
     match build_live_openai_model() {
         Ok((model, status)) => {
-            let bm = BuildingModelRegistry::new(model.clone(), status.model.clone());
+            let bm = BuildingModelRegistry::new(model.clone(), status.model.clone())
+                .with_model_routing(routing);
             bm.replace_all(initial_building_models);
             let cat = cat_ov.unwrap_or_else(|| {
                 Arc::new(
@@ -31963,6 +32130,94 @@ mod builder_error_tests {
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn wi71_goal_and_strategist_repin_qa_before_claim_and_defer_when_exhausted() {
+        let dir = std::env::temp_dir().join(format!("anvil-routing-{}", uuid::Uuid::new_v4()));
+        let rt = review_fixture(&dir).await;
+        rt.registry()
+            .register_project(Project::new("docs", "Docs"))
+            .await
+            .unwrap();
+        let goal = weekly_review_goal(&rt);
+        rt.registry()
+            .upsert_composable_context(anvil_tools::ComposableContext::new(
+                anvil_projects::model_routing::POLICY_ID,
+                "UI",
+                anvil_tools::ContextKind::Guardrail,
+                "UI only",
+            ))
+            .await
+            .unwrap();
+        let quotas = |gemini: f64, codex: f64| {
+            let mut snap = review_quota(gemini, 90.0);
+            snap.subscriptions[0].provider = "google-ai-ultra".into();
+            let mut backup = review_quota(codex, 90.0).subscriptions.remove(0);
+            backup.provider = "openai-codex".into();
+            snap.subscriptions.push(backup);
+            snap
+        };
+        let stage = |mode| {
+            rt.stage_quota_dispatch(
+                goal.id.clone(),
+                "docs".into(),
+                "QA".into(),
+                "Review docs".into(),
+                "anthropic-claude".into(),
+                Some("old-window".into()),
+                "agy".into(),
+                Some("claude-opus-5-6".into()),
+                "Absorb lagging anthropic-claude heavy cram headroom".into(),
+                Some(300),
+                mode,
+                None,
+                None,
+            )
+        };
+        rt.set_test_quotas(quotas(80., 90.)).await;
+        assert!(stage(QuotaDispatchMode::PmReviewBrief).await.is_err());
+        let dispatch = stage(QuotaDispatchMode::QaPass).await.unwrap();
+        assert_eq!(
+            (
+                &*dispatch.provider,
+                &*dispatch.required_harness,
+                dispatch.required_model.as_deref()
+            ),
+            ("google-ai-ultra", "agy", Some("gemini-4-neon-xhigh"))
+        );
+        assert_ne!(dispatch.window_id.as_deref(), Some("old-window"));
+        rt.set_test_quotas(quotas(0., 90.)).await;
+        let claimed = rt.dispatch_goal_to_project(dispatch, false).await.unwrap();
+        let saved = rt
+            .daemon_store
+            .get_goal_dispatch(&claimed.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (
+                &*saved.provider,
+                &*saved.required_harness,
+                saved.required_model.as_deref()
+            ),
+            ("openai-codex", "codex", Some("gpt-6.3-astra:xhigh"))
+        );
+        assert!(saved.window_id.is_none());
+        rt.set_test_quotas(quotas(0., 0.)).await;
+        let blocked = stage(QuotaDispatchMode::QaPass).await.unwrap_err();
+        assert!(blocked.to_string().contains("QA deferred"), "{blocked}");
+        rt.shutdown().await;
+        drop(rt);
+        let rt = review_fixture(&dir).await;
+        assert!(rt.registry().model_routing().active());
+        let policy = rt.registry().model_routing().clone();
+        rt.registry()
+            .delete_composable_context(anvil_projects::model_routing::POLICY_ID)
+            .await
+            .unwrap();
+        assert!(!policy.active());
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     async fn review_brief(rt: &AnvilRuntime, goal: &GlobalGoalDto) -> Result<GoalDispatchDto> {

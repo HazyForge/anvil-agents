@@ -8,6 +8,7 @@
 pub mod error;
 pub mod git;
 pub mod kb;
+pub mod model_routing;
 pub mod ports;
 pub mod product_spec;
 pub mod registry;

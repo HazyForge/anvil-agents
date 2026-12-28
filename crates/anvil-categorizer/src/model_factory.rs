@@ -68,7 +68,8 @@ pub struct BuildingModelRegistry {
     default_model: FallbackModel,
     default_model_name: String,
     overrides: Arc<RwLock<BTreeMap<String, String>>>,
-    cache: Arc<RwLock<HashMap<String, FallbackModel>>>,
+    cache: Arc<RwLock<HashMap<(bool, String), FallbackModel>>>,
+    routing: anvil_projects::model_routing::ModelRoutingPolicy,
 }
 
 impl BuildingModelRegistry {
@@ -84,11 +85,20 @@ impl BuildingModelRegistry {
             default_model_name: resolved_default,
             overrides: Arc::new(RwLock::new(BTreeMap::new())),
             cache: Arc::new(RwLock::new(HashMap::new())),
+            routing: Default::default(),
         }
     }
 
+    pub fn with_model_routing(
+        mut self,
+        policy: anvil_projects::model_routing::ModelRoutingPolicy,
+    ) -> Self {
+        self.routing = policy;
+        self
+    }
+
     pub fn default_model(&self) -> FallbackModel {
-        self.default_model.clone()
+        self.resolve_named_model(&self.default_model_name)
     }
 
     pub fn default_model_name(&self) -> &str {
@@ -151,14 +161,16 @@ impl BuildingModelRegistry {
 
     /// Effective model name currently active for `slot`.
     pub fn effective_model_name(&self, slot: &str) -> String {
-        self.override_for_slot(slot)
-            .unwrap_or_else(|| self.default_model_name.clone())
+        let requested = self
+            .override_for_slot(slot)
+            .unwrap_or_else(|| self.default_model_name.clone());
+        control_plane_target(&requested, self.routing.active()).to_owned()
     }
 
     /// Resolve a live [`FallbackModel`] for `slot` (reusing a cached instance per model ID).
     pub fn resolve_model_for_slot(&self, slot: &str) -> FallbackModel {
         let Some(override_name) = self.override_for_slot(slot) else {
-            return self.default_model.clone();
+            return self.default_model();
         };
         self.resolve_named_model(&override_name)
     }
@@ -177,24 +189,42 @@ impl BuildingModelRegistry {
     }
 
     pub fn resolve_named_model(&self, model_name: &str) -> FallbackModel {
-        let trimmed = model_name.trim();
-        if trimmed.is_empty() || trimmed == self.default_model_name {
+        let guarded = self.routing.active();
+        let trimmed = control_plane_target(model_name, guarded);
+        if !guarded && (trimmed.is_empty() || trimmed == self.default_model_name) {
             return self.default_model.clone();
         }
+        // Never reuse a model whose cross-provider fallback tiers predate the guardrail.
+        let key = (guarded, trimmed.to_owned());
         if let Ok(guard) = self.cache.read()
-            && let Some(cached) = guard.get(trimmed)
+            && let Some(cached) = guard.get(&key)
         {
             return cached.clone();
         }
-        match build_live_openai_model_with_override(Some(trimmed)) {
+        match build_control_plane_model(Some(trimmed), guarded) {
             Ok((built, _)) => {
                 if let Ok(mut guard) = self.cache.write() {
-                    guard.insert(trimmed.to_string(), built.clone());
+                    guard.insert(key, built.clone());
                 }
                 built
             }
+            Err(_) if guarded => {
+                // Construction is lazy. Even a missing CLI fails closed at execution.
+                FallbackModel::new(vec![build_agy_cli_tier(SAFE_CONTROL_MODEL).0])
+                    .expect("one explicit Gemini fallback tier")
+            }
             Err(_) => self.default_model.clone(),
         }
+    }
+}
+
+const SAFE_CONTROL_MODEL: &str = "agy/gemini-4-neon-xhigh";
+
+fn control_plane_target(requested: &str, guarded: bool) -> &str {
+    if guarded && anvil_projects::model_routing::is_claude(requested) {
+        SAFE_CONTROL_MODEL
+    } else {
+        requested.trim()
     }
 }
 
@@ -260,9 +290,9 @@ impl<M: Model + Clone + 'static> SlotModelResolver<M> {
 
     pub fn effective_override_or_fallback_model_name(&self, slot: &str) -> Option<String> {
         if let Some(ref reg) = self.registry
-            && let Some(ov) = reg.override_for_slot(slot)
+            && (reg.routing.active() || reg.override_for_slot(slot).is_some())
         {
-            return Some(ov);
+            return Some(reg.effective_model_name(slot));
         }
         self.fallback_model_name().map(str::to_string)
     }
@@ -276,7 +306,7 @@ impl<M: Model + Clone + 'static> SlotModelResolver<M> {
 
     pub fn resolve_slot_override_or_fallback(&self, slot: &str) -> DynamicModel {
         match &self.registry {
-            Some(reg) if reg.override_for_slot(slot).is_some() => {
+            Some(reg) if reg.routing.active() || reg.override_for_slot(slot).is_some() => {
                 DynamicModel::from_model(reg.resolve_model_for_slot(slot))
             }
             _ => DynamicModel::from_model(self.fallback.clone()),
@@ -630,6 +660,13 @@ pub fn build_direct_single_provider_model(model_spec: &str) -> Result<(DynamicMo
 pub fn build_live_openai_model_with_override(
     model_override: Option<&str>,
 ) -> Result<(FallbackModel, LlmProviderStatus)> {
+    build_control_plane_model(model_override, false)
+}
+
+fn build_control_plane_model(
+    model_override: Option<&str>,
+    guarded: bool,
+) -> Result<(FallbackModel, LlmProviderStatus)> {
     let secrets_path = default_secrets_env_path();
     let secrets_exists = secrets_path.as_deref().is_some_and(Path::is_file);
     let route = classify_model_override(model_override);
@@ -669,11 +706,14 @@ pub fn build_live_openai_model_with_override(
                 Some(build_pi_cli_tier("pi/google-ai-ultra/gemini-4-hydrogen"))
             } else if !agy_exhausted && AgyCliModel::new("agy/gemini-4-hydrogen-medium").is_ok() {
                 Some(build_agy_cli_tier("agy/gemini-4-hydrogen-medium"))
-            } else if !claude_exhausted && ClaudeCliModel::new("claude-cli/sonnet").is_ok() {
+            } else if !guarded
+                && !claude_exhausted
+                && ClaudeCliModel::new("claude-cli/sonnet").is_ok()
+            {
                 Some(build_claude_cli_tier("claude-cli/sonnet"))
             } else if AgyCliModel::new("agy/gemini-4-hydrogen-medium").is_ok() {
                 Some(build_agy_cli_tier("agy/gemini-4-hydrogen-medium"))
-            } else if ClaudeCliModel::new("claude-cli/sonnet").is_ok() {
+            } else if !guarded && ClaudeCliModel::new("claude-cli/sonnet").is_ok() {
                 Some(build_claude_cli_tier("claude-cli/sonnet"))
             } else {
                 None
@@ -808,6 +848,10 @@ pub fn build_live_openai_model_with_override(
         }
     }
 
+    if guarded {
+        // Inspect the fully expanded chain, including AGY third-party and PI aliases.
+        tiers.retain(allowed_control_tier);
+    }
     if tiers.is_empty() {
         return Err(CategorizerError::NotConfigured(
             "No usable LLM provider tiers configured".to_string(),
@@ -834,6 +878,11 @@ pub fn build_live_openai_model_with_override(
         error: None,
     };
     Ok((model, status))
+}
+
+fn allowed_control_tier((tier, pool, model, _): &(FallbackTier, String, String, String)) -> bool {
+    use anvil_projects::model_routing::is_claude;
+    !is_claude(&tier.label) && !is_claude(pool) && !is_claude(model)
 }
 
 fn build_pi_cli_tier(spec: &str) -> (FallbackTier, String, String, String) {
@@ -1264,6 +1313,64 @@ fn read_codex_config_model(codex_dir: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wi71_system_ops_pm_and_fallback_tiers_respect_live_policy() {
+        let routing = anvil_projects::model_routing::ModelRoutingPolicy::default();
+        let fallback =
+            FallbackModel::new(vec![build_claude_cli_tier("claude-cli/opus").0]).unwrap();
+        let reg = BuildingModelRegistry::new(fallback, "claude-cli/opus")
+            .with_model_routing(routing.clone());
+        reg.set_override(SLOT_SYSTEM_OPS, Some("agy/claude-sonnet-5-5-high"));
+        assert_eq!(
+            reg.resolve_model_for_slot(SLOT_SYSTEM_OPS).tier_statuses()[0].model_name,
+            "agy/claude-sonnet-5-5-high"
+        );
+        routing.observe(Some(&anvil_tools::ComposableContext::new(
+            anvil_projects::model_routing::POLICY_ID,
+            "UI",
+            anvil_tools::ContextKind::Guardrail,
+            "UI only",
+        )));
+        for slot in [
+            SLOT_SYSTEM_OPS,
+            SLOT_PROJECT_MANAGER,
+            "project_manager:docs",
+        ] {
+            for name in [
+                "claude-cli/opus",
+                "agy/claude-sonnet-5-5-high",
+                "pi/anthropic/claude-opus",
+            ] {
+                reg.set_override(slot, Some(name));
+                let chain = reg.resolve_model_for_slot(slot);
+                assert_eq!(reg.effective_model_name(slot), SAFE_CONTROL_MODEL);
+                let tiers = chain.tier_statuses();
+                assert_eq!(tiers[0].label, "agy-cli");
+                assert_eq!(tiers[0].model_name, "agy/gemini-4-neon-xhigh");
+                assert!(
+                    tiers
+                        .iter()
+                        .all(|t| !anvil_projects::model_routing::is_claude(&t.model_name))
+                );
+            }
+        }
+        // Ensure fallback coverage even on offline hosts with no Claude/AGY CLI.
+        let mut tiers = vec![
+            build_agy_cli_tier(SAFE_CONTROL_MODEL),
+            build_claude_cli_tier("opus"),
+            build_agy_cli_tier("agy/claude-sonnet-5-5-high"),
+            build_pi_cli_tier("pi/anthropic/claude-opus"),
+        ];
+        tiers.retain(allowed_control_tier);
+        assert_eq!(tiers.len(), 1);
+        assert_eq!(tiers[0].2, SAFE_CONTROL_MODEL);
+        routing.observe(None);
+        assert_eq!(
+            reg.effective_model_name(SLOT_SYSTEM_OPS),
+            "pi/anthropic/claude-opus"
+        );
+    }
 
     #[test]
     fn parse_env_file_value_handles_comments_quotes_exports_and_blank_keys() {

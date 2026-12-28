@@ -1283,6 +1283,14 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                         {
                             new_item = new_item.with_origin(origin);
                         }
+                        // Background tools may omit origin or supply "user". Neither is
+                        // evidence of a per-run operator exception.
+                        if !is_user_directive && reg.model_routing().active()
+                            && (new_item.required_harness.as_deref().is_some_and(anvil_projects::model_routing::is_claude)
+                                || new_item.required_model.as_deref().is_some_and(anvil_projects::model_routing::is_claude))
+                            && new_item.origin.as_deref().is_none_or(|o| o == "user") {
+                            new_item = new_item.with_origin("internal:project_manager");
+                        }
                         match reg.enqueue(&pid, new_item).await {
                             Ok(item) => {
                                 if is_user_directive
@@ -2092,6 +2100,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             .as_str()
                             .map(str::trim)
                             .filter(|s| !s.is_empty());
+                        let mut operator_pins = 0;
                         if state.is_open()
                             && let Ok(stack) = reg.project_stack(&pid).await
                         {
@@ -2102,6 +2111,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                     .chain(stack.queued.iter())
                                     .find(|w| w.id == *wid)
                                 {
+                                    if operator_pinned_claude(item) { operator_pins += 1; }
                                     if let Some(ref req_h_str) = item.required_harness
                                         && let Some(req_h) = HarnessKind::parse_loose(req_h_str)
                                         && req_h != harness
@@ -2130,6 +2140,13 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .map(str::to_string);
+                        let lease_model = requested_model.unwrap_or_else(|| {
+                            if harness == proj.properties.preferred_harness { &proj.properties.preferred_model } else { harness.default_model() }
+                        });
+                        if state.is_open() && reg.model_routing().blocks(harness.as_str(), lease_model)
+                            && !claude_builder_exception(role.as_deref(), operator_pins, claimed.len()) {
+                            return Ok(ToolOutput::error("Claude leases require frontend UI work or an operator pin for each work item"));
+                        }
                         let owned_paths_arg: Option<Vec<String>> = args["owned_paths"]
                             .as_array()
                             .map(|a| {
@@ -4518,6 +4535,12 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             let Some(existing_proj) = reg.get_project(&pid).await.ok().flatten() else {
                                 return Ok(ToolOutput::error(format!("project `{pid}` not found")));
                             };
+                            if !clear_temp && (parsed_harness.is_some() || model.is_some() || strict_lock == Some(true))
+                                && reg.model_routing().blocks(
+                                    parsed_harness.unwrap_or(existing_proj.properties.preferred_harness).as_str(),
+                                    model.as_deref().unwrap_or(&existing_proj.properties.preferred_model)) {
+                                return Ok(ToolOutput::error("Claude cannot be a project-wide builder baseline or temporary override"));
+                            }
                             let resulting_floor = anvil_protocol::resolve_effective_coding_min_tier(
                                 existing_proj.properties.coding_min_tier.as_deref(),
                                 coding_min_tier_update
@@ -9093,7 +9116,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
         } else {
             None
         };
-        let runtime_deps = SpecialistRuntimeDeps::new(registry.clone())
+        let mut runtime_deps = SpecialistRuntimeDeps::new(registry.clone())
             .with_workers(self.workers.clone())
             .with_calling_schedule_id(calling_schedule.as_ref().map(|t| t.id.clone()))
             .with_history(self.history.clone())
@@ -9101,6 +9124,17 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
             .with_browser_mcp(self.browser_mcp.clone())
             .with_harness_override(wake_harness_override)
             .with_model_override(wake_model_override.clone());
+        runtime_deps.operator_claude_request = req.source_kind
+            == ProjectSignalSourceKind::Agent.as_str()
+            && req.trigger_reason == "operator_manual_run"
+            && (req
+                .required_harness
+                .as_deref()
+                .is_some_and(anvil_projects::model_routing::is_claude)
+                || req
+                    .required_model
+                    .as_deref()
+                    .is_some_and(anvil_projects::model_routing::is_claude));
 
         let spec_ctx = format!(
             "Wake Ping From Global Scheduler / Hook: source=`{}` ({}) | reason=`{}`\n\
@@ -10016,6 +10050,32 @@ pub async fn try_fast_dispatch_next_queued_item(
     })
 }
 
+fn operator_pinned_claude(item: &anvil_projects::WorkItem) -> bool {
+    item.origin == "user"
+        && (item
+            .required_harness
+            .as_deref()
+            .is_some_and(anvil_projects::model_routing::is_claude)
+            || item
+                .required_model
+                .as_deref()
+                .is_some_and(anvil_projects::model_routing::is_claude))
+}
+
+fn claude_builder_exception(role: Option<&str>, operator_pins: usize, items: usize) -> bool {
+    role.is_some_and(anvil_projects::model_routing::frontend_role)
+        || (items != 0 && operator_pins == items)
+}
+
+#[test]
+fn wi71_only_frontend_or_individually_pinned_builders_can_use_claude() {
+    assert!(claude_builder_exception(Some("frontend"), 0, 1));
+    assert!(claude_builder_exception(Some("backend"), 1, 1));
+    assert!(!claude_builder_exception(Some("backend"), 1, 2));
+    assert!(!claude_builder_exception(None, 0, 0));
+    assert!(!claude_builder_exception(Some("qa"), 0, 1));
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_to_builder(
     reg: &ProjectRegistry,
@@ -10258,6 +10318,7 @@ async fn dispatch_to_builder(
     }
 
     // Enforce HARD `required_harness` / `required_model` constraints on all targeted work items!
+    let mut operator_pins = 0;
     let mut work_item_harness: Option<HarnessKind> = None;
     let mut enforced_harness: Option<HarnessKind> = None;
     let mut enforced_model: Option<String> = None;
@@ -10274,6 +10335,9 @@ async fn dispatch_to_builder(
                         "WORK ITEM ROLE GUARD: work item {} (`{}`) is a queued Human Trier QA review checkpoint (`agent=human_trier`) and MUST NOT be fed to a coding builder! Wait until prerequisite coding items settle, then dispatch it via `invoke_agent(profile_id=\"human-trier\", work_id=\"{}\", task=...)`.",
                         item.id, item.title, item.id
                     )));
+                }
+                if operator_pinned_claude(item) {
+                    operator_pins += 1;
                 }
                 if work_item_harness.is_none() {
                     work_item_harness = HarnessKind::parse_loose(&item.agent_name);
@@ -10334,15 +10398,22 @@ async fn dispatch_to_builder(
         .or_else(|| active_temp_override.as_ref().map(|ov| ov.harness))
         .or(work_item_harness)
         .unwrap_or(eff_harness);
-    let model = enforced_model
-        .or(target.model)
-        .unwrap_or_else(|| {
-            if harness == eff_harness {
-                eff_model.to_string()
-            } else {
-                harness.default_model().to_string()
-            }
-        });
+    let model = enforced_model.or(target.model).unwrap_or_else(|| {
+        if harness == eff_harness {
+            eff_model.to_string()
+        } else {
+            harness.default_model().to_string()
+        }
+    });
+    // A provider pin belongs to its individual work item. Do not let one pinned
+    // item or a machine-placement override authorize an entire mixed batch.
+    if reg.model_routing().blocks(harness.as_str(), &model)
+        && !claude_builder_exception(target.role.as_deref(), operator_pins, work_ids.len())
+    {
+        return Ok(ToolOutput::error(
+            "Claude is restricted to frontend UI work or an explicit operator request for each work item. Select a non-Claude builder.",
+        ));
+    }
     let dispatch_used_temp_override = active_temp_override
         .as_ref()
         .is_some_and(|ov| ov.harness == harness);
@@ -10807,6 +10878,8 @@ async fn dispatch_to_builder(
                 .as_ref()
                 .is_none_or(|l| !l.access.is_read_only());
             if is_rw_dispatch
+                && !reg.model_routing().blocks(harness.as_str(), &tracked.model)
+                && !reg.model_routing().blocks(harness.as_str(), &model)
                 && !dispatch_used_temp_override
                 && let Ok(Some(proj_now)) = reg.get_project(pid).await
                 && !proj_now.properties.strict_model_lock

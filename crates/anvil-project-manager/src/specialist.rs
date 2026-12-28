@@ -167,6 +167,7 @@ impl SpecialistHarnessOverride {
 /// `tune_schedule`, `search_past_chats`, ...), and research specialists can drive BrowserOS neo MCP.
 #[derive(Clone)]
 pub struct SpecialistRuntimeDeps {
+    pub(crate) operator_claude_request: bool,
     pub registry: ProjectRegistry,
     pub workers: Option<WorkerRegistry>,
     pub calling_schedule_id: Option<String>,
@@ -186,6 +187,7 @@ impl SpecialistRuntimeDeps {
     pub fn new(registry: ProjectRegistry) -> Self {
         Self {
             registry,
+            operator_claude_request: false,
             workers: None,
             calling_schedule_id: None,
             history: None,
@@ -1471,6 +1473,18 @@ async fn run_specialist_via_worker_harness(
         report
     };
 
+    if runtime_deps.is_some_and(|d| {
+        !d.operator_claude_request
+            && d.registry
+                .model_routing()
+                .blocks(exec_harness.as_str(), &requested_model)
+    }) {
+        return emit_err_report(
+            "Automatic specialist dispatch blocked by claude-ui-only-qa-model-policy".into(),
+            "Claude cannot be selected by a quota pin, profile or project tuning".into(),
+            "Select a non-Claude specialist model.".into(),
+        );
+    }
     // Resolve and verify target workspace binding on an online worker host that actually hosts
     // `exec_harness`. Never silently swallow `get_project` errors or fall back to `/tmp` /
     // `std::env::temp_dir()`.

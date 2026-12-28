@@ -6018,6 +6018,16 @@ async fn wi8_late_worker_success_and_failure_fenced_after_release_and_same_harne
 
 #[tokio::test]
 async fn quota_strategist_qa_pass_runs_human_trier_docks_at_pm_and_reconciles_when_queued() {
+    verify_qa_wake(false, false).await;
+}
+
+#[tokio::test]
+async fn wi71_automatic_goal_wake_pins_gemini_then_codex_despite_claude_headroom() {
+    verify_qa_wake(true, false).await;
+    verify_qa_wake(true, true).await;
+}
+
+async fn verify_qa_wake(guarded: bool, gemini_exhausted: bool) {
     use anvil_categorizer::{
         CategorizerEvent, HumanTrierAgent, HumanTrierOutput, HumanTrierRequest,
         ProjectFloorTrigger, ProjectOrganizeRequest, ProjectOrganizerOutput, ProjectStackOrganizer,
@@ -6139,12 +6149,11 @@ async fn quota_strategist_qa_pass_runs_human_trier_docks_at_pm_and_reconciles_wh
     let rt_holder: Arc<Mutex<Option<AnvilRuntime>>> = Arc::new(Mutex::new(None));
 
     let overrides = anvil_runtime::AnvilRuntimeOverrides {
-        local_subscription_quotas: Some(Arc::new([weekly_quota(
-            "google-ai-ultra",
-            "agy",
-            "gemini-weekly",
-            85.0,
-        )])),
+        local_subscription_quotas: Some(Arc::new([
+            weekly_quota("google-ai-ultra", "agy", "gemini-weekly", if gemini_exhausted { 0.0 } else { 85.0 }),
+            weekly_quota("openai-codex", "codex", "codex-weekly", 85.0),
+            weekly_quota("anthropic-claude", "claude", "claude-weekly", 99.0),
+        ])),
         organizer: Some(Arc::new(RecordingPm {
             docked: Arc::clone(&docked),
         })),
@@ -6159,6 +6168,17 @@ async fn quota_strategist_qa_pass_runs_human_trier_docks_at_pm_and_reconciles_wh
         .expect("start runtime");
     *rt_holder.lock().unwrap() = Some(rt.clone());
 
+    if guarded {
+        rt.registry()
+            .upsert_composable_context(anvil_tools::ComposableContext::new(
+                anvil_projects::model_routing::POLICY_ID,
+                "QA routing",
+                anvil_tools::ContextKind::Guardrail,
+                "Gemini first",
+            ))
+            .await
+            .unwrap();
+    }
     let pid = ProjectId::new("world-economy");
     rt.registry()
         .register_project(Project::new(pid.clone(), "World Economy"))
@@ -6205,10 +6225,10 @@ async fn quota_strategist_qa_pass_runs_human_trier_docks_at_pm_and_reconciles_wh
             "world-economy".into(),
             "Explore 3D globe filter interactions".into(),
             "Test filter toggles, zoom transitions, and country tooltips end-to-end.".into(),
-            "google-ai-ultra".into(),
+            if guarded { "anthropic-claude" } else { "google-ai-ultra" }.into(),
             None,
-            "agy".into(),
-            Some("gemini-4-neon-high".into()),
+            if guarded { "claude" } else { "agy" }.into(),
+            Some(if guarded { "claude-opus-5-6" } else { "gemini-4-neon-high" }.into()),
             "Late-week cram on unlimited research/QA project".into(),
             Some(60),
             QuotaDispatchMode::QaPass,
@@ -6238,8 +6258,18 @@ async fn quota_strategist_qa_pass_runs_human_trier_docks_at_pm_and_reconciles_wh
     let cap = captured.lock().unwrap().clone();
     assert_eq!(cap.len(), 1, "Human Trier must have executed directly");
     assert_eq!(cap[0].0.as_deref(), Some("world-economy"));
-    assert_eq!(cap[0].1.as_deref(), Some("agy"));
-    assert_eq!(cap[0].2.as_deref(), Some("gemini-4-neon-high"));
+    let (pool, harness, model) = if gemini_exhausted {
+        ("openai-codex", "codex", "gpt-6.3-astra:xhigh")
+    } else if guarded {
+        ("google-ai-ultra", "agy", "gemini-4-neon-xhigh")
+    } else {
+        ("google-ai-ultra", "agy", "gemini-4-neon-high")
+    };
+    assert_eq!(dispatched.provider, pool);
+    assert_eq!(dispatched.required_harness, harness);
+    assert_eq!(dispatched.required_model.as_deref(), Some(model));
+    assert_eq!(cap[0].1.as_deref(), Some(harness));
+    assert_eq!(cap[0].2.as_deref(), Some(model));
     assert!(
         !cap[0].3.contains("remaining_percent") && !cap[0].3.contains("reserve_floor"),
         "Human Trier prompt must stay quota-math-free: {}",

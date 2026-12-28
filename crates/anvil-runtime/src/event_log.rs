@@ -5126,6 +5126,16 @@ impl DaemonStore {
         now: DateTime<Utc>,
         signal_id: &str,
     ) -> Result<GoalDispatchClaimOutcome> {
+        self.claim_routed_goal_dispatch(dispatch_id, now, signal_id, None)
+    }
+
+    pub(crate) fn claim_routed_goal_dispatch(
+        &self,
+        dispatch_id: &str,
+        now: DateTime<Utc>,
+        signal_id: &str,
+        qa_target: Option<crate::human_trier::QaTarget>,
+    ) -> Result<GoalDispatchClaimOutcome> {
         self.with_conn(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -5242,6 +5252,17 @@ impl DaemonStore {
                 }
             }
 
+            if let Some(target) = qa_target {
+                if dispatch.provider != target.pool {
+                    dispatch.provider = target.pool.to_owned();
+                    dispatch.window_id = None;
+                    dispatch.remaining_percent_at_plan = None;
+                    dispatch.reset_after_secs_at_plan = None;
+                    dispatch.urgency_score = None;
+                }
+                dispatch.required_harness = target.harness.to_string();
+                dispatch.required_model = Some(target.model.to_owned());
+            }
             // Atomic CAS into Dispatched state.
             dispatch.status = GoalDispatchStatus::Dispatched;
             dispatch.dispatched_at = Some(now);

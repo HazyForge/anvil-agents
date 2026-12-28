@@ -2169,6 +2169,113 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct QaTarget {
+    pub pool: &'static str,
+    pub harness: HarnessKind,
+    pub model: &'static str,
+}
+
+impl QaTarget {
+    pub const GEMINI: Self = Self {
+        pool: "google-ai-ultra",
+        harness: HarnessKind::Agy,
+        model: anvil_projects::model_routing::QA_GEMINI,
+    };
+    pub const CODEX: Self = Self {
+        pool: "openai-codex",
+        harness: HarnessKind::Codex,
+        model: anvil_projects::model_routing::QA_CODEX,
+    };
+
+    fn pin(self, req: &mut HumanTrierRequest) {
+        req.harness_override = Some(self.harness.to_string());
+        req.model_override = Some(self.model.to_owned());
+    }
+}
+
+pub(crate) const QA_DEFERRED: &str = "QA deferred by claude-ui-only-qa-model-policy: neither Gemini nor Codex has an eligible worker with available quota";
+
+impl AnvilRuntime {
+    pub(crate) async fn qa_target(
+        &self,
+        project: Option<&str>,
+        node: Option<&str>,
+        retry: bool,
+    ) -> Option<QaTarget> {
+        let workers = self.workers();
+        let mut bindings = Vec::new();
+        if let Some(pid) = project
+            && let Ok(Some(p)) = self.registry().get_project(&ProjectId::new(pid)).await
+        {
+            if let Some(b) = p.properties.git_repo.as_acquired() {
+                bindings.push(b.worker_id.clone());
+            }
+            bindings.extend(
+                p.properties
+                    .workspace_replicas
+                    .iter()
+                    .map(|r| r.worker_id.clone()),
+            );
+        }
+        let mut available = Vec::new();
+        for host in workers.list_worker_hosts().await {
+            if !host.online {
+                continue;
+            }
+            if let Some(n) = node.map(str::trim).filter(|n| !n.is_empty()) {
+                if !host.label.eq_ignore_ascii_case(n)
+                    && !host.worker_id.as_str().eq_ignore_ascii_case(n)
+                    && !(host.is_local
+                        && (n == "local"
+                            || n == self.identity().node_id.as_str()
+                            || n == self.identity().label))
+                {
+                    continue;
+                }
+            }
+            let mut bound = bindings.is_empty();
+            for wid in &bindings {
+                bound |= workers.is_same_worker(wid, &host.worker_id).await;
+            }
+            if bound {
+                available.extend(host.harnesses);
+            }
+        }
+        for target in [QaTarget::GEMINI, QaTarget::CODEX] {
+            if retry && target == QaTarget::GEMINI {
+                continue;
+            }
+            if available.contains(&target.harness) && self.qa_pool_available(target.pool).await {
+                return Some(target);
+            }
+        }
+        None
+    }
+}
+
+// A successful QA verdict about a site's login wall belongs to wi-66 auth backoff.
+fn qa_provider_unavailable(err: &CategorizerError) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    ["agy", "codex"].iter().any(|h| {
+        msg.contains(&format!("does not have online harness `{h}`"))
+            || (msg.contains(&format!("external harness `{h}`"))
+                && (anvil_categorizer::classify_quota_exhaustion_error(&msg).is_some()
+                    || msg.contains(&format!("failed to spawn {h}"))
+                    || msg.contains(&format!("{h} not found"))
+                    || [
+                        "no such file or directory",
+                        "not installed",
+                        "model unavailable",
+                        "model is unavailable",
+                        "provider unavailable",
+                        "http 503",
+                    ]
+                    .iter()
+                    .any(|term| msg.contains(term))))
+    })
+}
+
 #[async_trait]
 impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
     fn model_name(&self) -> Option<&str> {
@@ -2179,10 +2286,63 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
         self.models.effective_model_name(SLOT_HUMAN_TRIER)
     }
 
+    async fn handle_operator_request(
+        &self,
+        req: HumanTrierRequest,
+        events: Option<&broadcast::Sender<CategorizerEvent>>,
+    ) -> CategorizerResult<HumanTrierOutput> {
+        // A bare "agy" must never pick up Claude from stale project tuning.
+        if req
+            .model_override
+            .as_deref()
+            .is_some_and(|m| !m.trim().is_empty())
+            || req
+                .harness_override
+                .as_deref()
+                .is_some_and(anvil_projects::model_routing::is_claude)
+        {
+            return self.handle_once(req, events, false).await;
+        }
+        self.handle(req, events).await
+    }
+
     async fn handle(
         &self,
         mut req: HumanTrierRequest,
         events: Option<&broadcast::Sender<CategorizerEvent>>,
+    ) -> CategorizerResult<HumanTrierOutput> {
+        if !self.runtime.registry().model_routing().active() {
+            return self.handle_once(req, events, false).await;
+        }
+        let target = self
+            .runtime
+            .qa_target(req.project_id.as_deref(), req.target_node.as_deref(), false)
+            .await
+            .ok_or_else(|| CategorizerError::Other(QA_DEFERRED.into()))?;
+        target.pin(&mut req);
+        if target == QaTarget::GEMINI {
+            match self.handle_once(req.clone(), events, true).await {
+                Err(err) if qa_provider_unavailable(&err) => {
+                    let next = self
+                        .runtime
+                        .qa_target(req.project_id.as_deref(), req.target_node.as_deref(), true)
+                        .await
+                        .ok_or_else(|| CategorizerError::Other(QA_DEFERRED.into()))?;
+                    next.pin(&mut req);
+                }
+                other => return other,
+            }
+        }
+        self.handle_once(req, events, true).await
+    }
+}
+
+impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
+    async fn handle_once(
+        &self,
+        mut req: HumanTrierRequest,
+        events: Option<&broadcast::Sender<CategorizerEvent>>,
+        automatic: bool,
     ) -> CategorizerResult<HumanTrierOutput> {
         let target_project = req
             .project_id
@@ -2939,6 +3099,17 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
             })
         }
         .await;
+        let result = if automatic && result.as_ref().is_err_and(qa_provider_unavailable) {
+            if external_harness == Some(HarnessKind::Agy)
+                && self.runtime.qa_target(project_id.as_deref(), explicit_target_node.as_deref(), true).await.is_some()
+            {
+                // Do not end this Hall run or emit a terminal failure before its retry.
+                return result;
+            }
+            Err(CategorizerError::Other(QA_DEFERRED.into()))
+        } else {
+            result
+        };
         if let Err(error) = &result
             && let Some(events) = events
         {
@@ -6139,7 +6310,7 @@ elif "SCENARIO=max_turns" in prompt:
     }
 
     #[tokio::test]
-    async fn phase2_human_trier_override_precedence_and_explicit_native() {
+    async fn phase2_human_trier_override_precedence_and_explicit_native_wi71_dispatch_and_retry() {
         use crate::AnvilRuntimeConfig;
         use anvil_projects::{AgentKind, ProjectAgentTuning};
         use anvil_workers::{
@@ -6188,6 +6359,13 @@ elif "SCENARIO=max_turns" in prompt:
             async fn consult_side_thread(&self, _: &WorkspaceBinding, _: &str, _: &str) -> anvil_workers::Result<String> { Ok("ok".into()) }
             async fn run_ephemeral_specialist(&self, _: &WorkspaceBinding, spec: &EphemeralHarnessRunSpec) -> anvil_workers::Result<EphemeralHarnessRunOutput> {
                 self.calls.lock().unwrap().push((self.harness, spec.clone()));
+                if (self.harness == HarnessKind::Agy && spec.prompt.contains("offline-exhausted"))
+                    || spec.prompt.contains("offline-both-exhausted")
+                {
+                    return Err(anvil_workers::WorkerError::Process(
+                        "HTTP 429 quota exceeded".into(),
+                    ));
+                }
                 Ok(EphemeralHarnessRunOutput {
                     final_text: json!({
                         "verdict": "looks_good",
@@ -6370,6 +6548,79 @@ elif "SCENARIO=max_turns" in prompt:
         agent.handle(make_req("c4", Some("native"), None, None), Some(&ev_tx)).await.unwrap();
         assert_eq!(calls.lock().unwrap().len(), ext_before);
         assert!(native_hits.load(Ordering::SeqCst) > nat_before);
+
+        runtime
+            .registry()
+            .upsert_composable_context(anvil_tools::ComposableContext::new(
+                anvil_projects::model_routing::POLICY_ID,
+                "UI only",
+                anvil_tools::ContextKind::Guardrail,
+                "Gemini first",
+            ))
+            .await
+            .unwrap();
+        calls.lock().unwrap().clear();
+        // Defaults, stale Claude tuning and even explicit automatic wake pins are untrusted.
+        for (h, m) in [
+            (None, None),
+            (Some("claude"), Some("opus")),
+            (Some("agy"), Some("agy/claude-opus-5-6-high")),
+            (Some("codex"), Some("gpt-5.4")),
+        ] {
+            agent
+                .handle(make_req("auto", h, m, None), None)
+                .await
+                .unwrap();
+        }
+        let mut retry = make_req("retry", None, None, None);
+        retry.directive = "offline-exhausted".into();
+        agent.handle(retry, None).await.unwrap();
+        agent
+            .handle_operator_request(
+                make_req("manual", Some("claude"), Some("claude/opus"), None),
+                None,
+            )
+            .await
+            .unwrap();
+        agent
+            .handle_operator_request(
+                make_req(
+                    "manual-agy",
+                    Some("agy"),
+                    Some("agy/claude-opus-5-6-high"),
+                    None,
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        agent
+            .handle_operator_request(make_req("bare", Some("agy"), None, None), None)
+            .await
+            .unwrap();
+        let targets = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(h, s)| (*h, s.model.clone()))
+            .collect::<Vec<_>>();
+        let mut expected = vec![(HarnessKind::Agy, "gemini-4-neon-xhigh".to_owned()); 5];
+        expected.extend([
+            (HarnessKind::Codex, "gpt-6.3-astra:xhigh".into()),
+            (HarnessKind::Claude, "opus".into()),
+            (HarnessKind::Agy, "claude-opus-5-6-high".into()),
+            (HarnessKind::Agy, "gemini-4-neon-xhigh".into()),
+        ]);
+        assert_eq!(targets, expected);
+        let mut exhausted = make_req("both", None, None, None);
+        exhausted.directive = "offline-both-exhausted".into();
+        let err = agent.handle(exhausted, None).await.unwrap_err();
+        assert_eq!(err.to_string(), QA_DEFERRED);
+        assert_eq!(calls.lock().unwrap().len(), expected.len() + 2);
+        assert_eq!(native_hits.load(Ordering::SeqCst), nat_before + 1);
+        assert!(!qa_provider_unavailable(&CategorizerError::Other(
+            "App redirected to SSO login".into()
+        )));
 
         runtime.shutdown().await;
         let _ = std::fs::remove_dir_all(&tmp);

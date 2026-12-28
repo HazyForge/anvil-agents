@@ -130,6 +130,16 @@ pub trait HumanTrierAgent: Send + Sync {
         self.model_name().map(str::to_string)
     }
 
+    /// Direct operator invocation only. Scheduled/goal wakes, PM tools and inferred
+    /// chat overrides always use handle, even if they specify a model.
+    async fn handle_operator_request(
+        &self,
+        req: HumanTrierRequest,
+        events: Option<&broadcast::Sender<CategorizerEvent>>,
+    ) -> Result<HumanTrierOutput> {
+        self.handle(req, events).await
+    }
+
     async fn handle(
         &self,
         req: HumanTrierRequest,

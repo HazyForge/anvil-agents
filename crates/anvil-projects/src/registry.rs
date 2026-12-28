@@ -45,6 +45,7 @@ pub struct BuilderPolicyUpdate {
 ///    to report live progress, complete work, refresh the project summary, and update `.md` KB docs.
 #[derive(Clone)]
 pub struct ProjectRegistry {
+    routing: crate::model_routing::ModelRoutingPolicy,
     store: Arc<dyn ProjectStore>,
     kb: Arc<dyn KnowledgeBase>,
     git: Arc<dyn GitLogReader>,
@@ -64,8 +65,27 @@ impl ProjectRegistry {
             kb,
             git,
             events,
+            routing: Default::default(),
             recent_terminal_limit: 5,
         }
+    }
+
+    pub fn model_routing(&self) -> &crate::model_routing::ModelRoutingPolicy {
+        &self.routing
+    }
+
+    pub fn with_model_routing(mut self, policy: crate::model_routing::ModelRoutingPolicy) -> Self {
+        self.routing = policy;
+        self
+    }
+
+    pub async fn reload_model_routing(&self) -> Result<()> {
+        let context = self
+            .store
+            .get_composable_context(crate::model_routing::POLICY_ID)
+            .await?;
+        self.routing.observe(context.as_ref());
+        Ok(())
     }
 
     pub fn with_recent_terminal_limit(mut self, limit: usize) -> Self {
@@ -984,6 +1004,7 @@ impl ProjectRegistry {
         context.builtin = false;
         context.updated_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
         self.store.upsert_composable_context(&context).await?;
+        self.routing.observe(Some(&context));
         let _ = self.events.send(ProjectEvent::ComposableContextChanged {
             context: context.clone(),
             action: "upserted".to_string(),
@@ -1092,6 +1113,7 @@ impl ProjectRegistry {
         let deleted = self.store.delete_composable_context(context_id).await?;
         if deleted && let Some(mut ctx) = existing {
             ctx.enabled = false;
+            self.routing.observe(Some(&ctx));
             let _ = self.events.send(ProjectEvent::ComposableContextChanged {
                 context: ctx,
                 action: "deleted".to_string(),
