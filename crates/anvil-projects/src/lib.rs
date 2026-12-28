@@ -20,8 +20,8 @@ pub use git::{LocalGitLogReader, NoopGitLogReader};
 pub use kb::{InMemoryKnowledgeBase, MarkdownKb};
 pub use ports::{GitLogReader, KnowledgeBase, ProjectStore};
 pub use product_spec::{
-    CANONICAL_PRODUCT_SPEC_REL_PATH, MAX_PRODUCT_SPEC_INJECT_CHARS,
-    MAX_PRODUCT_SPEC_WRITE_CHARS, PRODUCT_SPEC_KB_SLUG, PRODUCT_SPEC_SEARCH_REL_PATHS,
+    CANONICAL_PRODUCT_SPEC_REL_PATH, MAX_PRODUCT_SPEC_INJECT_CHARS, MAX_PRODUCT_SPEC_WRITE_CHARS,
+    PRODUCT_SPEC_KB_SLUG, PRODUCT_SPEC_SEARCH_REL_PATHS, ProductSpecError, ProductSpecMutation,
     ProductSpecSourceKind, ResolvedProductSpec, append_settled_decision_markdown,
     apply_approved_spec_amendment, extract_section_excerpt, is_reserved_product_spec_kb_slug,
     mutate_project_product_spec, parse_product_spec_sections, read_repo_product_spec,

@@ -999,6 +999,7 @@ impl AnvilRuntime {
             Arc::clone(&daemon_store),
             live_prompt_registry.clone(),
         );
+        daemon_store.migrate_spec_cards()?;
         let attached_tools =
             crate::attached_tools::EntityAttachedToolManager::new(Arc::clone(&daemon_store));
 
@@ -6719,22 +6720,24 @@ impl AnvilRuntime {
     /// Admit a structured operator question/approval prompt with explicit `topic_key` and optional
     /// per-change/conflict Product Spec metadata (`wi-54`).
     #[allow(clippy::too_many_arguments)]
-    pub fn create_operator_question_prompt_with_options(
-        &self,
+    pub(crate) fn operator_question_candidate(
         source: QuestionPromptSource,
         title: String,
         summary: Option<String>,
         project_id: Option<String>,
         topic_key: Option<String>,
-        product_spec_change: Option<anvil_protocol::ProductSpecChangeCardDto>,
+        mut product_spec_change: Option<anvil_protocol::ProductSpecChangeCardDto>,
         questions: Vec<StructuredQuestionDto>,
-    ) -> Result<QuestionPromptDto> {
+    ) -> QuestionPromptDto {
         let now = Utc::now();
         let prompt_id = format!(
             "qp-{}",
             &uuid::Uuid::new_v4().simple().to_string()[..12]
         );
-        let candidate = QuestionPromptDto {
+        if let Some(card) = &mut product_spec_change {
+            card.prompt_id = prompt_id.clone();
+        }
+        QuestionPromptDto {
             prompt_id,
             source,
             project_id,
@@ -6756,7 +6759,35 @@ impl AnvilRuntime {
             origin_voice_call_id: None,
             origin_voice_excerpt: None,
             product_spec_change,
-        };
+        }
+    }
+
+    pub fn create_operator_question_prompt_with_options(
+        &self,
+        source: QuestionPromptSource,
+        title: String,
+        summary: Option<String>,
+        project_id: Option<String>,
+        topic_key: Option<String>,
+        product_spec_change: Option<anvil_protocol::ProductSpecChangeCardDto>,
+        questions: Vec<StructuredQuestionDto>,
+    ) -> Result<QuestionPromptDto> {
+        let candidate = Self::operator_question_candidate(
+            source,
+            title,
+            summary,
+            project_id,
+            topic_key,
+            product_spec_change,
+            questions,
+        );
+        if candidate.product_spec_change.is_some() {
+            return crate::attached_tools::persist_spec_prompts(self, vec![candidate])?
+                .pop()
+                .map(|(_, prompt)| prompt)
+                .ok_or_else(|| RuntimeError::Storage("missing staged Product Spec card".into()));
+        }
+        let now = candidate.created_at;
         let cooldown_h = self.inbox_steward.config().topic_reask_cooldown_hours;
         match crate::inbox_ingress::admit_question_prompt(
             &self.daemon_store,
@@ -13452,6 +13483,11 @@ impl AnvilRuntime {
                 event,
             }
         };
+        self.publish_committed_event(&env);
+        Ok(env)
+    }
+
+    pub(crate) fn publish_committed_event(&self, env: &DaemonEventEnvelope) {
         if !env.event.is_peer_internal() {
             let _ = self.events_tx.send(env.clone());
         }
@@ -13498,7 +13534,6 @@ impl AnvilRuntime {
                 _ => {}
             }
         }
-        Ok(env)
     }
 
     /// Snapshot of currently non-idle chat activity states per destination (replicated from Leader
@@ -16363,7 +16398,7 @@ impl AnvilRuntime {
             },
             ClientRequest::DismissQuestion { prompt_id, reason } => {
                 match self
-                    .dismiss_question_prompt(&prompt_id, reason.as_deref())
+                    .dismiss_question_prompt_with_auth(&prompt_id, reason.as_deref(), trusted_local)
                     .await
                 {
                     Ok(prompt) => {
@@ -20109,10 +20144,12 @@ impl AnvilRuntime {
                         .await;
                         let sections = anvil_projects::parse_product_spec_sections(&spec.content);
                         let pending_changes =
-                            crate::attached_tools::list_open_product_spec_change_cards(
-                                self,
-                                &project_id,
-                            );
+                            match self.daemon_store.pending_spec_cards(&project_id) {
+                                Ok(cards) => cards,
+                                Err(err) => {
+                                    return DaemonWireFrame::err(req_id, runtime_err_to_wire(err));
+                                }
+                            };
                         let starter = anvil_projects::starter_product_spec_template(
                             &project.name,
                             &project.summary,
@@ -20174,10 +20211,15 @@ impl AnvilRuntime {
                                 let sections =
                                     anvil_projects::parse_product_spec_sections(&saved.content);
                                 let pending_changes =
-                                    crate::attached_tools::list_open_product_spec_change_cards(
-                                        self,
-                                        &project_id,
-                                    );
+                                    match self.daemon_store.pending_spec_cards(&project_id) {
+                                        Ok(cards) => cards,
+                                        Err(err) => {
+                                            return DaemonWireFrame::err(
+                                                req_id,
+                                                runtime_err_to_wire(err),
+                                            );
+                                        }
+                                    };
                                 DaemonWireFrame::ok(
                                     req_id,
                                     ClientResponsePayload::Json(json!({
@@ -20189,10 +20231,9 @@ impl AnvilRuntime {
                                     })),
                                 )
                             }
-                            Err(err) => DaemonWireFrame::err(
-                                req_id,
-                                WireError::new(WireErrorCode::InvalidRequest, err),
-                            ),
+                            Err(err) => {
+                                DaemonWireFrame::err(req_id, runtime_err_to_wire(err.into()))
+                            }
                         }
                     }
                     Ok(None) => DaemonWireFrame::err(
@@ -20225,10 +20266,12 @@ impl AnvilRuntime {
                         let cards: Vec<_> = staged.iter().map(|(c, _)| c.clone()).collect();
                         let prompts: Vec<_> = staged.iter().map(|(_, p)| p.clone()).collect();
                         let pending_changes =
-                            crate::attached_tools::list_open_product_spec_change_cards(
-                                self,
-                                &project_id,
-                            );
+                            match self.daemon_store.pending_spec_cards(&project_id) {
+                                Ok(cards) => cards,
+                                Err(err) => {
+                                    return DaemonWireFrame::err(req_id, runtime_err_to_wire(err));
+                                }
+                            };
                         DaemonWireFrame::ok(
                             req_id,
                             ClientResponsePayload::Json(json!({
@@ -20241,21 +20284,7 @@ impl AnvilRuntime {
                             })),
                         )
                     }
-                    Err(RuntimeError::NotFound(msg)) => {
-                        DaemonWireFrame::err(req_id, WireError::new(WireErrorCode::NotFound, msg))
-                    }
-                    Err(RuntimeError::Unauthorized(msg)) => DaemonWireFrame::err(
-                        req_id,
-                        WireError::new(WireErrorCode::Unauthorized, msg),
-                    ),
-                    Err(RuntimeError::InvalidArgument(msg)) => DaemonWireFrame::err(
-                        req_id,
-                        WireError::new(WireErrorCode::InvalidRequest, msg),
-                    ),
-                    Err(err) => DaemonWireFrame::err(
-                        req_id,
-                        WireError::new(WireErrorCode::Internal, err.to_string()),
-                    ),
+                    Err(err) => DaemonWireFrame::err(req_id, runtime_err_to_wire(err)),
                 }
             }
             ClientRequest::ResolveProductSpecChange { request } => {
@@ -20273,21 +20302,7 @@ impl AnvilRuntime {
                             "pending_changes": outcome.pending_changes,
                         })),
                     ),
-                    Err(RuntimeError::NotFound(msg)) => {
-                        DaemonWireFrame::err(req_id, WireError::new(WireErrorCode::NotFound, msg))
-                    }
-                    Err(RuntimeError::Unauthorized(msg)) => DaemonWireFrame::err(
-                        req_id,
-                        WireError::new(WireErrorCode::Unauthorized, msg),
-                    ),
-                    Err(RuntimeError::InvalidArgument(msg)) => DaemonWireFrame::err(
-                        req_id,
-                        WireError::new(WireErrorCode::InvalidRequest, msg),
-                    ),
-                    Err(err) => DaemonWireFrame::err(
-                        req_id,
-                        WireError::new(WireErrorCode::Internal, err.to_string()),
-                    ),
+                    Err(err) => DaemonWireFrame::err(req_id, runtime_err_to_wire(err)),
                 }
             }
             ClientRequest::SendChatAside {
@@ -21561,11 +21576,9 @@ impl AnvilRuntime {
             let _ = self.daemon_store.upsert_pending_reply(&pending);
         }
         for raw_qp in snapshot.question_prompts_json {
-            if let Ok(row) = serde_json::from_value::<StoredQuestionPromptRow>(raw_qp) {
-                let _ = self
-                    .daemon_store
-                    .upsert_question_prompt(&row.prompt, row.message_id.as_deref());
-            }
+            let row: StoredQuestionPromptRow = serde_json::from_value(raw_qp)?;
+            self.daemon_store
+                .upsert_question_prompt(&row.prompt, row.message_id.as_deref())?;
         }
         let idem_rows: Vec<StoredIdempotencyRow> = snapshot
             .idempotency_keys_json
@@ -22383,12 +22396,9 @@ impl AnvilRuntime {
                     let _ = self.registry().store().upsert_thread(&thread).await;
                 }
             }
-            DaemonEvent::QuestionPromptUpdated { prompt, .. } => {
-                let _ = self.daemon_store.upsert_question_prompt(prompt, None);
-            }
-            DaemonEvent::PendingReplyResolved { message_id, .. } => {
-                let _ = self.daemon_store.resolve_pending_reply(message_id);
-            }
+            // insert_replicated_event applied both projections atomically with the cursor.
+            DaemonEvent::QuestionPromptUpdated { .. }
+            | DaemonEvent::PendingReplyResolved { .. } => {}
             DaemonEvent::WorkspaceReplicated {
                 project_id,
                 source_worker,
@@ -30201,7 +30211,17 @@ impl AnvilRuntime {
             .ok_or_else(|| {
                 RuntimeError::NotFound(format!("question prompt '{prompt_id}' not found"))
             })?;
-        if !prompt.status.is_open() {
+        let spec_card = prompt.product_spec_change.is_some()
+            || prompt
+                .questions
+                .iter()
+                .any(|q| q.id == crate::attached_tools::PRODUCT_SPEC_AMENDMENT_QUESTION_ID);
+        if spec_card && !caller_is_admin {
+            return Err(RuntimeError::Unauthorized(
+                "answering a Product Spec amendment proposal requires 'admin' scope".into(),
+            ));
+        }
+        if !spec_card && !prompt.status.is_open() {
             return Err(RuntimeError::InvalidArgument(format!(
                 "question prompt '{prompt_id}' is already {}",
                 prompt.status.as_str()
@@ -30212,12 +30232,6 @@ impl AnvilRuntime {
         // amendments or trigger `operator_approved=true` privileged control-plane routing
         // (`system_ops` / `efficiency_architect`).
         if !caller_is_admin {
-            if self.attached_tools.has_pending_spec_amendment(prompt_id) {
-                return Err(RuntimeError::Unauthorized(
-                    "answering a Product Spec amendment proposal requires 'admin' scope"
-                        .to_string(),
-                ));
-            }
             if let Some(cp_target) = resolve_control_plane_question_target(&prompt)
                 && matches!(cp_target, "system_ops" | "efficiency_architect")
             {
@@ -30322,103 +30336,103 @@ impl AnvilRuntime {
             })
             .collect();
 
-        prompt.status = QuestionPromptStatus::Answered;
-        prompt.answers = stored_answers;
-        prompt.resolved_by = Some("user".to_string());
-        prompt.resolved_at = Some(Utc::now());
-        prompt.destination = Some(dest.clone());
+        let source_msg_id = if spec_card {
+            prompt =
+                crate::attached_tools::answer_spec_card(self, &prompt, &answers, caller_is_admin)
+                    .await?;
+            self.daemon_store.find_message_id_for_prompt(prompt_id)?
+        } else {
+            prompt.status = QuestionPromptStatus::Answered;
+            prompt.answers = stored_answers;
+            prompt.resolved_by = Some("user".to_string());
+            prompt.resolved_at = Some(Utc::now());
+            prompt.destination = Some(dest.clone());
 
-        self.daemon_store.upsert_question_prompt(&prompt, None)?;
-        let source_msg_id = self
-            .daemon_store
-            .find_message_id_for_prompt(prompt_id)
-            .ok()
-            .flatten();
-        if let Some(ref msg_id) = source_msg_id
-            && let Ok(Some(pending_dest)) = self.daemon_store.resolve_pending_reply(msg_id)
-        {
-            let resolved_by = self.head_cursor().seq + 1;
-            let _ = self.emit_event(DaemonEvent::PendingReplyResolved {
-                message_id: msg_id.clone(),
-                destination: pending_dest,
-                resolved_by_seq: resolved_by,
+            self.daemon_store.upsert_question_prompt(&prompt, None)?;
+            let source_msg_id = self
+                .daemon_store
+                .find_message_id_for_prompt(prompt_id)
+                .ok()
+                .flatten();
+            if let Some(ref msg_id) = source_msg_id
+                && let Ok(Some(pending_dest)) = self.daemon_store.resolve_pending_reply(msg_id)
+            {
+                let resolved_by = self.head_cursor().seq + 1;
+                let _ = self.emit_event(DaemonEvent::PendingReplyResolved {
+                    message_id: msg_id.clone(),
+                    destination: pending_dest,
+                    resolved_by_seq: resolved_by,
+                });
+            }
+            let _ = self.emit_event(DaemonEvent::QuestionPromptUpdated {
+                destination: dest.clone(),
+                prompt: prompt.clone(),
             });
-        }
-        let reply_ctx = build_question_prompt_reply_context(&prompt, source_msg_id);
-        let _ = self.emit_event(DaemonEvent::QuestionPromptUpdated {
-            destination: dest.clone(),
-            prompt: prompt.clone(),
-        });
 
-        // Layer 1 sibling topic cleanup: if any legacy duplicate open prompts share the exact
-        // same `(project_id, canonical topic_key)`, mark them superseded immediately so the user
-        // never has to answer the same topic twice.
-        let answered_topic = crate::inbox_ingress::derive_question_topic_key(
-            prompt.topic_key.as_deref(),
-            prompt.project_id.as_deref(),
-            &prompt.title,
-            prompt.questions.first().map(|q| q.question.as_str()),
-        );
-        if let Ok(other_open) = self.daemon_store.list_question_prompts(None, false) {
-            let now_clean = Utc::now();
-            for mut sib in other_open {
-                if sib.prompt_id == prompt.prompt_id || !sib.status.is_open() {
-                    continue;
-                }
-                let same_proj = match (
-                    prompt.project_id.as_deref().map(str::trim),
-                    sib.project_id.as_deref().map(str::trim),
-                ) {
-                    (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() => a.eq_ignore_ascii_case(b),
-                    (None, None) => true,
-                    _ => false,
-                };
-                if !same_proj {
-                    continue;
-                }
-                let sib_topic = crate::inbox_ingress::derive_question_topic_key(
-                    sib.topic_key.as_deref(),
-                    sib.project_id.as_deref(),
-                    &sib.title,
-                    sib.questions.first().map(|q| q.question.as_str()),
-                );
-                if sib_topic == answered_topic {
-                    sib.status = QuestionPromptStatus::Superseded;
-                    sib.superseded_by = Some(prompt.prompt_id.clone());
-                    sib.resolved_by = Some("inbox_ingress_dedup".to_string());
-                    sib.resolved_at = Some(now_clean);
-                    let _ = self.daemon_store.upsert_question_prompt(&sib, None);
-                    let _ = self
-                        .attached_tools
-                        .remove_pending_spec_amendment(&sib.prompt_id);
-                    if let Ok(Some(sib_mid)) =
-                        self.daemon_store.find_message_id_for_prompt(&sib.prompt_id)
-                        && let Ok(Some(sib_dest)) =
-                            self.daemon_store.resolve_pending_reply(&sib_mid)
+            // Layer 1 sibling topic cleanup: if any legacy duplicate open prompts share the exact
+            // same `(project_id, canonical topic_key)`, mark them superseded immediately so the user
+            // never has to answer the same topic twice.
+            let answered_topic = crate::inbox_ingress::derive_question_topic_key(
+                prompt.topic_key.as_deref(),
+                prompt.project_id.as_deref(),
+                &prompt.title,
+                prompt.questions.first().map(|q| q.question.as_str()),
+            );
+            if let Ok(other_open) = self.daemon_store.list_question_prompts(None, false) {
+                let now_clean = Utc::now();
+                for mut sib in other_open {
+                    if sib.product_spec_change.is_some()
+                        || sib.prompt_id == prompt.prompt_id
+                        || !sib.status.is_open()
                     {
-                        let _ = self.emit_event(DaemonEvent::PendingReplyResolved {
-                            message_id: sib_mid,
-                            destination: sib_dest,
-                            resolved_by_seq: self.head_cursor().seq + 1,
+                        continue;
+                    }
+                    let same_proj = match (
+                        prompt.project_id.as_deref().map(str::trim),
+                        sib.project_id.as_deref().map(str::trim),
+                    ) {
+                        (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() => {
+                            a.eq_ignore_ascii_case(b)
+                        }
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    if !same_proj {
+                        continue;
+                    }
+                    let sib_topic = crate::inbox_ingress::derive_question_topic_key(
+                        sib.topic_key.as_deref(),
+                        sib.project_id.as_deref(),
+                        &sib.title,
+                        sib.questions.first().map(|q| q.question.as_str()),
+                    );
+                    if sib_topic == answered_topic {
+                        sib.status = QuestionPromptStatus::Superseded;
+                        sib.superseded_by = Some(prompt.prompt_id.clone());
+                        sib.resolved_by = Some("inbox_ingress_dedup".to_string());
+                        sib.resolved_at = Some(now_clean);
+                        let _ = self.daemon_store.upsert_question_prompt(&sib, None);
+                        if let Ok(Some(sib_mid)) =
+                            self.daemon_store.find_message_id_for_prompt(&sib.prompt_id)
+                            && let Ok(Some(sib_dest)) =
+                                self.daemon_store.resolve_pending_reply(&sib_mid)
+                        {
+                            let _ = self.emit_event(DaemonEvent::PendingReplyResolved {
+                                message_id: sib_mid,
+                                destination: sib_dest,
+                                resolved_by_seq: self.head_cursor().seq + 1,
+                            });
+                        }
+                        let _ = self.emit_event(DaemonEvent::QuestionPromptUpdated {
+                            destination: sib.destination.clone().unwrap_or_else(|| dest.clone()),
+                            prompt: sib,
                         });
                     }
-                    let _ = self.emit_event(DaemonEvent::QuestionPromptUpdated {
-                        destination: sib
-                            .destination
-                            .clone()
-                            .unwrap_or_else(|| dest.clone()),
-                        prompt: sib,
-                    });
                 }
             }
-        }
-
-        // If this Question Card was a pending Product Spec amendment proposal and the operator
-        // approved it, write it straight to `<repo>/docs/PRODUCT_SPEC.md` and sync builder contracts!
-        let _ = crate::attached_tools::maybe_apply_approved_spec_amendment(
-            self, &prompt, &answers,
-        )
-        .await;
+            source_msg_id
+        };
+        let reply_ctx = build_question_prompt_reply_context(&prompt, source_msg_id);
 
         self.mark_user_activity();
         if prompt.source == QuestionPromptSource::BuilderHarness {
@@ -30692,7 +30706,7 @@ impl AnvilRuntime {
         let now = Utc::now();
         let mut resolved_count = 0usize;
         for mut prompt in open {
-            if prompt.status != QuestionPromptStatus::Pending {
+            if prompt.product_spec_change.is_some() || prompt.status != QuestionPromptStatus::Pending {
                 continue;
             }
             let same_proj = prompt
@@ -30757,12 +30771,41 @@ impl AnvilRuntime {
         prompt_id: &str,
         reason: Option<&str>,
     ) -> Result<QuestionPromptDto> {
+        self.dismiss_question_prompt_with_auth(prompt_id, reason, true)
+            .await
+    }
+
+    async fn dismiss_question_prompt_with_auth(
+        &self,
+        prompt_id: &str,
+        reason: Option<&str>,
+        caller_is_admin: bool,
+    ) -> Result<QuestionPromptDto> {
         let mut prompt = self
             .daemon_store
             .get_question_prompt(prompt_id)?
             .ok_or_else(|| {
                 RuntimeError::NotFound(format!("question prompt '{prompt_id}' not found"))
             })?;
+        if let Some(card) = &prompt.product_spec_change {
+            if !caller_is_admin {
+                return Err(RuntimeError::Unauthorized(
+                    "dismissing a Product Spec proposal requires admin".into(),
+                ));
+            }
+            if !prompt.status.is_open() || card.pending_write.is_some() {
+                return Err(RuntimeError::Conflict(
+                    "Product Spec card already claimed".into(),
+                ));
+            }
+            let expected = prompt.clone();
+            prompt.status = QuestionPromptStatus::Dismissed;
+            prompt.resolved_by = Some("user".into());
+            prompt.resolved_at = Some(Utc::now());
+            crate::attached_tools::transition_spec_card(self, &expected, &prompt, None)?;
+            self.mark_user_activity();
+            return Ok(prompt);
+        }
         let dest = prompt
             .destination
             .clone()
@@ -30799,7 +30842,6 @@ impl AnvilRuntime {
         prompt.resolved_by = Some("user".to_string());
         prompt.resolved_at = Some(Utc::now());
         self.daemon_store.upsert_question_prompt(&prompt, None)?;
-        let _ = self.attached_tools.remove_pending_spec_amendment(prompt_id);
 
         if let Ok(Some(msg_id)) = self.daemon_store.find_message_id_for_prompt(prompt_id)
             && let Ok(Some(pending_dest)) = self.daemon_store.resolve_pending_reply(&msg_id)
@@ -30827,7 +30869,7 @@ impl AnvilRuntime {
         let now_clean = Utc::now();
         if let Ok(remaining_open) = self.daemon_store.list_question_prompts(None, false) {
             for mut sib in remaining_open {
-                if sib.prompt_id == prompt.prompt_id {
+                if sib.product_spec_change.is_some() || sib.prompt_id == prompt.prompt_id {
                     continue;
                 }
                 let same_proj = match (prompt.project_id.as_deref(), sib.project_id.as_deref()) {
@@ -30850,9 +30892,6 @@ impl AnvilRuntime {
                     sib.resolved_by = Some("inbox_ingress_dedup".to_string());
                     sib.resolved_at = Some(now_clean);
                     let _ = self.daemon_store.upsert_question_prompt(&sib, None);
-                    let _ = self
-                        .attached_tools
-                        .remove_pending_spec_amendment(&sib.prompt_id);
                     if let Ok(Some(sib_mid)) =
                         self.daemon_store.find_message_id_for_prompt(&sib.prompt_id)
                         && let Ok(Some(sib_dest)) =

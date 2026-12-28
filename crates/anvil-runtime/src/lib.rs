@@ -62,9 +62,8 @@ pub use attached_tools::{
     default_attached_tools_for_entity, derive_product_spec_topic_key,
     extract_do_not_interrupt_reason, find_builtin_attachable_tool, git_sha_matches,
     list_open_product_spec_change_cards, manage_product_spec_parameters_schema,
-    maybe_apply_approved_spec_amendment, resolve_product_spec_change,
-    self_update_parameters_schema, stage_product_spec_changes, validate_attached_tool_name,
-    verify_pending_self_update_on_boot, voice_call_parameters_schema,
+    resolve_product_spec_change, self_update_parameters_schema, stage_product_spec_changes,
+    validate_attached_tool_name, verify_pending_self_update_on_boot, voice_call_parameters_schema,
 };
 pub use autonomy::{AutonomyEngine, SlidingWindowBudget};
 pub use browser::{

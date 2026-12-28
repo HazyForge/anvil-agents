@@ -2464,29 +2464,38 @@ impl DaemonStore {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_err)?;
-            let last_seq: i64 = tx
-                .query_row(
-                    "SELECT COALESCE(MAX(seq), 0) FROM daemon_events",
-                    [],
-                    |r| r.get(0),
-                )
-                .map_err(sqlite_err)?;
-            let next_seq = (last_seq.max(0) as u64) + 1;
-            let now = Utc::now();
-            let topic = event.topic();
-            let destination = event.destination().map(ToString::to_string);
-            let envelope = DaemonEventEnvelope {
-                cursor: EventCursor::new(term, next_seq),
-                origin_node: origin_node.clone(),
-                timestamp: now,
-                topic,
-                destination: destination.clone(),
-                event,
-            };
-            insert_envelope_tx(&tx, &envelope, self.should_fail_global_pause_meta_write())?;
+            let envelope = self.append_event_tx(&tx, term, origin_node, event)?;
             tx.commit().map_err(sqlite_err)?;
             Ok(envelope)
         })
+    }
+
+    fn append_event_tx(
+        &self,
+        tx: &Transaction<'_>,
+        term: u64,
+        origin_node: &NodeId,
+        event: DaemonEvent,
+    ) -> Result<DaemonEventEnvelope> {
+        let last_seq: i64 = tx
+            .query_row("SELECT COALESCE(MAX(seq), 0) FROM daemon_events", [], |r| {
+                r.get(0)
+            })
+            .map_err(sqlite_err)?;
+        let next_seq = (last_seq.max(0) as u64) + 1;
+        let now = Utc::now();
+        let topic = event.topic();
+        let destination = event.destination().map(ToString::to_string);
+        let envelope = DaemonEventEnvelope {
+            cursor: EventCursor::new(term, next_seq),
+            origin_node: origin_node.clone(),
+            timestamp: now,
+            topic,
+            destination: destination.clone(),
+            event,
+        };
+        insert_envelope_tx(tx, &envelope, self.should_fail_global_pause_meta_write())?;
+        Ok(envelope)
     }
 
     /// Insert a replicated event envelope from the Leader preserving its exact `(term, seq)`.
@@ -3220,6 +3229,178 @@ impl DaemonStore {
         })
     }
 
+    /// Upgrade pre-card proposals once. Never discard an unreadable legacy map, and never
+    /// resurrect a closed card from an older copy in cluster_meta.
+    pub(crate) fn migrate_spec_cards(&self) -> Result<()> {
+        use crate::attached_tools::{
+            META_PENDING_SPEC_AMENDMENTS_JSON, PendingProductSpecAmendment,
+        };
+        self.with_conn(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sqlite_err)?;
+            let raw: Option<String> = tx.query_row(
+                "SELECT value FROM cluster_meta WHERE key = ?1",
+                params![META_PENDING_SPEC_AMENDMENTS_JSON], |r| r.get(0),
+            ).optional().map_err(sqlite_err)?;
+            if let Some(raw) = raw {
+                let legacy: BTreeMap<String, PendingProductSpecAmendment> = serde_json::from_str(&raw)?;
+                for (id, old) in legacy {
+                    let json: Option<String> = tx.query_row(
+                        "SELECT prompt_json FROM question_prompts WHERE prompt_id = ?1 AND status = 'pending'",
+                        params![&id], |r| r.get(0),
+                    ).optional().map_err(sqlite_err)?;
+                    let Some(json) = json else { continue };
+                    let mut prompt: QuestionPromptDto = serde_json::from_str(&json)?;
+                    if old.prompt_id != id || prompt.prompt_id != id
+                        || prompt.project_id.as_deref() != Some(&old.project_id)
+                        || anvil_protocol::ProductSpecApplyMode::parse(&old.mode).is_none()
+                    {
+                        return Err(RuntimeError::Storage(format!("invalid legacy Product Spec amendment {id}")));
+                    }
+                    if prompt.product_spec_change.as_ref().is_none_or(|card| card.prompt_id.is_empty()) {
+                        prompt.product_spec_change = Some(old.to_card_dto());
+                        upsert_question_prompt_conn(&tx, &prompt, None)?;
+                    }
+                }
+                tx.execute("DELETE FROM cluster_meta WHERE key = ?1", params![META_PENDING_SPEC_AMENDMENTS_JSON])
+                    .map_err(sqlite_err)?;
+            }
+            tx.commit().map_err(sqlite_err)
+        })
+    }
+
+    pub(crate) fn pending_spec_cards(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<anvil_protocol::ProductSpecChangeCardDto>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT prompt_id, prompt_json FROM question_prompts
+                 WHERE lower(project_id) = lower(?1) AND status = 'pending' ORDER BY created_at, prompt_id"
+            ).map_err(sqlite_err)?;
+            let rows = stmt.query_map(params![project_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }).map_err(sqlite_err)?;
+            let mut cards = Vec::new();
+            for row in rows {
+                let (id, raw) = row.map_err(sqlite_err)?;
+                let prompt: QuestionPromptDto = serde_json::from_str(&raw)?;
+                if prompt.product_spec_change.is_none() && prompt.questions.iter().any(|q|
+                    q.id == crate::attached_tools::PRODUCT_SPEC_AMENDMENT_QUESTION_ID)
+                {
+                    return Err(RuntimeError::Storage(format!("missing Product Spec card {id}")));
+                }
+                if let Some(card) = prompt.product_spec_change {
+                    if card.prompt_id != id || prompt.prompt_id != id || !prompt.status.is_open()
+                        || !card.project_id.eq_ignore_ascii_case(project_id)
+                        || prompt.project_id.as_deref() != Some(&card.project_id)
+                    {
+                        return Err(RuntimeError::Storage(format!("invalid Product Spec card {id}")));
+                    }
+                    cards.push(card);
+                }
+            }
+            Ok(cards)
+        })
+    }
+
+    /// Admission, topic deduplication and all replication events commit together.
+    pub(crate) fn stage_spec_prompts(
+        &self,
+        candidates: Vec<QuestionPromptDto>,
+        cooldown: u64,
+        term: u64,
+        node: &NodeId,
+    ) -> Result<Vec<DaemonEventEnvelope>> {
+        use crate::inbox_ingress::QuestionAdmissionResult::*;
+        self.with_conn(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
+            let mut events = Vec::with_capacity(candidates.len());
+            for candidate in candidates {
+                let prompt =
+                    match Self::admit_question_prompt_tx(&tx, candidate, cooldown, Utc::now())? {
+                        AdmittedNew(p) | UpdatedExisting(p) => p,
+                        AlreadyResolved { .. } => {
+                            return Err(RuntimeError::Conflict(
+                                "Product Spec card already resolved".into(),
+                            ));
+                        }
+                    };
+                events.push(
+                    self.append_event_tx(
+                        &tx,
+                        term,
+                        node,
+                        DaemonEvent::QuestionPromptUpdated {
+                            destination: prompt
+                                .destination
+                                .clone()
+                                .unwrap_or_else(|| "local_chat".into()),
+                            prompt,
+                        },
+                    )?,
+                );
+            }
+            tx.commit().map_err(sqlite_err)?;
+            Ok(events)
+        })
+    }
+
+    /// Compare the complete pending revision, including any previous write intent. Keeping
+    /// applying cards pending makes recovery visible to older clients and snapshot readers.
+    pub(crate) fn transition_spec_prompt(
+        &self,
+        expected: &QuestionPromptDto,
+        next: &QuestionPromptDto,
+        term: u64,
+        node: &NodeId,
+        mirror: Option<DaemonEvent>,
+    ) -> Result<Vec<DaemonEventEnvelope>> {
+        self.with_conn(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sqlite_err)?;
+            let conflict = || RuntimeError::Conflict(format!("Product Spec card '{}' changed or was already resolved", expected.prompt_id));
+            let raw: String = tx.query_row(
+                "SELECT prompt_json FROM question_prompts WHERE prompt_id = ?1 AND status = 'pending'",
+                params![&expected.prompt_id], |r| r.get(0),
+            ).optional().map_err(sqlite_err)?.ok_or_else(conflict)?;
+            if serde_json::from_str::<QuestionPromptDto>(&raw)? != *expected
+                || next.prompt_id != expected.prompt_id
+                || tx.execute(
+                    "UPDATE question_prompts SET prompt_json = ?1, status = ?2
+                     WHERE prompt_id = ?3 AND status = 'pending' AND prompt_json = ?4",
+                    params![serde_json::to_string(next)?, next.status.as_str(), &expected.prompt_id, raw]
+                ).map_err(sqlite_err)? != 1
+            {
+                return Err(conflict());
+            }
+            let mut events = Vec::new();
+            if let Some(event) = mirror {
+                events.push(self.append_event_tx(&tx, term, node, event)?);
+            }
+            let decision = self.append_event_tx(&tx, term, node, DaemonEvent::QuestionPromptUpdated {
+                destination: next.destination.clone().unwrap_or_else(|| "local_chat".into()),
+                prompt: next.clone(),
+            })?;
+            let resolved_by_seq = decision.cursor.seq;
+            events.push(decision);
+            if !next.status.is_open() {
+                let reply: Option<(String, String)> = tx.query_row(
+                    "SELECT p.message_id, p.destination FROM pending_replies p JOIN question_prompts q
+                     ON q.message_id = p.message_id WHERE p.resolved = 0 AND q.prompt_id = ?1",
+                    params![&expected.prompt_id], |r| Ok((r.get(0)?, r.get(1)?)),
+                ).optional().map_err(sqlite_err)?;
+                if let Some((message_id, destination)) = reply {
+                    events.push(self.append_event_tx(&tx, term, node, DaemonEvent::PendingReplyResolved {
+                        message_id, destination, resolved_by_seq,
+                    })?);
+                }
+            }
+            tx.commit().map_err(sqlite_err)?;
+            Ok(events)
+        })
+    }
+
     pub fn get_question_prompt(&self, prompt_id: &str) -> Result<Option<QuestionPromptDto>> {
         self.with_conn(|conn| {
             let raw: Option<String> = conn
@@ -3230,7 +3411,9 @@ impl DaemonStore {
                 )
                 .optional()
                 .map_err(sqlite_err)?;
-            Ok(raw.and_then(|s| serde_json::from_str::<QuestionPromptDto>(&s).ok()))
+            Ok(raw
+                .map(|s| serde_json::from_str::<QuestionPromptDto>(&s))
+                .transpose()?)
         })
     }
 
@@ -3327,14 +3510,6 @@ impl DaemonStore {
         include_resolved: bool,
     ) -> Result<Vec<QuestionPromptDto>> {
         self.with_conn(|conn| {
-            let mut out = Vec::new();
-            let push_rows = |rows: Vec<String>, dst: &mut Vec<QuestionPromptDto>| {
-                for raw in rows {
-                    if let Ok(qp) = serde_json::from_str::<QuestionPromptDto>(&raw) {
-                        dst.push(qp);
-                    }
-                }
-            };
             let raw_rows: Vec<String> = match (destination, include_resolved) {
                 (Some(dest), true) => {
                     let mut stmt = conn
@@ -3346,8 +3521,8 @@ impl DaemonStore {
                         .map_err(sqlite_err)?;
                     stmt.query_map(params![dest], |r| r.get::<_, String>(0))
                         .map_err(sqlite_err)?
-                        .filter_map(|r| r.ok())
-                        .collect()
+                        .collect::<DbResult<Vec<_>>>()
+                        .map_err(sqlite_err)?
                 }
                 (Some(dest), false) => {
                     let mut stmt = conn
@@ -3359,8 +3534,8 @@ impl DaemonStore {
                         .map_err(sqlite_err)?;
                     stmt.query_map(params![dest], |r| r.get::<_, String>(0))
                         .map_err(sqlite_err)?
-                        .filter_map(|r| r.ok())
-                        .collect()
+                        .collect::<DbResult<Vec<_>>>()
+                        .map_err(sqlite_err)?
                 }
                 (None, true) => {
                     let mut stmt = conn
@@ -3371,8 +3546,8 @@ impl DaemonStore {
                         .map_err(sqlite_err)?;
                     stmt.query_map([], |r| r.get::<_, String>(0))
                         .map_err(sqlite_err)?
-                        .filter_map(|r| r.ok())
-                        .collect()
+                        .collect::<DbResult<Vec<_>>>()
+                        .map_err(sqlite_err)?
                 }
                 (None, false) => {
                     let mut stmt = conn
@@ -3384,12 +3559,14 @@ impl DaemonStore {
                         .map_err(sqlite_err)?;
                     stmt.query_map([], |r| r.get::<_, String>(0))
                         .map_err(sqlite_err)?
-                        .filter_map(|r| r.ok())
-                        .collect()
+                        .collect::<DbResult<Vec<_>>>()
+                        .map_err(sqlite_err)?
                 }
             };
-            push_rows(raw_rows, &mut out);
-            Ok(out)
+            raw_rows
+                .into_iter()
+                .map(|raw| serde_json::from_str(&raw).map_err(RuntimeError::from))
+                .collect()
         })
     }
 
@@ -6969,7 +7146,7 @@ impl DaemonStore {
                 let Ok(mut qp) = serde_json::from_str::<QuestionPromptDto>(&raw) else {
                     continue;
                 };
-                if !qp.status.is_open() {
+                if qp.product_spec_change.is_some() || !qp.status.is_open() {
                     continue;
                 }
                 qp.status = new_status;
@@ -6990,6 +7167,27 @@ impl DaemonStore {
     /// `(project_id, topic_key)` or `(project_id, fingerprint)` (`M4`).
     pub fn admit_question_prompt_atomic(
         &self,
+        candidate: QuestionPromptDto,
+        cooldown_hours: u64,
+        now: DateTime<Utc>,
+    ) -> Result<crate::inbox_ingress::QuestionAdmissionResult> {
+        self.with_conn(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
+
+            use crate::inbox_ingress::QuestionAdmissionResult::*;
+            let result = Self::admit_question_prompt_tx(&tx, candidate, cooldown_hours, now)?;
+            if let AdmittedNew(prompt) | UpdatedExisting(prompt) = &result {
+                upsert_question_prompt_conn(&tx, prompt, None)?;
+            }
+            tx.commit().map_err(sqlite_err)?;
+            Ok(result)
+        })
+    }
+
+    fn admit_question_prompt_tx(
+        tx: &Transaction<'_>,
         mut candidate: QuestionPromptDto,
         cooldown_hours: u64,
         now: DateTime<Utc>,
@@ -7015,190 +7213,163 @@ impl DaemonStore {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
-        self.with_conn(|conn| {
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
+        let update_existing = |mut existing: QuestionPromptDto| {
+            if existing.product_spec_change.is_some() != candidate.product_spec_change.is_some()
+                || existing
+                    .product_spec_change
+                    .as_ref()
+                    .is_some_and(|c| c.pending_write.is_some())
+            {
+                return Err(RuntimeError::Conflict(
+                    "question topic is already claimed".into(),
+                ));
+            }
+            existing.title = candidate.title.clone();
+            if candidate.summary.is_some() {
+                existing.summary = candidate.summary.clone();
+            }
+            if !candidate.questions.is_empty() {
+                existing.questions = candidate.questions.clone();
+            }
+            if let Some(mut spec_card) = candidate.product_spec_change.clone() {
+                spec_card.prompt_id = existing.prompt_id.clone();
+                existing.product_spec_change = Some(spec_card);
+            }
+            existing.topic_key = Some(topic_key.clone());
+            existing.fingerprint = Some(fingerprint.clone());
+            Ok(crate::inbox_ingress::QuestionAdmissionResult::UpdatedExisting(existing))
+        };
+
+        // 1a. Fast indexed lookup for an open prompt matching `(project_id, topic_key)`.
+        let open_by_topic: Vec<String> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT prompt_json FROM question_prompts
+                     WHERE status = 'pending' AND topic_key = ?1
+                     ORDER BY updated_at DESC",
+                )
                 .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(params![&topic_key], |r| r.get::<_, String>(0))
+                .map_err(sqlite_err)?;
+            rows.collect::<DbResult<Vec<_>>>().map_err(sqlite_err)?
+        };
+        for raw in open_by_topic {
+            let existing: QuestionPromptDto = serde_json::from_str(&raw)?;
+            let same_proj = match (norm_pid.as_deref(), existing.project_id.as_deref()) {
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b.trim()),
+                (None, None) => true,
+                _ => false,
+            };
+            if same_proj && existing.status.is_open() {
+                return update_existing(existing);
+            }
+        }
 
-            // 1a. Fast indexed lookup for an open prompt matching `(project_id, topic_key)`.
-            let open_by_topic: Vec<String> = {
+        // 1b. Guard against open exact-fingerprint duplicates (e.g. legacy rows pre-topic_key).
+        let all_open: Vec<String> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT prompt_json FROM question_prompts
+                     WHERE status = 'pending'
+                     ORDER BY updated_at DESC",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(sqlite_err)?;
+            rows.collect::<DbResult<Vec<_>>>().map_err(sqlite_err)?
+        };
+        for raw in all_open {
+            let existing: QuestionPromptDto = serde_json::from_str(&raw)?;
+            if !existing.status.is_open() {
+                continue;
+            }
+            let same_proj = match (
+                norm_pid.as_deref(),
+                existing
+                    .project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+            ) {
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                (None, None) => true,
+                _ => false,
+            };
+            if !same_proj {
+                continue;
+            }
+            let existing_tk = crate::inbox_ingress::derive_question_topic_key(
+                existing.topic_key.as_deref(),
+                existing.project_id.as_deref(),
+                &existing.title,
+                existing.questions.first().map(|q| q.question.as_str()),
+            );
+            let existing_fp = existing
+                .fingerprint
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| crate::inbox_ingress::compute_prompt_fingerprint(&existing));
+            // wi-58: Never fold two distinct open Product Spec cards that already carry
+            // different `topic_key`s via fallback fingerprint matching (Step 1a handles
+            // exact `topic_key` idempotency cleanly without clobbering sibling proposals).
+            let distinct_spec_cards = existing.product_spec_change.is_some()
+                && candidate.product_spec_change.is_some()
+                && existing_tk != topic_key;
+            if existing_tk == topic_key || (!distinct_spec_cards && existing_fp == fingerprint) {
+                return update_existing(existing);
+            }
+        }
+
+        // 2. Suppress recently answered/dismissed identical `(project_id, topic_key, fingerprint)`.
+        if cooldown_hours > 0 {
+            let since_s = format_ts(&(now - Duration::hours(cooldown_hours.min(24 * 7) as i64)));
+            let resolved_raws: Vec<String> = {
                 let mut stmt = tx
                     .prepare(
                         "SELECT prompt_json FROM question_prompts
-                         WHERE status = 'pending' AND topic_key = ?1
-                         ORDER BY updated_at DESC",
+                         WHERE status IN ('answered', 'answered_by_pm', 'dismissed')
+                           AND topic_key = ?1
+                           AND updated_at >= ?2
+                         ORDER BY updated_at DESC
+                         LIMIT 20",
                     )
                     .map_err(sqlite_err)?;
                 let rows = stmt
-                    .query_map(params![&topic_key], |r| r.get::<_, String>(0))
+                    .query_map(params![&topic_key, &since_s], |r| r.get::<_, String>(0))
                     .map_err(sqlite_err)?;
-                rows.filter_map(|r| r.ok()).collect()
+                rows.collect::<DbResult<Vec<_>>>().map_err(sqlite_err)?
             };
-            for raw in open_by_topic {
-                if let Ok(mut existing) = serde_json::from_str::<QuestionPromptDto>(&raw) {
-                    let same_proj = match (norm_pid.as_deref(), existing.project_id.as_deref()) {
-                        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b.trim()),
-                        (None, None) => true,
-                        _ => false,
-                    };
-                    if same_proj && existing.status.is_open() {
-                        existing.title = candidate.title.clone();
-                        if candidate.summary.is_some() {
-                            existing.summary = candidate.summary.clone();
-                        }
-                        if !candidate.questions.is_empty() {
-                            existing.questions = candidate.questions.clone();
-                        }
-                        if let Some(mut spec_card) = candidate.product_spec_change.clone() {
-                            spec_card.prompt_id = existing.prompt_id.clone();
-                            existing.product_spec_change = Some(spec_card);
-                        }
-                        existing.topic_key = Some(topic_key.clone());
-                        existing.fingerprint = Some(fingerprint.clone());
-                        upsert_question_prompt_conn(&tx, &existing, None)?;
-                        tx.commit().map_err(sqlite_err)?;
-                        return Ok(
-                            crate::inbox_ingress::QuestionAdmissionResult::UpdatedExisting(
-                                existing,
-                            ),
-                        );
-                    }
-                }
-            }
-
-            // 1b. Guard against open exact-fingerprint duplicates (e.g. legacy rows pre-topic_key).
-            let all_open: Vec<String> = {
-                let mut stmt = tx
-                    .prepare(
-                        "SELECT prompt_json FROM question_prompts
-                         WHERE status = 'pending'
-                         ORDER BY updated_at DESC",
-                    )
-                    .map_err(sqlite_err)?;
-                let rows = stmt
-                    .query_map([], |r| r.get::<_, String>(0))
-                    .map_err(sqlite_err)?;
-                rows.filter_map(|r| r.ok()).collect()
-            };
-            for raw in all_open {
-                if let Ok(mut existing) = serde_json::from_str::<QuestionPromptDto>(&raw) {
-                    if !existing.status.is_open() {
-                        continue;
-                    }
-                    let same_proj = match (
-                        norm_pid.as_deref(),
-                        existing
-                            .project_id
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty()),
-                    ) {
-                        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-                        (None, None) => true,
-                        _ => false,
-                    };
-                    if !same_proj {
-                        continue;
-                    }
-                    let existing_tk = crate::inbox_ingress::derive_question_topic_key(
-                        existing.topic_key.as_deref(),
-                        existing.project_id.as_deref(),
-                        &existing.title,
-                        existing.questions.first().map(|q| q.question.as_str()),
-                    );
-                    let existing_fp = existing
-                        .fingerprint
-                        .clone()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| {
-                            crate::inbox_ingress::compute_prompt_fingerprint(&existing)
-                        });
-                    // wi-58: Never fold two distinct open Product Spec cards that already carry
-                    // different `topic_key`s via fallback fingerprint matching (Step 1a handles
-                    // exact `topic_key` idempotency cleanly without clobbering sibling proposals).
-                    let distinct_spec_cards = existing.product_spec_change.is_some()
-                        && candidate.product_spec_change.is_some()
-                        && existing_tk != topic_key;
-                    if existing_tk == topic_key
-                        || (!distinct_spec_cards && existing_fp == fingerprint)
-                    {
-                        existing.title = candidate.title.clone();
-                        if candidate.summary.is_some() {
-                            existing.summary = candidate.summary.clone();
-                        }
-                        if !candidate.questions.is_empty() {
-                            existing.questions = candidate.questions.clone();
-                        }
-                        if let Some(mut spec_card) = candidate.product_spec_change.clone() {
-                            spec_card.prompt_id = existing.prompt_id.clone();
-                            existing.product_spec_change = Some(spec_card);
-                        }
-                        existing.topic_key = Some(topic_key.clone());
-                        existing.fingerprint = Some(fingerprint.clone());
-                        upsert_question_prompt_conn(&tx, &existing, None)?;
-                        tx.commit().map_err(sqlite_err)?;
-                        return Ok(
-                            crate::inbox_ingress::QuestionAdmissionResult::UpdatedExisting(
-                                existing,
-                            ),
-                        );
-                    }
-                }
-            }
-
-            // 2. Suppress recently answered/dismissed identical `(project_id, topic_key, fingerprint)`.
-            if cooldown_hours > 0 {
-                let since_s = format_ts(&(now - Duration::hours(cooldown_hours.min(24 * 7) as i64)));
-                let resolved_raws: Vec<String> = {
-                    let mut stmt = tx
-                        .prepare(
-                            "SELECT prompt_json FROM question_prompts
-                             WHERE status IN ('answered', 'answered_by_pm', 'dismissed')
-                               AND topic_key = ?1
-                               AND updated_at >= ?2
-                             ORDER BY updated_at DESC
-                             LIMIT 20",
-                        )
-                        .map_err(sqlite_err)?;
-                    let rows = stmt
-                        .query_map(params![&topic_key, &since_s], |r| r.get::<_, String>(0))
-                        .map_err(sqlite_err)?;
-                    rows.filter_map(|r| r.ok()).collect()
+            for raw in resolved_raws {
+                let prev: QuestionPromptDto = serde_json::from_str(&raw)?;
+                let same_proj = match (norm_pid.as_deref(), prev.project_id.as_deref()) {
+                    (Some(a), Some(b)) => a.eq_ignore_ascii_case(b.trim()),
+                    (None, None) => true,
+                    _ => false,
                 };
-                for raw in resolved_raws {
-                    if let Ok(prev) = serde_json::from_str::<QuestionPromptDto>(&raw) {
-                        let same_proj = match (norm_pid.as_deref(), prev.project_id.as_deref()) {
-                            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b.trim()),
-                            (None, None) => true,
-                            _ => false,
-                        };
-                        let same_fp = fingerprint.is_empty()
-                            || prev
-                                .fingerprint
-                                .as_deref()
-                                .is_some_and(|saved| saved == fingerprint);
-                        if same_proj && same_fp {
-                            let answer_summary =
-                                crate::inbox_ingress::format_prompt_answer_summary(&prev);
-                            tx.commit().map_err(sqlite_err)?;
-                            return Ok(
-                                crate::inbox_ingress::QuestionAdmissionResult::AlreadyResolved {
-                                    prompt: prev,
-                                    answer_summary,
-                                },
-                            );
-                        }
-                    }
+                let same_fp = fingerprint.is_empty()
+                    || prev
+                        .fingerprint
+                        .as_deref()
+                        .is_some_and(|saved| saved == fingerprint);
+                if same_proj && same_fp {
+                    let answer_summary = crate::inbox_ingress::format_prompt_answer_summary(&prev);
+                    return Ok(
+                        crate::inbox_ingress::QuestionAdmissionResult::AlreadyResolved {
+                            prompt: prev,
+                            answer_summary,
+                        },
+                    );
                 }
             }
+        }
 
-            // 3. Admit and persist as a fresh open prompt.
-            upsert_question_prompt_conn(&tx, &candidate, None)?;
-            tx.commit().map_err(sqlite_err)?;
-            Ok(crate::inbox_ingress::QuestionAdmissionResult::AdmittedNew(
-                candidate,
-            ))
-        })
+        // The caller persists this result in the same transaction, either directly or
+        // through the event projection.
+        Ok(crate::inbox_ingress::QuestionAdmissionResult::AdmittedNew(
+            candidate,
+        ))
     }
 
     /// Find an already-open (`status = 'pending'`) question prompt matching `(project_id, topic_key)`.

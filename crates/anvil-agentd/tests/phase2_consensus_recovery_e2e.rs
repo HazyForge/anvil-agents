@@ -1982,3 +1982,187 @@ async fn wi68_m2_peer_http_drain_blocks_specialist_consult_thread_agy_steer_and_
     daemon_a.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir_a);
 }
+
+/// Use distinct databases for the two nodes. A shared DB would hide missing replication.
+async fn spec_card_failover(snapshot: bool, postgres: Option<&str>) {
+    use anvil_runtime::{
+        AnvilRuntime, AnvilRuntimeConfig, list_open_product_spec_change_cards,
+        resolve_product_spec_change, stage_product_spec_changes,
+    };
+    use serde_json::json;
+    let dir = temp_dir("spec-cards");
+    let mut configs = Vec::new();
+    let mut schemas = Vec::new();
+    let mut client = None;
+    if let Some(url) = postgres {
+        let (c, conn) = tokio_postgres::connect(url, tokio_postgres::NoTls)
+            .await
+            .unwrap();
+        tokio::spawn(async move { conn.await.unwrap() });
+        client = Some(c);
+    }
+    for node in ["leader", "follower"] {
+        let database_url = if let (Some(url), Some(c)) = (postgres, client.as_ref()) {
+            let schema = format!("spec_{}", Uuid::new_v4().simple());
+            c.batch_execute(&format!("CREATE SCHEMA {schema}"))
+                .await
+                .unwrap();
+            let dsn = if url.starts_with("postgres://") || url.starts_with("postgresql://") {
+                let sep = if url.contains('?') { '&' } else { '?' };
+                format!("{url}{sep}options=-csearch_path%3D{schema}")
+            } else {
+                format!("{url} options='-csearch_path={schema}'")
+            };
+            schemas.push(schema);
+            Some(dsn)
+        } else {
+            None
+        };
+        configs.push(AnvilRuntimeConfig {
+            data_dir: Some(dir.join(node)),
+            node_id: Some(format!("card-{node}")),
+            database_url,
+            static_peers: if node == "follower" {
+                vec!["http://127.0.0.1:1".into()]
+            } else {
+                vec![]
+            },
+            enable_live_llm: false,
+            ..Default::default()
+        });
+    }
+    let leader = AnvilRuntime::start(configs[0].clone()).await.unwrap();
+    let follower = AnvilRuntime::start(configs[1].clone()).await.unwrap();
+    let pid = ProjectId::new("card-app");
+    leader
+        .registry()
+        .register_project(Project::new(pid.clone(), "Card App"))
+        .await
+        .unwrap();
+    leader.flush_project_events().await;
+    if !snapshot {
+        // Establish the follower's baseline before the proposals exist.
+        follower
+            .apply_snapshot_with_options(leader.export_snapshot().await.unwrap(), true)
+            .await
+            .unwrap();
+    }
+    let since = leader.head_cursor().seq;
+    let changes = ["Alpha", "Beta", "Gamma"]
+        .into_iter()
+        .map(|name| {
+            serde_json::from_value(json!({
+                "title": name, "mode": "append_section", "section_heading": "## Changes",
+                "proposed_markdown": format!("- Decision {name}"),
+            }))
+            .unwrap()
+        })
+        .collect();
+    let staged = stage_product_spec_changes(&leader, "operator", &pid, changes)
+        .await
+        .unwrap();
+    assert_eq!(staged.len(), 3);
+    if snapshot {
+        let snap = leader.export_snapshot().await.unwrap();
+        assert_eq!(snap.question_prompts_json.len(), 3);
+        follower
+            .apply_snapshot_with_options(snap, true)
+            .await
+            .unwrap();
+    } else {
+        let events = leader.store().all_events_after(since, 100).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(&e.event, DaemonEvent::QuestionPromptUpdated { .. }))
+                .count(),
+            3
+        );
+        for event in events {
+            follower.apply_replicated_event(event).await.unwrap();
+        }
+    }
+    assert_eq!(
+        list_open_product_spec_change_cards(&follower, pid.as_str())
+            .unwrap()
+            .len(),
+        3
+    );
+    assert!(
+        follower
+            .store()
+            .get_meta("product_spec:pending_amendments_json")
+            .unwrap()
+            .is_none()
+    );
+    leader.shutdown().await;
+    drop(leader);
+    let vote = follower.leadership().begin_election(follower.head_cursor());
+    follower
+        .leadership()
+        .complete_election(vote.term, 1, 0, vote.term)
+        .unwrap();
+    let decide = |i: usize| {
+        serde_json::from_value(json!({
+            "project_id": pid.as_str(), "prompt_id": staged[i].0.prompt_id, "action": "approve"
+        }))
+        .unwrap()
+    };
+    let approved = resolve_product_spec_change(&follower, decide(0), true)
+        .await
+        .unwrap();
+    assert!(approved.applied && approved.spec.content.contains("Decision Alpha"));
+    assert_eq!(approved.pending_changes.len(), 2);
+    follower.shutdown().await;
+    drop(follower);
+
+    configs[1].static_peers.clear();
+    let restarted = AnvilRuntime::start(configs[1].clone()).await.unwrap();
+    assert_eq!(
+        list_open_product_spec_change_cards(&restarted, pid.as_str())
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(matches!(
+        resolve_product_spec_change(&restarted, decide(0), true).await,
+        Err(anvil_runtime::RuntimeError::Conflict(_))
+    ));
+    for i in 1..3 {
+        let result = resolve_product_spec_change(&restarted, decide(i), true)
+            .await
+            .unwrap();
+        assert_eq!(result.pending_changes.len(), 2 - i);
+        assert_eq!(result.spec.content.matches("Decision ").count(), i + 1);
+        assert_eq!(result.spec.content.matches("Decision Alpha").count(), 1);
+    }
+    restarted.shutdown().await;
+    drop(restarted);
+    if let Some(c) = client {
+        for schema in schemas {
+            c.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+                .await
+                .unwrap();
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wi69_t05_t21_sqlite_spec_incremental_and_snapshot_failover() {
+    for snapshot in [false, true] {
+        spec_card_failover(snapshot, None).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wi69_t21_postgres_spec_incremental_and_snapshot_failover() {
+    // Opt in explicitly with a test database. Never use the daemon's configured URL.
+    let Ok(url) = std::env::var("ANVIL_TEST_PRODUCT_SPEC_POSTGRES_URL") else {
+        eprintln!("set ANVIL_TEST_PRODUCT_SPEC_POSTGRES_URL to exercise isolated Postgres schemas");
+        return;
+    };
+    for snapshot in [false, true] {
+        spec_card_failover(snapshot, Some(&url)).await;
+    }
+}

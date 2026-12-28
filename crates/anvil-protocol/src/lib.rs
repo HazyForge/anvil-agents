@@ -58,8 +58,8 @@ pub use chat::{
     ChatProcessingStage, ChatReceiptDto, ChatReceiptItemDto, ChatStackSummaryDto,
     ChatTimelineEntry, ChatTimelinePage, ChatWidgetDto, PendingReplyItem, ProductSpecApplyMode,
     ProductSpecChangeCardDto, ProductSpecChangeKind, ProductSpecChangeResolutionAction,
-    ProductSpecSectionDto, QuestionAnswerDto, QuestionOptionDto, QuestionPromptDto,
-    QuestionPromptSource, QuestionPromptStatus, ReplyContextDto,
+    ProductSpecPendingWrite, ProductSpecSectionDto, QuestionAnswerDto, QuestionOptionDto,
+    QuestionPromptDto, QuestionPromptSource, QuestionPromptStatus, ReplyContextDto,
     ResolveProductSpecChangeRequestDto, StageProductSpecChangeRequestDto, StructuredQuestionDto,
 };
 pub use cursor::{ClientIdentity, ClientSurface, EventCursor, SubscriptionTopic};

@@ -277,6 +277,22 @@ pub struct ProductSpecChangeCardDto {
     pub topic_key: String,
     pub target_path: String,
     pub created_at: DateTime<Utc>,
+    /// Revision shown when staging a potentially destructive replacement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_revision: Option<String>,
+    /// A claimed approval is still pending until both the file and KB are durable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_write: Option<ProductSpecPendingWrite>,
+}
+
+/// Write-ahead intent replicated with the card. The two digests distinguish a retry before
+/// replacement from one after replacement without retaining a second copy of the entire spec.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProductSpecPendingWrite {
+    pub claim_id: String,
+    pub request: ResolveProductSpecChangeRequestDto,
+    pub before_sha256: String,
+    pub after_sha256: String,
 }
 
 /// Action taken by the operator to resolve an individual Product Spec change/conflict card.

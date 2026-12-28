@@ -1325,71 +1325,65 @@ async fn wi50_phase_a_c2_h6_h9_m2_m3_m12_l5_regressions() {
     }
 
     // --- M3: Non-Admin cannot answer Product Spec amendments or privileged system_ops/efficiency prompts ---
-    let spec_qp = daemon
-        .runtime
-        .create_operator_question_prompt(
-            anvil_protocol::QuestionPromptSource::AnvilAgent,
-            "Spec amendment".into(),
-            None,
-            Some("wi50-proj".into()),
-            vec![anvil_protocol::StructuredQuestionDto {
-                id: anvil_runtime::attached_tools::PRODUCT_SPEC_AMENDMENT_QUESTION_ID.into(),
-                header: None,
-                question: "Approve?".into(),
-                options: vec![anvil_protocol::QuestionOptionDto {
-                    label: anvil_runtime::attached_tools::PRODUCT_SPEC_APPROVE_OPTION_LABEL.into(),
-                    description: None,
-                    recommended: true,
-                }],
-                multi_select: false,
-                allow_other: false,
-                is_secret: false,
-            }],
-        )
-        .unwrap();
-    daemon
-        .runtime
-        .attached_tools()
-        .save_pending_spec_amendment(anvil_runtime::PendingProductSpecAmendment {
-            prompt_id: spec_qp.prompt_id.clone(),
-            project_id: "wi50-proj".into(),
-            entity_id: "project_manager:wi50-proj".into(),
-            change_kind: anvil_protocol::ProductSpecChangeKind::InitialSpec,
-            title: "Spec test".into(),
-            rationale: "test".into(),
-            mode: "replace_full".into(),
-            section_heading: None,
-            baseline_excerpt: None,
-            conflicting_instruction: None,
-            proposed_markdown: "# Unauthorized Spec Write\n".into(),
-            topic_key: "product_spec:wi50-proj:initial_spec:spec-test".into(),
-            target_path: anvil_projects::CANONICAL_PRODUCT_SPEC_REL_PATH.into(),
-            created_at: chrono::Utc::now(),
-        });
-    let non_admin_spec_ans = daemon
+    let (_, spec_qp) = anvil_runtime::stage_product_spec_changes(
+        &daemon.runtime,
+        "project_manager:wi50-proj",
+        &anvil_projects::ProjectId::new("wi50-proj"),
+        vec![
+            serde_json::from_value(serde_json::json!({
+                "change_kind": "initial_spec", "title": "Spec test", "mode": "replace_full",
+                "proposed_markdown": "# Unauthorized Spec Write"
+            }))
+            .unwrap(),
+        ],
+    )
+    .await
+    .unwrap()
+    .remove(0);
+    let dismissal = daemon
         .runtime
         .execute_request_with_scopes(
             ClientRequestFrame {
-                request_id: "m3-spec-ans".into(),
+                request_id: "spec-dismiss".into(),
                 idempotency_key: None,
-                request: ClientRequest::AnswerQuestion {
+                request: ClientRequest::DismissQuestion {
                     prompt_id: spec_qp.prompt_id.clone(),
-                    answers: vec![anvil_protocol::QuestionAnswerDto {
-                        question_id:
-                            anvil_runtime::attached_tools::PRODUCT_SPEC_AMENDMENT_QUESTION_ID
-                                .into(),
-                        selected: vec![
-                            anvil_runtime::attached_tools::PRODUCT_SPEC_APPROVE_OPTION_LABEL.into(),
-                        ],
-                        other_text: None,
-                    }],
-                    destination: None,
+                    reason: None,
                 },
             },
             &exec_scopes,
             Some(&exec_did),
         )
         .await;
+    assert!(matches!(dismissal, DaemonWireFrame::Response {
+        error: Some(ref err), ..
+    } if err.code == WireErrorCode::Unauthorized));
+    let non_admin_spec_ans =
+        daemon
+            .runtime
+            .execute_request_with_scopes(
+                ClientRequestFrame {
+                    request_id: "m3-spec-ans".into(),
+                    idempotency_key: None,
+                    request: ClientRequest::AnswerQuestion {
+                        prompt_id: spec_qp.prompt_id.clone(),
+                        answers: vec![anvil_protocol::QuestionAnswerDto {
+                            question_id:
+                                anvil_runtime::attached_tools::PRODUCT_SPEC_AMENDMENT_QUESTION_ID
+                                    .into(),
+                            selected: vec![
+                                anvil_runtime::attached_tools::PRODUCT_SPEC_APPROVE_OPTION_LABEL
+                                    .into(),
+                            ],
+                            other_text: None,
+                        }],
+                        destination: None,
+                    },
+                },
+                &exec_scopes,
+                Some(&exec_did),
+            )
+            .await;
     assert!(matches!(
         non_admin_spec_ans,
         DaemonWireFrame::Response {
@@ -2446,4 +2440,154 @@ async fn wi67_t02_forwarded_resume_from_checkpoint_rejected_with_conflict_under_
     follower.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir_leader);
     let _ = std::fs::remove_dir_all(&dir_follower);
+}
+
+#[tokio::test]
+async fn wi69_t19_product_spec_storage_validation_and_conflict_http_and_rpc() {
+    let dir = temp_dir("wi69-errors");
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(repo.join("docs")).unwrap();
+    let path = repo.join("docs/PRODUCT_SPEC.md");
+    let port = free_port();
+    let token = Uuid::new_v4().to_string();
+    let mut cfg = solo_cfg(dir.clone(), "spec-errors", port, None);
+    cfg.admin_token = Some(token.clone());
+    let daemon = DaemonServer::start(cfg).await.unwrap();
+    let pid = "wire-spec";
+    let project = anvil_projects::Project::new(pid, "Wire Spec").with_workspace(
+        anvil_projects::WorkspaceBinding::local(repo.display().to_string()),
+    );
+    daemon
+        .runtime
+        .registry()
+        .register_project(project)
+        .await
+        .unwrap();
+    let base = format!("http://127.0.0.1:{port}/v1");
+    let spec = format!("{base}/projects/{pid}/product-spec");
+    let http = reqwest::Client::new();
+    let post = |url: &str, body: serde_json::Value| http.post(url).bearer_auth(&token).json(&body);
+    let assert_error = async |url: &str,
+                              body: serde_json::Value,
+                              request: ClientRequest,
+                              status: u16,
+                              code: WireErrorCode| {
+        let res = post(url, body).send().await.unwrap();
+        assert_eq!(res.status().as_u16(), status, "{url}");
+        let frame = ClientRequestFrame {
+            request_id: Uuid::new_v4().to_string(),
+            idempotency_key: None,
+            request,
+        };
+        let response = post(&format!("{base}/rpc"), serde_json::to_value(frame).unwrap())
+            .send()
+            .await
+            .unwrap()
+            .json::<DaemonWireFrame>()
+            .await
+            .unwrap();
+        assert!(
+            matches!(&response, DaemonWireFrame::Response { ok: false, error: Some(err), .. }
+            if err.code == code),
+            "expected {code:?}, received {response:?}"
+        );
+    };
+    let update = |content: &str| ClientRequest::UpdateProjectProductSpec {
+        project_id: pid.into(),
+        content: content.into(),
+    };
+    let resolve = |id: &str| ClientRequest::ResolveProductSpecChange {
+        request: serde_json::from_value(
+            json!({"project_id":pid, "prompt_id":id, "action":"approve"}),
+        )
+        .unwrap(),
+    };
+    assert_error(
+        &spec,
+        json!({"content":"  "}),
+        update("  "),
+        400,
+        WireErrorCode::InvalidRequest,
+    )
+    .await;
+    assert_error(
+        &format!("{spec}/changes/absent/resolve"),
+        json!({"action":"approve"}),
+        resolve("absent"),
+        404,
+        WireErrorCode::NotFound,
+    )
+    .await;
+    std::fs::write(&path, "# Before\n").unwrap();
+    let stage = post(
+        &format!("{spec}/changes"),
+        json!({"changes":[{
+            "title":"New baseline", "mode":"replace_full", "proposed_markdown":"# Replacement"
+        }]}),
+    )
+    .send()
+    .await
+    .unwrap()
+    .json::<serde_json::Value>()
+    .await
+    .unwrap();
+    let id = stage["cards"][0]["prompt_id"].as_str().unwrap();
+    let endpoint = format!("{spec}/changes/{id}/resolve");
+    std::fs::write(&path, [0xff, 0xfe]).unwrap();
+    assert_error(
+        &spec,
+        json!({"content":"# New"}),
+        update("# New"),
+        500,
+        WireErrorCode::Internal,
+    )
+    .await;
+    assert_error(
+        &endpoint,
+        json!({"action":"approve"}),
+        resolve(id),
+        500,
+        WireErrorCode::Internal,
+    )
+    .await;
+    assert_eq!(std::fs::read(&path).unwrap(), [0xff, 0xfe]);
+    std::fs::write(&path, "# Operator edit\n").unwrap();
+    assert_error(
+        &endpoint,
+        json!({"action":"approve"}),
+        resolve(id),
+        409,
+        WireErrorCode::Conflict,
+    )
+    .await;
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "# Operator edit\n");
+    assert!(
+        daemon
+            .runtime
+            .store()
+            .get_question_prompt(id)
+            .unwrap()
+            .unwrap()
+            .status
+            .is_open()
+    );
+    let conn = rusqlite::Connection::open(dir.join("daemon.db")).unwrap();
+    conn.execute(
+        "UPDATE question_prompts SET prompt_json = '{' WHERE prompt_id = ?1",
+        [id],
+    )
+    .unwrap();
+    assert_error(
+        &endpoint,
+        json!({"action":"approve"}),
+        resolve(id),
+        500,
+        WireErrorCode::Internal,
+    )
+    .await;
+    let res = http.get(&spec).bearer_auth(&token).send().await.unwrap();
+    assert_eq!(res.status().as_u16(), 500);
+    drop(conn);
+    daemon.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
 }

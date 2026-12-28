@@ -25,3 +25,15 @@ pub enum RuntimeError {
     #[error("runtime error: {0}")]
     Internal(String),
 }
+
+impl From<anvil_projects::ProductSpecError> for RuntimeError {
+    fn from(error: anvil_projects::ProductSpecError) -> Self {
+        use anvil_projects::ProductSpecError::*;
+        match error {
+            Invalid(message) => Self::InvalidArgument(message),
+            NotFound(message) => Self::NotFound(message),
+            Conflict(message) => Self::Conflict(message),
+            Storage(message) => Self::Storage(message),
+        }
+    }
+}

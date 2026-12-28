@@ -171,7 +171,7 @@ impl KnowledgeBase for MarkdownKb {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(ProjectError::Io(err)),
         }
-        let normalized = format_markdown(title, content);
+        let normalized = format_kb_doc(slug, title, content);
         let path_clone = path.clone();
         tokio::task::spawn_blocking(move || {
             anvil_protocol::atomic_write_file(&path_clone, normalized.as_bytes())
@@ -245,7 +245,7 @@ impl KnowledgeBase for InMemoryKnowledgeBase {
         content: &str,
     ) -> Result<KbDoc> {
         let clean = sanitize_slug(slug)?;
-        let formatted = format_markdown(title, content);
+        let formatted = format_kb_doc(&clean, title, content);
         let doc = KbDoc {
             slug: clean.clone(),
             title: extract_title(&formatted).unwrap_or_else(|| {
@@ -324,6 +324,15 @@ async fn read_md_file(path: &Path) -> Result<Option<KbDoc>> {
         content,
         updated_at,
     }))
+}
+
+fn format_kb_doc(slug: &str, title: &str, content: &str) -> String {
+    // Preserve the exact revision for KB-only recovery after an interrupted approval.
+    if slug == crate::product_spec::PRODUCT_SPEC_KB_SLUG {
+        content.to_owned()
+    } else {
+        format_markdown(title, content)
+    }
 }
 
 fn format_markdown(title: &str, content: &str) -> String {

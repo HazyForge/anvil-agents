@@ -756,6 +756,8 @@ mod tests {
         let padding = "a".repeat(1_500);
         let mut spec_a = p_a.clone();
         spec_a.product_spec_change = Some(anvil_protocol::ProductSpecChangeCardDto {
+            base_revision: None,
+            pending_write: None,
             prompt_id: "qp-wi58-a".into(),
             project_id: "anvil-enterprise".into(),
             change_kind: anvil_protocol::ProductSpecChangeKind::Amendment,
