@@ -14,7 +14,8 @@ use uuid::Uuid;
 
 use crate::product_spec::map_product_spec_change;
 use crate::types::{
-    MobileChatActivity, MobileChatMessage, MobileChatSnapshot, MobileClusterSummary,
+    MobileArtifactGallery, MobileArtifactItem, MobileChatActivity, MobileChatMessage,
+    MobileChatSnapshot, MobileClusterSummary,
     MobileConnectionPhase, MobileDeliveryState, MobileExecutionInbox, MobileInboxAction,
     MobileInboxBundleMember, MobileInboxCuratedEntry, MobileInboxEntry, MobileInboxOperatorBrief,
     MobileInboxStewardStatus,
@@ -416,6 +417,7 @@ impl MobileChatStore {
             lane: None,
             receipts: Vec::new(),
             question_prompts: Vec::new(),
+            artifact_galleries: Vec::new(),
             requires_reply: false,
             delivery_state: MobileDeliveryState::Sending,
             idempotency_key: Some(idem.clone()),
@@ -515,6 +517,7 @@ impl MobileChatStore {
                     lane: None,
                     receipts: Vec::new(),
                     question_prompts: Vec::new(),
+                    artifact_galleries: Vec::new(),
                     requires_reply: false,
                     delivery_state: MobileDeliveryState::Sent,
                     idempotency_key: idempotency_key.clone(),
@@ -542,7 +545,7 @@ impl MobileChatStore {
                 if destination != &self.destination {
                     return false;
                 }
-                let (receipts, question_prompts) = split_widgets(widgets);
+                let (receipts, question_prompts, artifact_galleries) = split_widgets(widgets);
                 let primary_prompt = question_prompts.first().cloned();
                 let msg = MobileChatMessage {
                     id: message_id.clone(),
@@ -554,6 +557,7 @@ impl MobileChatStore {
                     lane: Some(lane.clone()),
                     receipts,
                     question_prompts,
+                    artifact_galleries,
                     requires_reply: *requires_reply,
                     delivery_state: MobileDeliveryState::Sent,
                     idempotency_key: None,
@@ -835,7 +839,7 @@ impl MobileChatStore {
     }
 
     fn upsert_timeline_entry(&mut self, entry: ChatTimelineEntry) {
-        let (receipts, question_prompts) = split_widgets(&entry.widgets);
+        let (receipts, question_prompts, artifact_galleries) = split_widgets(&entry.widgets);
         let msg = MobileChatMessage {
             id: entry.message_id.clone(),
             seq: entry.seq,
@@ -846,6 +850,7 @@ impl MobileChatStore {
             lane: entry.lane,
             receipts,
             question_prompts,
+            artifact_galleries,
             requires_reply: entry.requires_reply,
             delivery_state: MobileDeliveryState::Sent,
             idempotency_key: None,
@@ -979,9 +984,16 @@ fn parse_sender_kind(sender: &str) -> MobileSenderKind {
     }
 }
 
-fn split_widgets(widgets: &[ChatWidgetDto]) -> (Vec<MobileQueueReceipt>, Vec<MobileQuestionPrompt>) {
+fn split_widgets(
+    widgets: &[ChatWidgetDto],
+) -> (
+    Vec<MobileQueueReceipt>,
+    Vec<MobileQuestionPrompt>,
+    Vec<MobileArtifactGallery>,
+) {
     let mut receipts = Vec::new();
     let mut prompts = Vec::new();
+    let mut galleries = Vec::new();
     for widget in widgets {
         match widget {
             ChatWidgetDto::QueueReceipt(r) => receipts.push(MobileQueueReceipt {
@@ -1019,30 +1031,34 @@ fn split_widgets(widgets: &[ChatWidgetDto]) -> (Vec<MobileQueueReceipt>, Vec<Mob
                 items: Vec::new(),
             }),
             ChatWidgetDto::QuestionPrompt(p) => prompts.push(map_question_prompt(p)),
-            ChatWidgetDto::ArtifactGallery(g) => receipts.push(MobileQueueReceipt {
-                receipt_key: format!("artifacts:{}:{}", g.project_id, g.title),
-                supersedes_key: None,
+            ChatWidgetDto::ArtifactGallery(g) => galleries.push(MobileArtifactGallery {
                 project_id: g.project_id.clone(),
-                project_name: format!("Artifacts · {}", g.project_id),
-                goal: g.title.clone(),
-                understood: g
-                    .summary
-                    .clone()
-                    .unwrap_or_else(|| format!("{} media artifact(s) shared", g.artifacts.len())),
-                status: "completed".to_string(),
-                next_step: Some(
-                    g.artifacts
-                        .iter()
-                        .map(|a| format!("{} ({})", a.title, a.artifact_kind))
-                        .collect::<Vec<_>>()
-                        .join(" · "),
-                ),
-                stack_revision: 0,
-                items: Vec::new(),
+                title: g.title.clone(),
+                summary: g.summary.clone(),
+                artifacts: g
+                    .artifacts
+                    .iter()
+                    .map(|a| MobileArtifactItem {
+                        artifact_id: a.artifact_id.clone(),
+                        project_id: a.project_id.clone(),
+                        title: a.title.clone(),
+                        caption: a.caption.clone(),
+                        artifact_kind: a.artifact_kind.clone(),
+                        mime_type: a.mime_type.clone(),
+                        url: a.url.clone(),
+                        size_bytes: a.size_bytes,
+                        source_kind: a.source_kind.clone(),
+                        retention: a.retention.clone(),
+                        expires_at: a.expires_at.clone(),
+                        duration_ms: a.duration_ms,
+                        viewed_at: a.viewed_at.clone(),
+                        view_count: a.view_count,
+                    })
+                    .collect(),
             }),
         }
     }
-    (receipts, prompts)
+    (receipts, prompts, galleries)
 }
 
 fn map_question_prompt(p: &QuestionPromptDto) -> MobileQuestionPrompt {
@@ -1800,5 +1816,61 @@ mod tests {
         assert_eq!(snap.messages.len(), 1);
         assert!(snap.messages[0].processing_error.is_none());
         assert!(snap.last_error.is_none());
+    }
+
+    #[test]
+    fn artifact_gallery_widgets_are_preserved_with_read_state() {
+        use anvil_protocol::{ArtifactGalleryDto, ArtifactGalleryItemDto};
+
+        let mut store = MobileChatStore::new(Some("local_chat".into()));
+        let entry = ChatTimelineEntry {
+            seq: 10,
+            term: 1,
+            message_id: "msg-art-1".into(),
+            sender: "assistant".into(),
+            destination: "local_chat".into(),
+            content: "Here is your walkthrough video.".into(),
+            project_id: Some("client-dashboard".into()),
+            lane: Some("delivery".into()),
+            widgets: vec![ChatWidgetDto::ArtifactGallery(ArtifactGalleryDto {
+                project_id: "client-dashboard".into(),
+                title: "Client Walkthrough".into(),
+                summary: Some("End-to-end flow".into()),
+                artifacts: vec![ArtifactGalleryItemDto {
+                    artifact_id: "art-abc1234567".into(),
+                    project_id: "client-dashboard".into(),
+                    title: "Walkthrough MP4".into(),
+                    caption: Some("Client view".into()),
+                    artifact_kind: "video".into(),
+                    mime_type: "video/mp4".into(),
+                    url: "/api/artifacts/client-dashboard/art-abc1234567/content".into(),
+                    size_bytes: 2_048_000,
+                    source_kind: "artifact_producer".into(),
+                    retention: "retained".into(),
+                    expires_at: None,
+                    duration_ms: Some(45_000),
+                    viewed_at: Some("2026-12-28T04:10:00Z".into()),
+                    view_count: 2,
+                }],
+            })],
+            requires_reply: false,
+            kind: None,
+            source_surface: None,
+            reply_context: None,
+            origin_node: NodeId::new("wsl-leader"),
+            created_at: Utc::now(),
+        };
+        store.upsert_timeline_entry(entry);
+        let snap = store.snapshot();
+        assert_eq!(snap.messages.len(), 1);
+        let msg = &snap.messages[0];
+        assert!(msg.receipts.is_empty(), "gallery must not be flattened to receipt");
+        assert_eq!(msg.artifact_galleries.len(), 1);
+        let g = &msg.artifact_galleries[0];
+        assert_eq!(g.project_id, "client-dashboard");
+        assert_eq!(g.artifacts.len(), 1);
+        assert_eq!(g.artifacts[0].artifact_id, "art-abc1234567");
+        assert_eq!(g.artifacts[0].viewed_at.as_deref(), Some("2026-12-28T04:10:00Z"));
+        assert_eq!(g.artifacts[0].view_count, 2);
     }
 }

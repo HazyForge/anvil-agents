@@ -31,6 +31,7 @@
     opsDismissedBeforeMs: 0,
     handoffs: new Map(), // session_id -> BrowserHandoffSessionDto
     goalDispatches: new Map(), // dispatch_id -> GoalDispatchDto
+    artifactReadState: new Map(), // `${project_id}/${artifact_id}` -> { viewed_at, view_count }
     activeHandoffId: null,
     activeHandoffFrame: null,
     handoffTimer: null,
@@ -468,7 +469,7 @@
         stopBtn.disabled = true;
         runBtn.disabled = true;
         try {
-          const updated = await apiPost(
+          const updated = await apiPostJson(
             `/v1/goals/dispatches/${encodeURIComponent(w.dispatch_id)}/veto`,
             { reason: "Stopped from Mobile Web" }
           );
@@ -488,7 +489,7 @@
         stopBtn.disabled = true;
         runBtn.disabled = true;
         try {
-          const updated = await apiPost(
+          const updated = await apiPostJson(
             `/v1/goals/dispatches/${encodeURIComponent(w.dispatch_id)}/run-now`,
             {}
           );
@@ -508,6 +509,224 @@
       actions.appendChild(runBtn);
       card.appendChild(actions);
     }
+    return card;
+  }
+
+  function formatArtifactSize(bytes) {
+    const n = Number(bytes) || 0;
+    if (n <= 0) return "";
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  function formatArtifactDuration(ms) {
+    const n = Number(ms) || 0;
+    if (n <= 0) return "";
+    const total = Math.floor(n / 1000);
+    const m = Math.floor(total / 60);
+    const s = total % 60;
+    return `${m}:${String(s).padStart(2, "0")}`;
+  }
+
+  function isArtifactViewed(item) {
+    if (!item || !item.project_id || !item.artifact_id) return false;
+    const live = state.artifactReadState.get(`${item.project_id}/${item.artifact_id}`);
+    return Boolean((live && live.viewed_at) || item.viewed_at);
+  }
+
+  async function openArtifactViewerModal(item) {
+    const existing = $("artifact-viewer-modal");
+    if (existing) existing.remove();
+
+    const backdrop = document.createElement("div");
+    backdrop.id = "artifact-viewer-modal";
+    backdrop.className = "art-modal-backdrop";
+
+    const sheet = document.createElement("div");
+    sheet.className = "art-modal";
+
+    const head = document.createElement("div");
+    head.className = "art-modal-head";
+    const titleWrap = document.createElement("div");
+    titleWrap.style.cssText = "min-width:0;flex:1;";
+    const titleEl = document.createElement("div");
+    titleEl.className = "art-modal-title";
+    titleEl.textContent = item.title || "Artifact";
+    const subEl = document.createElement("div");
+    subEl.className = "art-modal-sub";
+    const metaParts = [item.project_id, formatArtifactDuration(item.duration_ms), formatArtifactSize(item.size_bytes)].filter(Boolean);
+    subEl.textContent = metaParts.join(" · ");
+    titleWrap.appendChild(titleEl);
+    titleWrap.appendChild(subEl);
+
+    const statusBadge = document.createElement("span");
+    const alreadyViewed = isArtifactViewed(item);
+    statusBadge.className = "art-read-badge " + (alreadyViewed ? "viewed" : "new");
+    statusBadge.textContent = alreadyViewed ? "Viewed" : "Opening…";
+
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "art-modal-close";
+    closeBtn.textContent = "Close";
+
+    head.appendChild(titleWrap);
+    head.appendChild(statusBadge);
+    head.appendChild(closeBtn);
+    sheet.appendChild(head);
+
+    const stage = document.createElement("div");
+    stage.className = "art-modal-stage";
+    stage.textContent = "Preparing secure stream…";
+    sheet.appendChild(stage);
+
+    if (item.caption) {
+      const cap = document.createElement("div");
+      cap.className = "art-modal-caption";
+      cap.textContent = item.caption;
+      sheet.appendChild(cap);
+    }
+
+    backdrop.appendChild(sheet);
+    document.body.appendChild(backdrop);
+
+    const closeModal = () => {
+      const media = stage.querySelector("video,audio");
+      if (media) {
+        try { media.pause(); media.removeAttribute("src"); media.load(); } catch {}
+      }
+      backdrop.remove();
+    };
+    closeBtn.onclick = closeModal;
+    backdrop.onclick = (e) => { if (e.target === backdrop) closeModal(); };
+
+    const base = state.baseUrl.replace(/\/$/, "");
+    const encProj = encodeURIComponent(item.project_id);
+    const encArt = encodeURIComponent(item.artifact_id);
+
+    // Explicitly mark read in database when the operator opens the artifact.
+    apiPostJson(`/v1/artifacts/${encProj}/${encArt}/viewed`, {})
+      .then((res) => {
+        const art = res && res.artifact;
+        const viewedAt = (art && art.viewed_at) || new Date().toISOString();
+        const viewCount = (art && art.view_count) || 1;
+        state.artifactReadState.set(`${item.project_id}/${item.artifact_id}`, {
+          viewed_at: viewedAt,
+          view_count: viewCount,
+        });
+        statusBadge.className = "art-read-badge viewed";
+        statusBadge.textContent = "Viewed";
+        renderTimeline(false);
+      })
+      .catch(() => {});
+
+    try {
+      const tokRes = await apiPostJson(`/v1/artifacts/${encProj}/${encArt}/stream-token`, {});
+      const streamUrl = tokRes && tokRes.stream_url ? `${base}${tokRes.stream_url}` : "";
+      if (!streamUrl) throw new Error("Missing stream URL");
+      stage.textContent = "";
+      const kind = String(item.artifact_kind || "").toLowerCase();
+      const mime = String(item.mime_type || "").toLowerCase();
+      if (kind === "video" || mime.startsWith("video/")) {
+        const video = document.createElement("video");
+        video.src = streamUrl;
+        video.controls = true;
+        video.playsInline = true;
+        video.autoplay = true;
+        video.preload = "metadata";
+        video.className = "art-media-el";
+        stage.appendChild(video);
+      } else if (kind === "audio" || mime.startsWith("audio/")) {
+        const audio = document.createElement("audio");
+        audio.src = streamUrl;
+        audio.controls = true;
+        audio.autoplay = true;
+        audio.style.width = "100%";
+        stage.appendChild(audio);
+      } else if (kind === "image" || mime.startsWith("image/")) {
+        const img = document.createElement("img");
+        img.src = streamUrl;
+        img.alt = item.title || "Artifact image";
+        img.className = "art-media-el";
+        stage.appendChild(img);
+      } else {
+        const link = document.createElement("a");
+        link.href = `${streamUrl}&download=1`;
+        link.textContent = "Download artifact ↗";
+        link.className = "art-download-link";
+        stage.appendChild(link);
+      }
+    } catch (err) {
+      stage.textContent = `Could not load stream: ${err.message || err}`;
+    }
+  }
+
+  function renderArtifactGalleryNode(w) {
+    const card = document.createElement("div");
+    card.className = "art-gallery-card";
+
+    const head = document.createElement("div");
+    head.className = "art-gallery-head";
+    const proj = document.createElement("span");
+    proj.className = "art-proj-pill";
+    proj.textContent = w.project_id || "project";
+    const count = document.createElement("span");
+    count.className = "art-count";
+    const items = Array.isArray(w.artifacts) ? w.artifacts : [];
+    count.textContent = `${items.length} item${items.length === 1 ? "" : "s"}`;
+    head.appendChild(proj);
+    head.appendChild(count);
+    card.appendChild(head);
+
+    const title = document.createElement("div");
+    title.className = "art-gallery-title";
+    title.textContent = w.title || "Artifacts";
+    card.appendChild(title);
+
+    if (w.summary) {
+      const sum = document.createElement("div");
+      sum.className = "art-gallery-summary";
+      sum.textContent = w.summary;
+      card.appendChild(sum);
+    }
+
+    const list = document.createElement("div");
+    list.className = "art-gallery-list";
+    for (const item of items) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      const read = isArtifactViewed(item);
+      btn.className = "art-item-row" + (read ? " viewed" : " unread");
+      const info = document.createElement("div");
+      info.className = "art-item-info";
+      const itTitle = document.createElement("div");
+      itTitle.className = "art-item-title";
+      itTitle.textContent = item.title || item.artifact_id || "Artifact";
+      const itMeta = document.createElement("div");
+      itMeta.className = "art-item-meta";
+      itMeta.textContent = [
+        item.artifact_kind || "file",
+        formatArtifactDuration(item.duration_ms),
+        formatArtifactSize(item.size_bytes),
+      ].filter(Boolean).join(" · ");
+      info.appendChild(itTitle);
+      info.appendChild(itMeta);
+
+      const badge = document.createElement("span");
+      badge.className = "art-read-badge " + (read ? "viewed" : "new");
+      badge.textContent = read ? "Viewed" : "New";
+
+      const action = document.createElement("span");
+      action.className = "art-item-action";
+      action.textContent = item.artifact_kind === "video" ? "▶" : "↗";
+
+      btn.appendChild(info);
+      btn.appendChild(badge);
+      btn.appendChild(action);
+      btn.onclick = () => { openArtifactViewerModal(item); };
+      list.appendChild(btn);
+    }
+    card.appendChild(list);
     return card;
   }
 
@@ -916,6 +1135,8 @@
             bubble.appendChild(renderQuestionPromptNode(w));
           } else if (w && w.widget === "goal_dispatch_notice") {
             bubble.appendChild(renderGoalDispatchNode(w));
+          } else if (w && w.widget === "artifact_gallery") {
+            bubble.appendChild(renderArtifactGalleryNode(w));
           }
         }
       }
@@ -1133,7 +1354,7 @@
       card.appendChild(row);
       bar.appendChild(card);
     }
-    renderPendingReplies();
+    if (typeof renderPendingReplies === "function") renderPendingReplies();
   }
 
   async function apiPostJson(path, body) {
@@ -1624,7 +1845,7 @@
     setPhase("connecting");
 
     try {
-      const [health, cluster, page, pending, handoffsResp, goalsResp, inboxResp] = await Promise.all([
+      const [health, cluster, page, pending, handoffsResp, goalsResp, inboxResp, artifactsResp] = await Promise.all([
         apiGet("/v1/health"),
         apiGet("/v1/cluster"),
         apiGet(`/v1/chat/timeline?destination=${encodeURIComponent(DEST)}&limit=50`),
@@ -1632,6 +1853,7 @@
         apiGet("/v1/browser/handoffs").catch(() => ({ sessions: [] })),
         apiGet("/v1/goals").catch(() => ({ dispatches: [] })),
         apiGet("/v1/inbox").catch(() => ({ inbox: null })),
+        apiGet("/v1/artifacts?limit=120").catch(() => ({ artifacts: [] })),
       ]);
       state.health = health;
       state.cluster = cluster;
@@ -1659,6 +1881,15 @@
       state.goalDispatches.clear();
       for (const d of goalsResp.dispatches || []) {
         if (d && d.id) state.goalDispatches.set(d.id, d);
+      }
+      state.artifactReadState.clear();
+      for (const a of (artifactsResp && artifactsResp.artifacts) || []) {
+        if (a && a.project_id && a.id) {
+          state.artifactReadState.set(`${a.project_id}/${a.id}`, {
+            viewed_at: a.viewed_at || null,
+            view_count: a.view_count || 0,
+          });
+        }
       }
       state.pendingReplies = pending.items || [];
       if (inboxResp && inboxResp.inbox) {

@@ -127,6 +127,7 @@ final class ChatStore {
     @ObservationIgnored let guidelines: GuidelinesStore
     @ObservationIgnored let globalPause = GlobalPauseStore()
     @ObservationIgnored let browserHandoff = BrowserHandoffStore()
+    @ObservationIgnored let artifacts = ArtifactStore()
     @ObservationIgnored private let core: AnvilMobileClient
     @ObservationIgnored private var observerBridge: ObserverBridge?
     @ObservationIgnored private var stateEpoch: UInt64 = 0
@@ -1200,6 +1201,7 @@ final class ChatStore {
         guidelines.reset()
         globalPause.reset()
         browserHandoff.reset()
+        artifacts.reset()
         selectedTab = .chat
         isPaired = false
         pairingError = nil
@@ -1236,14 +1238,20 @@ final class ChatStore {
                     baseURL: targetBase,
                     bearerToken: saved.bearerToken
                 )
+                artifacts.connect(
+                    baseURL: targetBase,
+                    bearerToken: saved.bearerToken
+                )
             }
         } else if lostConnection {
             globalPause.disconnect()
             browserHandoff.disconnect()
+            artifacts.disconnect()
         } else if runtimeSwitched && snapshot.connectionPhase == .connected {
             // Switching profile or resetting the runtime can change the pause without an event.
             Task { await globalPause.refresh() }
             Task { await browserHandoff.refreshAll() }
+            Task { await artifacts.refresh() }
         }
         if activeProfileId != snapshot.activeProfileId {
             activeProfileId = snapshot.activeProfileId

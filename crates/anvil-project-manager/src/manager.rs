@@ -6562,6 +6562,8 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                             retention: a.retention.policy_name().to_string(),
                                             expires_at: a.expires_at.map(|t| t.to_rfc3339()),
                                             duration_ms: a.duration_ms,
+                                            viewed_at: a.viewed_at.map(|t| t.to_rfc3339()),
+                                            view_count: a.view_count,
                                         })
                                         .collect();
                                     let gallery = ArtifactGalleryWidget {

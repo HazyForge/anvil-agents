@@ -425,6 +425,10 @@ pub struct ArtifactGalleryItemDto {
     pub expires_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewed_at: Option<String>,
+    #[serde(default)]
+    pub view_count: u64,
 }
 
 /// Interactive media gallery widget carried on outbound deliveries so Chat/mobile/TUI clients can

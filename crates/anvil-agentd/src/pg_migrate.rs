@@ -214,6 +214,7 @@ const ALL_TABLES: &[TableSpec] = &[
             "created_at",
             "updated_at",
             "purged_at",
+            "viewed_at",
         ],
     },
     // --- daemon.db (29) ---

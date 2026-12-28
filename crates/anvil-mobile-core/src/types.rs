@@ -143,6 +143,39 @@ pub struct MobileQuestionPrompt {
     pub product_spec_change: Option<crate::product_spec::MobileProductSpecChange>,
 }
 
+/// One media/file item inside an interactive [`MobileArtifactGallery`] attached to a chat message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "native", derive(uniffi::Record))]
+pub struct MobileArtifactItem {
+    pub artifact_id: String,
+    pub project_id: String,
+    pub title: String,
+    pub caption: Option<String>,
+    pub artifact_kind: String,
+    pub mime_type: String,
+    pub url: String,
+    pub size_bytes: u64,
+    pub source_kind: String,
+    pub retention: String,
+    pub expires_at: Option<String>,
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub viewed_at: Option<String>,
+    #[serde(default)]
+    pub view_count: u64,
+}
+
+/// Interactive media gallery card attached to an assistant message so mobile clients can play
+/// videos, preview images, and mark artifacts read upon opening.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "native", derive(uniffi::Record))]
+pub struct MobileArtifactGallery {
+    pub project_id: String,
+    pub title: String,
+    pub summary: Option<String>,
+    pub artifacts: Vec<MobileArtifactItem>,
+}
+
 /// One unified item in the mobile chat timeline (durable daemon message or optimistic local send).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "native", derive(uniffi::Record))]
@@ -157,6 +190,8 @@ pub struct MobileChatMessage {
     pub receipts: Vec<MobileQueueReceipt>,
     #[serde(default)]
     pub question_prompts: Vec<MobileQuestionPrompt>,
+    #[serde(default)]
+    pub artifact_galleries: Vec<MobileArtifactGallery>,
     pub requires_reply: bool,
     pub delivery_state: MobileDeliveryState,
     pub idempotency_key: Option<String>,

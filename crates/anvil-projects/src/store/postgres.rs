@@ -161,14 +161,18 @@ CREATE TABLE IF NOT EXISTS project_artifacts (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     purged_at TEXT,
+    viewed_at TEXT,
     PRIMARY KEY (project_id, artifact_id)
 );
 ALTER TABLE project_artifacts ADD COLUMN IF NOT EXISTS purged_at TEXT;
+ALTER TABLE project_artifacts ADD COLUMN IF NOT EXISTS viewed_at TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_project_artifacts_created
     ON project_artifacts (project_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_project_artifacts_purged
     ON project_artifacts (project_id, purged_at, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_project_artifacts_viewed
+    ON project_artifacts (project_id, viewed_at, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_project_leases_closed_updated
     ON project_leases (project_id, state, updated_at DESC);
 
@@ -626,13 +630,15 @@ impl PostgresProjectStore {
             let created_str = format_ts(&artifact.created_at);
             let updated_str = format_ts(&artifact.updated_at);
             let purged_str = artifact.purged_at.as_ref().map(format_ts);
+            let viewed_str = artifact.viewed_at.as_ref().map(format_ts);
             tx.execute(
-                "INSERT INTO project_artifacts (project_id, artifact_id, artifact_json, created_at, updated_at, purged_at)
-                 VALUES ($1, $2, $3, $4, $5, $6)
+                "INSERT INTO project_artifacts (project_id, artifact_id, artifact_json, created_at, updated_at, purged_at, viewed_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)
                  ON CONFLICT (project_id, artifact_id) DO UPDATE SET
                    artifact_json = EXCLUDED.artifact_json,
                    updated_at = EXCLUDED.updated_at,
-                   purged_at = EXCLUDED.purged_at",
+                   purged_at = EXCLUDED.purged_at,
+                   viewed_at = EXCLUDED.viewed_at",
                 &[
                     &artifact.project_id.as_str(),
                     &artifact.id.as_str(),
@@ -640,6 +646,7 @@ impl PostgresProjectStore {
                     &created_str,
                     &updated_str,
                     &purged_str,
+                    &viewed_str,
                 ],
             )
             .await
@@ -2628,14 +2635,16 @@ impl ProjectStore for PostgresProjectStore {
         let created_str = format_ts(&artifact.created_at);
         let updated_str = format_ts(&artifact.updated_at);
         let purged_str = artifact.purged_at.as_ref().map(format_ts);
+        let viewed_str = artifact.viewed_at.as_ref().map(format_ts);
         client
             .execute(
-                "INSERT INTO project_artifacts (project_id, artifact_id, artifact_json, created_at, updated_at, purged_at)
-                 VALUES ($1, $2, $3, $4, $5, $6)
+                "INSERT INTO project_artifacts (project_id, artifact_id, artifact_json, created_at, updated_at, purged_at, viewed_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)
                  ON CONFLICT (project_id, artifact_id) DO UPDATE SET
                    artifact_json = EXCLUDED.artifact_json,
                    updated_at = EXCLUDED.updated_at,
-                   purged_at = EXCLUDED.purged_at",
+                   purged_at = EXCLUDED.purged_at,
+                   viewed_at = EXCLUDED.viewed_at",
                 &[
                     &artifact.project_id.as_str(),
                     &artifact.id.as_str(),
@@ -2643,6 +2652,7 @@ impl ProjectStore for PostgresProjectStore {
                     &created_str,
                     &updated_str,
                     &purged_str,
+                    &viewed_str,
                 ],
             )
             .await

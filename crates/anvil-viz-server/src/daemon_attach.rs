@@ -327,6 +327,8 @@ pub fn map_daemon_event_to_viz(env: &DaemonEventEnvelope) -> Vec<VizEvent> {
                                     retention: a.retention.clone(),
                                     expires_at: a.expires_at.clone(),
                                     duration_ms: a.duration_ms,
+                                    viewed_at: a.viewed_at.clone(),
+                                    view_count: a.view_count,
                                 })
                                 .collect(),
                         })

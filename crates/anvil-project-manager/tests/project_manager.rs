@@ -6644,6 +6644,9 @@ async fn pm_share_artifact_publishes_interactive_gallery_pins_and_purges() {
                 retention: policy,
                 expires_at: policy.compute_expires_at(now),
                 purged_at: None,
+                viewed_at: None,
+                last_viewed_at: None,
+                view_count: 0,
                 created_at: now,
                 updated_at: now,
             };
@@ -6737,6 +6740,9 @@ async fn pm_share_artifact_publishes_interactive_gallery_pins_and_purges() {
         retention: ephem,
         expires_at: ephem.compute_expires_at(now),
         purged_at: None,
+        viewed_at: None,
+        last_viewed_at: None,
+        view_count: 0,
         created_at: now,
         updated_at: now,
     };

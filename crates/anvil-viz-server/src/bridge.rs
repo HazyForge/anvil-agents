@@ -8324,6 +8324,27 @@ impl LiveBridge {
         parse_daemon_response_json(frame, "GetProjectArtifact")
     }
 
+    /// Record that an operator opened/viewed a project artifact ("marked read").
+    pub async fn mark_project_artifact_viewed(
+        &self,
+        project_id: String,
+        artifact_id: String,
+    ) -> Result<serde_json::Value, String> {
+        let Some(ref cli) = self.daemon_client else {
+            return Err("daemon client not attached".into());
+        };
+        let frame = cli
+            .call(
+                anvil_protocol::ClientRequest::MarkProjectArtifactViewed {
+                    project_id,
+                    artifact_id,
+                },
+                None,
+            )
+            .await?;
+        parse_daemon_response_json(frame, "MarkProjectArtifactViewed")
+    }
+
     /// Update retention policy (`"pinned"`, `"retained"`, `"ephemeral"`) on a project artifact.
     pub async fn set_artifact_retention(
         &self,
@@ -12513,6 +12534,8 @@ pub(crate) fn map_outbound_event(ev: OutboundBusEvent) -> VizEvent {
                                     retention: a.retention,
                                     expires_at: a.expires_at,
                                     duration_ms: a.duration_ms,
+                                    viewed_at: a.viewed_at,
+                                    view_count: a.view_count,
                                 })
                                 .collect(),
                         })

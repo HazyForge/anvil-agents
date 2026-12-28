@@ -840,3 +840,69 @@ input:focus { border-color: var(--accent); }
 .discuss-mode-btn.active {
   background: rgba(255,122,47,0.2); border-color: rgba(255,122,47,0.5); color: #ffad7a;
 }
+
+/* Artifact Gallery & Streaming Media Viewer */
+.art-gallery-card {
+  margin-top: 8px; padding: 10px;
+  border-radius: 12px; background: rgba(0,0,0,0.28);
+  border: 1px solid rgba(255,255,255,0.1);
+}
+.art-gallery-head {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 8px; margin-bottom: 6px;
+}
+.art-proj-pill {
+  font-size: 11px; font-weight: 700; color: #ffad7a;
+  background: rgba(255,122,47,0.16); padding: 2px 7px; border-radius: 999px;
+}
+.art-count { font-size: 11px; color: var(--muted); }
+.art-gallery-title { font-size: 14px; font-weight: 700; margin-bottom: 3px; }
+.art-gallery-summary { font-size: 12px; color: var(--muted); margin-bottom: 8px; }
+.art-gallery-list { display: flex; flex-direction: column; gap: 6px; }
+.art-item-row {
+  display: flex; align-items: center; gap: 8px; width: 100%;
+  text-align: left; padding: 8px 10px; border-radius: 10px;
+  background: rgba(255,255,255,0.05); color: inherit;
+  border: 1px solid rgba(255,255,255,0.08); cursor: pointer;
+}
+.art-item-row.unread { border-color: rgba(255,122,47,0.45); }
+.art-item-info { min-width: 0; flex: 1; }
+.art-item-title {
+  font-size: 13px; font-weight: 600;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.art-item-meta { font-size: 11px; color: var(--muted); }
+.art-read-badge {
+  font-size: 10px; font-weight: 700; padding: 2px 7px;
+  border-radius: 999px; flex-shrink: 0;
+}
+.art-read-badge.new { background: #ff7a2f; color: #111; }
+.art-read-badge.viewed { background: rgba(52,211,153,0.16); color: #34d399; }
+.art-item-action { font-size: 14px; color: var(--muted); flex-shrink: 0; }
+.art-modal-backdrop {
+  position: fixed; inset: 0; z-index: 90;
+  background: rgba(0,0,0,0.82); display: flex;
+  align-items: center; justify-content: center; padding: 14px;
+}
+.art-modal {
+  width: min(640px, 100%); max-height: 92vh; overflow-y: auto;
+  border-radius: 16px; background: #101520;
+  border: 1px solid rgba(255,255,255,0.14); padding: 12px;
+  display: flex; flex-direction: column; gap: 10px;
+}
+.art-modal-head { display: flex; align-items: center; gap: 8px; }
+.art-modal-title { font-size: 15px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.art-modal-sub { font-size: 11px; color: var(--muted); }
+.art-modal-close {
+  background: rgba(255,255,255,0.08); color: #fff;
+  border: 1px solid rgba(255,255,255,0.14); border-radius: 8px;
+  padding: 5px 10px; font-size: 12px; font-weight: 600; cursor: pointer;
+}
+.art-modal-stage {
+  width: 100%; min-height: 180px; border-radius: 12px;
+  background: #000; display: flex; align-items: center; justify-content: center;
+  overflow: hidden; color: var(--muted); font-size: 13px; padding: 8px;
+}
+.art-media-el { width: 100%; max-height: 62vh; object-fit: contain; border-radius: 8px; }
+.art-modal-caption { font-size: 12px; color: var(--muted); }
+.art-download-link { color: #ffad7a; font-weight: 600; text-decoration: none; }

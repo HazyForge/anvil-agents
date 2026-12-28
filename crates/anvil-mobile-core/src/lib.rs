@@ -40,8 +40,9 @@ pub use state::{DEFAULT_DESTINATION, MobileChatStore};
 #[cfg(feature = "native")]
 pub use types::MobileChatObserver;
 pub use types::{
-    MobileChatActivity, MobileChatAsideAnchor, MobileChatAsideThread, MobileChatAsideTurn,
-    MobileChatMessage, MobileChatSnapshot, MobileClientError, MobileClusterSummary,
+    MobileArtifactGallery, MobileArtifactItem, MobileChatActivity, MobileChatAsideAnchor,
+    MobileChatAsideThread, MobileChatAsideTurn, MobileChatMessage, MobileChatSnapshot,
+    MobileClientError, MobileClusterSummary,
     MobileConnectionPhase, MobileCredentials, MobileDeliveryState, MobileDiscussReply,
     MobileExecutionInbox, MobileInboxAction, MobileInboxBundleMember, MobileInboxCuratedEntry,
     MobileInboxEntry, MobileInboxOperatorBrief, MobileInboxStewardStatus, MobilePendingReply,

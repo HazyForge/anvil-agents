@@ -449,6 +449,9 @@ impl ProjectArtifactStore {
             retention,
             expires_at,
             purged_at: None,
+            viewed_at: None,
+            last_viewed_at: None,
+            view_count: 0,
             created_at: now,
             updated_at: now,
         };

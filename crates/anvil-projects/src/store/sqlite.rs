@@ -247,6 +247,7 @@ CREATE TABLE IF NOT EXISTS project_artifacts (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     purged_at TEXT,
+    viewed_at TEXT,
     PRIMARY KEY (project_id, artifact_id)
 );
 
@@ -381,12 +382,19 @@ impl SqliteProjectStore {
                 "purged_at",
                 "ALTER TABLE project_artifacts ADD COLUMN purged_at TEXT",
             ),
+            (
+                "project_artifacts",
+                "viewed_at",
+                "ALTER TABLE project_artifacts ADD COLUMN viewed_at TEXT",
+            ),
         ] {
             sqlite_ensure_column(&conn, table, column, sql)?;
         }
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_project_artifacts_purged
                  ON project_artifacts (project_id, purged_at, created_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_project_artifacts_viewed
+                 ON project_artifacts (project_id, viewed_at, created_at DESC);
              CREATE INDEX IF NOT EXISTS idx_project_leases_closed_updated
                  ON project_leases (project_id, state, updated_at DESC);",
         )
@@ -419,6 +427,39 @@ impl SqliteProjectStore {
             for (pid, aid, ts) in to_backfill {
                 conn.execute(
                     "UPDATE project_artifacts SET purged_at = ?3 WHERE project_id = ?1 AND artifact_id = ?2",
+                    params![pid, aid, ts],
+                )
+                .map_err(sqlite_err)?;
+            }
+        }
+        // Backfill `viewed_at` for artifacts viewed before the indexed column existed.
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT project_id, artifact_id, artifact_json FROM project_artifacts
+                     WHERE viewed_at IS NULL AND artifact_json LIKE '%\"viewed_at\"%'",
+                )
+                .map_err(sqlite_err)?;
+            let to_backfill: Vec<(String, String, String)> = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(sqlite_err)?
+                .filter_map(|r| r.ok())
+                .filter_map(|(pid, aid, raw)| {
+                    serde_json::from_str::<ProjectArtifact>(&raw)
+                        .ok()
+                        .and_then(|a| a.viewed_at.map(|ts| (pid, aid, format_ts(&ts))))
+                })
+                .collect();
+            drop(stmt);
+            for (pid, aid, ts) in to_backfill {
+                conn.execute(
+                    "UPDATE project_artifacts SET viewed_at = ?3 WHERE project_id = ?1 AND artifact_id = ?2",
                     params![pid, aid, ts],
                 )
                 .map_err(sqlite_err)?;
@@ -2618,14 +2659,16 @@ impl ProjectStore for SqliteProjectStore {
         self.with_conn(move |conn| {
             let json = serde_json::to_string(&artifact)?;
             let purged_str = artifact.purged_at.as_ref().map(format_ts);
+            let viewed_str = artifact.viewed_at.as_ref().map(format_ts);
             conn.execute(
                 r#"
-                INSERT INTO project_artifacts (project_id, artifact_id, artifact_json, created_at, updated_at, purged_at)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                INSERT INTO project_artifacts (project_id, artifact_id, artifact_json, created_at, updated_at, purged_at, viewed_at)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                 ON CONFLICT(project_id, artifact_id) DO UPDATE SET
                     artifact_json = excluded.artifact_json,
                     updated_at = excluded.updated_at,
-                    purged_at = excluded.purged_at
+                    purged_at = excluded.purged_at,
+                    viewed_at = excluded.viewed_at
                 "#,
                 params![
                     artifact.project_id.as_str(),
@@ -2634,6 +2677,7 @@ impl ProjectStore for SqliteProjectStore {
                     format_ts(&artifact.created_at),
                     format_ts(&artifact.updated_at),
                     purged_str,
+                    viewed_str,
                 ],
             )
             .map_err(sqlite_err)?;
@@ -3446,6 +3490,9 @@ mod tests {
                 retention: ArtifactRetentionPolicy::default(),
                 expires_at: None,
                 purged_at,
+                viewed_at: None,
+                last_viewed_at: None,
+                view_count: 0,
                 created_at: updated_at,
                 updated_at,
             }
@@ -3479,6 +3526,43 @@ mod tests {
         let all_remaining = store.list_artifacts(Some(&pid), true, 10).await.unwrap();
         assert_eq!(all_remaining.len(), 3);
         assert!(!all_remaining.iter().any(|a| a.id == "a-purged-old"));
+
+        // Read-tracking: `mark_artifact_viewed` persists `viewed_at`, `last_viewed_at`, and `view_count`.
+        let registry = crate::ProjectRegistry::new(
+            std::sync::Arc::new(store.clone()),
+            std::sync::Arc::new(crate::InMemoryKnowledgeBase::new()),
+            std::sync::Arc::new(crate::NoopGitLogReader),
+        );
+        let initial = registry.get_artifact(&pid, "a-live-1").await.unwrap().unwrap();
+        assert!(!initial.is_viewed());
+        assert_eq!(initial.viewed_at, None);
+        assert_eq!(initial.last_viewed_at, None);
+        assert_eq!(initial.view_count, 0);
+
+        let first_view = registry
+            .mark_artifact_viewed(&pid, "a-live-1")
+            .await
+            .unwrap()
+            .expect("artifact should exist");
+        assert!(first_view.is_viewed());
+        assert_eq!(first_view.view_count, 1);
+        let original_viewed_at = first_view.viewed_at.expect("viewed_at set on first view");
+        assert_eq!(first_view.last_viewed_at, Some(original_viewed_at));
+
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let second_view = registry
+            .mark_artifact_viewed(&pid, "a-live-1")
+            .await
+            .unwrap()
+            .expect("artifact should exist");
+        assert_eq!(second_view.viewed_at, Some(original_viewed_at));
+        assert!(second_view.last_viewed_at >= Some(original_viewed_at));
+        assert_eq!(second_view.view_count, 2);
+
+        let reloaded = registry.get_artifact(&pid, "a-live-1").await.unwrap().unwrap();
+        assert_eq!(reloaded.viewed_at, Some(original_viewed_at));
+        assert_eq!(reloaded.view_count, 2);
+        assert!(registry.mark_artifact_viewed(&pid, "missing").await.unwrap().is_none());
 
         // H4: `prune_closed_leases` deletes ONLY aged non-Active/non-Negotiating leases.
         let mut old_closed = StackLease::new(

@@ -1559,6 +1559,177 @@ public func FfiConverterTypeAnvilMobileClient_lift(_ handle: UInt64) throws -> A
 
 
 /**
+ * Interactive media gallery card attached to an assistant message so mobile clients can play
+ * videos, preview images, and mark artifacts read upon opening.
+ */
+public struct MobileArtifactGallery: Equatable, Hashable {
+    public var projectId: String
+    public var title: String
+    public var summary: String?
+    public var artifacts: [MobileArtifactItem]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(projectId: String, title: String, summary: String?, artifacts: [MobileArtifactItem]) {
+        self.projectId = projectId
+        self.title = title
+        self.summary = summary
+        self.artifacts = artifacts
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileArtifactGallery: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileArtifactGallery: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileArtifactGallery {
+        return
+            try MobileArtifactGallery(
+                projectId: FfiConverterString.read(from: &buf), 
+                title: FfiConverterString.read(from: &buf), 
+                summary: FfiConverterOptionString.read(from: &buf), 
+                artifacts: FfiConverterSequenceTypeMobileArtifactItem.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileArtifactGallery, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.projectId, into: &buf)
+        FfiConverterString.write(value.title, into: &buf)
+        FfiConverterOptionString.write(value.summary, into: &buf)
+        FfiConverterSequenceTypeMobileArtifactItem.write(value.artifacts, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileArtifactGallery_lift(_ buf: RustBuffer) throws -> MobileArtifactGallery {
+    return try FfiConverterTypeMobileArtifactGallery.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileArtifactGallery_lower(_ value: MobileArtifactGallery) -> RustBuffer {
+    return FfiConverterTypeMobileArtifactGallery.lower(value)
+}
+
+
+/**
+ * One media/file item inside an interactive [`MobileArtifactGallery`] attached to a chat message.
+ */
+public struct MobileArtifactItem: Equatable, Hashable {
+    public var artifactId: String
+    public var projectId: String
+    public var title: String
+    public var caption: String?
+    public var artifactKind: String
+    public var mimeType: String
+    public var url: String
+    public var sizeBytes: UInt64
+    public var sourceKind: String
+    public var retention: String
+    public var expiresAt: String?
+    public var durationMs: UInt64?
+    public var viewedAt: String?
+    public var viewCount: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(artifactId: String, projectId: String, title: String, caption: String?, artifactKind: String, mimeType: String, url: String, sizeBytes: UInt64, sourceKind: String, retention: String, expiresAt: String?, durationMs: UInt64?, viewedAt: String?, viewCount: UInt64) {
+        self.artifactId = artifactId
+        self.projectId = projectId
+        self.title = title
+        self.caption = caption
+        self.artifactKind = artifactKind
+        self.mimeType = mimeType
+        self.url = url
+        self.sizeBytes = sizeBytes
+        self.sourceKind = sourceKind
+        self.retention = retention
+        self.expiresAt = expiresAt
+        self.durationMs = durationMs
+        self.viewedAt = viewedAt
+        self.viewCount = viewCount
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MobileArtifactItem: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileArtifactItem: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileArtifactItem {
+        return
+            try MobileArtifactItem(
+                artifactId: FfiConverterString.read(from: &buf), 
+                projectId: FfiConverterString.read(from: &buf), 
+                title: FfiConverterString.read(from: &buf), 
+                caption: FfiConverterOptionString.read(from: &buf), 
+                artifactKind: FfiConverterString.read(from: &buf), 
+                mimeType: FfiConverterString.read(from: &buf), 
+                url: FfiConverterString.read(from: &buf), 
+                sizeBytes: FfiConverterUInt64.read(from: &buf), 
+                sourceKind: FfiConverterString.read(from: &buf), 
+                retention: FfiConverterString.read(from: &buf), 
+                expiresAt: FfiConverterOptionString.read(from: &buf), 
+                durationMs: FfiConverterOptionUInt64.read(from: &buf), 
+                viewedAt: FfiConverterOptionString.read(from: &buf), 
+                viewCount: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileArtifactItem, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.artifactId, into: &buf)
+        FfiConverterString.write(value.projectId, into: &buf)
+        FfiConverterString.write(value.title, into: &buf)
+        FfiConverterOptionString.write(value.caption, into: &buf)
+        FfiConverterString.write(value.artifactKind, into: &buf)
+        FfiConverterString.write(value.mimeType, into: &buf)
+        FfiConverterString.write(value.url, into: &buf)
+        FfiConverterUInt64.write(value.sizeBytes, into: &buf)
+        FfiConverterString.write(value.sourceKind, into: &buf)
+        FfiConverterString.write(value.retention, into: &buf)
+        FfiConverterOptionString.write(value.expiresAt, into: &buf)
+        FfiConverterOptionUInt64.write(value.durationMs, into: &buf)
+        FfiConverterOptionString.write(value.viewedAt, into: &buf)
+        FfiConverterUInt64.write(value.viewCount, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileArtifactItem_lift(_ buf: RustBuffer) throws -> MobileArtifactItem {
+    return try FfiConverterTypeMobileArtifactItem.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMobileArtifactItem_lower(_ value: MobileArtifactItem) -> RustBuffer {
+    return FfiConverterTypeMobileArtifactItem.lower(value)
+}
+
+
+/**
  * Read-only skill catalog entry returned by `ListAvailableSkills`.
  */
 public struct MobileAvailableSkill: Equatable, Hashable {
@@ -1929,6 +2100,7 @@ public struct MobileChatMessage: Equatable, Hashable {
     public var lane: String?
     public var receipts: [MobileQueueReceipt]
     public var questionPrompts: [MobileQuestionPrompt]
+    public var artifactGalleries: [MobileArtifactGallery]
     public var requiresReply: Bool
     public var deliveryState: MobileDeliveryState
     public var idempotencyKey: String?
@@ -1940,7 +2112,7 @@ public struct MobileChatMessage: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: String, seq: UInt64, senderKind: MobileSenderKind, senderLabel: String, content: String, projectId: String?, lane: String?, receipts: [MobileQueueReceipt], questionPrompts: [MobileQuestionPrompt], requiresReply: Bool, deliveryState: MobileDeliveryState, idempotencyKey: String?, processingError: String?, failedStage: String?, actionableHint: String?, retryable: Bool, createdAtEpochMs: Int64) {
+    public init(id: String, seq: UInt64, senderKind: MobileSenderKind, senderLabel: String, content: String, projectId: String?, lane: String?, receipts: [MobileQueueReceipt], questionPrompts: [MobileQuestionPrompt], artifactGalleries: [MobileArtifactGallery], requiresReply: Bool, deliveryState: MobileDeliveryState, idempotencyKey: String?, processingError: String?, failedStage: String?, actionableHint: String?, retryable: Bool, createdAtEpochMs: Int64) {
         self.id = id
         self.seq = seq
         self.senderKind = senderKind
@@ -1950,6 +2122,7 @@ public struct MobileChatMessage: Equatable, Hashable {
         self.lane = lane
         self.receipts = receipts
         self.questionPrompts = questionPrompts
+        self.artifactGalleries = artifactGalleries
         self.requiresReply = requiresReply
         self.deliveryState = deliveryState
         self.idempotencyKey = idempotencyKey
@@ -1985,6 +2158,7 @@ public struct FfiConverterTypeMobileChatMessage: FfiConverterRustBuffer {
                 lane: FfiConverterOptionString.read(from: &buf), 
                 receipts: FfiConverterSequenceTypeMobileQueueReceipt.read(from: &buf), 
                 questionPrompts: FfiConverterSequenceTypeMobileQuestionPrompt.read(from: &buf), 
+                artifactGalleries: FfiConverterSequenceTypeMobileArtifactGallery.read(from: &buf), 
                 requiresReply: FfiConverterBool.read(from: &buf), 
                 deliveryState: FfiConverterTypeMobileDeliveryState.read(from: &buf), 
                 idempotencyKey: FfiConverterOptionString.read(from: &buf), 
@@ -2006,6 +2180,7 @@ public struct FfiConverterTypeMobileChatMessage: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.lane, into: &buf)
         FfiConverterSequenceTypeMobileQueueReceipt.write(value.receipts, into: &buf)
         FfiConverterSequenceTypeMobileQuestionPrompt.write(value.questionPrompts, into: &buf)
+        FfiConverterSequenceTypeMobileArtifactGallery.write(value.artifactGalleries, into: &buf)
         FfiConverterBool.write(value.requiresReply, into: &buf)
         FfiConverterTypeMobileDeliveryState.write(value.deliveryState, into: &buf)
         FfiConverterOptionString.write(value.idempotencyKey, into: &buf)
@@ -7448,6 +7623,56 @@ fileprivate struct FfiConverterSequenceString: FfiConverterRustBuffer {
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterString.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeMobileArtifactGallery: FfiConverterRustBuffer {
+    typealias SwiftType = [MobileArtifactGallery]
+
+    public static func write(_ value: [MobileArtifactGallery], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMobileArtifactGallery.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MobileArtifactGallery] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MobileArtifactGallery]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMobileArtifactGallery.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeMobileArtifactItem: FfiConverterRustBuffer {
+    typealias SwiftType = [MobileArtifactItem]
+
+    public static func write(_ value: [MobileArtifactItem], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMobileArtifactItem.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MobileArtifactItem] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MobileArtifactItem]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMobileArtifactItem.read(from: &buf))
         }
         return seq
     }

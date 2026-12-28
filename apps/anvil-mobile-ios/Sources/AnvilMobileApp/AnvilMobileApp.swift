@@ -43,6 +43,18 @@ private struct RootContainerView: View {
                     )) { session in
                         BrowserHandoffSheetView(store: store.browserHandoff, session: session)
                     }
+                    .sheet(isPresented: Binding(
+                        get: { store.artifacts.showBrowserSheet },
+                        set: { store.artifacts.showBrowserSheet = $0 }
+                    )) {
+                        ProjectArtifactsSheetView(artifactStore: store.artifacts)
+                    }
+                    .sheet(item: Binding(
+                        get: { store.artifacts.activeArtifact },
+                        set: { store.artifacts.activeArtifact = $0 }
+                    )) { artifact in
+                        ArtifactPlayerSheetView(artifactStore: store.artifacts, artifact: artifact)
+                    }
                     .task {
                         await PushNotificationManager.shared.ensureRegisteredOnLaunch()
                     }

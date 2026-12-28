@@ -183,6 +183,9 @@ impl DaemonServer {
                 auth_mode: config.auth_mode,
                 allow_unauthenticated_loopback: config.allow_unauthenticated_loopback,
                 pair_failures: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+                artifact_stream_tokens: Arc::new(tokio::sync::RwLock::new(
+                    std::collections::HashMap::new(),
+                )),
             };
             let app = build_http_router(state);
             let (tx, rx) = oneshot::channel::<()>();

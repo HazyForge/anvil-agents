@@ -419,6 +419,7 @@ pub fn build_router_with_static_dir(bridge: LiveBridge, static_dir: Option<PathB
             get(stream_project_artifact_content_api),
         )
         .route("/api/artifacts/retention", post(set_artifact_retention_api))
+        .route("/api/artifacts/viewed", post(mark_project_artifact_viewed_api))
         .route("/api/artifacts/delete", post(delete_project_artifact_api))
         .route("/api/artifacts/purge", post(purge_expired_artifacts_api))
         .route("/api/artifacts/feedback", post(submit_artifact_feedback_api))
@@ -4637,6 +4638,35 @@ async fn set_artifact_retention_api(
 struct DeleteArtifactBody {
     project_id: String,
     artifact_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MarkArtifactViewedBody {
+    project_id: String,
+    artifact_id: String,
+}
+
+async fn mark_project_artifact_viewed_api(
+    State(bridge): State<LiveBridge>,
+    Json(body): Json<MarkArtifactViewedBody>,
+) -> impl IntoResponse {
+    match bridge
+        .mark_project_artifact_viewed(body.project_id, body.artifact_id)
+        .await
+    {
+        Ok(data) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "artifact": data.get("artifact").cloned() })),
+        ),
+        Err(err) => {
+            let status = if err.to_ascii_lowercase().contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, Json(json!({ "ok": false, "error": err })))
+        }
+    }
 }
 
 async fn delete_project_artifact_api(

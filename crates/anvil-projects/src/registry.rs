@@ -1168,6 +1168,21 @@ impl ProjectRegistry {
             .await
     }
 
+    /// Mark a [`ProjectArtifact`] as viewed/read by an operator, persisting `viewed_at`,
+    /// `last_viewed_at`, and incremented `view_count`. Returns `Ok(None)` if not found.
+    pub async fn mark_artifact_viewed(
+        &self,
+        project_id: &ProjectId,
+        artifact_id: &str,
+    ) -> Result<Option<crate::types::ProjectArtifact>> {
+        let Some(mut artifact) = self.store.get_artifact(project_id, artifact_id).await? else {
+            return Ok(None);
+        };
+        artifact.mark_viewed_at(chrono::Utc::now());
+        self.store.upsert_artifact(&artifact).await?;
+        Ok(Some(artifact))
+    }
+
     /// Delete one [`ProjectArtifact`] metadata row.
     pub async fn delete_artifact(
         &self,

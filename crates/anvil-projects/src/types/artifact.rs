@@ -254,6 +254,15 @@ pub struct ProjectArtifact {
     pub expires_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub purged_at: Option<DateTime<Utc>>,
+    /// First timestamp when an operator opened/viewed this artifact ("marked read").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewed_at: Option<DateTime<Utc>>,
+    /// Most recent timestamp when an operator opened/viewed this artifact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_viewed_at: Option<DateTime<Utc>>,
+    /// Number of times an operator opened/viewed this artifact.
+    #[serde(default)]
+    pub view_count: u64,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -265,6 +274,22 @@ impl ProjectArtifact {
 
     pub fn is_purged(&self) -> bool {
         self.purged_at.is_some()
+    }
+
+    pub fn is_viewed(&self) -> bool {
+        self.viewed_at.is_some()
+    }
+
+    /// Record that an operator opened/viewed this artifact at `now`.
+    /// Preserves the original `viewed_at` timestamp, updates `last_viewed_at`,
+    /// increments `view_count`, and bumps `updated_at`.
+    pub fn mark_viewed_at(&mut self, now: DateTime<Utc>) {
+        if self.viewed_at.is_none() {
+            self.viewed_at = Some(now);
+        }
+        self.last_viewed_at = Some(now);
+        self.view_count = self.view_count.saturating_add(1);
+        self.updated_at = now;
     }
 
     pub fn is_expired_at(&self, now: DateTime<Utc>) -> bool {

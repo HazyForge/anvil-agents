@@ -132,6 +132,7 @@ struct ChatView: View {
                                 ForEach(store.messages, id: \.id) { message in
                                     MessageBubbleRow(
                                         message: message,
+                                        artifactStore: store.artifacts,
                                         onRetry: { store.retryFailedMessage(localID: message.id) },
                                         onAnswerQuestion: { promptID, answers in
                                             store.answerQuestion(promptID: promptID, answers: answers)
@@ -288,6 +289,21 @@ struct ChatView: View {
                     .accessibilityLabel("Switch daemon endpoint or view connection status")
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        composerFocused = false
+                        store.artifacts.showBrowserSheet = true
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "film.stack")
+                            if store.artifacts.unreadCount > 0 {
+                                Text("\(store.artifacts.unreadCount)")
+                                    .font(.caption2.weight(.bold))
+                            }
+                        }
+                    }
+                    .tint(store.artifacts.unreadCount > 0 ? .orange : .secondary)
+                    .accessibilityLabel("Browse project artifacts and videos")
+
                     Button {
                         composerFocused = false
                         store.openAside(anchor: nil)
@@ -560,6 +576,7 @@ private struct PendingRepliesStripView: View {
 
 private struct MessageBubbleRow: View {
     let message: MobileChatMessage
+    let artifactStore: ArtifactStore
     let onRetry: () -> Void
     let onAnswerQuestion: (String, [MobileQuestionAnswer]) -> Void
     let onDismissQuestion: (String, String?) -> Void
@@ -588,6 +605,10 @@ private struct MessageBubbleRow: View {
 
                     ForEach(message.receipts, id: \.receiptKey) { receipt in
                         QueueReceiptCardView(receipt: receipt)
+                    }
+
+                    ForEach(Array(message.artifactGalleries.enumerated()), id: \.offset) { _, gallery in
+                        ArtifactGalleryCardView(gallery: gallery, artifactStore: artifactStore)
                     }
 
                     ForEach(message.questionPrompts, id: \.promptId) { prompt in

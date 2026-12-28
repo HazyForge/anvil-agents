@@ -934,6 +934,11 @@ pub enum ClientRequest {
         project_id: String,
         artifact_id: String,
     },
+    /// Record that an operator opened/viewed a project artifact ("marked read").
+    MarkProjectArtifactViewed {
+        project_id: String,
+        artifact_id: String,
+    },
     /// Ingest a local file into a project's dedicated artifact storage with retention metadata.
     RegisterProjectArtifact {
         project_id: String,

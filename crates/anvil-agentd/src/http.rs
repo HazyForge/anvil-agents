@@ -25,7 +25,7 @@ use axum::body::Body;
 use axum::extract::DefaultBodyLimit;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Path, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -43,6 +43,16 @@ use crate::remote_worker::{
     PeerWorkerRpcRequest, execute_peer_worker_rpc, serve_peer_worker_events_ws,
 };
 
+#[derive(Debug, Clone)]
+pub struct ArtifactStreamTokenGrant {
+    pub project_id: String,
+    pub artifact_id: String,
+    pub expires_at: chrono::DateTime<Utc>,
+}
+
+const ARTIFACT_STREAM_TOKEN_TTL_SECS: i64 = 15 * 60;
+const ARTIFACT_STREAM_TOKEN_MAX_ENTRIES: usize = 512;
+
 #[derive(Clone)]
 pub struct HttpState {
     pub mesh: PeerMeshManager,
@@ -50,6 +60,7 @@ pub struct HttpState {
     pub auth_mode: DaemonAuthMode,
     pub allow_unauthenticated_loopback: bool,
     pub pair_failures: Arc<Mutex<HashMap<IpAddr, (u32, Instant)>>>,
+    pub artifact_stream_tokens: Arc<tokio::sync::RwLock<HashMap<String, ArtifactStreamTokenGrant>>>,
 }
 
 /// ANV-04: Never grant unauthenticated access to non-loopback / LAN / private-network clients.
@@ -207,6 +218,23 @@ pub fn build_http_router(state: HttpState) -> Router {
         .route("/v1/chats", get(list_chats).post(create_chat))
         .route("/v1/chats/search", get(search_chat_archive))
         .route("/v1/projects", get(list_projects))
+        .route("/v1/artifacts", get(list_artifacts_http))
+        .route(
+            "/v1/artifacts/{project_id}/{artifact_id}",
+            get(get_artifact_http),
+        )
+        .route(
+            "/v1/artifacts/{project_id}/{artifact_id}/viewed",
+            post(mark_artifact_viewed_http),
+        )
+        .route(
+            "/v1/artifacts/{project_id}/{artifact_id}/stream-token",
+            post(mint_artifact_stream_token_http),
+        )
+        .route(
+            "/v1/artifacts/{project_id}/{artifact_id}/content",
+            get(stream_artifact_content_http).head(stream_artifact_content_http),
+        )
         .route(
             "/v1/projects/{project_id}/product-spec",
             get(get_project_product_spec_http).post(update_project_product_spec_http),
@@ -1727,6 +1755,621 @@ async fn search_chat_archive(
         },
     )
     .await
+}
+
+#[derive(Deserialize)]
+struct ListArtifactsHttpQuery {
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    include_purged: bool,
+    #[serde(default)]
+    unread_only: bool,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct ArtifactContentQuery {
+    #[serde(default)]
+    stream_token: Option<String>,
+    #[serde(default)]
+    download: Option<String>,
+}
+
+fn artifact_stream_url(project_id: &str, artifact_id: &str) -> String {
+    format!("/v1/artifacts/{project_id}/{artifact_id}/content")
+}
+
+fn parse_http_byte_range(raw: &str, total_len: u64) -> Option<(u64, u64)> {
+    if total_len == 0 {
+        return None;
+    }
+    let spec = raw.trim().strip_prefix("bytes=")?;
+    let first = spec.split(',').next()?.trim();
+    let (start_str, end_str) = first.split_once('-')?;
+    if start_str.is_empty() {
+        let suffix: u64 = end_str.trim().parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        return Some((total_len.saturating_sub(suffix), total_len - 1));
+    }
+    let start: u64 = start_str.trim().parse().ok()?;
+    if start >= total_len {
+        return None;
+    }
+    let end = if end_str.trim().is_empty() {
+        total_len - 1
+    } else {
+        end_str.trim().parse::<u64>().ok()?.min(total_len - 1)
+    };
+    if end < start {
+        return None;
+    }
+    Some((start, end))
+}
+
+fn sanitize_artifact_download_filename(title: &str, ext: &str) -> String {
+    let mut out = String::new();
+    for ch in title.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+            out.push(ch);
+        } else if ch.is_whitespace() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let trimmed = out.trim_matches(|c| c == '-' || c == '.');
+    let base = if trimmed.is_empty() { "artifact" } else { trimmed };
+    let suffix = format!(".{ext}");
+    if base.to_ascii_lowercase().ends_with(&suffix) {
+        base.to_string()
+    } else {
+        format!("{base}{suffix}")
+    }
+}
+
+fn is_active_artifact_web_content(mime: &str, ext: &str) -> bool {
+    let m = mime.to_ascii_lowercase();
+    m.starts_with("text/html")
+        || m.contains("svg")
+        || m.contains("javascript")
+        || m.contains("xhtml")
+        || matches!(ext, "html" | "htm" | "xhtml" | "svg" | "js" | "mjs")
+}
+
+fn apply_v1_artifact_security_headers(
+    headers: &mut HeaderMap,
+    mime: &str,
+    ext: &str,
+    download_name: Option<String>,
+    fallback_name: &str,
+) {
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    if let Some(name) = download_name {
+        if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")) {
+            headers.insert(header::CONTENT_DISPOSITION, v);
+        }
+    } else if is_active_artifact_web_content(mime, ext) {
+        if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{fallback_name}\"")) {
+            headers.insert(header::CONTENT_DISPOSITION, v);
+        }
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("sandbox; default-src 'none'"),
+        );
+    } else {
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("default-src 'none'; media-src 'self'; img-src 'self'"),
+        );
+    }
+}
+
+fn caller_has_view_scope(caller: &AuthenticatedCaller) -> bool {
+    caller
+        .scopes
+        .iter()
+        .any(|s| matches!(s, AuthScope::View | AuthScope::Execute | AuthScope::Admin))
+}
+
+async fn validate_artifact_stream_token(
+    state: &HttpState,
+    token: &str,
+    project_id: &str,
+    artifact_id: &str,
+) -> bool {
+    let now = Utc::now();
+    let mut map = state.artifact_stream_tokens.write().await;
+    map.retain(|_, g| g.expires_at > now);
+    for (stored_tok, grant) in map.iter() {
+        if constant_time_eq_str(stored_tok, token) {
+            return grant.project_id == project_id && grant.artifact_id == artifact_id;
+        }
+    }
+    false
+}
+
+async fn list_artifacts_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<ListArtifactsHttpQuery>,
+) -> (StatusCode, Json<Value>) {
+    let unread_only = q.unread_only;
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        "http-list-artifacts",
+        ClientRequest::ListProjectArtifacts {
+            project_id: q.project_id,
+            include_purged: q.include_purged,
+            limit: Some(q.limit.unwrap_or(100).clamp(1, 500)),
+        },
+        move |p| match p {
+            ClientResponsePayload::Json(val) => {
+                let raw_items = val
+                    .get("artifacts")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let mut unread_count = 0usize;
+                let mut artifacts = Vec::new();
+                for mut item in raw_items {
+                    let is_unread = item.get("viewed_at").and_then(|v| v.as_str()).is_none();
+                    if is_unread {
+                        unread_count += 1;
+                    }
+                    if unread_only && !is_unread {
+                        continue;
+                    }
+                    if let (Some(pid), Some(aid)) = (
+                        item.get("project_id").and_then(|v| v.as_str()),
+                        item.get("id").and_then(|v| v.as_str()),
+                    ) {
+                        let url = artifact_stream_url(pid, aid);
+                        if let Some(obj) = item.as_object_mut() {
+                            obj.insert("stream_url".into(), Value::String(url));
+                        }
+                    }
+                    artifacts.push(item);
+                }
+                Some(json!({
+                    "ok": true,
+                    "artifacts": artifacts,
+                    "unread_count": unread_count,
+                }))
+            }
+            _ => None,
+        },
+    )
+    .await
+}
+
+async fn get_artifact_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    Path((project_id, artifact_id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<Value>) {
+    let url = artifact_stream_url(&project_id, &artifact_id);
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        "http-get-artifact",
+        ClientRequest::GetProjectArtifact {
+            project_id,
+            artifact_id,
+        },
+        move |p| match p {
+            ClientResponsePayload::Json(val) => Some(json!({
+                "ok": true,
+                "artifact": val.get("artifact").cloned(),
+                "exists": val.get("exists").and_then(|v| v.as_bool()).unwrap_or(false),
+                "stream_url": url,
+            })),
+            _ => None,
+        },
+    )
+    .await
+}
+
+async fn mark_artifact_viewed_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    Path((project_id, artifact_id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<Value>) {
+    dispatch_http_rpc(
+        &state,
+        remote,
+        &headers,
+        "http-mark-artifact-viewed",
+        ClientRequest::MarkProjectArtifactViewed {
+            project_id,
+            artifact_id,
+        },
+        |p| match p {
+            ClientResponsePayload::Json(val) => Some(json!({
+                "ok": true,
+                "artifact": val.get("artifact").cloned(),
+            })),
+            _ => None,
+        },
+    )
+    .await
+}
+
+async fn mint_artifact_stream_token_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    Path((project_id, artifact_id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<Value>) {
+    let caller = match authorize_client(&state, remote, &headers).await {
+        Ok(c) => c,
+        Err(code) => {
+            let msg = if code == StatusCode::FORBIDDEN {
+                "forbidden origin"
+            } else {
+                "unauthorized"
+            };
+            return (code, Json(json!({ "ok": false, "error": msg })));
+        }
+    };
+    if !caller_has_view_scope(&caller) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "missing required view scope" })),
+        );
+    }
+
+    let pid = anvil_projects::ProjectId::new(project_id.clone());
+    let art = match state
+        .mesh
+        .runtime()
+        .registry()
+        .get_artifact(&pid, &artifact_id)
+        .await
+    {
+        Ok(Some(a)) => a,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({
+                    "ok": false,
+                    "error": format!("artifact `{artifact_id}` not found on `{project_id}`"),
+                })),
+            );
+        }
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": err.to_string() })),
+            );
+        }
+    };
+    if art.is_purged() {
+        return (
+            StatusCode::GONE,
+            Json(json!({
+                "ok": false,
+                "purged": true,
+                "error": "artifact was purged per retention policy",
+            })),
+        );
+    }
+
+    let now = Utc::now();
+    let expires_at = now + chrono::Duration::seconds(ARTIFACT_STREAM_TOKEN_TTL_SECS);
+    let token = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    {
+        let mut map = state.artifact_stream_tokens.write().await;
+        map.retain(|_, g| g.expires_at > now);
+        if map.len() >= ARTIFACT_STREAM_TOKEN_MAX_ENTRIES {
+            if let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, g)| g.expires_at)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
+        }
+        map.insert(
+            token.clone(),
+            ArtifactStreamTokenGrant {
+                project_id: project_id.clone(),
+                artifact_id: artifact_id.clone(),
+                expires_at,
+            },
+        );
+    }
+    let stream_url = format!(
+        "{}?stream_token={token}",
+        artifact_stream_url(&project_id, &artifact_id)
+    );
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "stream_token": token,
+            "expires_at": expires_at.to_rfc3339(),
+            "stream_url": stream_url,
+        })),
+    )
+}
+
+/// Stream a project artifact over `/v1/artifacts/{project_id}/{artifact_id}/content` with HTTP
+/// byte-range (`206 Partial Content`) and `HEAD` support for native iOS `AVURLAsset` and Mobile Web.
+///
+/// NOTE: Deliberately does NOT mark the artifact as viewed, because `<video preload="metadata">`
+/// and `AVPlayer` issue `HEAD` / probe `Range` requests before the operator actually opens playback.
+/// Clients call `POST /v1/artifacts/{project_id}/{artifact_id}/viewed` explicitly when opening.
+async fn stream_artifact_content_http(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    Path((project_id, artifact_id)): Path<(String, String)>,
+    Query(q): Query<ArtifactContentQuery>,
+    method: Method,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = validate_browser_origin_header(&state, &headers) {
+        return (code, Json(json!({ "ok": false, "error": "forbidden origin" }))).into_response();
+    }
+
+    let authed_by_stream_token = if let Some(tok) = q
+        .stream_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        validate_artifact_stream_token(&state, tok, &project_id, &artifact_id).await
+    } else {
+        false
+    };
+
+    if !authed_by_stream_token {
+        let caller = match authorize_client(&state, remote, &headers).await {
+            Ok(c) => c,
+            Err(code) => {
+                let msg = if code == StatusCode::FORBIDDEN {
+                    "forbidden origin"
+                } else {
+                    "unauthorized"
+                };
+                return (code, Json(json!({ "ok": false, "error": msg }))).into_response();
+            }
+        };
+        if !caller_has_view_scope(&caller) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": "missing required view scope" })),
+            )
+                .into_response();
+        }
+    }
+
+    let rt = state.mesh.runtime();
+    let pid = anvil_projects::ProjectId::new(project_id.clone());
+    let artifact = match rt.registry().get_artifact(&pid, &artifact_id).await {
+        Ok(Some(a)) => a,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({
+                    "ok": false,
+                    "error": format!("artifact `{artifact_id}` not found on `{project_id}`"),
+                })),
+            )
+                .into_response();
+        }
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    if artifact.is_purged() {
+        return (
+            StatusCode::GONE,
+            Json(json!({
+                "ok": false,
+                "purged": true,
+                "error": "artifact was purged per retention policy",
+            })),
+        )
+            .into_response();
+    }
+
+    let Ok(resolved_path) = rt
+        .artifact_store()
+        .resolve_artifact_path(&artifact.storage_rel_path)
+    else {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "invalid artifact storage path" })),
+        )
+            .into_response();
+    };
+    let Ok(canonical_file) = std::fs::canonicalize(&resolved_path) else {
+        return (
+            StatusCode::GONE,
+            Json(json!({
+                "ok": false,
+                "purged": true,
+                "error": "artifact file is no longer on disk (purged)",
+            })),
+        )
+            .into_response();
+    };
+    let Ok(canonical_root) = std::fs::canonicalize(rt.artifact_store().root_dir()) else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": "artifact storage root unavailable" })),
+        )
+            .into_response();
+    };
+    if !canonical_file.starts_with(&canonical_root) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "artifact path outside storage root" })),
+        )
+            .into_response();
+    }
+    if !canonical_file.is_file() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "artifact path is not a file" })),
+        )
+            .into_response();
+    }
+
+    let Ok(file_meta) = tokio::fs::metadata(&canonical_file).await else {
+        return (
+            StatusCode::GONE,
+            Json(json!({
+                "ok": false,
+                "purged": true,
+                "error": "artifact file unreadable",
+            })),
+        )
+            .into_response();
+    };
+    let total_len = file_meta.len();
+    let mime_str = if artifact.mime_type.trim().is_empty() {
+        "application/octet-stream".to_string()
+    } else {
+        artifact.mime_type.clone()
+    };
+    let content_type_val = HeaderValue::from_str(&mime_str)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    let ext = canonical_file
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("bin")
+        .to_ascii_lowercase();
+    let fallback_name = sanitize_artifact_download_filename(&artifact.title, &ext);
+    let download_name = q
+        .download
+        .as_deref()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .then(|| fallback_name.clone());
+
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(header::CONTENT_TYPE, content_type_val);
+    resp_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    resp_headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=60"),
+    );
+    apply_v1_artifact_security_headers(
+        &mut resp_headers,
+        &mime_str,
+        &ext,
+        download_name,
+        &fallback_name,
+    );
+
+    if method == Method::HEAD {
+        if let Ok(v) = HeaderValue::from_str(&total_len.to_string()) {
+            resp_headers.insert(header::CONTENT_LENGTH, v);
+        }
+        return (StatusCode::OK, resp_headers, Body::empty()).into_response();
+    }
+
+    if let Some(raw_range) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        let Some((start, end)) = parse_http_byte_range(raw_range, total_len) else {
+            let mut err_headers = HeaderMap::new();
+            if let Ok(v) = HeaderValue::from_str(&format!("bytes */{total_len}")) {
+                err_headers.insert(header::CONTENT_RANGE, v);
+            }
+            return (StatusCode::RANGE_NOT_SATISFIABLE, err_headers).into_response();
+        };
+        let chunk_len = ((end - start) + 1).min(16 * 1024 * 1024);
+        let actual_end = start + chunk_len - 1;
+        let Ok(mut file) = tokio::fs::File::open(&canonical_file).await else {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": "failed to open artifact file" })),
+            )
+                .into_response();
+        };
+        use tokio::io::AsyncSeekExt;
+        if file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": "failed to seek artifact range" })),
+            )
+                .into_response();
+        }
+        if let Ok(v) = HeaderValue::from_str(&format!("bytes {start}-{actual_end}/{total_len}")) {
+            resp_headers.insert(header::CONTENT_RANGE, v);
+        }
+        if let Ok(v) = HeaderValue::from_str(&chunk_len.to_string()) {
+            resp_headers.insert(header::CONTENT_LENGTH, v);
+        }
+        let stream = futures_util::stream::try_unfold(
+            (file, chunk_len),
+            |(mut f, remaining)| async move {
+                use tokio::io::AsyncReadExt;
+                if remaining == 0 {
+                    return Ok(None);
+                }
+                let to_read = (remaining as usize).min(64 * 1024);
+                let mut buf = vec![0u8; to_read];
+                match f.read(&mut buf).await {
+                    Ok(0) => Ok(None),
+                    Ok(n) => {
+                        buf.truncate(n);
+                        Ok(Some((buf, (f, remaining - n as u64))))
+                    }
+                    Err(e) => Err(std::io::Error::other(e)),
+                }
+            },
+        );
+        return (
+            StatusCode::PARTIAL_CONTENT,
+            resp_headers,
+            Body::from_stream(stream),
+        )
+            .into_response();
+    }
+
+    let Ok(file) = tokio::fs::File::open(&canonical_file).await else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": "failed to open artifact file" })),
+        )
+            .into_response();
+    };
+    if let Ok(v) = HeaderValue::from_str(&total_len.to_string()) {
+        resp_headers.insert(header::CONTENT_LENGTH, v);
+    }
+    let stream = futures_util::stream::try_unfold(file, |mut f| async move {
+        use tokio::io::AsyncReadExt;
+        let mut buf = vec![0u8; 64 * 1024];
+        match f.read(&mut buf).await {
+            Ok(0) => Ok(None),
+            Ok(n) => {
+                buf.truncate(n);
+                Ok(Some((buf, f)))
+            }
+            Err(e) => Err(std::io::Error::other(e)),
+        }
+    });
+    (StatusCode::OK, resp_headers, Body::from_stream(stream)).into_response()
 }
 
 async fn list_profiles(
@@ -4399,6 +5042,7 @@ mod tests {
             auth_mode: DaemonAuthMode::Paired,
             allow_unauthenticated_loopback: true,
             pair_failures: Arc::new(Mutex::new(HashMap::new())),
+            artifact_stream_tokens: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         });
 
         let remote_lan = SocketAddr::from(([192, 168, 1, 99], 54321));
@@ -4443,5 +5087,254 @@ mod tests {
         assert!(local.get("llm_model").is_some());
 
         rt.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn v1_artifacts_streaming_token_scoping_and_viewed_tracking() {
+        use axum::http::header::{ACCEPT_RANGES, AUTHORIZATION, CONTENT_RANGE, RANGE};
+        use tokio::io::AsyncWriteExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-agentd-art-http-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let rt = anvil_runtime::AnvilRuntime::start(anvil_runtime::AnvilRuntimeConfig {
+            enable_live_llm: false,
+            ..Default::default()
+        })
+        .await
+        .expect("runtime");
+
+        let pid = anvil_projects::ProjectId::new("demo-proj");
+        rt.registry()
+            .register_project(anvil_projects::Project::new(pid.clone(), "Demo Project"))
+            .await
+            .expect("register project");
+
+        // Write a tiny sample file and ingest it into the daemon's artifact storage root.
+        let sample_src = dir.join("sample.mp4");
+        let sample_bytes = b"0123456789abcdef-video-bytes";
+        {
+            let mut f = tokio::fs::File::create(&sample_src).await.expect("create src");
+            f.write_all(sample_bytes).await.expect("write src");
+        }
+        let art = rt
+            .artifact_store()
+            .ingest_file(
+                &rt.registry(),
+                &sample_src,
+                anvil_runtime::artifacts::NewArtifactInput {
+                    project_id: pid.clone(),
+                    title: "Demo Walkthrough".into(),
+                    caption: Some("end-to-end sample".into()),
+                    source_kind: anvil_projects::ArtifactSourceKind::ArtifactProducer,
+                    source_id: Some("videographer".into()),
+                    backing_project_id: Some("hazy-media-suite".into()),
+                    work_item_id: None,
+                    requested_by_user: true,
+                    retention_override: None,
+                    duration_ms: Some(12_000),
+                },
+            )
+            .await
+            .expect("ingest artifact");
+
+        // Pair a View-only device token.
+        let pairing = rt
+            .store()
+            .create_pairing_code_with_scopes(
+                "iPhone Test".into(),
+                ClientSurface::Mobile,
+                120,
+                vec![AuthScope::View],
+                None,
+            )
+            .expect("create pairing code");
+        let claimed = rt
+            .store()
+            .claim_pairing_code(&pairing.code, None, None)
+            .expect("claim pairing code");
+        let view_tok = claimed.token;
+
+        let updater = crate::peer_update::PeerUpdateManager::new(
+            rt.clone(),
+            Some("cluster-tok".into()),
+            None,
+            None,
+            true,
+        );
+        let mesh = PeerMeshManager::new(
+            rt.clone(),
+            updater,
+            Some("cluster-tok".into()),
+            Duration::from_secs(1),
+            Duration::from_secs(5),
+            Duration::from_secs(1),
+            Duration::from_secs(60),
+        );
+        let state = Arc::new(HttpState {
+            mesh,
+            admin_token: Some("admin-tok".into()),
+            auth_mode: DaemonAuthMode::Strict,
+            allow_unauthenticated_loopback: false,
+            pair_failures: Arc::new(Mutex::new(HashMap::new())),
+            artifact_stream_tokens: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+        });
+
+        let remote_lan = SocketAddr::from(([198, 51, 100, 12], 51234));
+        let mut view_headers = HeaderMap::new();
+        view_headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {view_tok}")).unwrap(),
+        );
+
+        // 1. Unauthenticated access to content is rejected (401).
+        let unauth_resp = stream_artifact_content_http(
+            State(Arc::clone(&state)),
+            ConnectInfo(remote_lan),
+            Path((pid.to_string(), art.id.clone())),
+            Query(ArtifactContentQuery { stream_token: None, download: None }),
+            Method::GET,
+            HeaderMap::new(),
+        )
+        .await
+        .into_response();
+        assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. View-scope Bearer HEAD returns 200 with Accept-Ranges and does NOT mark read.
+        let head_resp = stream_artifact_content_http(
+            State(Arc::clone(&state)),
+            ConnectInfo(remote_lan),
+            Path((pid.to_string(), art.id.clone())),
+            Query(ArtifactContentQuery { stream_token: None, download: None }),
+            Method::HEAD,
+            view_headers.clone(),
+        )
+        .await
+        .into_response();
+        assert_eq!(head_resp.status(), StatusCode::OK);
+        assert_eq!(
+            head_resp.headers().get(ACCEPT_RANGES).and_then(|v| v.to_str().ok()),
+            Some("bytes")
+        );
+        let after_head = rt
+            .registry()
+            .get_artifact(&pid, &art.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_head.viewed_at, None, "HEAD probe must not mark artifact read");
+
+        // 3. View-scope Bearer Range GET returns 206 Partial Content with exact slice & still unread.
+        let mut range_headers = view_headers.clone();
+        range_headers.insert(RANGE, HeaderValue::from_static("bytes=0-3"));
+        let range_resp = stream_artifact_content_http(
+            State(Arc::clone(&state)),
+            ConnectInfo(remote_lan),
+            Path((pid.to_string(), art.id.clone())),
+            Query(ArtifactContentQuery { stream_token: None, download: None }),
+            Method::GET,
+            range_headers,
+        )
+        .await
+        .into_response();
+        assert_eq!(range_resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            range_resp.headers().get(CONTENT_RANGE).and_then(|v| v.to_str().ok()),
+            Some(&format!("bytes 0-3/{}", sample_bytes.len()) as &str)
+        );
+        let bytes = axum::body::to_bytes(range_resp.into_body(), 1024).await.unwrap();
+        assert_eq!(&bytes[..], b"0123");
+        let after_range = rt.registry().get_artifact(&pid, &art.id).await.unwrap().unwrap();
+        assert_eq!(after_range.viewed_at, None, "range probe must not mark artifact read");
+
+        // 4. Scoped stream-token works ONLY for its bound (project_id, artifact_id).
+        let (tok_status, Json(tok_json)) = mint_artifact_stream_token_http(
+            State(Arc::clone(&state)),
+            ConnectInfo(remote_lan),
+            Path((pid.to_string(), art.id.clone())),
+            view_headers.clone(),
+        )
+        .await;
+        assert_eq!(tok_status, StatusCode::OK);
+        let stream_tok = tok_json["stream_token"].as_str().expect("stream_token").to_string();
+
+        let ok_tok_resp = stream_artifact_content_http(
+            State(Arc::clone(&state)),
+            ConnectInfo(remote_lan),
+            Path((pid.to_string(), art.id.clone())),
+            Query(ArtifactContentQuery {
+                stream_token: Some(stream_tok.clone()),
+                download: None,
+            }),
+            Method::GET,
+            HeaderMap::new(),
+        )
+        .await
+        .into_response();
+        assert_eq!(ok_tok_resp.status(), StatusCode::OK);
+
+        let wrong_art_resp = stream_artifact_content_http(
+            State(Arc::clone(&state)),
+            ConnectInfo(remote_lan),
+            Path((pid.to_string(), "art-different".to_string())),
+            Query(ArtifactContentQuery {
+                stream_token: Some(stream_tok),
+                download: None,
+            }),
+            Method::GET,
+            HeaderMap::new(),
+        )
+        .await
+        .into_response();
+        assert_eq!(wrong_art_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 5. Explicit POST .../viewed marks read in DB and updates unread_only filtering.
+        let (list_status, Json(before_list)) = list_artifacts_http(
+            State(Arc::clone(&state)),
+            ConnectInfo(remote_lan),
+            view_headers.clone(),
+            Query(ListArtifactsHttpQuery {
+                project_id: Some(pid.to_string()),
+                include_purged: false,
+                unread_only: true,
+                limit: Some(50),
+            }),
+        )
+        .await;
+        assert_eq!(list_status, StatusCode::OK);
+        assert_eq!(before_list["unread_count"], 1);
+        assert_eq!(before_list["artifacts"].as_array().unwrap().len(), 1);
+
+        let (viewed_status, Json(viewed_json)) = mark_artifact_viewed_http(
+            State(Arc::clone(&state)),
+            ConnectInfo(remote_lan),
+            Path((pid.to_string(), art.id.clone())),
+            view_headers.clone(),
+        )
+        .await;
+        assert_eq!(viewed_status, StatusCode::OK);
+        assert!(viewed_json["artifact"]["viewed_at"].as_str().is_some());
+        assert_eq!(viewed_json["artifact"]["view_count"], 1);
+
+        let (after_status, Json(after_list)) = list_artifacts_http(
+            State(Arc::clone(&state)),
+            ConnectInfo(remote_lan),
+            view_headers,
+            Query(ListArtifactsHttpQuery {
+                project_id: Some(pid.to_string()),
+                include_purged: false,
+                unread_only: true,
+                limit: Some(50),
+            }),
+        )
+        .await;
+        assert_eq!(after_status, StatusCode::OK);
+        assert_eq!(after_list["unread_count"], 0);
+        assert_eq!(after_list["artifacts"].as_array().unwrap().len(), 0);
+
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

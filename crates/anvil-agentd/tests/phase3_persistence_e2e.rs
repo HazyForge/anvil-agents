@@ -358,6 +358,9 @@ async fn phase_d_c7_snapshot_preserves_extra_tables_lossless_rollback_and_swap_j
         retention: anvil_projects::ArtifactRetentionPolicy::default(),
         expires_at: None,
         purged_at: None,
+        viewed_at: None,
+        last_viewed_at: None,
+        view_count: 0,
         created_at: now,
         updated_at: now,
     };

@@ -15683,6 +15683,7 @@ impl AnvilRuntime {
             | ClientRequest::InvokeAgentProfile { .. }
             | ClientRequest::ListProjectArtifacts { .. }
             | ClientRequest::GetProjectArtifact { .. }
+            | ClientRequest::MarkProjectArtifactViewed { .. }
             | ClientRequest::RegisterProjectArtifact { .. }
             | ClientRequest::SetArtifactRetention { .. }
             | ClientRequest::DeleteProjectArtifact { .. }
@@ -18933,6 +18934,36 @@ impl AnvilRuntime {
                             })),
                         )
                     }
+                    Ok(None) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(
+                            WireErrorCode::NotFound,
+                            format!("artifact `{artifact_id}` not found on `{pid}`"),
+                        ),
+                    ),
+                    Err(err) => DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(WireErrorCode::Internal, err.to_string()),
+                    ),
+                }
+            }
+            ClientRequest::MarkProjectArtifactViewed {
+                project_id,
+                artifact_id,
+            } => {
+                let pid = ProjectId::new(project_id);
+                match self
+                    .registry()
+                    .mark_artifact_viewed(&pid, &artifact_id)
+                    .await
+                {
+                    Ok(Some(artifact)) => DaemonWireFrame::ok(
+                        req_id,
+                        ClientResponsePayload::Json(json!({
+                            "ok": true,
+                            "artifact": artifact,
+                        })),
+                    ),
                     Ok(None) => DaemonWireFrame::err(
                         req_id,
                         WireError::new(
@@ -28838,6 +28869,8 @@ fn map_outbound_delivery(
                         retention: a.retention,
                         expires_at: a.expires_at,
                         duration_ms: a.duration_ms,
+                        viewed_at: a.viewed_at,
+                        view_count: a.view_count,
                     })
                     .collect(),
             }),
@@ -29008,6 +29041,7 @@ pub fn required_scope_for_request(req: &ClientRequest) -> AuthScope {
         | ClientRequest::ListAgentProfiles { .. }
         | ClientRequest::ListProjectArtifacts { .. }
         | ClientRequest::GetProjectArtifact { .. }
+        | ClientRequest::MarkProjectArtifactViewed { .. }
         | ClientRequest::ListScheduledTasks { .. }
         | ClientRequest::ListComposableContexts
         | ClientRequest::PreviewComposedContexts { .. }
@@ -29264,6 +29298,7 @@ pub fn request_requires_leader(req: &ClientRequest) -> bool {
             | ClientRequest::DeleteAgentProfile { .. }
             | ClientRequest::InvokeAgentProfile { .. }
             | ClientRequest::RegisterProjectArtifact { .. }
+            | ClientRequest::MarkProjectArtifactViewed { .. }
             | ClientRequest::SetArtifactRetention { .. }
             | ClientRequest::DeleteProjectArtifact { .. }
             | ClientRequest::PurgeExpiredArtifacts { .. }
