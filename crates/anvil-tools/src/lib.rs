@@ -12,6 +12,19 @@
 
 pub mod process_context;
 
+/// A terminal Agent Hall update is also emitted for these dedicated responders.
+/// Incomplete Human Trier runs emit ResponderFailed without usage, so their
+/// terminal update remains the only token source.
+pub fn specialist_responder_lane(trigger: &str, status: &str) -> Option<&'static str> {
+    if trigger.starts_with("human_trier:") && matches!(status, "pass" | "findings") {
+        Some("human_trier")
+    } else if trigger.starts_with("artifact_producer:") {
+        Some("artifact_producer")
+    } else {
+        None
+    }
+}
+
 pub use anvil_tool_macros::AnvilToolCatalog;
 pub use process_context::{
     BUILTIN_PROCESS_CONTEXTS, CAPABILITY_SUITE_STEWARD_CONTEXT_ID, CHAT_ARCHIVE_SPEC,
@@ -1456,7 +1469,7 @@ pub enum InboxStewardTool {
         row = 0,
         col = 0,
         mutates_stack = false,
-        desc = "Inspect the compact open Execution Inbox entries, recent 24h operator answers/dismissals, existing curations, and active Inbox Laws."
+        desc = "Inspect a priority-ordered window of the open Execution Inbox, recent answers, curations and laws. Use inspected_open_count, total_open_count, remaining_open_count and truncated to scope your summary. Only uncurated entries within the window are listed."
     )]
     InspectOpenInbox,
     #[tool(

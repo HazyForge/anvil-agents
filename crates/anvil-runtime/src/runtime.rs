@@ -26626,6 +26626,7 @@ impl AnvilRuntime {
                 }
             }
             CategorizerEvent::SpecialistAgentUpdated {
+                call_id,
                 project_id,
                 profile_id,
                 profile_name,
@@ -26665,10 +26666,25 @@ impl AnvilRuntime {
                     input_tokens: *input_tokens,
                     output_tokens: *output_tokens,
                 });
-                if status != "running" && (*input_tokens > 0 || *output_tokens > 0) {
+                // The dedicated responder owns the receipt (including cached
+                // tokens). The Hall update above still drives status and spans.
+                if status != "running"
+                    && (*input_tokens > 0 || *output_tokens > 0)
+                    && anvil_tools::specialist_responder_lane(trigger, status).is_none()
+                {
+                    let id = call_id
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+                    let lane = if trigger.starts_with("human_trier:") {
+                        "human_trier"
+                    } else {
+                        "specialist"
+                    };
                     let _ = self.emit_event(DaemonEvent::LlmUsageRecorded {
-                        call_id: format!("spec:{profile_id}:{}", uuid::Uuid::new_v4().simple()),
-                        lane: "agent_hall".to_string(),
+                        call_id: format!("spec:{profile_id}:{id}"),
+                        lane: lane.to_string(),
                         project_id: Some(project_id.clone()),
                         source_label: format!("Agent Hall · {profile_name}"),
                         model: model.clone(),
@@ -31526,6 +31542,106 @@ fn actionable_hint_for_llm_error(err: &str) -> String {
 #[cfg(test)]
 mod builder_error_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn wi63_dedicated_responder_owns_usage_and_specialist_ids_survive_replay() {
+        let rt = AnvilRuntime::start(AnvilRuntimeConfig {
+            enable_live_llm: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let hall =
+            |id: &str, trigger: &str, status: &str| CategorizerEvent::SpecialistAgentUpdated {
+                call_id: Some(id.into()),
+                requested_model: None,
+                project_id: "sample".into(),
+                profile_id: "tester".into(),
+                profile_name: "Tester".into(),
+                trigger: trigger.into(),
+                access: "read_only".into(),
+                status: status.into(),
+                target_harness: None,
+                skills: vec![],
+                summary: status.into(),
+                findings: vec![],
+                model: Some("offline".into()),
+                input_tokens: 100,
+                output_tokens: 5,
+            };
+        let complete = |lane: &str| CategorizerEvent::ResponderCompleted {
+            call_id: lane.into(),
+            burst_id: anvil_messages::BurstId::generate(),
+            lane: lane.into(),
+            project_id: Some("sample".into()),
+            model: Some("offline".into()),
+            input_tokens: 100,
+            output_tokens: 5,
+            output_preview: String::new(),
+        };
+        // Human Trier sends the update first. The producer sends it last.
+        rt.forward_categorizer_event(hall("human_trier", "human_trier:qa", "pass"));
+        rt.forward_categorizer_event(complete("human_trier"));
+        rt.forward_categorizer_event(complete("artifact_producer"));
+        rt.forward_categorizer_event(hall(
+            "artifact_producer",
+            "artifact_producer:delivered",
+            "pass",
+        ));
+        rt.forward_categorizer_event(hall("incomplete", "human_trier:qa", "failed"));
+        for _ in 0..2 {
+            rt.forward_categorizer_event(hall("review", "manual", "findings"));
+        }
+        let rows = rt.store().query_daily_model_usage(2).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            rows.iter()
+                .find(|r| r.harness == "ctrl:human_trier")
+                .unwrap()
+                .runs_count,
+            2
+        );
+        assert_eq!(
+            rt.store().query_project_usage_summary(2).unwrap()["sample"],
+            (4, 420)
+        );
+
+        // Recreate an older daemon log, including a random Hall receipt and
+        // the real span that carries the matching responder ID.
+        let replay = crate::DaemonStore::open_in_memory().unwrap();
+        let mut next = 0;
+        for mut env in rt.store().events_after(0, &[], None, 500).unwrap() {
+            next += 1;
+            env.cursor.seq = next;
+            replay.insert_replicated_event(&env).unwrap();
+            if let DaemonEvent::SpecialistAgentUpdated {
+                trigger, status, ..
+            } = &env.event
+                && anvil_tools::specialist_responder_lane(trigger, status).is_some()
+            {
+                next += 1;
+                env.cursor.seq = next;
+                env.event = DaemonEvent::LlmUsageRecorded {
+                    call_id: format!("spec:tester:{next}"),
+                    lane: "agent_hall".into(),
+                    project_id: Some("sample".into()),
+                    source_label: "Agent Hall · Tester".into(),
+                    model: Some("offline".into()),
+                    input_tokens: 100,
+                    output_tokens: 5,
+                    cached_input_tokens: 0,
+                };
+                env.topic = env.event.topic();
+                replay.insert_replicated_event(&env).unwrap();
+            }
+        }
+        assert_eq!(
+            replay.query_project_usage_summary(2).unwrap()["sample"],
+            (4, 420)
+        );
+        assert_eq!(replay.query_daily_model_usage(2).unwrap().len(), 3);
+        rt.shutdown().await;
+    }
 
     #[test]
     fn actionable_hint_for_max_turns_does_not_blame_provider_outage() {

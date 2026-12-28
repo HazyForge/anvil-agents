@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -783,7 +783,8 @@ pub struct RunTokenBreakdown {
 }
 
 fn normalize_token_lane(raw: &str) -> String {
-    match raw.trim().to_ascii_lowercase().as_str() {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.strip_prefix("ctrl:").unwrap_or(&lower) {
         "categorizer" => "categorizer".to_string(),
         "project" | "project_pm" | "pm" => "project_pm".to_string(),
         "ro_pm" | "read_only_pm" => "ro_pm".to_string(),
@@ -794,10 +795,49 @@ fn normalize_token_lane(raw: &str) -> String {
         "quota_strategist" | "quota-strategist" | "quota" => "quota_strategist".to_string(),
         "human_trier" | "human-trier" | "trier" => "human_trier".to_string(),
         "discovery" => "discovery".to_string(),
-        "specialist" => "specialist".to_string(),
+        "agent_hall" | "specialist" => "specialist".to_string(),
         "outbound" | "outbound_composer" | "composer" => "outbound_composer".to_string(),
         other if !other.is_empty() => other.to_string(),
         _ => "other".to_string(),
+    }
+}
+
+/// Old daemon recordings put a token-bearing status directly before the
+/// synthetic spec:<profile>:<uuid> receipt. Standalone bridges can send just
+/// the status. Keep recent updates provisional across interleaved calls.
+#[derive(Debug, Clone)]
+struct HallUpdate {
+    project: String,
+    profile: String,
+    model: Option<String>,
+    input: u64,
+    output: u64,
+    lane: &'static str,
+    mirrored: bool,
+}
+
+impl HallUpdate {
+    fn matches(&self, event: &VizEvent) -> bool {
+        matches!(event, VizEvent::LlmUsageRecorded {
+            call_id, lane, project_id, input_tokens, output_tokens, model, ..
+        } if call_id.starts_with(&format!("spec:{}:", self.profile))
+            && matches!(normalize_token_lane(lane).as_str(), "specialist" | "human_trier")
+            && project_id.as_ref() == Some(&self.project)
+            && model == &self.model && *input_tokens == self.input && *output_tokens == self.output)
+    }
+
+    fn record(&self, tracker: &mut RunTokenTracker) {
+        if !self.mirrored {
+            tracker.record_entry(
+                None,
+                self.lane.into(),
+                Some(&self.project),
+                false,
+                self.input,
+                self.output,
+                0,
+            );
+        }
     }
 }
 
@@ -805,16 +845,37 @@ fn normalize_token_lane(raw: &str) -> String {
 pub(crate) struct RunTokenTracker {
     breakdown: RunTokenBreakdown,
     seen_keys: BTreeSet<String>,
+    pending_hall: VecDeque<HallUpdate>,
+    // Legacy bridges using the same real ID on both lanes. Keep the Hall
+    // fallback out of the permanent sums until we know who owns the receipt.
+    legacy_hall: BTreeMap<String, (Option<String>, u64, u64, u64)>,
 }
 
 impl RunTokenTracker {
     pub fn reset(&mut self) {
-        self.breakdown = RunTokenBreakdown::default();
-        self.seen_keys.clear();
+        *self = Self::default();
     }
 
     pub fn snapshot(&self) -> RunTokenBreakdown {
-        self.breakdown.clone()
+        let mut snapshot = Self {
+            breakdown: self.breakdown.clone(),
+            ..Self::default()
+        };
+        for update in &self.pending_hall {
+            update.record(&mut snapshot);
+        }
+        for (project, input, output, cached) in self.legacy_hall.values() {
+            snapshot.record_entry(
+                None,
+                "specialist".into(),
+                project.as_deref(),
+                false,
+                *input,
+                *output,
+                *cached,
+            );
+        }
+        snapshot.breakdown
     }
 
     fn record_entry(
@@ -830,10 +891,11 @@ impl RunTokenTracker {
         if input == 0 && output == 0 && cached_input == 0 {
             return false;
         }
-        if let Some(key) = dedup_key
-            && !self.seen_keys.insert(key)
-        {
-            return false;
+        if let Some(key) = dedup_key {
+            self.legacy_hall.remove(&key);
+            if !self.seen_keys.insert(key) {
+                return false;
+            }
         }
         self.breakdown.total.add(input, output, cached_input);
         if is_builder {
@@ -934,18 +996,38 @@ impl RunTokenTracker {
             ),
             VizEvent::SpecialistAgentUpdated {
                 project_id,
+                profile_id,
+                model,
+                trigger,
+                status,
                 input_tokens,
                 output_tokens,
                 ..
-            } => self.record_entry(
-                None,
-                "specialist".to_string(),
-                Some(project_id.as_str()),
-                false,
-                *input_tokens,
-                *output_tokens,
-                0,
-            ),
+            } => {
+                if status == "running" || (*input_tokens == 0 && *output_tokens == 0) {
+                    return false;
+                }
+                let mirrored = anvil_tools::specialist_responder_lane(trigger, status).is_some();
+                if self.pending_hall.len() == 32
+                    && let Some(older) = self.pending_hall.pop_front()
+                {
+                    older.record(self);
+                }
+                self.pending_hall.push_back(HallUpdate {
+                    project: project_id.clone(),
+                    profile: profile_id.clone(),
+                    model: model.clone(),
+                    input: *input_tokens,
+                    output: *output_tokens,
+                    lane: if trigger.starts_with("human_trier:") {
+                        "human_trier"
+                    } else {
+                        "specialist"
+                    },
+                    mirrored,
+                });
+                !mirrored
+            }
             VizEvent::LlmUsageRecorded {
                 call_id,
                 lane,
@@ -954,15 +1036,58 @@ impl RunTokenTracker {
                 output_tokens,
                 cached_input_tokens,
                 ..
-            } => self.record_entry(
-                (!call_id.trim().is_empty()).then(|| call_id.clone()),
-                normalize_token_lane(lane),
-                project_id.as_deref(),
-                false,
-                *input_tokens,
-                *output_tokens,
-                *cached_input_tokens,
-            ),
+            } => {
+                if let Some(index) = self
+                    .pending_hall
+                    .iter()
+                    .rposition(|update| update.matches(event))
+                    && let Some(update) = self.pending_hall.remove(index)
+                    && update.mirrored
+                {
+                    self.seen_keys.insert(call_id.clone());
+                    return false;
+                }
+                if matches!(lane.as_str(), "agent_hall" | "ctrl:agent_hall")
+                    && !call_id.starts_with("spec:")
+                    && !call_id.trim().is_empty()
+                {
+                    if self.seen_keys.contains(call_id)
+                        || self.legacy_hall.contains_key(call_id)
+                        || (*input_tokens == 0 && *output_tokens == 0 && *cached_input_tokens == 0)
+                    {
+                        return false;
+                    }
+                    self.legacy_hall.insert(
+                        call_id.clone(),
+                        (
+                            project_id.clone(),
+                            *input_tokens,
+                            *output_tokens,
+                            *cached_input_tokens,
+                        ),
+                    );
+                    return true;
+                }
+                let lane = normalize_token_lane(lane);
+                let key = (!call_id.trim().is_empty()).then(|| {
+                    if lane == "outbound_composer"
+                        && let Some(batch) = call_id.strip_prefix("out:")
+                    {
+                        format!("ob:{batch}")
+                    } else {
+                        call_id.clone()
+                    }
+                });
+                self.record_entry(
+                    key,
+                    lane,
+                    project_id.as_deref(),
+                    false,
+                    *input_tokens,
+                    *output_tokens,
+                    *cached_input_tokens,
+                )
+            }
             VizEvent::BuilderTokenUsage {
                 project_id,
                 harness,

@@ -242,13 +242,14 @@ impl InboxStewardCoordinator {
         same
     }
 
-    fn record_zero_llm_skip(&self, fingerprint: String, note: &str) {
+    fn record_zero_llm_skip(&self, fingerprint: String, total: usize, note: &str) {
         *self
             .last_fingerprint
             .write()
             .unwrap_or_else(|e| e.into_inner()) = Some(fingerprint);
         let mut st = self.status.write().unwrap_or_else(|e| e.into_inner());
         st.total_zero_llm_skips += 1;
+        InspectionWindow::new(total, 0).report(&mut st);
         st.last_summary = Some(note.to_string());
     }
 
@@ -270,6 +271,7 @@ impl InboxStewardCoordinator {
     fn record_completed(
         &self,
         fingerprint: String,
+        window: InspectionWindow,
         model: String,
         summary: String,
         input_tokens: u64,
@@ -288,7 +290,8 @@ impl InboxStewardCoordinator {
         st.running = false;
         st.active_model = Some(model);
         st.last_run_at = Some(now);
-        st.last_summary = Some(steward_summary(&summary));
+        window.report(&mut st);
+        st.last_summary = Some(summary);
         st.last_error = None;
         st.total_passes += 1;
         st.last_input_tokens = input_tokens;
@@ -303,6 +306,8 @@ impl InboxStewardCoordinator {
         let mut st = self.status.write().unwrap_or_else(|e| e.into_inner());
         st.running = false;
         st.last_run_at = Some(now);
+        st.last_summary = None;
+        InspectionWindow::default().report(&mut st);
         st.last_error = Some(err);
     }
 }
@@ -962,6 +967,52 @@ fn parse_operator_brief_arg(
     })
 }
 
+#[derive(Default, Clone, Copy)]
+struct InspectionWindow {
+    total: usize,
+    inspected: usize,
+}
+
+impl InspectionWindow {
+    fn new(total: usize, limit: usize) -> Self {
+        Self {
+            total,
+            inspected: total.min(limit),
+        }
+    }
+
+    fn remaining(self) -> usize {
+        self.total - self.inspected
+    }
+
+    fn report(self, status: &mut InboxStewardStatusDto) {
+        status.total_open_count = self.total;
+        status.inspected_open_count = self.inspected;
+        status.remaining_open_count = self.remaining();
+        status.truncated = self.remaining() > 0;
+    }
+
+    fn summary(self, raw: &str, mutations: usize) -> String {
+        // Never let a model turn a partial inspection into an all-clear.
+        let text = steward_summary(raw);
+        if self.remaining() > 0 {
+            format!(
+                "Inspected {} of {} open entries in priority order. {} outside this pass. Made {mutations} changes.",
+                self.inspected,
+                self.total,
+                self.remaining()
+            )
+        } else if text.is_empty() {
+            format!(
+                "Inspected {} open entries. Made {mutations} changes.",
+                self.inspected
+            )
+        } else {
+            text
+        }
+    }
+}
+
 fn steward_summary(raw: &str) -> String {
     let mut summary = raw.trim().to_owned();
     while let Ok(value) = serde_json::from_str::<Value>(&summary) {
@@ -1590,6 +1641,7 @@ async fn run_steward_pass(
     {
         coordinator.record_zero_llm_skip(
             state_fp,
+            raw_entries.len(),
             if raw_entries.is_empty() {
                 "Inbox zero — skipped LLM curation (0 tokens)."
             } else {
@@ -1612,6 +1664,7 @@ async fn run_steward_pass(
     } else {
         coordinator.record_zero_llm_skip(
             state_fp,
+            raw_entries.len(),
             "Live LLM disabled — deterministic Layer 1 curation only.",
         );
         let active_count = runtime
@@ -1665,7 +1718,7 @@ async fn run_steward_pass(
     fence.check_pass(runtime)?;
 
     match res {
-        Ok((pass_out, recorded_tools, prompt_preview)) => {
+        Ok((pass_out, recorded_tools, prompt_preview, window)) => {
             // Recompute the post-curation state fingerprint whenever the Steward mutated underlying
             // records (e.g., superseding or auto-resolving a question_prompt) so the very next
             // unchanged sweep hits the 0-LLM pre-gate instead of spending tokens on its own output.
@@ -1688,6 +1741,7 @@ async fn run_steward_pass(
             fence.check_pass(runtime)?;
             coordinator.record_completed(
                 effective_fp,
+                window,
                 pass_out.model.clone(),
                 pass_out.summary.clone(),
                 pass_out.input_tokens,
@@ -1710,8 +1764,9 @@ async fn run_steward_pass(
                 source_message_ids: Vec::new(),
                 status: "completed".to_string(),
                 input_text: format!(
-                    "Trigger: {trigger_reason} ({} raw open entries, {} recent answers{})",
-                    raw_entries.len(),
+                    "Trigger: {trigger_reason} ({} of {} raw open entries inspected, {} recent answers{})",
+                    window.inspected,
+                    window.total,
                     recent_resolved.len(),
                     match pre_triage_model_used.as_deref() {
                         Some(m) if !pre_triage_hints.is_empty() => format!(
@@ -1954,7 +2009,13 @@ async fn run_steward_harness(
     pre_triage_input_tokens: u64,
     trigger_reason: &str,
     call_id: &str,
-) -> Result<(InboxStewardPassOutput, Vec<ExecutionToolCallDto>, String)> {
+) -> Result<(
+    InboxStewardPassOutput,
+    Vec<ExecutionToolCallDto>,
+    String,
+    InspectionWindow,
+)> {
+    let window = InspectionWindow::new(raw_entries.len(), cfg.max_entries_per_pass);
     let model_name = model.name().to_string();
     let curated_by_tag = format!("inbox_steward:{model_name}");
     let tool_calls_executed = Arc::new(AtomicUsize::new(0));
@@ -2068,8 +2129,7 @@ async fn run_steward_harness(
     // 1. inspect_open_inbox
     {
         let rt = runtime.clone();
-        let entries_snapshot: Vec<InboxEntryDto> =
-            raw_entries.iter().take(cfg.max_entries_per_pass).cloned().collect();
+        let entries_snapshot: Vec<InboxEntryDto> = raw_entries[..window.inspected].to_vec();
         let resolved_snapshot = recent_resolved.to_vec();
         let law_summaries: Vec<Value> = active_laws
             .iter()
@@ -2167,7 +2227,11 @@ async fn run_steward_harness(
                         .collect();
                     let payload = json!({
                         "allow_auto_approve_reviews": allow_auto,
-                        "total_raw_open": entries.len(),
+                        "total_raw_open": window.total,
+                        "total_open_count": window.total,
+                        "inspected_open_count": window.inspected,
+                        "truncated": window.remaining() > 0,
+                        "remaining_open_count": window.remaining(),
                         "uncurated_open_count": compact_entries.len(),
                         "uncurated_open_entries": compact_entries,
                         "recent_resolved_prompts": compact_resolved,
@@ -3423,9 +3487,11 @@ async fn run_steward_harness(
     let user_prompt = format!(
         "## Inbox Curation Sweep\n\
          Trigger: `{trigger_reason}`\n\
-         Raw open entries: {} · Recent resolved prompts (24h): {} · Active Inbox Laws: {} · System One pre-triaged: {}\n\n\
-         Call `inspect_open_inbox` first. Verify and clear any obsolete failures/crashes via `verify_entry_live_state` + `dismiss_stale_entry`, bundle repetitive completions per project, and publish concise grounded plain-English operator briefs (`publish_operator_brief`) for un-briefed completed/technical items. Finish with a brief 1–2 sentence summary.",
-        raw_entries.len(),
+         Window: {} of {} raw open entries, {} outside the window · Recent resolved prompts (24h): {} · Active Inbox Laws: {} · System One pre-triaged: {}\n\n\
+         Call `inspect_open_inbox` first. Report only the inspected window. Never claim all entries are curated when truncated or when no entries are returned after filtering. Verify and clear any obsolete failures/crashes via `verify_entry_live_state` + `dismiss_stale_entry`, bundle repetitive completions per project, and publish concise grounded plain-English operator briefs (`publish_operator_brief`) for un-briefed completed/technical items. Finish with a brief 1–2 sentence summary.",
+        window.inspected,
+        window.total,
+        window.remaining(),
         recent_resolved.len(),
         active_laws.len(),
         pre_triage_hints.len(),
@@ -3440,12 +3506,18 @@ async fn run_steward_harness(
         .await
         .map_err(|e| RuntimeError::Internal(format!("inbox_steward run failed: {e}")))?;
 
-    let tools = recorded_tools
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
+    let tools = recorded_tools.lock().map(|g| g.clone()).unwrap_or_default();
+    let inspected = tools
+        .iter()
+        .any(|tool| tool.tool_name == "inspect_open_inbox" && !tool.is_error);
+    let window = if inspected {
+        window
+    } else {
+        InspectionWindow::new(window.total, 0)
+    };
+    let mutations = mutations_applied.load(Ordering::SeqCst);
     let pass_out = InboxStewardPassOutput {
-        summary: steward_summary(&out.final_message.content),
+        summary: window.summary(&out.final_message.content, mutations),
         model: model_name,
         input_tokens: out.usage.input_tokens.saturating_add(pre_triage_input_tokens),
         output_tokens: out.usage.output_tokens,
@@ -3453,9 +3525,9 @@ async fn run_steward_harness(
             .load(std::sync::atomic::Ordering::SeqCst)
             .min(out.usage.input_tokens),
         tool_calls_executed: tool_calls_executed.load(Ordering::SeqCst),
-        mutations_applied: mutations_applied.load(Ordering::SeqCst),
+        mutations_applied: mutations,
     };
-    Ok((pass_out, tools, prompt_preview))
+    Ok((pass_out, tools, prompt_preview, window))
 }
 
 /// Spawn the background coalescing Inbox Steward worker loop on the runtime.

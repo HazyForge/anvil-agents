@@ -900,6 +900,16 @@ pub struct InboxStewardStatusDto {
     pub last_error: Option<String>,
     #[serde(default)]
     pub active_curations_count: usize,
+    /// Raw inbox snapshot for the last reported pass, before filtering out
+    /// active curations. The current visible inbox count is separate.
+    #[serde(default)]
+    pub total_open_count: usize,
+    #[serde(default)]
+    pub inspected_open_count: usize,
+    #[serde(default)]
+    pub remaining_open_count: usize,
+    #[serde(default)]
+    pub truncated: bool,
     #[serde(default)]
     pub total_passes: u64,
     #[serde(default)]

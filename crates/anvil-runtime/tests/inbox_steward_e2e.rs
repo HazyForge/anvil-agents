@@ -21,6 +21,7 @@ use uuid::Uuid;
 
 struct MockModel {
     responses: Mutex<VecDeque<ModelResponse>>,
+    inspection: Mutex<Option<serde_json::Value>>,
     calls: AtomicUsize,
 }
 
@@ -28,6 +29,7 @@ impl MockModel {
     fn new() -> Self {
         Self {
             responses: Mutex::new(VecDeque::new()),
+            inspection: Mutex::new(None),
             calls: AtomicUsize::new(0),
         }
     }
@@ -49,19 +51,22 @@ impl Model for MockModel {
 
     async fn complete(
         &self,
-        _request: ModelRequest,
+        request: ModelRequest,
         _ctx: &RunContext,
     ) -> harness::Result<ModelResponse> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        self.responses
-            .lock()
-            .unwrap()
-            .pop_front()
-            .ok_or_else(|| {
-                harness::HarnessError::custom(std::io::Error::other(
-                    "MockModel called with no remaining scripted responses",
-                ))
-            })
+        for msg in request.messages {
+            if let Ok(payload) = serde_json::from_str::<serde_json::Value>(&msg.content)
+                && payload.get("inspected_open_count").is_some()
+            {
+                *self.inspection.lock().unwrap() = Some(payload);
+            }
+        }
+        self.responses.lock().unwrap().pop_front().ok_or_else(|| {
+            harness::HarnessError::custom(std::io::Error::other(
+                "MockModel called with no remaining scripted responses",
+            ))
+        })
     }
 }
 
@@ -725,4 +730,86 @@ async fn steward_bundles_review_work_and_enforces_critical_and_auto_approve_guar
         WorkReviewStatus::PendingReview,
         "work item with 0 verification_evidence must NEVER be auto-approved"
     );
+}
+
+#[tokio::test]
+async fn wi63_inspection_scope_is_reported_for_partial_and_full_passes() {
+    let dir = temp_dir("window");
+    let rt = AnvilRuntime::start(test_config(dir.clone(), "window"))
+        .await
+        .unwrap();
+    rt.registry()
+        .register_project(Project::new("sample", "Sample"))
+        .await
+        .unwrap();
+    for i in 0..84 {
+        let id = format!("q-{i}");
+        let q = make_prompt(&id, "sample", &id, &format!("Keep item {i}?"), Some(&id));
+        rt.store().upsert_question_prompt(&q, None).unwrap();
+    }
+    for (limit, expected) in [(60, 60), (100, 84)] {
+        let mut cfg = rt.inbox_steward().config();
+        cfg.max_entries_per_pass = limit;
+        rt.inbox_steward().set_config(cfg);
+        let mock = MockModel::new();
+        mock.push_response(ModelResponse::tool_calls(
+            "",
+            vec![ToolCall::new("scan", "inspect_open_inbox", json!({}))],
+        ));
+        mock.push_response(ModelResponse::text(if limit == 60 {
+            "All 60 open Execution Inbox entries are already curated"
+        } else {
+            "Reviewed all 84."
+        }));
+        let mock = Arc::new(mock);
+        let status = run_inbox_steward_pass(&rt, "window", true, false, Some(mock.clone()))
+            .await
+            .unwrap();
+        let payload = mock
+            .inspection
+            .lock()
+            .unwrap()
+            .take()
+            .expect("inspect_open_inbox result");
+        assert_eq!(payload["total_raw_open"], 84);
+        assert_eq!(payload["total_open_count"], 84);
+        assert_eq!(payload["inspected_open_count"], expected);
+        assert_eq!(payload["remaining_open_count"], 84 - expected);
+        assert_eq!(payload["truncated"], expected < 84);
+        assert_eq!(
+            payload["uncurated_open_entries"].as_array().unwrap().len(),
+            expected
+        );
+        assert_eq!(
+            (status.inspected_open_count, status.total_open_count),
+            (expected, 84)
+        );
+        assert_eq!(status.remaining_open_count, 84 - expected);
+        assert_eq!(status.truncated, expected < 84);
+        let summary = status.last_summary.as_deref().unwrap();
+        if status.truncated {
+            assert!(summary.contains("60 of 84") && summary.contains("24 outside"));
+            assert!(!summary.contains("All 60"));
+        } else {
+            assert_eq!(summary, "Reviewed all 84.");
+        }
+        let inbox = rt.get_execution_inbox().await.unwrap();
+        let api = inbox.steward_status.unwrap();
+        assert_eq!(api.total_open_count, 84);
+        assert_eq!(api.inspected_open_count, expected);
+        assert_eq!(api.truncated, expected < 84);
+    }
+    // A successful response that skipped the tool cannot claim an inspection.
+    let mock = MockModel::new();
+    mock.push_response(ModelResponse::text("All clear."));
+    let skipped = run_inbox_steward_pass(&rt, "window", true, false, Some(Arc::new(mock)))
+        .await
+        .unwrap();
+    assert_eq!(
+        (skipped.inspected_open_count, skipped.remaining_open_count),
+        (0, 84)
+    );
+    assert!(skipped.last_summary.unwrap().contains("0 of 84"));
+    rt.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
 }

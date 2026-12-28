@@ -1025,6 +1025,8 @@ async fn aa018_complete_operator_journey_chat_placement_studio_controls_and_fail
                     if let ChatWidgetDto::QueueReceipt(r) = w
                         && r.project_id == "stockroom"
                         && r.status == "completed"
+                        // The predecessor can also complete on this stream.
+                        && r.work_item_ids.contains(&sr_followup.id.to_string())
                     {
                         assert_eq!(r.executing_node.as_deref(), Some("archlinux"));
                         assert!(r.files_modified.iter().any(|f| f == "reservations.rs"));

@@ -1473,8 +1473,13 @@ impl WorkerRegistry {
             .map(|(_, adapter)| Arc::clone(adapter))
             .collect();
         let mut out = Vec::new();
-        for adapter in local_adapters {
-            out.extend(adapter.list_active_snapshots().await);
+        // Local, node ID and host label may all point at the same adapter.
+        // Keep every Arc alive while comparing identities across awaits.
+        let mut seen = HashSet::new();
+        for adapter in &local_adapters {
+            if seen.insert(Arc::as_ptr(adapter) as *const () as usize) {
+                out.extend(adapter.list_active_snapshots().await);
+            }
         }
         out
     }

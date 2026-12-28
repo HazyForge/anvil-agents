@@ -2414,6 +2414,69 @@ struct BusyBuilderState {
     do_not_interrupt_reason: Option<String>,
 }
 
+type BuilderKey = (ProjectId, anvil_projects::HarnessKind, String);
+
+impl BusyBuilderState {
+    fn key(&self) -> BuilderKey {
+        (
+            self.project_id.clone(),
+            self.harness,
+            self.thread_id.clone(),
+        )
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.active_tool = self.active_tool.take().or(other.active_tool);
+        self.baseline_assistant_text = self
+            .baseline_assistant_text
+            .take()
+            .or(other.baseline_assistant_text);
+        if self.checkpoint_id.is_none()
+            || (!self.checkpoint_validated && other.checkpoint_validated)
+        {
+            self.checkpoint_id = other.checkpoint_id;
+            self.checkpoint_validated = other.checkpoint_validated;
+            self.checkpoint_error = other.checkpoint_error.or(self.checkpoint_error.take());
+        }
+        self.abort_error = self.abort_error.take().or(other.abort_error);
+        self.notified |= other.notified;
+        self.do_not_interrupt_reason = self
+            .do_not_interrupt_reason
+            .take()
+            .or(other.do_not_interrupt_reason);
+    }
+
+    fn from_snapshot(s: anvil_workers::ThreadSnapshot) -> Self {
+        Self {
+            project_id: s.project_id,
+            worker_id: s.worker_id,
+            harness: s.harness_kind,
+            thread_id: s.thread_id,
+            model: s.model,
+            active_tool: s.active_tool,
+            baseline_assistant_text: s.last_assistant_text,
+            checkpoint_id: None,
+            checkpoint_validated: false,
+            checkpoint_error: None,
+            abort_error: None,
+            notified: false,
+            do_not_interrupt_reason: None,
+        }
+    }
+}
+
+fn merge_busy_builders(busy: &mut Vec<BusyBuilderState>) {
+    let mut positions = HashMap::<BuilderKey, usize>::new();
+    for b in std::mem::take(busy) {
+        let index = *positions.entry(b.key()).or_insert(busy.len());
+        if let Some(previous) = busy.get_mut(index) {
+            previous.merge(b);
+        } else {
+            busy.push(b);
+        }
+    }
+}
+
 const DEFAULT_DRAIN_WATCHDOG_EXTRA_SECS: u64 = 120;
 
 struct DrainGuard {
@@ -3134,38 +3197,40 @@ async fn coordinate_cooperative_drain_with_options(
     // Re-check fresh snapshots immediately before issuing aborts so a late `DO NOT INTERRUPT`
     // pushback or newly re-busied builder is always honored.
     let pre_abort_live = runtime.workers().list_local_active_snapshots().await;
-    let pre_abort_by_key: HashMap<(String, String), anvil_workers::ThreadSnapshot> = pre_abort_live
-        .into_iter()
-        .filter(|s| s.is_busy)
-        .map(|s| ((s.project_id.to_string(), s.thread_id.clone()), s))
-        .collect();
+    let mut seen = HashSet::new();
     let mut late_dni = false;
+    let mut changed = false;
+    for snap in pre_abort_live.iter().filter(|s| s.is_busy) {
+        let key = (
+            snap.project_id.clone(),
+            snap.harness_kind,
+            snap.thread_id.clone(),
+        );
+        let Some(b) = remaining
+            .iter_mut()
+            .find(|b| b.key() == key && b.worker_id == snap.worker_id)
+        else {
+            changed = true;
+            break;
+        };
+        seen.insert(key);
+        if let Some(reason) = extract_do_not_interrupt_reason(
+            b.baseline_assistant_text.as_deref(),
+            snap.last_assistant_text.as_deref(),
+        ) {
+            b.do_not_interrupt_reason = Some(reason);
+            late_dni = true;
+        }
+    }
     if runtime.leadership().current_term() != expected_term
-        || pre_abort_by_key.keys().any(|(pid, tid)| {
-            !remaining.iter().any(|b| b.project_id.as_str() == pid && &b.thread_id == tid)
-        })
-        || !remaining.iter().all(|b| {
-            pre_abort_by_key.get(&(b.project_id.to_string(), b.thread_id.clone()))
-                .is_some_and(|snap| snap.harness_kind == b.harness && snap.worker_id == b.worker_id)
-        })
+        || changed
+        || seen.len() != remaining.len()
     {
         return CooperativeDrainOutcome::DeferredBusy {
             remaining: inspect_busy_builders(runtime).await,
             settled,
             in_flight_workloads: live_in_flight_workload_count(runtime),
         };
-    }
-    for b in &mut remaining {
-        let key = (b.project_id.to_string(), b.thread_id.clone());
-        if let Some(snap) = pre_abort_by_key.get(&key)
-            && let Some(reason) = extract_do_not_interrupt_reason(
-                b.baseline_assistant_text.as_deref(),
-                snap.last_assistant_text.as_deref(),
-            )
-        {
-            b.do_not_interrupt_reason = Some(reason);
-            late_dni = true;
-        }
     }
     if late_dni {
         return CooperativeDrainOutcome::DeferredBusy {
@@ -3231,16 +3296,8 @@ async fn coordinate_cooperative_drain_with_options(
     let mut final_busy = inspect_busy_builders(runtime).await;
     let final_in_flight = live_in_flight_workload_count(runtime);
     for fb in &mut final_busy {
-        if let Some(prev) = remaining
-            .iter()
-            .find(|r| r.project_id == fb.project_id && r.thread_id == fb.thread_id)
-        {
-            fb.checkpoint_id = prev.checkpoint_id.clone();
-            fb.checkpoint_validated = prev.checkpoint_validated;
-            fb.checkpoint_error = prev.checkpoint_error.clone();
-            fb.abort_error = prev.abort_error.clone();
-            fb.notified = prev.notified;
-            fb.do_not_interrupt_reason = prev.do_not_interrupt_reason.clone();
+        if let Some(prev) = remaining.iter().find(|r| r.key() == fb.key()) {
+            fb.merge(prev.clone());
         }
         failures.push(format!(
             "builder {} ({} / {}) remained busy past {}s teardown deadline",
@@ -3277,28 +3334,16 @@ async fn coordinate_cooperative_drain_with_options(
 }
 
 async fn inspect_busy_builders(runtime: &AnvilRuntime) -> Vec<BusyBuilderState> {
-    runtime
+    let mut busy = runtime
         .workers()
         .list_local_active_snapshots()
         .await
         .into_iter()
         .filter(|s| s.is_busy)
-        .map(|s| BusyBuilderState {
-            project_id: s.project_id,
-            worker_id: s.worker_id,
-            harness: s.harness_kind,
-            thread_id: s.thread_id,
-            model: s.model,
-            active_tool: s.active_tool,
-            baseline_assistant_text: s.last_assistant_text,
-            checkpoint_id: None,
-            checkpoint_validated: false,
-            checkpoint_error: None,
-            abort_error: None,
-            notified: false,
-            do_not_interrupt_reason: None,
-        })
-        .collect()
+        .map(BusyBuilderState::from_snapshot)
+        .collect();
+    merge_busy_builders(&mut busy);
+    busy
 }
 
 fn build_stopping_point_steer_notice(target_label: &str, reason: &str) -> String {
@@ -3401,7 +3446,11 @@ async fn capture_and_validate_checkpoint_for_builder(
     }
 }
 
-async fn capture_checkpoints_for_builders(runtime: &AnvilRuntime, busy: &mut [BusyBuilderState]) {
+async fn capture_checkpoints_for_builders(
+    runtime: &AnvilRuntime,
+    busy: &mut Vec<BusyBuilderState>,
+) {
+    merge_busy_builders(busy);
     let expected_term = runtime.leadership().current_term();
     for b in busy.iter_mut() {
         if !b.checkpoint_validated {
@@ -3418,11 +3467,11 @@ async fn capture_checkpoints_for_builders(runtime: &AnvilRuntime, busy: &mut [Bu
 
 async fn notify_and_checkpoint_builders(
     runtime: &AnvilRuntime,
-    busy: &mut [BusyBuilderState],
+    busy: &mut Vec<BusyBuilderState>,
     notice: &str,
 ) {
     capture_checkpoints_for_builders(runtime, busy).await;
-    for b in busy.iter_mut() {
+    for b in busy.iter_mut().filter(|b| !b.notified) {
         match runtime
             .workers()
             .dispatch(
@@ -3470,64 +3519,43 @@ async fn poll_builders_until_settled_with_interval(
     poll_interval: Duration,
 ) -> (Vec<String>, Vec<BusyBuilderState>) {
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-
+    merge_busy_builders(busy);
+    let mut indices: HashMap<BuilderKey, usize> =
+        busy.iter().enumerate().map(|(i, b)| (b.key(), i)).collect();
     loop {
-        // M2 / T13: Compute busy builders strictly from a FRESH snapshot every tick — NEVER
-        // permanently memoize settled identities so a builder that settles while a sibling stays
-        // busy and then becomes busy again (or emits a new DO NOT INTERRUPT veto) is always included!
-        let live = runtime.workers().list_local_active_snapshots().await;
-        let live_by_key: HashMap<(String, String), anvil_workers::ThreadSnapshot> = live
-            .into_iter()
-            .map(|s| ((s.project_id.to_string(), s.thread_id.clone()), s))
-            .collect();
-
-        // Include any newly busy builder not present when polling started.
-        for ((pid_str, tid), snap) in &live_by_key {
-            if !snap.is_busy {
-                continue;
-            }
-            let already_tracked = busy
-                .iter()
-                .any(|b| b.project_id.as_str() == pid_str && b.thread_id == *tid);
-            if !already_tracked {
-                busy.push(BusyBuilderState {
-                    project_id: snap.project_id.clone(),
-                    worker_id: snap.worker_id.clone(),
-                    harness: snap.harness_kind,
-                    thread_id: snap.thread_id.clone(),
-                    model: snap.model.clone(),
-                    active_tool: snap.active_tool.clone(),
-                    baseline_assistant_text: None,
-                    checkpoint_id: None,
-                    checkpoint_validated: false,
-                    checkpoint_error: None,
-                    abort_error: None,
-                    notified: false,
-                    do_not_interrupt_reason: None,
-                });
-            }
-        }
-
-        let mut currently_busy_keys: HashSet<(String, String)> = HashSet::new();
+        // A settled thread may be busy again. Check every fresh observation for
+        // a veto, even when another alias reports no assistant text.
+        let mut currently_busy_keys = HashSet::new();
         let mut any_dni_detected = false;
-
-        for b in busy.iter_mut() {
-            let key = (b.project_id.to_string(), b.thread_id.clone());
-            if let Some(snap) = live_by_key.get(&key)
-                && snap.is_busy
-            {
-                b.active_tool = snap.active_tool.clone();
-                if let Some(reason) = extract_do_not_interrupt_reason(
-                    b.baseline_assistant_text.as_deref(),
-                    snap.last_assistant_text.as_deref(),
-                ) {
-                    b.do_not_interrupt_reason = Some(reason);
-                    any_dni_detected = true;
-                } else if b.do_not_interrupt_reason.is_some() {
-                    any_dni_detected = true;
-                }
-                currently_busy_keys.insert(key);
+        for snap in runtime
+            .workers()
+            .list_local_active_snapshots()
+            .await
+            .into_iter()
+            .filter(|s| s.is_busy)
+        {
+            let key = (
+                snap.project_id.clone(),
+                snap.harness_kind,
+                snap.thread_id.clone(),
+            );
+            let index = *indices.entry(key.clone()).or_insert_with(|| {
+                let mut new = BusyBuilderState::from_snapshot(snap.clone());
+                new.baseline_assistant_text = None;
+                busy.push(new);
+                busy.len() - 1
+            });
+            let b = &mut busy[index];
+            if currently_busy_keys.insert(key) || snap.active_tool.is_some() {
+                b.active_tool = snap.active_tool;
             }
+            if let Some(reason) = extract_do_not_interrupt_reason(
+                b.baseline_assistant_text.as_deref(),
+                snap.last_assistant_text.as_deref(),
+            ) {
+                b.do_not_interrupt_reason = Some(reason);
+            }
+            any_dni_detected |= b.do_not_interrupt_reason.is_some();
         }
 
         let in_flight = live_in_flight_workload_count(runtime);
@@ -3537,9 +3565,7 @@ async fn poll_builders_until_settled_with_interval(
         {
             let remaining: Vec<BusyBuilderState> = busy
                 .iter()
-                .filter(|b| {
-                    currently_busy_keys.contains(&(b.project_id.to_string(), b.thread_id.clone()))
-                })
+                .filter(|b| currently_busy_keys.contains(&b.key()))
                 .cloned()
                 .collect();
             let remaining_projects: HashSet<&str> =
@@ -4878,6 +4904,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    #[test]
+    fn wi63_busy_identity_preserves_harness_thread_and_safety_fields() {
+        let initial = BusyBuilderState {
+            project_id: ProjectId::new("sample"),
+            worker_id: anvil_projects::WorkerId::local(),
+            harness: anvil_projects::HarnessKind::Codex,
+            thread_id: "shared".into(),
+            model: "offline".into(),
+            active_tool: None,
+            baseline_assistant_text: None,
+            checkpoint_id: None,
+            checkpoint_validated: false,
+            checkpoint_error: None,
+            abort_error: None,
+            notified: false,
+            do_not_interrupt_reason: None,
+        };
+        let mut checkpoint = initial.clone();
+        checkpoint.checkpoint_id = Some("cp".into());
+        checkpoint.checkpoint_validated = true;
+        checkpoint.notified = true;
+        let mut veto = initial.clone();
+        veto.active_tool = Some("write".into());
+        veto.do_not_interrupt_reason = Some("migration".into());
+        let mut other_harness = initial.clone();
+        other_harness.harness = anvil_projects::HarnessKind::Agy;
+        let mut other_thread = initial.clone();
+        other_thread.thread_id = "different-role".into();
+        let mut busy = vec![initial, checkpoint, veto, other_harness, other_thread];
+        merge_busy_builders(&mut busy);
+        assert_eq!(busy.len(), 3);
+        assert!(busy[0].notified && busy[0].checkpoint_validated);
+        assert_eq!(busy[0].checkpoint_id.as_deref(), Some("cp"));
+        assert_eq!(busy[0].active_tool.as_deref(), Some("write"));
+        assert_eq!(
+            busy[0].do_not_interrupt_reason.as_deref(),
+            Some("migration")
+        );
+        assert!(!busy[1].notified && !busy[2].notified);
+    }
+
     #[tokio::test]
     async fn c8_multi_builder_settled_key_preserves_dni_and_refcounted_drain_and_node_guard() {
         use anvil_projects::{HarnessKind, TrackedThread, WorkerId, WorkspaceBinding};
@@ -4890,6 +4957,7 @@ mod tests {
         use tokio::sync::broadcast;
 
         struct MultiBuilderStubAdapter {
+            notices: Arc<std::sync::atomic::AtomicUsize>,
             worker_id: WorkerId,
             snaps: Vec<ThreadSnapshot>,
             ev_tx: broadcast::Sender<CanonicalThreadEvent>,
@@ -5001,6 +5069,8 @@ mod tests {
                 _: DispatchMode,
                 _: &str,
             ) -> WorkerResult<String> {
+                self.notices
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Ok("turn-c8".into())
             }
             async fn respond_to_user_input(
@@ -5052,9 +5122,11 @@ mod tests {
         //    SAME `project_id` is still busy and signaled `DO NOT INTERRUPT:`.
         let (ev_tx, _) = broadcast::channel(8);
         let (raw_tx, _) = broadcast::channel(8);
+        let notices = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         runtime
             .workers()
             .register(Arc::new(MultiBuilderStubAdapter {
+                notices: notices.clone(),
                 worker_id: WorkerId::local(),
                 snaps: vec![ThreadSnapshot {
                     worker_id: WorkerId::local(),
@@ -5136,6 +5208,21 @@ mod tests {
                 .contains("database migration"),
             "C8: sibling DO NOT INTERRUPT reason must be preserved"
         );
+
+        // Register two local aliases and inject duplicate state from overlapping
+        // observations. Only one notice should ever reach the same thread.
+        for name in ["node-alias", "label-alias"] {
+            runtime
+                .workers()
+                .alias_local_node(WorkerId::new(name))
+                .await;
+        }
+        let mut observed = inspect_busy_builders(&runtime).await;
+        assert_eq!(observed.len(), 1);
+        observed.extend([observed[0].clone(), observed[0].clone()]);
+        notify_and_checkpoint_builders(&runtime, &mut observed, "pause").await;
+        assert_eq!(observed.len(), 1);
+        assert_eq!(notices.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         // 2. Single-flight lock rejects concurrent self-update calls.
         let lock1 = runtime.attached_tools().try_lock_self_update();

@@ -716,6 +716,7 @@ impl DaemonStore {
             conn.execute_batch(POSTGRES_SCHEMA_SQL).map_err(sqlite_err)?;
             Ok(())
         })?;
+        store.reconcile_hall_receipts()?;
         Ok(store)
     }
 
@@ -1157,12 +1158,53 @@ impl DaemonStore {
         )
         .map_err(raw_sqlite_err)?;
 
-        Ok(Self {
+        let store = Self {
             backend: DbBackend::Sqlite(Arc::new(Mutex::new(conn))),
             pair_claim_failures: Arc::new(Mutex::new(HashMap::new())),
             device_last_used_throttle: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
             test_fail_global_pause_meta_write: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        store.reconcile_hall_receipts()?;
+        Ok(store)
+    }
+
+    /// Older daemons emitted a synthetic Hall receipt for every responder
+    /// completion. Repair only retained, attributable pairs. This also handles
+    /// databases imported from versions predating usage_event_sources.
+    fn reconcile_hall_receipts(&self) -> Result<()> {
+        self.with_conn(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sqlite_err)?;
+            // Fresh stores (and stores with no outstanding legacy receipts)
+            // must not scan the event history on startup.
+            if tx.query_row(
+                "SELECT 1 FROM recorded_usage_events WHERE usage_key LIKE 'llm:call:agent_hall:%' LIMIT 1",
+                [], |_| Ok(()),
+            ).optional().map_err(sqlite_err)?.is_none() {
+                return tx.commit().map_err(sqlite_err);
+            }
+            let mut after = 0i64;
+            loop {
+                let rows = {
+                    let mut stmt = tx.prepare(
+                        "SELECT e.seq, e.envelope_json FROM daemon_events e
+                         LEFT JOIN usage_event_sources u ON u.seq = e.seq
+                         WHERE e.event_kind = 'llm_usage_recorded' AND e.seq > ?1
+                         AND (u.seq IS NULL OR u.usage_key LIKE 'llm:call:agent_hall:%')
+                         AND e.envelope_json LIKE '%agent_hall%' ORDER BY e.seq LIMIT 128"
+                    ).map_err(sqlite_err)?;
+                    stmt.query_map(params![after], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+                        .map_err(sqlite_err)?.collect::<DbResult<Vec<_>>>().map_err(sqlite_err)?
+                };
+                if rows.is_empty() { break; }
+                for (seq, raw) in rows {
+                    after = seq;
+                    if let Ok(env) = serde_json::from_str::<DaemonEventEnvelope>(&raw) {
+                        reconcile_hall_pair(&tx, &env)?;
+                    }
+                }
+            }
+            tx.commit().map_err(sqlite_err)
         })
     }
 
@@ -5835,11 +5877,14 @@ impl DaemonStore {
         self.with_conn(|conn| {
             let mut stmt = conn
                 .prepare(
-                    "SELECT date_utc, provider, harness, model, runs_count,
-                            input_tokens, output_tokens, cached_input_tokens
+                    "SELECT date_utc, provider,
+                            CASE WHEN harness = 'ctrl:agent_hall' THEN 'ctrl:specialist' ELSE harness END,
+                            model, CAST(SUM(runs_count) AS BIGINT), CAST(SUM(input_tokens) AS BIGINT),
+                            CAST(SUM(output_tokens) AS BIGINT), CAST(SUM(cached_input_tokens) AS BIGINT)
                      FROM model_daily_usage
                      WHERE date_utc >= ?1
-                     ORDER BY date_utc DESC, (input_tokens + output_tokens) DESC",
+                     GROUP BY 1, 2, 3, 4
+                     ORDER BY date_utc DESC, SUM(input_tokens) + SUM(output_tokens) DESC",
                 )
                 .map_err(sqlite_err)?;
             let rows = stmt
@@ -8538,6 +8583,7 @@ fn insert_envelope_tx(
         DaemonEvent::BuilderTokenUsage { .. } | DaemonEvent::LlmUsageRecorded { .. } => {
             if let Some(usage) = UsageContribution::from_event(envelope) {
                 usage.insert(tx, envelope.cursor)?;
+                reconcile_hall_pair(tx, envelope)?;
             }
         }
         DaemonEvent::ExecutionSpanRecorded { span } => {
@@ -8780,6 +8826,50 @@ impl UsageContribution {
     }
 
     fn insert(&self, tx: &Transaction<'_>, cursor: EventCursor) -> Result<()> {
+        // A legacy Hall copy can arrive before the primary. Transfer its
+        // debit to the primary (which also carries cached usage) and keep
+        // the copy eligible for promotion on a later term change.
+        if matches!(
+            self.harness.as_str(),
+            "ctrl:human_trier" | "ctrl:artifact_producer" | "ctrl:specialist"
+        ) && let Some(call_id) = self.key.splitn(4, ':').nth(3)
+        {
+            let legacy = format!("llm:call:agent_hall:{call_id}");
+            // Move *every* copy to the logical key, including uncounted
+            // replays. Otherwise removing the first copy strands the rest.
+            let copies = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT seq, counted, contribution_json FROM usage_event_sources
+                     WHERE usage_key = ?1 OR (usage_key = ?2 AND counted = 1)",
+                    )
+                    .map_err(sqlite_err)?;
+                stmt.query_map(params![&legacy, &self.key], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(sqlite_err)?
+                .collect::<DbResult<Vec<_>>>()
+                .map_err(sqlite_err)?
+            };
+            for (seq, counted, raw) in copies {
+                let mut prior: Self = serde_json::from_str(&raw)?;
+                if prior.harness != "ctrl:agent_hall" {
+                    continue;
+                }
+                if counted != 0 {
+                    prior.unapply(tx)?;
+                }
+                prior.key.clone_from(&self.key);
+                tx.execute(
+                    "UPDATE usage_event_sources SET counted = 0, usage_key = ?1, contribution_json = ?2 WHERE seq = ?3",
+                    params![&self.key, serde_json::to_string(&prior)?, seq],
+                ).map_err(sqlite_err)?;
+            }
+        }
         let counted = claim_usage_event_key_tx(tx, &self.key, &self.date)?;
         tx.execute(
             "INSERT INTO usage_event_sources (seq, term, usage_key, date_utc, counted, contribution_json)
@@ -8818,7 +8908,7 @@ impl UsageContribution {
         Ok(())
     }
 
-    fn reverse(&self, tx: &Transaction<'_>, replacement: &DaemonEventEnvelope) -> Result<()> {
+    fn unapply(&self, tx: &Transaction<'_>) -> Result<bool> {
         let removed = tx
             .execute(
                 "DELETE FROM recorded_usage_events WHERE usage_key = ?1 AND date_utc = ?2",
@@ -8827,7 +8917,7 @@ impl UsageContribution {
             .map_err(sqlite_err)?;
         if removed == 0 {
             // Retention already expired this receipt and its aggregates.
-            return Ok(());
+            return Ok(false);
         }
         let model = tx.execute(
             "UPDATE model_daily_usage SET runs_count = runs_count - 1, input_tokens = input_tokens - ?1,
@@ -8865,6 +8955,13 @@ impl UsageContribution {
             )
             .map_err(sqlite_err)?;
         }
+        Ok(true)
+    }
+
+    fn reverse(&self, tx: &Transaction<'_>, replacement: &DaemonEventEnvelope) -> Result<()> {
+        if !self.unapply(tx)? {
+            return Ok(());
+        }
         // A corrected occurrence of the same call has precedence over its
         // duplicates. The caller inserts it in this transaction.
         if Self::from_event(replacement).is_some_and(|next| next.key == self.key) {
@@ -8872,18 +8969,185 @@ impl UsageContribution {
         }
         // If the counted occurrence was superseded, promote a surviving copy
         // of the same logical call. Never charge both copies.
-        if let Some((seq, raw)) = tx.query_row(
-            "SELECT seq, contribution_json FROM usage_event_sources WHERE usage_key = ?1 ORDER BY seq LIMIT 1",
-            params![&self.key], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-        ).optional().map_err(sqlite_err)? {
-            let survivor: Self = serde_json::from_str(&raw)?;
-            if claim_usage_event_key_tx(tx, &survivor.key, &survivor.date)? {
-                survivor.apply(tx)?;
-                tx.execute("UPDATE usage_event_sources SET counted = 1 WHERE seq = ?1", params![seq]).map_err(sqlite_err)?;
+        // Preserve the earliest surviving primary, including its cached
+        // tokens, before falling back to the earliest synthetic Hall copy.
+        let mut candidate = None;
+        {
+            let mut stmt = tx.prepare(
+                "SELECT seq, contribution_json FROM usage_event_sources WHERE usage_key = ?1 ORDER BY seq"
+            ).map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(params![&self.key], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(sqlite_err)?;
+            for row in rows {
+                let (seq, raw) = row.map_err(sqlite_err)?;
+                let copy: Self = serde_json::from_str(&raw)?;
+                if copy.harness != "ctrl:agent_hall" {
+                    candidate = Some((seq, copy));
+                    break;
+                }
+                candidate.get_or_insert((seq, copy));
             }
+        }
+        if let Some((seq, survivor)) = candidate
+            && claim_usage_event_key_tx(tx, &survivor.key, &survivor.date)?
+        {
+            survivor.apply(tx)?;
+            tx.execute(
+                "UPDATE usage_event_sources SET counted = 1 WHERE seq = ?1",
+                params![seq],
+            )
+            .map_err(sqlite_err)?;
         }
         Ok(())
     }
+}
+
+/// Older Hall IDs were random, but the preceding terminal update and span
+/// retain the responder ID. Require a matching profile, project, usage and
+/// explicit responder trigger. Never infer identity from equal daily totals.
+fn legacy_responder_key(tx: &Transaction<'_>, env: &DaemonEventEnvelope) -> Result<Option<String>> {
+    let DaemonEvent::LlmUsageRecorded {
+        call_id,
+        project_id: Some(project),
+        model,
+        input_tokens,
+        output_tokens,
+        ..
+    } = &env.event
+    else {
+        return Ok(None);
+    };
+    let Some((profile, _)) = call_id
+        .strip_prefix("spec:")
+        .and_then(|id| id.rsplit_once(':'))
+    else {
+        return Ok(None);
+    };
+    let seq = env.cursor.seq as i64;
+    let mut stmt = tx
+        .prepare(
+            "SELECT envelope_json FROM daemon_events WHERE seq < ?1 AND seq >= ?2
+         AND event_kind IN ('specialist_agent_updated','execution_span_recorded')
+         ORDER BY seq DESC",
+        )
+        .map_err(sqlite_err)?;
+    let rows = stmt
+        .query_map(params![seq, seq.saturating_sub(32)], |r| {
+            r.get::<_, String>(0)
+        })
+        .map_err(sqlite_err)?;
+    let mut responder = None;
+    for raw in rows {
+        let Ok(previous) = serde_json::from_str::<DaemonEventEnvelope>(&raw.map_err(sqlite_err)?)
+        else {
+            continue;
+        };
+        if previous.cursor.term != env.cursor.term || previous.origin_node != env.origin_node {
+            continue;
+        }
+        match previous.event {
+            DaemonEvent::SpecialistAgentUpdated {
+                project_id,
+                profile_id,
+                trigger,
+                status,
+                model: m,
+                input_tokens: i,
+                output_tokens: o,
+                ..
+            } if project_id == *project && profile_id == profile => {
+                if responder.is_some() || i != *input_tokens || o != *output_tokens || &m != model {
+                    break;
+                }
+                responder = anvil_tools::specialist_responder_lane(&trigger, &status);
+                if responder.is_none() {
+                    break;
+                }
+            }
+            DaemonEvent::ExecutionSpanRecorded { span }
+                if responder.is_some()
+                    && span.kind == "specialist"
+                    && span.input_tokens == *input_tokens
+                    && span.output_tokens == *output_tokens =>
+            {
+                let prefix = format!("specialist-{project}-{profile}-");
+                if let Some((id, suffix)) = span
+                    .span_id
+                    .strip_prefix(&prefix)
+                    .and_then(|s| s.rsplit_once('-'))
+                    && !id.is_empty()
+                    && suffix.len() == 6
+                    && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+                    && let Some(lane) = responder
+                {
+                    return Ok(Some(format!("llm:call:{lane}:resp:{id}")));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(None)
+}
+
+/// Link a verified legacy mirror to the primary receipt as an uncounted
+/// occurrence. wi-70 can then promote it if a higher term removes the primary.
+fn reconcile_hall_pair(tx: &Transaction<'_>, env: &DaemonEventEnvelope) -> Result<()> {
+    let DaemonEvent::LlmUsageRecorded { lane, call_id, .. } = &env.event else {
+        return Ok(());
+    };
+    if lane != "agent_hall" || call_id.trim().is_empty() {
+        return Ok(());
+    }
+    let Some(mut alias) = UsageContribution::from_event(env) else {
+        return Ok(());
+    };
+    let primary = if let Some(key) = legacy_responder_key(tx, env)? {
+        key
+    } else {
+        // Older clients that supplied real IDs shared them across both lanes.
+        let id = call_id.trim();
+        let Some(key) = tx
+            .query_row(
+                "SELECT usage_key FROM recorded_usage_events
+             WHERE usage_key IN (?1, ?2, ?3) ORDER BY usage_key LIMIT 1",
+                params![
+                    format!("llm:call:human_trier:{id}"),
+                    format!("llm:call:artifact_producer:{id}"),
+                    format!("llm:call:specialist:{id}")
+                ],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(sqlite_err)?
+        else {
+            return Ok(());
+        };
+        key
+    };
+    let existing = tx
+        .query_row(
+            "SELECT usage_key, counted FROM usage_event_sources WHERE seq = ?1",
+            params![env.cursor.seq as i64],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .optional()
+        .map_err(sqlite_err)?;
+    if existing.as_ref().is_some_and(|(key, _)| key == &primary) {
+        return Ok(());
+    }
+    if !existing.is_some_and(|(_, counted)| counted == 0) && !alias.unapply(tx)? {
+        return Ok(());
+    }
+    tx.execute(
+        "DELETE FROM usage_event_sources WHERE seq = ?1",
+        params![env.cursor.seq as i64],
+    )
+    .map_err(sqlite_err)?;
+    alias.key = primary;
+    alias.insert(tx, env.cursor)
 }
 
 /// All callers hold the same write transaction for reversal, replacement and
@@ -9482,6 +9746,163 @@ mod usage_replacement_tests {
         );
     }
 
+    fn verify_lane_pairs(open: impl Fn() -> DaemonStore) {
+        let store = open();
+        let mut events = vec![];
+        let sample_date = chrono::DateTime::parse_from_rfc3339("2026-12-25T12:00:00Z")
+            .unwrap()
+            .to_utc();
+        // Keep the original fixture within the rolling analytics window on future test runs.
+        let date = sample_date.max(Utc::now() - Duration::days(30));
+        for (model, runs, input, output) in [
+            ("agy:gemini-4-neon-high", 6, 3_400_000, 24_500),
+            ("codex:gpt-6.3-astra", 4, 1_100_000, 5_625),
+        ] {
+            for i in 0..runs {
+                for lane in ["agent_hall", "human_trier"] {
+                    let event = DaemonEvent::LlmUsageRecorded {
+                        call_id: format!("resp:{model}-{i}"),
+                        lane: lane.into(),
+                        project_id: Some("sample".into()),
+                        source_label: "QA".into(),
+                        model: Some(model.into()),
+                        input_tokens: input,
+                        output_tokens: output,
+                        cached_input_tokens: if lane == "human_trier" { 100 } else { 0 },
+                    };
+                    events.push(DaemonEventEnvelope {
+                        cursor: EventCursor::new(1, events.len() as u64 + 1),
+                        origin_node: NodeId::new("sample"),
+                        timestamp: date,
+                        topic: event.topic(),
+                        destination: None,
+                        event,
+                    });
+                }
+            }
+        }
+        // Reproduce the old projection with two debits per call and no source rows.
+        store.with_conn(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sqlite_err)?;
+            for env in &events {
+                let contribution = UsageContribution::from_event(env).unwrap();
+                assert!(claim_usage_event_key_tx(&tx, &contribution.key, &contribution.date)?);
+                contribution.apply(&tx)?;
+                tx.execute(
+                    "INSERT INTO daemon_events (seq,term,origin_node,topic,event_kind,envelope_json,created_at)
+                     VALUES (?1, 1, 'sample', 'projects', 'llm_usage_recorded', ?2, ?3)",
+                    params![env.cursor.seq as i64, serde_json::to_string(env)?, &contribution.timestamp],
+                ).map_err(sqlite_err)?;
+            }
+            tx.commit().map_err(sqlite_err)
+        }).unwrap();
+        assert_eq!(
+            store.query_project_usage_summary(90).unwrap()["sample"],
+            (20, 49_939_000)
+        );
+        drop(store);
+        let verify = |store: &DaemonStore| {
+            let rows = store.query_daily_model_usage(90).unwrap();
+            assert_eq!(rows.len(), 2);
+            assert!(rows.iter().all(|r| r.harness == "ctrl:human_trier"));
+            assert_eq!(rows.iter().map(|r| r.runs_count).sum::<u64>(), 10);
+            assert_eq!(rows.iter().map(|r| r.input_tokens).sum::<u64>(), 24_800_000);
+            assert_eq!(rows.iter().map(|r| r.output_tokens).sum::<u64>(), 169_500);
+            assert_eq!(
+                rows.iter().map(|r| r.cached_input_tokens).sum::<u64>(),
+                1000
+            );
+            assert_eq!(
+                store.query_project_usage_summary(90).unwrap()["sample"],
+                (10, 24_969_500)
+            );
+        };
+        verify(&open());
+        let store = open();
+        verify(&store);
+        assert!(
+            store
+                .insert_replicated_events_batch(&events)
+                .unwrap()
+                .is_empty()
+        );
+        store.clear_runtime_tables().unwrap();
+        store.insert_replicated_events_batch(&events).unwrap();
+        verify(&store);
+        // Removing the primary reinstates the surviving receipt once. Replacing
+        // that receipt as well removes only that call.
+        for idx in [1, 0] {
+            let mut replaced = events[idx].clone();
+            replaced.cursor.term = 2;
+            replaced.event = DaemonEvent::RuntimeReset;
+            replaced.topic = replaced.event.topic();
+            assert!(store.insert_replicated_event(&replaced).unwrap());
+            assert!(!store.insert_replicated_event(&replaced).unwrap());
+            let expected = if idx == 1 {
+                (10, 24_969_500)
+            } else {
+                (9, 21_545_000)
+            };
+            assert_eq!(
+                store.query_project_usage_summary(90).unwrap()["sample"],
+                expected
+            );
+        }
+        // A different call with identical model and token values is legitimate.
+        let mut independent = events[0].clone();
+        independent.cursor = EventCursor::new(2, 21);
+        if let DaemonEvent::LlmUsageRecorded { call_id, .. } = &mut independent.event {
+            *call_id = "independent-review".into();
+        }
+        assert!(store.insert_replicated_event(&independent).unwrap());
+        assert_eq!(
+            store.query_project_usage_summary(90).unwrap()["sample"],
+            (10, 24_969_500)
+        );
+        assert!(
+            store
+                .query_daily_model_usage(90)
+                .unwrap()
+                .iter()
+                .any(|r| r.harness == "ctrl:specialist")
+        );
+
+        // Distinct sequence numbers can replay either side of the pair.
+        store.clear_runtime_tables().unwrap();
+        let copies = [0, 0, 1, 1]
+            .into_iter()
+            .enumerate()
+            .map(|(i, src)| {
+                let mut copy = events[src].clone();
+                copy.cursor.seq = i as u64 + 1;
+                copy
+            })
+            .collect::<Vec<_>>();
+        store.insert_replicated_events_batch(&copies).unwrap();
+        for idx in [2, 3, 0, 1] {
+            let mut replaced = copies[idx].clone();
+            replaced.cursor.term = 2;
+            replaced.event = DaemonEvent::RuntimeReset;
+            replaced.topic = replaced.event.topic();
+            assert!(store.insert_replicated_event(&replaced).unwrap());
+            let rows = store.query_daily_model_usage(90).unwrap();
+            if idx == 1 {
+                assert!(rows.is_empty());
+            } else {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].runs_count, 1);
+                assert_eq!(rows[0].cached_input_tokens, if idx == 2 { 100 } else { 0 });
+            }
+        }
+    }
+
+    #[test]
+    fn wi63_sqlite_hall_trier_legacy_restart_replay_and_replacement() {
+        let path = std::env::temp_dir().join(format!("lanes-{}.db", Uuid::new_v4()));
+        verify_lane_pairs(|| DaemonStore::open(&path).unwrap());
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn wi70_t15_sqlite_usage_winner_restart_and_reset() {
         let path = std::env::temp_dir().join(format!("usage-{}.db", Uuid::new_v4()));
@@ -9491,6 +9912,17 @@ mod usage_replacement_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn wi70_t21_postgres_usage_winner_restart_and_reset() {
+        with_usage_schema(|dsn| verify_replacement(|| DaemonStore::open_postgres(dsn).unwrap()))
+            .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn wi63_postgres_hall_trier_legacy_restart_replay_and_replacement() {
+        with_usage_schema(|dsn| verify_lane_pairs(|| DaemonStore::open_postgres(dsn).unwrap()))
+            .await;
+    }
+
+    async fn with_usage_schema(verify: impl FnOnce(&str) + Send + 'static) {
         let Ok(url) = std::env::var("ANVIL_TEST_WI70_POSTGRES_URL") else {
             return;
         };
@@ -9505,11 +9937,9 @@ mod usage_replacement_tests {
             .unwrap();
         let sep = if url.contains('?') { '&' } else { '?' };
         let dsn = format!("{url}{sep}options=-csearch_path%3D{schema}");
-        tokio::task::spawn_blocking(move || {
-            verify_replacement(|| DaemonStore::open_postgres(&dsn).unwrap())
-        })
-        .await
-        .unwrap();
+        tokio::task::spawn_blocking(move || verify(&dsn))
+            .await
+            .unwrap();
         client
             .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
             .await

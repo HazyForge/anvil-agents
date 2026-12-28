@@ -4378,6 +4378,16 @@ fn run_token_tracker_aggregates_and_deduplicates_control_plane_and_builders() {
             telemetry: None,
             destination: Some("local_chat".into()),
         },
+        anvil_iso::VizEvent::LlmUsageRecorded {
+            call_id: "out:ob-9".into(),
+            lane: "outbound_composer".into(),
+            project_id: None,
+            source_label: "Outbound Composer".into(),
+            model: Some("gpt-6.2-sol".into()),
+            input_tokens: 400,
+            output_tokens: 80,
+            cached_input_tokens: 0,
+        },
         // 4. Read-only PM consult (running=0 ignored, completed counted once, replay skipped).
         anvil_iso::VizEvent::ReadOnlyPmConsultUpdated {
             consult_id: "consult-1".into(),
@@ -6502,5 +6512,108 @@ fn connector_visibility_metadata_keeps_at_rest_canvas_minimal_and_hover_scoped()
                 "unexpected always-visible connector `{id}` would clutter at-rest canvas"
             );
         }
+    }
+}
+
+#[test]
+fn wi63_hall_status_and_legacy_receipts_count_once_live_and_on_replay() {
+    use anvil_iso::VizEvent;
+    let mut engine = IsoSceneEngine::new();
+    let mut events = Vec::new();
+    for (model, runs, input, output) in [
+        ("agy:gemini-4-neon-high", 6, 3_400_000, 24_500),
+        ("codex:gpt-6.3-astra", 4, 1_100_000, 5_625),
+    ] {
+        for run in 0..runs {
+            let status = VizEvent::SpecialistAgentUpdated {
+                project_id: "sample".into(),
+                profile_id: "qa".into(),
+                profile_name: "QA".into(),
+                trigger: "human_trier:qa".into(),
+                access: "read_only".into(),
+                status: "pass".into(),
+                target_harness: None,
+                skills: vec![],
+                summary: String::new(),
+                findings: vec![],
+                model: Some(model.into()),
+                input_tokens: input,
+                output_tokens: output,
+            };
+            let receipt = |lane: &str, call_id: String, cached| VizEvent::LlmUsageRecorded {
+                call_id,
+                lane: lane.into(),
+                project_id: Some("sample".into()),
+                source_label: "QA".into(),
+                model: Some(model.into()),
+                input_tokens: input,
+                output_tokens: output,
+                cached_input_tokens: cached,
+            };
+            events.push(status);
+            events.push(receipt(
+                "ctrl:agent_hall",
+                format!("spec:qa:{model}-{run}"),
+                0,
+            ));
+            events.push(receipt(
+                "ctrl:human_trier",
+                format!("resp:{model}-{run}"),
+                42,
+            ));
+        }
+    }
+    for event in events.iter().chain(&events) {
+        engine.apply(event.clone());
+    }
+    let rt = engine.telemetry().run_tokens;
+    assert_eq!(rt, anvil_iso::compute_run_tokens_from_events(&events));
+    assert_eq!(rt.by_lane.len(), 1);
+    assert_eq!(rt.by_lane["human_trier"], rt.total);
+    assert_eq!(rt.by_project["sample"], rt.total);
+    assert_eq!(rt.total.call_count, 10);
+    assert_eq!(rt.total.input_tokens, 24_800_000);
+    assert_eq!(rt.total.output_tokens, 169_500);
+    assert_eq!(rt.total.total_tokens, 24_969_500);
+    assert_eq!(rt.total.cached_input_tokens, 420);
+
+    // A generic specialist has no responder, and can also run standalone.
+    let mut generic = events[0].clone();
+    if let VizEvent::SpecialistAgentUpdated { trigger, .. } = &mut generic {
+        *trigger = "manual".into();
+    }
+    let pair = [generic, events[1].clone()];
+    let one = anvil_iso::compute_run_tokens_from_events(&pair);
+    assert_eq!(one.by_lane.len(), 1);
+    assert_eq!(one.by_lane["specialist"].call_count, 1);
+    assert_eq!(one.total.total_tokens, 3_424_500);
+    assert_eq!(one, anvil_iso::compute_run_tokens_from_events(&pair[..1]));
+
+    // A different completion can race between status and receipt.
+    let interleaved = [pair[0].clone(), events[2].clone(), pair[1].clone()];
+    let totals = anvil_iso::compute_run_tokens_from_events(&interleaved);
+    assert_eq!(totals.total.call_count, 2);
+    assert_eq!(totals.by_lane["specialist"].call_count, 1);
+
+    // Some bridges used a shared ID. Prefer the cached responder data in
+    // either order without dropping an unrelated call with the same cost.
+    let mut shared = events[2].clone();
+    if let VizEvent::LlmUsageRecorded {
+        lane,
+        cached_input_tokens,
+        ..
+    } = &mut shared
+    {
+        *lane = "ctrl:agent_hall".into();
+        *cached_input_tokens = 0;
+    }
+    for pair in [
+        [shared.clone(), events[2].clone()],
+        [events[2].clone(), shared],
+    ] {
+        let rt = anvil_iso::compute_run_tokens_from_events(&pair);
+        assert_eq!(rt.by_lane.len(), 1);
+        assert_eq!(rt.by_lane["human_trier"].call_count, 1);
+        assert_eq!(rt.total.cached_input_tokens, 42);
     }
 }

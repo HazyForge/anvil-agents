@@ -5682,10 +5682,11 @@ impl AnvilRuntime {
     pub async fn get_execution_inbox(&self) -> Result<ExecutionInboxDto> {
         let now = Utc::now();
         let raw_entries = self.collect_raw_inbox_entries().await?;
-        let all_curations = self
-            .store()
-            .list_all_inbox_curations()
-            .unwrap_or_default();
+        let all_curations = self.store().list_all_inbox_curations().unwrap_or_default();
+        let active_count = all_curations
+            .iter()
+            .filter(|rec| !rec.user_restored && rec.expires_at.is_none_or(|exp| exp > now))
+            .count();
         let (entries, curated_entries) =
             crate::inbox_steward::apply_inbox_curations(raw_entries, &all_curations, now);
 
@@ -5702,11 +5703,9 @@ impl AnvilRuntime {
             *counts_by_category.entry(key).or_insert(0) += 1;
         }
 
-        let active_model = self.effective_building_model_name(anvil_categorizer::SLOT_INBOX_STEWARD);
-        let steward_status = Some(
-            self.inbox_steward()
-                .status(curated_entries.len(), active_model),
-        );
+        let active_model =
+            self.effective_building_model_name(anvil_categorizer::SLOT_INBOX_STEWARD);
+        let steward_status = Some(self.inbox_steward().status(active_count, active_model));
 
         Ok(ExecutionInboxDto {
             total_count: entries.len(),
