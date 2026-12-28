@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import { bridgeApi } from "./client";
 import { InlineCodeText } from "./InlineCodeText";
 import { isShortBurstQuotaWindow, pickCompactQuotaWindow } from "./QuotasResourcesModal";
+import { describeMachinePressure } from "./studioPolish";
 import type {
   ClusterCapacityReportDto,
   ClusterUpdateStatusDto,
@@ -432,6 +433,7 @@ export const ClusterCapacityView: React.FC<ClusterCapacityViewProps> = ({
                 const ramP = pct(m.mem_used_percent);
                 const diskP = pct(m.disk_used_percent);
                 const color = pressureColor(m.pressure_level);
+                const pressure = describeMachinePressure(m);
                 return (
                   <article
                     key={m.node_id}
@@ -472,8 +474,9 @@ export const ClusterCapacityView: React.FC<ClusterCapacityViewProps> = ({
                       <span
                         className="wb-pressure-badge"
                         style={{ background: color }}
+                        title={pressure.title}
                       >
-                        {m.online ? `${m.pressure_level} · ${m.availability_score}%` : "offline"}
+                        {pressure.label}
                       </span>
                     </div>
 

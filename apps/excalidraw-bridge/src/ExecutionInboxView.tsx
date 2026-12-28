@@ -19,6 +19,7 @@ import {
   INBOX_CARDS_PAGE_SIZE,
   inboxActionDisplayLabel,
   paginateItems,
+  resolveInboxProject,
 } from "./studioPolish";
 import { VoiceCallModal } from "./VoiceCallModal";
 import {
@@ -61,11 +62,17 @@ interface ExecutionInboxViewProps {
   onOpenProductSpec: (projectId: string) => void;
   /** Lets the chat timeline settle the same card without waiting for the event stream. */
   onPromptResolved: (prompt: unknown) => void;
-  /** Category and layout live in the app so they can be kept in the URL. */
+  /** Every project Studio knows, so a scope stays valid when its last card is resolved. */
+  projects: ReadonlyArray<{ id: string; name: string }>;
+  /** Filters, search, and layout live in the app so they can be kept in the URL. */
   filter: InboxFilter;
   onFilterChange: (filter: InboxFilter) => void;
   viewMode: InboxLayout;
   onViewModeChange: (mode: InboxLayout) => void;
+  projectFilter: string;
+  onProjectFilterChange: (projectId: string) => void;
+  searchQuery: string;
+  onSearchQueryChange: (query: string) => void;
 }
 
 const CATEGORY_META: Array<{ id: InboxFilter; label: string }> = [
@@ -143,6 +150,11 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
   onFilterChange: setFilter,
   viewMode,
   onViewModeChange: setViewMode,
+  projects,
+  projectFilter: requestedProject,
+  onProjectFilterChange: setProjectFilter,
+  searchQuery,
+  onSearchQueryChange: setSearchQuery,
 }) => {
   const [triageIndex, setTriageIndex] = useState(0);
   const [addressedCount, setAddressedCount] = useState(0);
@@ -166,9 +178,7 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
   const [expandedBundles, setExpandedBundles] = useState<Record<string, boolean>>({});
   const [expandedTechDetails, setExpandedTechDetails] = useState<Record<string, boolean>>({});
   const [stewardSummaryExpanded, setStewardSummaryExpanded] = useState(false);
-  const [searchQuery, setSearchQuery] = useState("");
   const deferredSearch = useDeferredValue(searchQuery);
-  const [projectFilter, setProjectFilter] = useState<string>("all");
   const [cardsPage, setCardsPage] = useState(1);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const [voiceModalOpen, setVoiceModalOpen] = useState(false);
@@ -386,8 +396,23 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
           : pid;
       if (!map.has(pid)) map.set(pid, mdName);
     }
+    // Keep the selected project listed even when it has no open cards (or none loaded yet).
+    if (requestedProject !== "all" && !map.has(requestedProject)) {
+      const known = projects.find((p) => p.id === requestedProject);
+      if (known || !inbox) map.set(requestedProject, known?.name ?? requestedProject);
+    }
     return Array.from(map.entries()).sort((a, b) => a[1].localeCompare(b[1]));
-  }, [activeEntries]);
+  }, [activeEntries, inbox, projects, requestedProject]);
+
+  const projectFilter = resolveInboxProject(
+    requestedProject,
+    projectOptions.map(([id]) => id),
+    inbox !== null
+  );
+  // Drop an unknown project from the URL, but only once the project list can vouch for that.
+  useEffect(() => {
+    if (projects.length > 0 && projectFilter !== requestedProject) setProjectFilter(projectFilter);
+  }, [projects.length, projectFilter, requestedProject, setProjectFilter]);
 
   const hasSecondaryFilter = projectFilter !== "all" || deferredSearch.trim().length > 0;
 
@@ -1500,7 +1525,8 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
             aria-label="Search inbox"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search inbox title, summary, ID…"
+            placeholder="Search inbox…"
+            title="Search by title, summary, project, or ID"
           />
           <select
             className="wb-select wb-inbox-project-select"

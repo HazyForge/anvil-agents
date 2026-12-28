@@ -264,7 +264,15 @@ test(
           };
         })
       );
-      assert.equal(badges.length, 2);
+      assert.deepEqual(
+        badges.map((b) => b.text),
+        ["High pressure · CPU 82%", "Healthy · Disk 60.0% free"]
+      );
+      assert.match(
+        (await page.locator(".wb-pressure-badge").first().getAttribute("title")) ?? "",
+        /CPU 82% · RAM 73% · Disk 24\.0% free[\s\S]*Availability score 5\/100/
+      );
+      if (process.env.STUDIO_SHOTS) await page.screenshot({ path: `${process.env.STUDIO_SHOTS}/resources.png` });
       for (const b of badges) {
         assert.equal(b.whiteSpace, "nowrap", `badge ${b.text} must stay single-line`);
         assert.ok(b.height < 30, `badge ${b.text} wrapped vertically (height=${b.height})`);
@@ -903,7 +911,7 @@ test(
     await withStudio({ path: "/", api }, async (page) => {
       await page.getByRole("button", { name: /Agent Deck/ }).click();
       const filterStrip = page.locator('.fd-filter-strip[role="tablist"]');
-      await filterStrip.getByRole("tab", { name: /^HALL \(2\)$/ }).waitFor();
+      await filterStrip.getByRole("tab", { name: /^AGENT HALL \(2\)$/ }).waitFor();
       await filterStrip.getByRole("tab", { name: /^CUST \(1\)$/ }).waitFor();
 
       // Control-plane engine shows CTRL ENGINE badge distinct from HALL · BUILT-IN.
@@ -912,11 +920,38 @@ test(
       assert.match((await page.locator(".fd-roster-list").textContent()) ?? "", /HALL · CUSTOM/);
 
       // HALL filter shows BOTH built-in Human Trier AND custom Videographer.
-      await filterStrip.getByRole("tab", { name: /^HALL \(2\)$/ }).click();
+      await filterStrip.getByRole("tab", { name: /^AGENT HALL \(2\)$/ }).click();
       assert.equal(await page.locator(".fd-unit-card").count(), 2);
       const rosterText = (await page.locator(".fd-roster-list").textContent()) ?? "";
       assert.match(rosterText, /Human Trier/);
       assert.match(rosterText, /Videographer/);
+      await page.getByRole("heading", { name: "Agent Hall", exact: true }).waitFor();
+
+      // Reopening from the header starts from every unit; searching "agent hall" finds the personas.
+      await page.keyboard.press("Escape");
+      await page.getByRole("button", { name: /Agent Deck/ }).click();
+      await page.waitForFunction(() => document.querySelectorAll(".fd-unit-card").length === 3);
+      await page.getByLabel("Filter units").fill("agent hall");
+      await page.waitForFunction(() => document.querySelectorAll(".fd-unit-card").length === 2);
+      await page.keyboard.press("Escape");
+      await page.locator(".fd-roster-list").waitFor({ state: "detached" });
+
+      // The Command Palette opens the deck already filtered to Agent Hall.
+      await page.locator(".cmd-topbar-btn").click();
+      await page.locator(".cmd-palette-input").fill("agent hall");
+      await page.locator(".cmd-palette-list button").first().getByText("Open Agent Hall").waitFor();
+      await page.locator(".cmd-palette-input").press("Enter");
+      const hallTab = filterStrip.getByRole("tab", { name: /^AGENT HALL \(2\)$/, selected: true });
+      await hallTab.waitFor();
+      assert.equal(await page.locator(".fd-unit-card").count(), 2);
+      assert.equal(await page.getByLabel("Filter units").inputValue(), "");
+      if (process.env.STUDIO_SHOTS) await page.screenshot({ path: `${process.env.STUDIO_SHOTS}/agent-hall.png` });
+      await page.keyboard.press("Escape");
+
+      // The Automation tab links to the same place.
+      await page.goto(new URL("/?view=automation&tab=agents", page.url()).href);
+      await page.getByRole("button", { name: "Open in Forge Deck" }).click();
+      await hallTab.waitFor();
     });
   }
 );

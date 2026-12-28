@@ -11,6 +11,7 @@ interface AgentHallPanelProps {
   refreshVersion?: number;
   onToast: (msg: string) => void;
   onFocusAgentHallOnMap?: () => void;
+  onOpenForgeDeck?: () => void;
 }
 
 interface ModelPresetOption {
@@ -149,6 +150,7 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
   refreshVersion = 0,
   onToast,
   onFocusAgentHallOnMap,
+  onOpenForgeDeck,
 }) => {
   const [profiles, setProfiles] = useState<AgentProfileSnapshot[]>([]);
   const [loading, setLoading] = useState(false);
@@ -771,6 +773,16 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
           </p>
         </div>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          {onOpenForgeDeck && (
+            <button
+              type="button"
+              className="btn"
+              onClick={onOpenForgeDeck}
+              title="Inspect Agent Hall personas, prompts, and privileges in Forge Deck"
+            >
+              Open in Forge Deck
+            </button>
+          )}
           {onFocusAgentHallOnMap && (
             <button type="button" className="btn" onClick={onFocusAgentHallOnMap}>
               Focus on Map

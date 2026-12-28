@@ -952,8 +952,8 @@ test(
           `[${label}] .timeline-step-count clipped outside .timeline-step-caption: count.right=${geom.countRect.right} caption.right=${geom.caption.right}`
         );
 
-        // Verify clicking Mats chip actually toggles mat visibility without obstruction
-        await page.locator(".project-mat-chip-main").first().click();
+        // Verify the Mats eye button actually toggles mat visibility without obstruction
+        await page.locator(".project-mat-eye-btn").first().click();
         await page.waitForFunction(() =>
           (document.querySelector(".project-mats-count")?.textContent ?? "").includes("7/8")
         );

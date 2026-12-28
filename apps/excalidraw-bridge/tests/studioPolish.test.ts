@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 
 import {
   deckEntityOriginBadge,
+  deckSearchAliases,
+  describeMachinePressure,
   formatCompactTokens,
   formatTokenLaneLabel,
   formatWorktreeCount,
@@ -14,6 +16,7 @@ import {
   paginateItems,
   parseInlineCodeSegments,
   reconcileDeckSelection,
+  resolveInboxProject,
   sortWorkItemsDefault,
   WORK_ITEMS_PAGE_SIZE,
 } from "../src/studioPolish.ts";
@@ -165,4 +168,41 @@ test("formatWorktreeCount and inboxActionDisplayLabel polish singular/plural and
     inboxActionDisplayLabel({ kind: "approve_work", label: "Acknowledge" }),
     "Acknowledge"
   );
+});
+
+test("describeMachinePressure names the metric behind the level", () => {
+  const machine = {
+    online: true,
+    pressure_level: "high",
+    cpu_usage_percent: 5,
+    mem_total_mib: 16384,
+    mem_used_percent: 40,
+    disk_total_gib: 500,
+    disk_available_percent: 15.5,
+    waiting_agents_count: 3,
+    availability_score: 5,
+  };
+  const high = describeMachinePressure(machine);
+  assert.equal(high.label, "High pressure · Disk 15.5% free");
+  assert.match(high.title, /CPU 5% · RAM 40% · Disk 15\.5% free/);
+  assert.match(high.title, /Availability score 5\/100.*3 waiting/);
+  assert.equal(
+    describeMachinePressure({ ...machine, cpu_usage_percent: 95, pressure_level: "critical" }).label,
+    "Critical pressure · CPU 95%"
+  );
+  // Missing telemetry is left out rather than reported as 0%.
+  const bare = { ...machine, cpu_usage_percent: null, mem_total_mib: 0, disk_total_gib: 0 };
+  assert.equal(describeMachinePressure({ ...bare, pressure_level: "healthy" }).label, "Healthy");
+  assert.equal(describeMachinePressure({ ...machine, online: false }).label, "Offline");
+});
+
+test("resolveInboxProject trusts the URL until the inbox loads, then drops unknown ids", () => {
+  assert.equal(resolveInboxProject("ghost", [], false), "ghost");
+  assert.equal(resolveInboxProject("ghost", ["atlas"], true), "all");
+  assert.equal(resolveInboxProject("atlas", ["atlas"], true), "atlas");
+});
+
+test("deckSearchAliases makes only Agent Hall personas findable by hall name", () => {
+  assert.equal(deckSearchAliases({ category: "custom", entity_id: "x" }), "agent hall");
+  assert.equal(deckSearchAliases({ category: "builder", entity_id: "builder:x" }), "");
 });

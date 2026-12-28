@@ -261,6 +261,80 @@ export function deckEntityOriginBadge(entity: DeckRosterEntityLike): string | nu
   return null;
 }
 
+/** Roster search text for a unit, so typing "agent hall" finds every Agent Hall persona. */
+export function deckSearchAliases(entity: DeckRosterEntityLike): string {
+  return matchesDeckRosterFilter(entity, "agent_hall") ? "agent hall" : "";
+}
+
+/**
+ * The project the Inbox is actually scoped to. A requested id is trusted while the inbox is still
+ * loading; after that an id no project option knows falls back to `"all"`.
+ */
+export function resolveInboxProject(
+  requested: string,
+  knownIds: readonly string[],
+  inboxLoaded: boolean
+): string {
+  return !inboxLoaded || knownIds.includes(requested) ? requested : "all";
+}
+
+export interface MachinePressureInput {
+  online: boolean;
+  pressure_level: string;
+  cpu_usage_percent?: number | null;
+  mem_total_mib: number;
+  mem_used_percent?: number | null;
+  disk_total_gib: number;
+  disk_used_percent?: number | null;
+  disk_available_percent?: number | null;
+  waiting_agents_count: number;
+  availability_score: number;
+}
+
+/**
+ * Labels a machine's pressure badge with the metric behind it. The daemon sets the level from the
+ * busiest of CPU, RAM, and disk, so that metric is named instead of a bare percentage.
+ */
+export function describeMachinePressure(m: MachinePressureInput): { label: string; title: string } {
+  if (!m.online || m.pressure_level === "offline") {
+    return { label: "Offline", title: "This machine is offline, so its pressure is unknown." };
+  }
+  const known = (v?: number | null): v is number => typeof v === "number" && Number.isFinite(v);
+  const metrics: Array<{ load: number; text: string }> = [];
+  if (known(m.cpu_usage_percent)) {
+    metrics.push({ load: m.cpu_usage_percent, text: `CPU ${Math.round(m.cpu_usage_percent)}%` });
+  }
+  if (m.mem_total_mib > 0 && known(m.mem_used_percent)) {
+    metrics.push({ load: m.mem_used_percent, text: `RAM ${Math.round(m.mem_used_percent)}%` });
+  }
+  if (m.disk_total_gib > 0) {
+    const free = known(m.disk_available_percent)
+      ? m.disk_available_percent
+      : known(m.disk_used_percent)
+        ? 100 - m.disk_used_percent
+        : null;
+    if (free !== null) metrics.push({ load: 100 - free, text: `Disk ${free.toFixed(1)}% free` });
+  }
+  const level = m.pressure_level.charAt(0).toUpperCase() + m.pressure_level.slice(1);
+  const status = m.pressure_level === "healthy" ? level : `${level} pressure`;
+  const driver = metrics.reduce<(typeof metrics)[number] | null>(
+    (top, metric) => (top && top.load >= metric.load ? top : metric),
+    null
+  );
+  return {
+    label: driver ? `${status} · ${driver.text}` : status,
+    title: [
+      driver
+        ? `${status}, set by the busiest of CPU, RAM, and disk: ${driver.text}`
+        : `${status}. No CPU, RAM, or disk readings yet.`,
+      metrics.map((metric) => metric.text).join(" · "),
+      `Availability score ${m.availability_score}/100, which also counts running agents and ${m.waiting_agents_count} waiting`,
+    ]
+      .filter(Boolean)
+      .join("\n"),
+  };
+}
+
 /** Formats singular/plural worktree counts cleanly (`1 worktree` vs `3 worktrees`). */
 export function formatWorktreeCount(count: number): string {
   return `${count} ${count === 1 ? "worktree" : "worktrees"}`;

@@ -339,11 +339,6 @@ body,
   border-style: dashed;
   border-color: #cbd5e1;
   background: rgba(248, 250, 252, 0.65);
-  opacity: 0.62;
-}
-
-.project-mat-chip.hidden-mat:hover {
-  opacity: 0.92;
 }
 
 .project-mat-chip-main {
@@ -353,15 +348,22 @@ body,
   border: none;
   background: transparent;
   padding: 3px 6px;
-  cursor: pointer;
   color: #1e293b;
   font-size: 11px;
   font-weight: 600;
   line-height: 1.2;
 }
 
-.project-mat-chip-main:hover {
+button.project-mat-chip-main {
+  cursor: pointer;
+}
+
+button.project-mat-chip-main:hover {
   background: rgba(15, 23, 42, 0.04);
+}
+
+button.project-mat-chip-main:hover .project-mat-name {
+  text-decoration: underline;
 }
 
 .project-mat-chip.hidden-mat .project-mat-name {
@@ -385,6 +387,27 @@ body,
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 10px;
   color: #64748b;
+}
+
+.project-mat-eye-btn {
+  display: inline-flex;
+  align-items: center;
+  align-self: stretch;
+  border: none;
+  border-left: 1px solid #e2e8f0;
+  background: transparent;
+  padding: 3px 5px;
+  cursor: pointer;
+  color: #334155;
+}
+
+.project-mat-eye-btn[aria-pressed="false"] {
+  color: #64748b;
+}
+
+.project-mat-eye-btn:hover {
+  background: #e2e8f0;
+  color: #0f172a;
 }
 
 .project-mat-solo-btn {
@@ -7645,12 +7668,15 @@ label.field-label {
   margin-left: auto;
 }
 
-.wb-inbox-search-input {
+/* These outrank the shared `.wb-input`/`.wb-select` flex sizing, which lets fields shrink to nothing. */
+.wb-input.wb-inbox-search-input {
+  flex: 0 1 auto;
   width: 210px;
   min-width: 150px;
 }
 
-.wb-inbox-project-select {
+.wb-select.wb-inbox-project-select {
+  flex: 0 0 auto;
   width: auto;
   max-width: 190px;
 }
@@ -10894,6 +10920,18 @@ textarea:focus-visible,
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+.fd-roster-heading h3 {
+  margin: 0;
+  color: #ecfff8;
+  font-size: 13px;
+}
+
+.fd-roster-heading p {
+  margin: 2px 0 4px;
+  color: #93bcb4;
+  font-size: 11.5px;
 }
 
 .fd-unit-card {

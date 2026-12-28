@@ -78,7 +78,7 @@ import {
 import { formatCompactTokens, formatTokenLaneLabel } from "./studioPolish";
 import { ClusterCapacityView } from "./ClusterCapacityView";
 import { ContextTransparencyView, type ContextViewMode } from "./ContextTransparencyView";
-import { AgentCockpitModal, type CockpitTab } from "./AgentCockpitModal";
+import { AgentCockpitModal, type CockpitTab, type RosterFilter } from "./AgentCockpitModal";
 import { TimeTravelView } from "./TimeTravelView";
 import { EventArchivesModal } from "./EventArchivesModal";
 import { FloatingWindow } from "./FloatingWindow";
@@ -2006,6 +2006,8 @@ export default function App() {
   const [inboxLoading, setInboxLoading] = useState(false);
   const [inboxFilter, setInboxFilter] = useState<InboxFilter>(initialUrlParams.inboxFilter);
   const [inboxLayout, setInboxLayout] = useState<InboxLayout>(initialUrlParams.inboxLayout);
+  const [inboxProject, setInboxProject] = useState(initialUrlParams.inboxProject);
+  const [inboxQuery, setInboxQuery] = useState(initialUrlParams.inboxQuery);
   const [chatReplyTarget, setChatReplyTarget] = useState<ReplyContextDto | null>(null);
   const [highlightedChatMsgId, setHighlightedChatMsgId] = useState<string | null>(null);
   const chatHighlightTimerRef = useRef<number | null>(null);
@@ -2215,17 +2217,28 @@ export default function App() {
     entityId: string | null;
     tab: CockpitTab;
     forgeMode: boolean;
+    rosterFilter: RosterFilter;
   }>({
     open: false,
     entityId: null,
     tab: "loadout",
     forgeMode: false,
+    rosterFilter: "all",
   });
   const openAgentCockpit = useCallback(
-    (entityId: string | null = null, tab: CockpitTab = "loadout", forgeMode = false) => {
-      setAgentCockpit({ open: true, entityId, tab, forgeMode });
+    (
+      entityId: string | null = null,
+      tab: CockpitTab = "loadout",
+      forgeMode = false,
+      rosterFilter: RosterFilter = "all"
+    ) => {
+      setAgentCockpit({ open: true, entityId, tab, forgeMode, rosterFilter });
     },
     []
+  );
+  const openAgentHallDeck = useCallback(
+    () => openAgentCockpit(null, "loadout", false, "agent_hall"),
+    [openAgentCockpit]
   );
   const [doctorModalOpen, setDoctorModalOpen] = useState(false);
   const [doctorReport, setDoctorReport] = useState<ClusterDoctorReport | null>(null);
@@ -2803,6 +2816,8 @@ export default function App() {
         workSelection: selectedWorkItem,
         inboxFilter,
         inboxLayout,
+        inboxProject,
+        inboxQuery,
       });
       const openedByStudio = replaceHistoryForViewRef.current === activeView;
       if (openedByStudio) replaceHistoryForViewRef.current = null;
@@ -2824,6 +2839,8 @@ export default function App() {
     selectedWorkItem,
     inboxFilter,
     inboxLayout,
+    inboxProject,
+    inboxQuery,
   ]);
 
   useEffect(() => {
@@ -2845,6 +2862,8 @@ export default function App() {
       if (view === "inbox") {
         setInboxFilter(next.inboxFilter);
         setInboxLayout(next.inboxLayout);
+        setInboxProject(next.inboxProject);
+        setInboxQuery(next.inboxQuery);
         void refreshExecutionInbox();
       }
       if (view === "resources") void refreshCapacityReport(false);
@@ -5610,6 +5629,25 @@ export default function App() {
     void loadClusterDoctor();
   }, [loadClusterDoctor]);
 
+  /** Opens a project's Builders card in the Execution Dock. */
+  const inspectProject = useCallback(
+    (projectId: string) => {
+      setPiSelectedProject(projectId);
+      setRevealBuilderProjectId(projectId);
+      setActiveView("factory");
+      if (detachedPanels.builder.open) focusFloatingPanel("builder");
+      setStudioOpen(true);
+      setTab("builder");
+      setBuilderRefreshNonce((n) => n + 1);
+    },
+    [detachedPanels.builder.open, focusFloatingPanel]
+  );
+
+  const inboxProjects = useMemo(
+    () => globalContext.projects.map(({ project }) => ({ id: project.id, name: project.name })),
+    [globalContext.projects]
+  );
+
   const commandPaletteItems = useMemo<CommandPaletteItem[]>(() => {
     const openStudioTab = (
       targetTab: StudioTab | "contexts" | "schedules" | "goals" | "recordings"
@@ -5648,8 +5686,17 @@ export default function App() {
         label: "Agent Game Menu (Forge Deck)",
         subtitle: "Inspect unit loadout, live context, hot-configurable prompts, privileges & Switchboard",
         badge: "DECK",
-        keywords: ["agent", "game menu", "cockpit", "prompts", "context", "privileges", "router"],
+        keywords: ["agent", "game menu", "cockpit", "prompts", "context", "privileges", "router", "agent hall"],
         onSelect: () => openAgentCockpit(null, "loadout", false),
+      },
+      {
+        id: "nav:agent-hall",
+        group: "Navigation",
+        label: "Open Agent Hall",
+        subtitle: "Shared built-in and custom personas (Human Triers, producers, specialists) in Forge Deck",
+        badge: "HALL",
+        keywords: ["agent hall", "hall", "forge deck", "personas", "profiles", "specialist", "human trier"],
+        onSelect: openAgentHallDeck,
       },
       {
         id: "nav:efficiency-architect",
@@ -5800,15 +5847,7 @@ export default function App() {
           ...(project.aliases ?? []),
           project.summary ?? "",
         ],
-        onSelect: () => {
-          setPiSelectedProject(project.id);
-          setRevealBuilderProjectId(project.id);
-          setActiveView("factory");
-          if (detachedPanels.builder.open) focusFloatingPanel("builder");
-          setStudioOpen(true);
-          setTab("builder");
-          setBuilderRefreshNonce((n) => n + 1);
-        },
+        onSelect: () => inspectProject(project.id),
       };
     });
 
@@ -6072,6 +6111,8 @@ export default function App() {
     loadQuotasAndResources,
     openClusterDoctor,
     openProductSpec,
+    inspectProject,
+    openAgentHallDeck,
     handleCreateNewChat,
     toggleGrid,
     toggleFsTree,
@@ -6865,7 +6906,7 @@ export default function App() {
                 type="button"
                 className={`pill-btn fd-topbar-deck-btn ${agentCockpit.open ? "active" : ""}`}
                 onClick={() => openAgentCockpit(null, "loadout", false)}
-                title="Open Forge Deck Agent Game Menu (Inspect Context, Hot-Edit Prompts, Inter-Agent Router, Efficiency Architect & Forge Entities)"
+                title="Open Forge Deck Agent Game Menu (Inspect Context, Hot-Edit Prompts, Inter-Agent Router, Agent Hall, Efficiency Architect & Forge Entities)"
               >
                 ⚡ Agent Deck
               </button>
@@ -7133,7 +7174,7 @@ export default function App() {
               type="button"
               className={`pill-btn fd-topbar-deck-btn ${agentCockpit.open ? "active" : ""}`}
               onClick={() => openAgentCockpit(null, "loadout", false)}
-              title="Open Forge Deck Agent Game Menu (Inspect Context, Hot-Edit Prompts, Inter-Agent Router, Efficiency Architect & Forge Entities)"
+              title="Open Forge Deck Agent Game Menu (Inspect Context, Hot-Edit Prompts, Inter-Agent Router, Agent Hall, Efficiency Architect & Forge Entities)"
             >
               ⚡ Agent Deck
             </button>
@@ -7414,9 +7455,9 @@ export default function App() {
                 }
               }}
               onOpenAgentCockpit={(nodeId) => {
-                if (!showcaseMode) {
-                  openAgentCockpit(nodeId, "loadout", false);
-                }
+                if (showcaseMode) return;
+                if (nodeId === "agent_hall") openAgentHallDeck();
+                else openAgentCockpit(nodeId, "loadout", false);
               }}
               onOpenIntervention={(nodeId, inspect) => {
                 if (!showcaseMode) {
@@ -7450,6 +7491,7 @@ export default function App() {
               onToggleProjectHidden={toggleProjectHidden}
               onFocusOnlyProject={focusOnlyProject}
               onShowAllProjects={showAllProjects}
+              onInspectProject={showcaseMode || liveIsoMode ? undefined : inspectProject}
             />
           )}
 
@@ -8114,6 +8156,11 @@ export default function App() {
                 onFilterChange={setInboxFilter}
                 viewMode={inboxLayout}
                 onViewModeChange={setInboxLayout}
+                projects={inboxProjects}
+                projectFilter={inboxProject}
+                onProjectFilterChange={setInboxProject}
+                searchQuery={inboxQuery}
+                onSearchQueryChange={setInboxQuery}
               />
             )}
 
@@ -8222,6 +8269,7 @@ export default function App() {
                       projects={globalContext.projects}
                       refreshVersion={schedulesRefreshNonce}
                       onFocusAgentHallOnMap={() => focusIsoFromAnywhere("agent_hall")}
+                      onOpenForgeDeck={openAgentHallDeck}
                       onToast={showToast}
                     />
                   ) : (
@@ -11699,6 +11747,7 @@ export default function App() {
         initialEntityId={agentCockpit.entityId}
         initialTab={agentCockpit.tab}
         initialForgeMode={agentCockpit.forgeMode}
+        initialRosterFilter={agentCockpit.rosterFilter}
         projectIds={globalContext.projects.map((p) => p.project.id)}
         onClose={() => setAgentCockpit((cur) => ({ ...cur, open: false }))}
       />

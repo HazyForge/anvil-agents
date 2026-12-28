@@ -344,7 +344,27 @@ interface IsoViewportProps {
   onToggleProjectHidden?: (projectId: string) => void;
   onFocusOnlyProject?: (projectId: string, nodeId?: string) => void;
   onShowAllProjects?: () => void;
+  /** Opens a project in the Execution Dock; omitted where there is no dock (Live Iso, showcase). */
+  onInspectProject?: (projectId: string) => void;
 }
+
+const EyeIcon: React.FC<{ off: boolean }> = ({ off }) => (
+  <svg
+    width="13"
+    height="13"
+    viewBox="0 0 16 16"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.5"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <path d="M1.5 8S4 3.5 8 3.5 14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8Z" />
+    <circle cx="8" cy="8" r="2" />
+    {off && <path d="M2.5 13.5 13.5 2.5" />}
+  </svg>
+);
 
 function findSceneNode(nodes: DraggableNodeInfo[], nodeId: string): DraggableNodeInfo | undefined {
   return nodes.find(
@@ -422,6 +442,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
       onToggleProjectHidden,
       onFocusOnlyProject,
       onShowAllProjects,
+      onInspectProject,
     },
     ref
   ) {
@@ -3938,40 +3959,51 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
                     <div className="project-mats-chips">
                       {allProjs.map((proj) => {
                         const isSolo = soloProjectId === proj.id;
+                        const chipLabel = (
+                          <>
+                            <span
+                              className={`project-mat-dot ${proj.active && !proj.hidden ? "active" : ""}`}
+                              style={{
+                                background: proj.hidden ? "transparent" : proj.accent,
+                                borderColor: proj.accent,
+                              }}
+                            />
+                            <span className="project-mat-name">{proj.name}</span>
+                            {proj.queued_count > 0 && (
+                              <span className="project-mat-q">+{proj.queued_count}</span>
+                            )}
+                          </>
+                        );
                         return (
                           <div
                             key={proj.id}
                             className={`project-mat-chip ${proj.hidden ? "hidden-mat" : "visible-mat"} ${isSolo ? "solo-mat" : ""}`}
                           >
-                            <button
-                              type="button"
-                              className="project-mat-chip-main"
-                              onClick={() => onToggleProjectHidden?.(proj.id)}
-                              onDoubleClick={() => {
-                                if (isSolo) {
-                                  onShowAllProjects?.();
-                                } else {
-                                  onFocusOnlyProject?.(proj.id, proj.node_id);
-                                }
-                              }}
-                              title={
-                                proj.hidden
-                                  ? `Show "${proj.name}" mat visually (double-click to solo)`
-                                  : `Hide "${proj.name}" mat visually (double-click to focus only this mat)`
-                              }
-                            >
-                              <span
-                                className={`project-mat-dot ${proj.active && !proj.hidden ? "active" : ""}`}
-                                style={{
-                                  background: proj.hidden ? "transparent" : proj.accent,
-                                  borderColor: proj.accent,
-                                }}
-                              />
-                              <span className="project-mat-name">{proj.name}</span>
-                              {proj.queued_count > 0 && (
-                                <span className="project-mat-q">+{proj.queued_count}</span>
-                              )}
-                            </button>
+                            {onInspectProject ? (
+                              <button
+                                type="button"
+                                className="project-mat-chip-main"
+                                onClick={() => onInspectProject(proj.id)}
+                                aria-label={`Inspect ${proj.name}`}
+                                title={`Inspect ${proj.name} in the Execution Dock`}
+                              >
+                                {chipLabel}
+                              </button>
+                            ) : (
+                              <span className="project-mat-chip-main">{chipLabel}</span>
+                            )}
+                            {onToggleProjectHidden && (
+                              <button
+                                type="button"
+                                className="project-mat-eye-btn"
+                                onClick={() => onToggleProjectHidden(proj.id)}
+                                aria-pressed={!proj.hidden}
+                                aria-label={`Show ${proj.name} mat on Factory`}
+                                title={`${proj.hidden ? "Show" : "Hide"} ${proj.name} mat on Factory`}
+                              >
+                                <EyeIcon off={proj.hidden} />
+                              </button>
+                            )}
                             {onFocusOnlyProject && (
                               <button
                                 type="button"

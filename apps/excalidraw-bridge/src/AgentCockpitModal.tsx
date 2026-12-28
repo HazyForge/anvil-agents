@@ -3,6 +3,7 @@ import { bridgeApi } from "./client";
 import { InlineCodeText } from "./InlineCodeText";
 import {
   deckEntityOriginBadge,
+  deckSearchAliases,
   formatCompactTokens,
   matchesDeckRosterFilter,
   reconcileDeckSelection,
@@ -31,6 +32,8 @@ export interface AgentCockpitModalProps {
   initialEntityId?: string | null;
   initialTab?: CockpitTab;
   initialForgeMode?: boolean;
+  /** Roster category to open on; every open starts from this (default: all units). */
+  initialRosterFilter?: RosterFilter;
   projectIds: string[];
   onClose: () => void;
   onDirectoryChanged?: () => void;
@@ -38,7 +41,7 @@ export interface AgentCockpitModalProps {
 
 export type CockpitTab = "loadout" | "context" | "prompts" | "comms" | "telemetry";
 
-type RosterFilter =
+export type RosterFilter =
   | "all"
   | "efficiency_architect"
   | "control_plane"
@@ -200,6 +203,7 @@ export const AgentCockpitModal: React.FC<AgentCockpitModalProps> = ({
   initialEntityId,
   initialTab,
   initialForgeMode,
+  initialRosterFilter = "all",
   projectIds,
   onClose,
   onDirectoryChanged,
@@ -336,9 +340,11 @@ export const AgentCockpitModal: React.FC<AgentCockpitModalProps> = ({
     if (!open) return;
     setBanner(null);
     setForgeMode(Boolean(initialForgeMode));
+    setRosterFilter(initialRosterFilter);
+    setRosterSearch("");
     if (initialTab) setActiveTab(initialTab);
     void refreshCore(initialEntityId);
-  }, [open, initialEntityId, initialTab, initialForgeMode, refreshCore]);
+  }, [open, initialEntityId, initialTab, initialForgeMode, initialRosterFilter, refreshCore]);
 
   useEffect(() => {
     if (!open) return;
@@ -474,6 +480,7 @@ export const AgentCockpitModal: React.FC<AgentCockpitModalProps> = ({
         e.display_name.toLowerCase().includes(q) ||
         e.role_id.toLowerCase().includes(q) ||
         (e.effective_model ?? "").toLowerCase().includes(q) ||
+        deckSearchAliases(e).includes(q) ||
         e.capabilities.some((c) => c.toLowerCase().includes(q))
       );
     });
@@ -1003,7 +1010,7 @@ export const AgentCockpitModal: React.FC<AgentCockpitModalProps> = ({
                     ["control_plane", "CTRL"],
                     ["project_manager", "PM"],
                     ["builder", "BLD"],
-                    ["agent_hall", "HALL"],
+                    ["agent_hall", "AGENT HALL"],
                     ["custom", "CUST"],
                   ] as Array<[RosterFilter, string]>
                 ).map(([key, label]) => (
@@ -1013,6 +1020,13 @@ export const AgentCockpitModal: React.FC<AgentCockpitModalProps> = ({
                     role="tab"
                     aria-selected={rosterFilter === key}
                     className={`fd-filter-chip ${rosterFilter === key ? "active" : ""}`}
+                    title={
+                      key === "agent_hall"
+                        ? "Agent Hall: every shared persona, built-in and custom"
+                        : key === "custom"
+                          ? "Custom Agent Hall personas only"
+                          : undefined
+                    }
                     onClick={() => setRosterFilter(key)}
                   >
                     {label} ({filterCounts[key]})
@@ -1022,6 +1036,12 @@ export const AgentCockpitModal: React.FC<AgentCockpitModalProps> = ({
             </div>
 
             <div className="fd-roster-list">
+              {rosterFilter === "agent_hall" && (
+                <div className="fd-roster-heading">
+                  <h3>Agent Hall</h3>
+                  <p>Shared personas any project can use, built-in and custom.</p>
+                </div>
+              )}
               {loadingDir && !directory ? (
                 <div className="fd-empty-note">SCANNING DAEMON DIRECTORY…</div>
               ) : filteredEntities.length === 0 ? (

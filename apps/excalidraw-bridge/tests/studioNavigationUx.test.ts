@@ -176,6 +176,103 @@ test("Inbox category and layout survive reload and Back", { skip }, async () => 
   });
 });
 
+test("Inbox project and search survive reload and Back, and clear from the URL", { skip }, async () => {
+  const snapshot = baseSnapshot(PROJECT_EVENTS, PROJECTS);
+  await withStudio({ path: "/?view=inbox&layout=cards", api, snapshot }, async (page) => {
+    const project = page.getByLabel("Filter inbox by project");
+    const query = page.getByLabel("Search inbox");
+    await page.locator(".wb-inbox-card").nth(1).waitFor();
+    await project.selectOption("proj-1");
+    await query.fill("card short");
+    const deep = "?view=inbox&layout=cards&project=proj-1&q=card+short";
+    await waitSearch(page, deep);
+
+    const assertScoped = async () => {
+      await page.waitForFunction(() => document.querySelectorAll(".wb-inbox-card").length === 1);
+      assert.equal(await project.inputValue(), "proj-1");
+      assert.equal(await query.inputValue(), "card short");
+    };
+    await page.reload();
+    await assertScoped();
+    await waitSearch(page, deep);
+    await viewTab(page, "Work").click();
+    await waitSearch(page, "?view=work");
+    await page.goBack();
+    await waitSearch(page, deep);
+    await assertScoped();
+
+    await page.getByRole("button", { name: "Clear", exact: true }).click();
+    await waitSearch(page, "?view=inbox&layout=cards");
+
+    // A known project with no cards stays selected; an unknown one falls back to all projects.
+    const origin = new URL(page.url()).origin;
+    await page.goto(`${origin}/?view=inbox&layout=cards&project=proj-2`);
+    await page.getByRole("heading", { name: "No matching inbox items" }).waitFor();
+    await page.waitForFunction(
+      () => document.querySelector<HTMLSelectElement>(".wb-inbox-project-select")?.selectedOptions[0]?.text === "Project Number 2"
+    );
+    await page.goto(`${origin}/?view=inbox&layout=cards&project=ghost`);
+    await waitSearch(page, "?view=inbox&layout=cards");
+    await page.locator(".wb-inbox-card").nth(1).waitFor();
+    assert.equal(await project.inputValue(), "all");
+  });
+});
+
+for (const width of [1131, 1440, 420]) {
+  test(`Inbox search placeholder fits its field at ${width}px`, { skip }, async () => {
+    await withStudio({ path: "/?view=inbox", viewport: { width, height: 774 }, api }, async (page) => {
+      const input = page.getByLabel("Search inbox");
+      await input.waitFor();
+      for (const tab of ["Swift Triage", "All Cards"]) {
+        await page.getByRole("tab", { name: tab }).click();
+        const fit = await input.evaluate((el: HTMLInputElement) => {
+          const css = getComputedStyle(el);
+          const ctx = document.createElement("canvas").getContext("2d")!;
+          ctx.font = css.font;
+          return {
+            text: ctx.measureText(el.placeholder).width,
+            room: el.clientWidth - parseFloat(css.paddingLeft) - parseFloat(css.paddingRight),
+          };
+        });
+        assert.ok(fit.text > 0 && fit.text < fit.room, JSON.stringify(fit));
+        const select = (await page.getByLabel("Filter inbox by project").boundingBox())!;
+        assert.ok(select.width > 90, `project filter squeezed to ${select.width}px`);
+        const field = (await input.boundingBox())!;
+        assert.ok(select.x > field.x + field.width, "search and project filter share a row");
+      }
+      await shot(page, `inbox-search-${width}`);
+    });
+  });
+}
+
+test("Factory mat chips: the name inspects, the eye toggles visibility", { skip }, async () => {
+  await withStudio(
+    { path: "/", layout: { dockOpen: false }, snapshot: baseSnapshot(PROJECT_EVENTS, PROJECTS) },
+    async (page) => {
+      const count = page.locator(".project-mats-count");
+      await count.getByText("8/8").waitFor();
+      const eye = page.getByRole("button", { name: "Show Project Number 2 mat on Factory" });
+      assert.equal(await eye.getAttribute("aria-pressed"), "true");
+      assert.equal(await eye.getAttribute("title"), "Hide Project Number 2 mat on Factory");
+      await eye.click();
+      await count.getByText("7/8").waitFor();
+      assert.equal(await eye.getAttribute("aria-pressed"), "false");
+      assert.equal(await eye.getAttribute("title"), "Show Project Number 2 mat on Factory");
+      await shot(page, "mats-hidden");
+      await eye.click();
+      await count.getByText("8/8").waitFor();
+
+      await page
+        .locator(".project-mats-bar")
+        .getByRole("button", { name: "Inspect Project Number 2", exact: true })
+        .click();
+      await page.locator('[data-builder-project="proj-2"]').waitFor();
+      assert.equal(await count.textContent(), "8/8");
+      await shot(page, "mats-inspect");
+    }
+  );
+});
+
 test("Inbox question cards: readable proposal, honest details toggle, empty-answer guard", { skip }, async () => {
   const sent: Record<string, unknown>[] = [];
   const recording: ApiHandler = (method, pathname, body) => {
@@ -337,6 +434,7 @@ test("Inspect <Project> reveals its Builders card, and dock tabs never clip", { 
       for (const target of ["Project Number 8", "Project Number 1"]) {
         await page.locator(".cmd-topbar-btn").click();
         await page.locator(".cmd-palette-input").fill(`Inspect ${target}`);
+        await page.locator(".cmd-palette-list button").first().getByText(`Inspect ${target}`).waitFor();
         await page.locator(".cmd-palette-input").press("Enter");
         const card = page.locator(`[data-builder-project="proj-${target.at(-1)}"]`);
         await card.waitFor();

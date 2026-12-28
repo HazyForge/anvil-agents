@@ -27,6 +27,9 @@ export interface StudioNavState {
   workSelection: WorkSelection | null;
   inboxFilter: InboxFilter;
   inboxLayout: InboxLayout;
+  /** Project id the Inbox is scoped to, or `"all"`. */
+  inboxProject: string;
+  inboxQuery: string;
 }
 
 /** What a URL says about navigation. `null` means the URL leaves that choice to saved state. */
@@ -37,6 +40,9 @@ export interface StudioUrlState {
   workSelection: WorkSelection | null;
   inboxFilter: InboxFilter;
   inboxLayout: InboxLayout;
+  /** Project id the Inbox is scoped to, or `"all"`. */
+  inboxProject: string;
+  inboxQuery: string;
 }
 
 const VIEWS: readonly StudioWorkspaceView[] = [
@@ -78,13 +84,17 @@ export function parseStudioUrl(search: string): StudioUrlState {
   const project = sp.get("project");
   const work = sp.get("work");
   const layout = sp.get("layout");
+  const view = oneOf(sp.get("view"), VIEWS) ?? (automationSubTab ? "automation" : null);
   return {
-    view: oneOf(sp.get("view"), VIEWS) ?? (automationSubTab ? "automation" : null),
+    view,
     automationSubTab,
     contextMode: oneOf(tab, CONTEXT_MODES) ?? "transparency",
     workSelection: project && work ? { projectId: project, workItemId: work } : null,
     inboxFilter: oneOf(sp.get("category"), INBOX_CATEGORIES) ?? "all",
     inboxLayout: layout === "cards" || layout === "grid" ? "grid" : "triage",
+    // `project` also scopes the Work view, so it only means an Inbox filter on Inbox URLs.
+    inboxProject: (view === "inbox" && project?.trim()) || "all",
+    inboxQuery: (view === "inbox" && sp.get("q")?.trim()) || "",
   };
 }
 
@@ -94,7 +104,7 @@ export type HistoryWrite = { kind: "push" | "replace"; url: string } | null;
  * Decides how `state` reaches the address bar from `currentHref`:
  * - nothing when the URL already matches (including right after `popstate` restored it),
  * - `push` when the operator moved to another view or sub-tab,
- * - `replace` for refinements inside one view (Inbox filters, selected work item) and for filling
+ * - `replace` for refinements inside one view (Inbox filters and search, selected work item) and for filling
  *   in a URL that did not name a view yet.
  */
 export function planHistoryWrite(currentHref: string, state: StudioNavState): HistoryWrite {
@@ -105,9 +115,17 @@ export function planHistoryWrite(currentHref: string, state: StudioNavState): Hi
   const params = url.searchParams;
   params.delete("category");
   params.delete("layout");
+  params.delete("q");
+  if (from.view !== state.activeView || state.activeView === "inbox") {
+    params.delete("project");
+    params.delete("work");
+  }
   if (state.activeView === "inbox") {
     if (state.inboxFilter !== "all") params.set("category", state.inboxFilter);
     if (state.inboxLayout === "grid") params.set("layout", "cards");
+    if (state.inboxProject !== "all") params.set("project", state.inboxProject);
+    const query = state.inboxQuery.trim();
+    if (query) params.set("q", query);
   } else if (state.activeView === "work" && state.workSelection) {
     params.set("project", state.workSelection.projectId);
     params.set("work", state.workSelection.workItemId);

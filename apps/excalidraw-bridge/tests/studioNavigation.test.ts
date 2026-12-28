@@ -21,6 +21,8 @@ const nav = (patch: Partial<StudioNavState> = {}): StudioNavState => ({
   workSelection: null,
   inboxFilter: "all",
   inboxLayout: "triage",
+  inboxProject: "all",
+  inboxQuery: "",
   ...patch,
 });
 const plan = (search: string, state: StudioNavState) => {
@@ -68,6 +70,26 @@ test("leaving a view drops its parameters and keeps unrelated ones", () => {
     kind: "push",
     search: "?view=factory&recording=r1",
   });
+});
+
+test("Inbox project and search round-trip through the URL without leaking into other views", () => {
+  const scoped = nav({ activeView: "inbox", inboxProject: "atlas", inboxQuery: " disk & ram " });
+  const write = plan("?view=inbox", scoped);
+  assert.deepEqual(write, { kind: "replace", search: "?view=inbox&project=atlas&q=disk+%26+ram" });
+  const parsed = parseStudioUrl(write!.search);
+  assert.deepEqual([parsed.inboxProject, parsed.inboxQuery], ["atlas", "disk & ram"]);
+  assert.equal(plan(write!.search, scoped), null);
+
+  assert.deepEqual(plan(write!.search, nav({ activeView: "inbox" })), {
+    kind: "replace",
+    search: "?view=inbox",
+  });
+  assert.deepEqual(plan(write!.search, { ...scoped, activeView: "work" }), {
+    kind: "push",
+    search: "?view=work",
+  });
+  const work = parseStudioUrl("?view=work&project=atlas&work=wi-1&q=x");
+  assert.deepEqual([work.inboxProject, work.inboxQuery], ["all", ""]);
 });
 
 test("parseStudioUrl restores Inbox state and ignores unknown values", () => {

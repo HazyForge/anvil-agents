@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 5177",
     "build": "tsc --noEmit && vite build",
+    "test": "node --test --test-concurrency=1 tests/*.test.ts",
     "preview": "vite preview --host 127.0.0.1 --port 5177",
     "record:showcase": "node scripts/record-showcase.mjs",
     "build:wasm": "wasm-pack build ../../crates/anvil-iso --target web --no-opt --out-dir ../../apps/excalidraw-bridge/src/wasm-pkg -- --no-default-features --features wasm"
