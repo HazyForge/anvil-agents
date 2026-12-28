@@ -4411,7 +4411,7 @@ impl AnvilRuntime {
 
         // 6. Decisions requiring approval (Goal Director PendingVeto / AwaitingApproval)
         //    + Layer 1 deterministic folding for repeated failed dispatches sharing the same `goal_id`.
-        let dispatches = self.list_goal_dispatches(50).unwrap_or_default();
+        let dispatches = self.studio_goal_dispatches().await;
         let mut failed_goals_by_id: std::collections::BTreeMap<String, Vec<anvil_protocol::GoalDispatchDto>> =
             std::collections::BTreeMap::new();
         for d in dispatches {
@@ -4909,7 +4909,7 @@ impl AnvilRuntime {
                         category: InboxCategory::FailedTask,
                         severity: InboxSeverity::High,
                         title: format!("Builder {} errored on {}", t.harness_kind, snap.project.name),
-                        summary: truncate_preview(&t.rolling_summary, 180),
+                        summary: t.rolling_summary.clone(),
                         detail: Some(format!("Model: {} · Node: {}", t.model, t.worker_id)),
                         project_id: Some(pid_str.clone()),
                         work_item_id: t.active_work_ids.first().map(|w| w.to_string()),
@@ -5146,10 +5146,7 @@ impl AnvilRuntime {
                         category: InboxCategory::FailedTask,
                         severity: InboxSeverity::High,
                         title: format!("Failed: {} ({})", wi.title, wi.id),
-                        summary: wi
-                            .result_summary
-                            .clone()
-                            .unwrap_or_else(|| "Work item failed".to_string()),
+                        summary: wi.failure_reason().unwrap_or("Work item failed").to_owned(),
                         detail: Some(format!("Project: {} · Agent: {}", snap.project.name, wi.agent_name)),
                         project_id: Some(pid_str.clone()),
                         work_item_id: Some(wi.id.to_string()),
@@ -5877,6 +5874,7 @@ impl AnvilRuntime {
             })
             .cloned();
 
+        let completion_summary = item.outcome_summary().map(str::to_owned);
         Ok(WorkItemDetailDto {
             project_id: project.id.to_string(),
             project_name: project.name,
@@ -5897,7 +5895,7 @@ impl AnvilRuntime {
             assigned_machine,
             assigned_thread_id: item.assigned_thread_id,
             progress_note: item.progress_note,
-            completion_summary: item.result_summary,
+            completion_summary,
             files_modified: item.files_modified,
             steering_history,
             lifecycle_history,
@@ -5956,7 +5954,7 @@ impl AnvilRuntime {
                     "files_modified_count": wi.files_modified.len(),
                     "dependencies_count": wi.depends_on.len(),
                     "reopen_count": wi.reopen_count,
-                    "completion_summary": wi.result_summary,
+                    "completion_summary": wi.outcome_summary(),
                     "progress_note": wi.progress_note,
                     "created_at": wi.created_at,
                     "updated_at": wi.updated_at,
@@ -9548,6 +9546,8 @@ fn extract_command_verification_evidence(
         };
         let summary = if resolved_output.trim().is_empty() {
             format!("Executed `{}` ({status})", truncate_preview(cmd, 120))
+        } else if exit_code != 0 {
+            crate::runtime::diagnostic_preview(&resolved_output)
         } else {
             truncate_preview(&resolved_output, 240)
         };
@@ -10644,6 +10644,24 @@ mod phase1_evidence_tests {
         assert_eq!(ev[0].kind, "test_output");
         assert_eq!(ev[0].status, "failed");
         assert_eq!(ev[0].exit_code, Some(101));
+    }
+
+    #[test]
+    fn failed_command_evidence_preserves_multiline_errors_and_marks_overflow() {
+        let cause = format!(
+            "cargo test failed\n{}\n原因: fixture missing",
+            "λ".repeat(500)
+        );
+        for output in [cause.clone(), "🧰".repeat(5000)] {
+            let call = mk_call("t1", "cargo test", &output, true);
+            let ev = extract_command_verification_evidence(&[call], "codex");
+            if output == cause {
+                assert_eq!(ev[0].summary, cause);
+            } else {
+                assert_eq!(ev[0].summary.chars().count(), 4096);
+                assert!(ev[0].summary.ends_with('…'));
+            }
+        }
     }
 
     #[test]

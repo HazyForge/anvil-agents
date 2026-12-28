@@ -6734,6 +6734,12 @@ async fn phase2_quota_strategist_specialist_failure_fails_dispatch_and_docks_pm_
     use std::sync::{Arc, Mutex};
     use tokio::sync::broadcast;
 
+    fn specialist_error() -> String {
+        format!(
+            "simulated specialist crash\n{}\nroot cause: missing tool",
+            "🧰".repeat(4500)
+        )
+    }
     struct FailingSpecialistOrg {
         docked: Arc<Mutex<Vec<(String, ProjectSignalSourceKind, String, String)>>>,
     }
@@ -6781,9 +6787,7 @@ async fn phase2_quota_strategist_specialist_failure_fails_dispatch_and_docks_pm_
             _registry: &ProjectRegistry,
             _events: &broadcast::Sender<CategorizerEvent>,
         ) -> anvil_categorizer::Result<WakeOutcome> {
-            Err(CategorizerError::Other(
-                "simulated specialist crash".into(),
-            ))
+            Err(CategorizerError::Other(specialist_error()))
         }
     }
 
@@ -6869,6 +6873,7 @@ async fn phase2_quota_strategist_specialist_failure_fails_dispatch_and_docks_pm_
     let final_disp = rt.store().get_goal_dispatch(&disp.id).unwrap().unwrap();
     assert_eq!(final_disp.status, GoalDispatchStatus::Failed);
     assert_eq!(final_disp.pm_outcome.as_deref(), Some("specialist_failed"));
+    assert_eq!(final_disp.resolution_note, Some(specialist_error()));
     let pkts = docked.lock().unwrap().clone();
     assert!(
         pkts.iter().any(|(p, k, r, s)| {

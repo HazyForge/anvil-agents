@@ -1253,6 +1253,37 @@ impl ProjectRegistry {
         self.store.checkpoint_wal(truncate).await
     }
 
+    /// A builder can fail before the PM receives its final report. Only use an
+    /// error from the assigned thread during this attempt, never a project-wide one.
+    async fn record_work_failure(
+        &self,
+        item: &mut WorkItem,
+        actor: &str,
+        note: Option<&str>,
+    ) -> String {
+        if note.is_none_or(WorkItem::is_failure_placeholder)
+            && item.failure_reason().is_none()
+            && let Some(id) = item.assigned_thread_id.as_deref()
+            && let Ok(threads) = self.list_threads(&item.project_id).await
+        {
+            let start = item
+                .lifecycle_history
+                .iter()
+                .rev()
+                .find(|e| matches!(e.kind.as_str(), "activated" | "reopened" | "assigned"))
+                .map_or(item.created_at, |e| e.timestamp);
+            if let Some(thread) = threads.iter().find(|t| {
+                t.thread_id == id
+                    && t.status == crate::ThreadStatus::Error
+                    && t.updated_at >= start
+                    && (t.active_work_ids.is_empty() || t.active_work_ids.contains(&item.id))
+            }) {
+                return item.record_failure(actor, Some(&thread.rolling_summary));
+            }
+        }
+        item.record_failure(actor, note)
+    }
+
     /// Reconcile a work item's execution status from observed builder thread progress.
     ///
     /// Supports transitioning `Queued` -> `Active` (with live progress note), updating progress on
@@ -1337,11 +1368,9 @@ impl ProjectRegistry {
                 });
             }
             WorkItemStatus::Failed => {
-                let err = note
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "Builder reported failure/blocker".to_string());
-                item.result_summary = Some(err.clone());
-                item.push_lifecycle("failed", "project_manager", err.clone(), None);
+                let err = self
+                    .record_work_failure(&mut item, "project_manager", note.as_deref())
+                    .await;
                 self.store.update_work_item(&item).await?;
                 let _ = self.store.touch_project(project_id).await;
                 let _ = self.events.send(ProjectEvent::WorkFailed {
@@ -1427,9 +1456,9 @@ impl ProjectRegistry {
                         project_id: project_id.clone(),
                         work_item: item.clone(),
                         error: item
-                            .result_summary
-                            .clone()
-                            .unwrap_or_else(|| "Builder reported failure/blocker".to_string()),
+                            .failure_reason()
+                            .unwrap_or("Work item failed")
+                            .to_owned(),
                     });
                 }
                 _ => {}
@@ -1813,9 +1842,10 @@ impl ProjectRegistry {
             )));
         }
         item.status = WorkItemStatus::Failed;
-        item.result_summary = Some(error.clone());
         item.updated_at = Utc::now();
-        item.push_lifecycle("failed", "builder", error.clone(), None);
+        let error = self
+            .record_work_failure(&mut item, "builder", Some(&error))
+            .await;
         self.store.update_work_item(&item).await?;
         let _ = self.store.touch_project(project_id).await;
         let _ = self.events.send(ProjectEvent::WorkFailed {

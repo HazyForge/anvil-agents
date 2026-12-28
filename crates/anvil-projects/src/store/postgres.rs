@@ -2405,12 +2405,7 @@ impl ProjectStore for PostgresProjectStore {
                     item.push_lifecycle("completed", "project_manager", summary, None);
                 }
                 WorkItemStatus::Failed => {
-                    let err = note
-                        .filter(|s| !s.trim().is_empty())
-                        .map(str::to_string)
-                        .unwrap_or_else(|| "Builder reported failure/blocker".to_string());
-                    item.result_summary = Some(err.clone());
-                    item.push_lifecycle("failed", "project_manager", err, None);
+                    item.record_failure("project_manager", note);
                 }
                 _ => {}
             }

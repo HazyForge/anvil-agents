@@ -421,6 +421,7 @@ pub struct WorkItem {
     /// Live progress breadcrumb updated by a coding agent while this item is `Active`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress_note: Option<String>,
+    /// Completion summary or the verbatim failure diagnostic, including line breaks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_summary: Option<String>,
     /// Original user request that initiated this work item (`ANV-18`).
@@ -463,6 +464,88 @@ pub struct WorkItem {
 }
 
 impl WorkItem {
+    /// Ignore empty reports and legacy stand-ins when looking for a concrete error.
+    pub fn is_failure_placeholder(text: &str) -> bool {
+        let text = text.trim().trim_end_matches('.');
+        text.is_empty()
+            || text.eq_ignore_ascii_case("Work item failed")
+            || text.eq_ignore_ascii_case("Goal dispatch failed")
+            || text.eq_ignore_ascii_case("Builder reported failure/blocker")
+    }
+
+    /// Recover a missing failure from this attempt only. Progress and steering notes
+    /// can describe unrelated work and are not evidence of a failure.
+    pub fn failure_reason(&self) -> Option<&str> {
+        if self.status != WorkItemStatus::Failed {
+            return None;
+        }
+        if let Some(reason) = self.result_summary.as_deref()
+            && !Self::is_failure_placeholder(reason)
+        {
+            return Some(reason);
+        }
+        let mut reopened_at = None;
+        let mut failed_at = None;
+        for entry in self.lifecycle_history.iter().rev() {
+            if entry.kind == "reopened" {
+                reopened_at = Some(entry.timestamp);
+                break;
+            }
+            if entry.kind == "failed" {
+                failed_at = Some(entry.timestamp);
+                for text in [entry.detail.as_deref(), Some(entry.summary.as_str())]
+                    .into_iter()
+                    .flatten()
+                {
+                    if !Self::is_failure_placeholder(text) {
+                        return Some(text);
+                    }
+                }
+            }
+        }
+        // A later passing retry supersedes an earlier failed check. Evidence
+        // attached after settlement (e.g. a subsequent QA pass) is separate.
+        let mut passed = std::collections::HashSet::new();
+        for ev in self.verification_evidence.iter().rev() {
+            if reopened_at.is_some_and(|at| ev.recorded_at < at)
+                || failed_at.is_some_and(|at| ev.recorded_at > at)
+            {
+                continue;
+            }
+            if ev.is_passed() {
+                passed.insert(&ev.kind);
+            } else if ev.status.eq_ignore_ascii_case("failed") && !passed.contains(&ev.kind) {
+                if !Self::is_failure_placeholder(&ev.summary) {
+                    return Some(&ev.summary);
+                }
+                if let Some(text) = ev.observed_behavior.as_deref()
+                    && !Self::is_failure_placeholder(text)
+                {
+                    return Some(text);
+                }
+            }
+        }
+        None
+    }
+
+    /// Display a recoverable error for legacy rows without changing the stored
+    /// result used by replication and the operational state digest.
+    pub fn outcome_summary(&self) -> Option<&str> {
+        self.failure_reason().or(self.result_summary.as_deref())
+    }
+
+    /// Keep direct builder reports, PM updates and transactional lease settlement in sync.
+    pub(crate) fn record_failure(&mut self, actor: &str, note: Option<&str>) -> String {
+        let reason = note
+            .filter(|s| !Self::is_failure_placeholder(s))
+            .or_else(|| self.failure_reason())
+            .unwrap_or("Work item failed")
+            .to_owned();
+        self.result_summary = Some(reason.clone());
+        self.push_lifecycle("failed", actor, reason.clone(), None);
+        reason
+    }
+
     pub fn is_internal(&self) -> bool {
         self.origin.trim().starts_with("internal:")
     }

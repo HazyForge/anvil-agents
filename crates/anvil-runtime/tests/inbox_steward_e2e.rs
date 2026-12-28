@@ -93,17 +93,17 @@ fn test_config(data_dir: std::path::PathBuf, node_id: &str) -> AnvilRuntimeConfi
 }
 
 async fn rpc_ok(rt: &AnvilRuntime, request: ClientRequest) -> ClientResponsePayload {
+    let request = serde_json::to_vec(&ClientRequestFrame {
+        request_id: Uuid::new_v4().to_string(),
+        idempotency_key: None,
+        request,
+    })
+    .unwrap();
     let frame = rt
-        .execute_request(
-            ClientRequestFrame {
-                request_id: Uuid::new_v4().to_string(),
-                idempotency_key: None,
-                request,
-            },
-            true,
-        )
+        .execute_request(serde_json::from_slice(&request).unwrap(), true)
         .await;
-    match frame {
+    let response = serde_json::to_vec(&frame).unwrap();
+    match serde_json::from_slice(&response).unwrap() {
         DaemonWireFrame::Response {
             ok: true,
             payload: Some(p),
@@ -165,14 +165,229 @@ fn make_prompt(
 }
 
 #[tokio::test]
+async fn failure_reason_round_trips_through_work_goal_events_and_studio_rpcs() {
+    check_failure_reason_round_trip(None).await;
+    if let Ok(url) = std::env::var("ANVIL_TEST_POSTGRES_URL")
+        && !url.trim().is_empty()
+    {
+        let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+            .await
+            .unwrap();
+        tokio::spawn(conn);
+        let schema = format!("failure_test_{}", Uuid::new_v4().simple());
+        client
+            .batch_execute(&format!("CREATE SCHEMA {schema}"))
+            .await
+            .unwrap();
+        let sep = if url.contains('?') { '&' } else { '?' };
+        check_failure_reason_round_trip(Some(format!(
+            "{url}{sep}options=-csearch_path%3D{schema}"
+        )))
+        .await;
+        client
+            .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+            .await
+            .unwrap();
+    }
+}
+
+async fn check_failure_reason_round_trip(database_url: Option<String>) {
+    let dir = temp_dir("failure-reason");
+    let mut config = test_config(dir.clone(), "node-errors");
+    config.database_url = database_url;
+    let rt = AnvilRuntime::start(config.clone()).await.unwrap();
+    let pid = ProjectId::new("build");
+    rt.registry()
+        .register_project(Project::new(pid.clone(), "Build"))
+        .await
+        .unwrap();
+    let wi = rt
+        .registry()
+        .enqueue(
+            &pid,
+            NewWorkItem::new("Compile", "[goal_dispatch:gd-1] compile"),
+        )
+        .await
+        .unwrap();
+    rpc_ok(
+        &rt,
+        ClientRequest::ClaimNextWork {
+            project_id: pid.to_string(),
+        },
+    )
+    .await;
+    let dispatch: GoalDispatchDto = serde_json::from_value(json!({
+        "id": "gd-1", "goal_id": "g-1", "project_id": pid, "goal_title": "Release",
+        "title": "Compile", "prompt": "compile", "provider": "openai-codex",
+        "required_harness": "codex", "rationale": "test", "status": "dispatched",
+        "created_at": Utc::now(), "dispatched_at": Utc::now(), "work_item_id": wi.id,
+    }))
+    .unwrap();
+    rt.store().upsert_goal_dispatch(&dispatch).unwrap();
+    let reason = format!(
+        "compiler failed:\n{}\n  caused by: missing 函数 🦀\n",
+        "λ🧰".repeat(700)
+    );
+    let mut events = rt.subscribe();
+    let ClientResponsePayload::Json(failed) = rpc_ok(
+        &rt,
+        ClientRequest::FailWork {
+            project_id: pid.to_string(),
+            work_item_id: Some(wi.id.to_string()),
+            reason: reason.clone(),
+        },
+    )
+    .await
+    else {
+        panic!("missing failed work")
+    };
+    assert_eq!(failed["result_summary"], reason);
+    rt.flush_project_events().await;
+    let mut saw_work = false;
+    let mut saw_goal = false;
+    while let Ok(envelope) = events.try_recv() {
+        match envelope.event {
+            anvil_protocol::DaemonEvent::WorkItemChanged {
+                status,
+                summary,
+                work_item_json,
+                ..
+            } if status == "failed" => {
+                assert_eq!(summary, reason);
+                assert_eq!(work_item_json.unwrap()["result_summary"], reason);
+                saw_work = true;
+            }
+            anvil_protocol::DaemonEvent::GoalDispatchUpdated { dispatch } => {
+                assert_eq!(dispatch.status, GoalDispatchStatus::Failed);
+                assert_eq!(dispatch.resolution_note.as_ref(), Some(&reason));
+                saw_goal = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_work && saw_goal);
+    rt.shutdown().await;
+    drop(rt);
+
+    // Read through fresh connections, including the curated Inbox projection.
+    let rt = AnvilRuntime::start(config).await.unwrap();
+    let work_card = format!("failed_work:{pid}:{}", wi.id);
+    rt.store()
+        .upsert_inbox_curation(
+            &serde_json::from_value(json!({
+                "entry_id": work_card, "decision_kind": "reprioritize", "override_title": "Urgent",
+                "override_summary": "Short overview", "reason": "test", "curated_by": "test",
+                "created_at": Utc::now(), "updated_at": Utc::now(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let ClientResponsePayload::WorkItemDetail(detail) = rpc_ok(
+        &rt,
+        ClientRequest::GetWorkItemDetail {
+            project_id: pid.to_string(),
+            work_item_id: wi.id.to_string(),
+        },
+    )
+    .await
+    else {
+        panic!("missing work detail")
+    };
+    assert_eq!(detail.completion_summary.as_ref(), Some(&reason));
+    assert_eq!(detail.lifecycle_history.last().unwrap().summary, reason);
+    let ClientResponsePayload::Json(list) = rpc_ok(
+        &rt,
+        ClientRequest::ListAllWorkItems {
+            project_id: Some(pid.to_string()),
+        },
+    )
+    .await
+    else {
+        panic!("missing work list")
+    };
+    assert_eq!(list["items"][0]["completion_summary"], reason);
+    let ClientResponsePayload::GoalDirectorOverview(overview) =
+        rpc_ok(&rt, ClientRequest::GetGoalDirectorOverview { days: 1 }).await
+    else {
+        panic!("missing goals")
+    };
+    assert_eq!(
+        overview.dispatches[0].resolution_note.as_ref(),
+        Some(&reason)
+    );
+    let ClientResponsePayload::ExecutionInbox(inbox) =
+        rpc_ok(&rt, ClientRequest::GetExecutionInbox).await
+    else {
+        panic!("missing inbox")
+    };
+    let work = inbox.entries.iter().find(|e| e.id == work_card).unwrap();
+    assert_eq!(work.title, "Urgent");
+    assert_eq!(work.summary, reason);
+    let goal = inbox
+        .entries
+        .iter()
+        .find(|e| e.id == "goal_failed:gd-1")
+        .unwrap();
+    assert_eq!(goal.summary, reason);
+    // A later QA observation is evidence, not a new failure of the original work.
+    let qa_error = format!("QA blocked\n{}\nmissing credentials", "試".repeat(400));
+    anvil_runtime::human_trier::record_trier_outcome_on_linked_work_items(
+        &rt,
+        &pid,
+        &[wi.id.to_string()],
+        "qa-test",
+        "blocked",
+        &qa_error,
+        &[],
+        &[],
+    )
+    .await;
+    let item = rt
+        .registry()
+        .get_work_item(&pid, &wi.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(item.result_summary.as_ref(), Some(&reason));
+    assert_eq!(item.verification_evidence.last().unwrap().summary, qa_error);
+    rt.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
 async fn layer1_failed_goal_dispatches_fold_into_single_group_entry() {
     let dir = temp_dir("failed-goals");
-    let rt = AnvilRuntime::start(test_config(dir, "node-goals"))
+    let rt = AnvilRuntime::start(test_config(dir.clone(), "node-goals"))
         .await
         .expect("start runtime");
 
-    let now = Utc::now();
+    let pid = ProjectId::new("hazy-trade");
+    rt.registry()
+        .register_project(Project::new(pid.clone(), "Test"))
+        .await
+        .unwrap();
+    let reason = |idx| format!("Run #{idx}\n{}\nfailed due to timeout", "試".repeat(500));
     for idx in 1..=3 {
+        let wi = rt
+            .registry()
+            .enqueue(&pid, NewWorkItem::new("Audit", "Audit repo"))
+            .await
+            .unwrap();
+        let now = Utc::now();
+        let mut failed = rt
+            .registry()
+            .sync_work_status(&pid, &wi.id, WorkItemStatus::Failed, Some(reason(idx)))
+            .await
+            .unwrap();
+        if idx == 2 {
+            // Historical work rows can have the diagnostic only in lifecycle metadata.
+            failed.result_summary = None;
+            rt.registry()
+                .store()
+                .update_work_item(&failed)
+                .await
+                .unwrap();
+        }
         let dispatch = GoalDispatchDto {
             id: format!("disp-{idx}"),
             goal_id: "goal-weekly-audit".to_string(),
@@ -189,10 +404,14 @@ async fn layer1_failed_goal_dispatches_fold_into_single_group_entry() {
             created_at: now,
             execute_at: None,
             dispatched_at: Some(now),
-            resolved_at: Some(now),
-            resolution_note: Some(format!("Run #{idx} failed due to timeout")),
+            resolved_at: Some(Utc::now()),
+            resolution_note: match idx {
+                1 => Some(reason(idx).chars().take(280).collect()),
+                2 => Some("Goal dispatch failed".into()),
+                _ => None,
+            },
             signal_id: None,
-            work_item_id: Some(format!("wi-{idx}")),
+            work_item_id: Some(wi.id.to_string()),
             remaining_percent_at_plan: None,
             reset_after_secs_at_plan: None,
             pacing_mode: None,
@@ -210,7 +429,11 @@ async fn layer1_failed_goal_dispatches_fold_into_single_group_entry() {
             .expect("upsert failed dispatch");
     }
 
-    let inbox = rt.get_execution_inbox().await.expect("get inbox");
+    let ClientResponsePayload::ExecutionInbox(inbox) =
+        rpc_ok(&rt, ClientRequest::GetExecutionInbox).await
+    else {
+        panic!("missing inbox")
+    };
     let failed_entries: Vec<_> = inbox
         .entries
         .iter()
@@ -225,6 +448,43 @@ async fn layer1_failed_goal_dispatches_fold_into_single_group_entry() {
     assert_eq!(grp.id, "goal_failed_group:goal-weekly-audit");
     assert_eq!(grp.bundled_entry_ids.len(), 3);
     assert!(grp.title.contains("3 runs"));
+    assert_eq!(grp.summary, reason(3));
+    let runs = grp.metadata["bundle_members"].as_array().unwrap();
+    assert_eq!(runs.len(), 3);
+    for (idx, member) in runs.iter().enumerate() {
+        assert_eq!(member["summary"], reason(3 - idx));
+    }
+    let detail = rt.get_work_item_detail(pid.as_str(), "wi-2").await.unwrap();
+    assert_eq!(detail.completion_summary, Some(reason(2)));
+    let legacy = rt
+        .registry()
+        .get_work_item(&pid, &"wi-2".into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(legacy.result_summary.is_none());
+
+    // A second level of curation must preserve all three per-run reasons.
+    for entry_id in [grp.id.as_str(), "failed_work:hazy-trade:wi-1"] {
+        let curation = serde_json::from_value(json!({
+            "entry_id": entry_id, "decision_kind": "bundle", "group_key": "builds",
+            "reason": "test", "curated_by": "test", "created_at": Utc::now(), "updated_at": Utc::now(),
+        })).unwrap();
+        rt.store().upsert_inbox_curation(&curation).unwrap();
+    }
+    let inbox = rt.get_execution_inbox().await.unwrap();
+    let bundle = inbox
+        .entries
+        .iter()
+        .find(|e| e.id == "bundle:builds")
+        .unwrap();
+    assert_eq!(bundle.bundled_entry_ids.len(), 2);
+    assert_eq!(
+        bundle.metadata["bundle_members"].as_array().unwrap().len(),
+        4
+    );
+    rt.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]

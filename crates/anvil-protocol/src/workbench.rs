@@ -708,6 +708,8 @@ pub struct InboxEntryDto {
     pub category: InboxCategory,
     pub severity: InboxSeverity,
     pub title: String,
+    /// For individual failed work and goal cards, the recorded diagnostic.
+    /// Bundles carry each diagnostic in `metadata.bundle_members[].summary`.
     pub summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
@@ -1028,6 +1030,7 @@ pub struct WorkItemDetailDto {
     pub assigned_thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress_note: Option<String>,
+    /// The work item's result, including the reported error when it failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completion_summary: Option<String>,
     #[serde(default)]

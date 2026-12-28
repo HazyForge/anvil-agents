@@ -659,6 +659,115 @@ async fn wildcard_global_scheduled_task_persists_and_filters_exclusions() {
 }
 
 #[tokio::test]
+async fn failed_work_keeps_current_attempt_diagnostics_across_lease_pm_and_reopen() {
+    let reg = ProjectRegistry::new(
+        Arc::new(SqliteProjectStore::in_memory().unwrap()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(NoopGitLogReader),
+    );
+    let pid = ProjectId::new("failures");
+    reg.register_project(Project::new(pid.clone(), "Failures"))
+        .await
+        .unwrap();
+    let wi = reg
+        .enqueue(&pid, NewWorkItem::new("Fix", "Repair build"))
+        .await
+        .unwrap();
+    reg.claim_next(&pid).await.unwrap();
+    let lease = StackLease::new(
+        "lease",
+        pid.clone(),
+        "builder",
+        WorkerId::local(),
+        HarnessKind::Codex,
+        1,
+        vec![wi.id.clone()],
+    );
+    reg.upsert_lease(lease).await.unwrap();
+    let reason = format!("cargo test\n{}\n根因: missing fixture", "🧱".repeat(500));
+    reg.record_verification_evidence(
+        &pid,
+        &wi.id,
+        anvil_projects::WorkVerificationEvidence::new("test_output", "Tests", &reason, "failed"),
+    )
+    .await
+    .unwrap();
+    let mut events = reg.subscribe();
+    let (settled, _) = reg
+        .settle_work_for_lease(
+            &pid,
+            "lease",
+            Some("builder"),
+            std::slice::from_ref(&wi.id),
+            WorkItemStatus::Failed,
+            Some("Work item failed."),
+            Some(LeaseState::Released),
+        )
+        .await
+        .unwrap();
+    assert_eq!(settled[0].result_summary.as_ref(), Some(&reason));
+    let ProjectEvent::WorkFailed { error, .. } = events.try_recv().unwrap() else {
+        panic!("missing failure event")
+    };
+    assert_eq!(error, reason);
+    reg.sync_work_status(&pid, &wi.id, WorkItemStatus::Failed, None)
+        .await
+        .unwrap();
+    let failed = reg.get_work_item(&pid, &wi.id).await.unwrap().unwrap();
+    assert_eq!(failed.result_summary.as_ref(), Some(&reason));
+    assert_eq!(failed.lifecycle_history.last().unwrap().summary, reason);
+
+    reg.reopen(&pid, &wi.id, "try again", "operator")
+        .await
+        .unwrap();
+    reg.claim_next(&pid).await.unwrap();
+    for status in ["failed", "passed"] {
+        let check = anvil_projects::WorkVerificationEvidence::new(
+            "command_check",
+            "Retry",
+            "superseded check",
+            status,
+        );
+        reg.record_verification_evidence(&pid, &wi.id, check)
+            .await
+            .unwrap();
+    }
+    let empty = reg.fail(&pid, &wi.id, "  ").await.unwrap();
+    assert_eq!(
+        empty.failure_reason(),
+        None,
+        "must not reuse a previous attempt's error or a check that now passes"
+    );
+
+    reg.reopen(&pid, &wi.id, "retry on builder", "operator")
+        .await
+        .unwrap();
+    reg.claim_next(&pid).await.unwrap();
+    reg.update_work_assignment(&pid, &wi.id, None, Some("builder".into()), None, vec![])
+        .await
+        .unwrap();
+    let mut thread = TrackedThread::new_managed(
+        "builder",
+        pid.clone(),
+        WorkerId::local(),
+        HarnessKind::Codex,
+        "",
+        "test",
+    );
+    thread.status = ThreadStatus::Error;
+    thread.rolling_summary = "Worker crashed\n  missing binary".into();
+    reg.upsert_thread(thread).await.unwrap();
+    let failed = reg
+        .sync_work_status(&pid, &wi.id, WorkItemStatus::Failed, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        failed.result_summary.as_deref(),
+        Some("Worker crashed\n  missing binary")
+    );
+}
+
+#[tokio::test]
 async fn wi8_fenced_lease_settlement_blocks_stale_success_failure_and_reopen_in_memory_and_sqlite() {
     use anvil_projects::LeaseState;
 

@@ -7209,6 +7209,42 @@ impl AnvilRuntime {
         self.daemon_store.list_goal_dispatches(limit)
     }
 
+    /// Older ledgers stored only a 280-character preview, or no error at all.
+    /// Recover it from the exact linked attempt without rewriting historical rows.
+    pub(crate) async fn studio_goal_dispatches(&self) -> Vec<GoalDispatchDto> {
+        let mut dispatches = self.list_goal_dispatches(50).unwrap_or_default();
+        for dispatch in dispatches.iter_mut().filter(|d| d.is_coding_failure()) {
+            let note = dispatch.resolution_note.as_deref().unwrap_or_default();
+            let missing = WorkItem::is_failure_placeholder(note);
+            if !missing && note.chars().count() != 280 {
+                continue;
+            }
+            let Some(id) = dispatch.work_item_id.as_deref() else {
+                continue;
+            };
+            let Ok(Some(item)) = self
+                .registry()
+                .get_work_item(&ProjectId::new(&dispatch.project_id), &WorkItemId::new(id))
+                .await
+            else {
+                continue;
+            };
+            if item.status != anvil_projects::WorkItemStatus::Failed
+                || item.lifecycle_history.iter().any(|e| {
+                    e.kind == "reopened" && dispatch.resolved_at.is_none_or(|at| e.timestamp > at)
+                })
+            {
+                continue;
+            }
+            if let Some(reason) = item.failure_reason()
+                && (missing || reason.trim().starts_with(note))
+            {
+                dispatch.resolution_note = Some(reason.to_owned());
+            }
+        }
+        dispatches
+    }
+
     // -------------------------------------------------------------------------
     // Incoming Reset Quota Drain Campaigns (Quota Strategist dispatches only)
     // -------------------------------------------------------------------------
@@ -8176,7 +8212,7 @@ impl AnvilRuntime {
         let _ = self.reconcile_quota_drains(None).await;
         let config = self.goal_director_config();
         let goals = self.daemon_store.list_global_goals().unwrap_or_default();
-        let dispatches = self.daemon_store.list_goal_dispatches(50).unwrap_or_default();
+        let dispatches = self.studio_goal_dispatches().await;
         let analytics = self.daily_usage_analytics(days, None).await;
         let project_allocations = self
             .project_quota_allocations_with_analytics(days, &analytics)
@@ -9554,8 +9590,18 @@ impl AnvilRuntime {
         let now = Utc::now();
         dispatch.status = status;
         dispatch.resolved_at = Some(now);
-        let summary: String = reason.trim().chars().take(280).collect();
-        dispatch.resolution_note = Some(summary.clone());
+        // The dispatch feeds Studio's failure detail. Only the rolling progress
+        // log needs a preview; never replace a diagnostic with that preview.
+        let summary = if status == GoalDispatchStatus::Completed {
+            truncate_chars(reason.trim(), 280)
+        } else {
+            diagnostic_preview(reason)
+        };
+        dispatch.resolution_note = Some(if status == GoalDispatchStatus::Failed {
+            reason.to_owned()
+        } else {
+            summary.clone()
+        });
         if !self
             .daemon_store
             .update_goal_dispatch_if_current(&dispatch, expected)?
@@ -9642,7 +9688,13 @@ impl AnvilRuntime {
             return;
         };
         dispatch.work_item_id = Some(work_item_id.to_string());
-        let note = if summary.trim().is_empty() {
+        let note = if item.status == anvil_projects::WorkItemStatus::Failed
+            && WorkItem::is_failure_placeholder(summary)
+        {
+            item.failure_reason()
+                .unwrap_or("Work item failed")
+                .to_owned()
+        } else if summary.trim().is_empty() {
             format!("{} `{title}`", item.status.as_str())
         } else {
             summary.to_string()
@@ -10112,7 +10164,7 @@ impl AnvilRuntime {
                 .find(|wi| match_item(wi) && wi.updated_at >= started_at)
             {
                 let is_ok = done.status == anvil_projects::WorkItemStatus::Completed;
-                let summary = done.result_summary.clone().unwrap_or_else(|| {
+                let summary = done.outcome_summary().map(str::to_owned).unwrap_or_else(|| {
                     if is_ok {
                         format!("Completed `{}`", done.title)
                     } else {
@@ -14863,8 +14915,8 @@ impl AnvilRuntime {
                 {
                     dispatch.work_item_id = Some(done.id.to_string());
                     let note = done
-                        .result_summary
-                        .clone()
+                        .outcome_summary()
+                        .map(str::to_owned)
                         .unwrap_or_else(|| format!("Recovered terminal work item {}", done.title));
                     if self
                         .settle_goal_dispatch(
@@ -29482,6 +29534,12 @@ fn normalize_peer_url_opt(raw: &str, default_port: u16) -> Option<String> {
     } else {
         Some(format!("http://{trimmed}:{default_port}"))
     }
+}
+
+/// Secondary surfaces (progress history, captured check output) have a bounded
+/// budget. Mark any omission explicitly and preserve internal line breaks.
+pub(crate) fn diagnostic_preview(s: &str) -> String {
+    truncate_chars(s.trim(), 4096)
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {

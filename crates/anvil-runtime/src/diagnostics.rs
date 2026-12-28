@@ -1309,7 +1309,13 @@ pub async fn query_runtime_database_view(
                         "updated_at": w.updated_at.to_rfc3339(),
                         "updated_age": format_age_secs(age),
                         "progress_note": w.progress_note,
-                        "result_summary": w.result_summary.as_deref().map(|s| truncate_inline(s, 220)),
+                        "result_summary": w.outcome_summary().map(|s| {
+                            if w.status == WorkItemStatus::Failed {
+                                crate::runtime::diagnostic_preview(s)
+                            } else {
+                                truncate_inline(s, 220)
+                            }
+                        }),
                         "steering_notes": w.steering_notes.iter().map(|s| json!({
                             "created_at": s.created_at.to_rfc3339(),
                             "directive": truncate_inline(&s.directive, 200),

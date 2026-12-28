@@ -1139,7 +1139,10 @@ pub fn apply_inbox_curations(
                         {
                             entry.title = t.clone();
                         }
-                        if let Some(ref s) = rec.override_summary
+                        // Studio reads the diagnostic from summary for failed_task.
+                        // Keep editorial wording in the separate operator brief.
+                        if entry.category != InboxCategory::FailedTask
+                            && let Some(ref s) = rec.override_summary
                             && !s.trim().is_empty()
                         {
                             entry.summary = s.clone();
@@ -1162,7 +1165,8 @@ pub fn apply_inbox_curations(
                             if rec.override_title.is_none() && !merged.headline.trim().is_empty() {
                                 entry.title = merged.headline.clone();
                             }
-                            if rec.override_summary.is_none()
+                            if entry.category != InboxCategory::FailedTask
+                                && rec.override_summary.is_none()
                                 && !merged.what_was_done.trim().is_empty()
                             {
                                 entry.summary = merged.what_was_done.clone();
@@ -1278,21 +1282,28 @@ pub fn apply_inbox_curations(
 
         audit_curated.extend(members.iter().map(|(_, record)| (*record).clone()));
         let member_ids: Vec<String> = members.iter().map(|(e, _)| e.id.clone()).collect();
-        let member_summaries: Vec<Value> = members
-            .iter()
-            .map(|(e, _)| {
-                json!({
-                    "id": e.id,
-                    "title": e.title,
-                    "summary": e.summary,
-                    "project_id": e.project_id,
-                    "work_item_id": e.work_item_id,
-                    "category": e.category,
-                    "severity": e.severity,
-                    "created_at": e.created_at,
-                })
-            })
-            .collect();
+        let mut member_summaries = Vec::with_capacity(members.len());
+        for (e, _) in &members {
+            // An already folded goal card has a separate reason per dispatch.
+            // Expose each one to Studio while keeping the action targets intact.
+            if e.category == InboxCategory::FailedTask
+                && let Some(runs) = e.metadata.get("bundle_members").and_then(Value::as_array)
+                && !runs.is_empty()
+            {
+                member_summaries.extend_from_slice(runs);
+                continue;
+            }
+            member_summaries.push(json!({
+                "id": e.id,
+                "title": e.title,
+                "summary": e.summary,
+                "project_id": e.project_id,
+                "work_item_id": e.work_item_id,
+                "category": e.category,
+                "severity": e.severity,
+                "created_at": e.created_at,
+            }));
+        }
 
         let title = first_rec
             .override_title

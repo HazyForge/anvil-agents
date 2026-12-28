@@ -3299,7 +3299,7 @@ impl ProjectHumanTrierPort for RuntimeProjectHumanTrierBridge {
                         &linked_work_ids,
                         &pkt_id,
                         "blocked",
-                        &format!("Human Trier error: {}", truncate_chars(&err, 280)),
+                        &format!("Human Trier error: {err}"),
                         &[],
                         &[],
                     )
@@ -3358,7 +3358,7 @@ impl ProjectHumanTrierPort for RuntimeProjectHumanTrierBridge {
                     &linked_work_ids,
                     &packet_id,
                     "blocked",
-                    &format!("Human Trier error: {}", truncate_chars(&err, 280)),
+                    &format!("Human Trier error: {err}"),
                     &[],
                     &[],
                 )
@@ -3509,7 +3509,11 @@ pub async fn record_trier_outcome_on_linked_work_items_with_artifacts(
     } else {
         "info"
     };
-    let clean_summary = truncate_chars(summary.trim(), 320);
+    let clean_summary = if ev_status == "failed" {
+        crate::runtime::diagnostic_preview(summary)
+    } else {
+        truncate_chars(summary.trim(), 320)
+    };
     let obs_detail = format!(
         "Packet {packet_id}: verdict={verdict}, steps={}, observations={}, screenshots={}",
         steps_taken.len(),
@@ -3586,6 +3590,10 @@ pub async fn record_trier_outcome_on_linked_work_items_with_artifacts(
             }
         }
 
+        // Attach the evidence without replacing an already failed item's original error.
+        if updated_item.status == WorkItemStatus::Failed {
+            continue;
+        }
         if passed {
             match updated_item.can_qa_close_as_completed() {
                 Ok(()) => {
