@@ -401,6 +401,13 @@ test("a deep-linked tab scrolls into view when the tab bar overflows", { skip },
           return { inside: b.left >= n.left - 1 && b.right <= n.right + 1, overflow: nav.scrollWidth > nav.clientWidth };
         });
       await shot(page, "header-860");
+      assert.deepEqual(await visible(), { inside: true, overflow: false }, "the tabs fit on their own row");
+      // Tabs can still outgrow the bar (long badges, zoomed text), so force that here.
+      await page.addStyleTag({ content: ".studio-nav-bar > .studio-view-nav { flex: 0 0 300px !important; }" });
+      await page.waitForFunction(() => {
+        const nav = document.querySelector(".studio-view-nav")!;
+        return nav.clientWidth <= 300 && nav.scrollLeft > 0;
+      });
       assert.deepEqual(await visible(), { inside: true, overflow: true });
       await viewTab(page, "Factory").click();
       await waitSearch(page, "?view=factory");

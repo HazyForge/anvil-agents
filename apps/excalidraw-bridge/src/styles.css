@@ -7225,15 +7225,21 @@ label.field-label {
   }
 }
 
+/*
+ * One row cannot hold the node name, profile, all seven tabs, and the tools here, so the tabs
+ * get a row of their own.
+ */
 @media (max-width: 1240px) and (min-width: 721px) {
-  .studio-nav-bar {
-    padding: 0 8px;
-    gap: 5px;
+  .top-floating-bar.studio-nav-bar {
+    height: auto;
+    flex-wrap: wrap;
+    padding: 6px 8px;
+    gap: 6px;
   }
 
-  .studio-nav-bar .view-nav-btn {
-    padding: 4px 6px;
-    font-size: 11.5px;
+  .studio-nav-bar > .studio-view-nav {
+    order: 3;
+    flex: 1 0 100%;
   }
 
   .studio-nav-bar .pill-btn,

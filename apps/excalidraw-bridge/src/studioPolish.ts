@@ -463,6 +463,48 @@ export function containChipLeft(
   return Math.max(margin, Math.min(left, paneWidth - margin - width));
 }
 
+interface ChipRect {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+/**
+ * Places a status badge centred on `anchor`: inside the pane, and clear of badges already placed.
+ * `shift` is the side it moves to when blocked; with no room on that side it drops below instead.
+ * Returns null when the badge should not be drawn (see `containChipLeft`).
+ */
+export function placeCanvasBadge(
+  anchor: { x: number; y: number },
+  size: { width: number; height: number },
+  placed: readonly ChipRect[],
+  paneWidth: number,
+  shift: "left" | "right" | "down" = "down",
+  margin = 6
+): ChipRect | null {
+  const { width, height } = size;
+  const start = containChipLeft(anchor.x - width / 2, width, anchor.x, paneWidth, margin);
+  if (start === null) return null;
+  let left = start;
+  let top = anchor.y - height / 2;
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const hit = placed.find(
+      (r) =>
+        left < r.right + 4 && left + width > r.left - 4 && top < r.bottom + 3 && top + height > r.top - 3
+    );
+    if (!hit) break;
+    const beside = shift === "left" ? hit.left - width - 5 : hit.right + 5;
+    const fits = paneWidth <= 0 || (beside >= margin && beside + width <= paneWidth - margin);
+    if (shift !== "down" && fits) {
+      left = beside;
+    } else {
+      top = hit.bottom + 3;
+    }
+  }
+  return { left, top, right: left + width, bottom: top + height };
+}
+
 interface DeckTelemetryEntity {
   live_status: string;
   recent_runs: number;

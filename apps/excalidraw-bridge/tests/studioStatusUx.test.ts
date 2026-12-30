@@ -303,7 +303,7 @@ for (const width of [860, 1131, 1440, 1680]) {
           inside: el.getBoundingClientRect().right <= group.right + 1,
         };
       });
-      assert.equal(state.named, width >= 1440, "the name is either readable or deliberately absent");
+      assert.equal(state.named, true, "the name is readable");
       assert.ok(state.cut <= 0, "the name is never cut short");
       assert.ok(state.inside);
 

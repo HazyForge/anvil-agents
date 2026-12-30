@@ -46,7 +46,7 @@ import {
   loadCourierAtlas,
 } from "./courierRenderer";
 import { drawRoadsideBanner } from "./roadsideBanner";
-import { containChipLeft } from "./studioPolish";
+import { containChipLeft, placeCanvasBadge } from "./studioPolish";
 
 const CELL_X_DX = 10.4;
 const CELL_X_DY = 6.0;
@@ -2318,29 +2318,22 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
               }
               placedFileBadges.push(cand);
             } else if (!isFileBadge) {
-              for (let attempt = 0; attempt < 4; attempt++) {
-                const cand: ScreenRect = {
-                  left: drawX - pw * 0.5,
-                  top: drawY - ph * 0.5,
-                  right: drawX + pw * 0.5,
-                  bottom: drawY + ph * 0.5,
-                };
-                const hit = placedBadges.find((r) => rectsOverlap(cand, r, 4, 3));
-                if (!hit) break;
-                if (badge.id.startsWith("node_plat_cap_badge_")) {
-                  drawX = hit.left - pw * 0.5 - 5;
-                } else if (badge.id.startsWith("node_plat_badge_")) {
-                  drawX = hit.right + pw * 0.5 + 5;
-                } else {
-                  drawY = hit.bottom + ph * 0.5 + 3;
-                }
-              }
-              placedBadges.push({
-                left: drawX - pw * 0.5,
-                top: drawY - ph * 0.5,
-                right: drawX + pw * 0.5,
-                bottom: drawY + ph * 0.5,
-              });
+              const spot = placeCanvasBadge(
+                pt,
+                { width: pw, height: ph },
+                placedBadges,
+                W,
+                badge.id.startsWith("node_plat_cap_badge_")
+                  ? "left"
+                  : badge.id.startsWith("node_plat_badge_")
+                    ? "right"
+                    : "down",
+                badge.pulse ? 10 : 6 // room for the pulsing halo
+              );
+              if (!spot) continue;
+              drawX = (spot.left + spot.right) * 0.5;
+              drawY = (spot.top + spot.bottom) * 0.5;
+              placedBadges.push(spot);
             }
 
             if (badgeDimmed) {

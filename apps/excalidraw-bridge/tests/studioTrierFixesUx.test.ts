@@ -190,12 +190,15 @@ test("Work deep links and searched rows hydrate, with a loading state and no emp
     const sawEmpty = () => page.evaluate(() => (window as unknown as { sawEmpty: boolean }).sawEmpty);
 
     // wi-9 sorts onto the last page.
+    ws = null;
     await page.goto(new URL("/?view=work&project=atlas&work=wi-9", page.url()).href);
     const pending = page.getByTestId("work-detail-loading");
     await pending.getByRole("heading", { name: "Task number 9", exact: true }).waitFor();
     await shot(page, "work-loading");
 
-    // Live events during the slow request neither restart nor discard it.
+    // Live events during the slow request neither restart nor discard it. The page only connects
+    // once its WASM is ready, which can be after the loading state on a busy machine.
+    for (let i = 0; i < 200 && !ws; i += 1) await page.waitForTimeout(50);
     for (let i = 0; i < 6; i += 1) {
       ws!.send(JSON.stringify({
         kind: "event",
