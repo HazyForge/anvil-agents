@@ -826,6 +826,9 @@ pub struct RemotePeerWorkerAdapter {
     http: reqwest::Client,
     caps: RwLock<HarnessCapabilities>,
     launch_scopes: RwLock<HashMap<ProjectId, BuilderLaunchScope>>,
+    /// Tracks the last ensured model per project so remote `dispatch` execution failures can map
+    /// accurately to the active provider quota pool on the Leader.
+    project_models: RwLock<HashMap<ProjectId, String>>,
     /// Live event relay is attached ONLY on the primary adapter per peer so `WorkerRegistry::register`
     /// never fans out duplicate copies of the same remote worker event.
     events_tx: broadcast::Sender<CanonicalThreadEvent>,
@@ -835,6 +838,130 @@ pub struct RemotePeerWorkerAdapter {
     /// leaders stamp `(x-anvil-leader-term, x-anvil-leader-id)` fencing tokens (AA-003).
     leadership: Option<Arc<anvil_runtime::LeadershipController>>,
     local_node_id: Option<String>,
+}
+
+/// Distinguishes peer HTTP/transport/auth/fencing errors from remote harness execution errors
+/// (`PeerWorkerRpcResponse { ok: false, error }`) so cluster-token 401/403 or proxy 429 failures
+/// NEVER falsely latch AI provider quota/auth pools on the Leader (`wi-94`).
+enum PeerRpcCallError {
+    Transport(WorkerError),
+    RemoteExecution(String),
+}
+
+impl PeerRpcCallError {
+    fn into_worker_error(self) -> WorkerError {
+        match self {
+            Self::Transport(err) => err,
+            Self::RemoteExecution(msg) => WorkerError::Process(msg),
+        }
+    }
+}
+
+/// Bounded HTTP error body reader so non-2xx proxy/HTML responses cannot allocate unbounded RAM.
+async fn read_bounded_http_error_body(mut resp: reqwest::Response, max_bytes: usize) -> String {
+    let mut buf = anvil_runtime::process_util::HeadTailBuffer::with_total_cap(max_bytes);
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        buf.push_bytes(&chunk);
+    }
+    buf.render_lossy("\n…[http error body truncated]…\n")
+}
+
+/// Extract strictly the harness/CLI diagnostic sections (`header`, `stderr:`, `stdout:`) from a
+/// remote worker execution error while stripping salvaged assistant narration (`pre-tool text:`,
+/// `last assistant text:`, `result:`) so app-side HTTP 401/429 text narrated during QA cannot
+/// falsely trip the Leader's provider exhaustion latch.
+///
+/// Inspects the FULL bounded diagnostic text before selecting a concise signal line for latch
+/// persistence.
+fn extract_remote_quota_signal_text(raw_err: &str) -> Option<String> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        Header,
+        Stderr,
+        Stdout,
+        Narration,
+    }
+
+    let mut section = Section::Header;
+    let mut header_lines = Vec::new();
+    let mut stderr_lines = Vec::new();
+    let mut stdout_lines = Vec::new();
+
+    for line in raw_err.lines() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("stderr:") {
+            section = Section::Stderr;
+            let r = rest.trim();
+            if !r.is_empty() {
+                stderr_lines.push(r);
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("stdout:") {
+            section = Section::Stdout;
+            let r = rest.trim();
+            if !r.is_empty() {
+                stdout_lines.push(r);
+            }
+            continue;
+        }
+        if trimmed.starts_with("pre-tool text:")
+            || trimmed.starts_with("last assistant text:")
+            || trimmed.starts_with("result:")
+        {
+            section = Section::Narration;
+            continue;
+        }
+        match section {
+            Section::Header => {
+                if !trimmed.is_empty() {
+                    header_lines.push(trimmed);
+                }
+            }
+            Section::Stderr => {
+                if !trimmed.is_empty() {
+                    stderr_lines.push(trimmed);
+                }
+            }
+            Section::Stdout => {
+                if !trimmed.is_empty() {
+                    stdout_lines.push(trimmed);
+                }
+            }
+            Section::Narration => {}
+        }
+    }
+
+    let header_text = header_lines.join("\n");
+    let stderr_text = stderr_lines.join("\n");
+    let stdout_text = stdout_lines.join("\n");
+    let combined = anvil_runtime::process_util::combine_diagnostic_signal_text(&[
+        &stderr_text,
+        &header_text,
+        &stdout_text,
+    ]);
+    if combined.is_empty() {
+        return None;
+    }
+
+    // Classify over the FULL bounded diagnostics before any persistence truncation!
+    let full_sev = anvil_cli_runtime::classify_quota_exhaustion_error(&combined)?;
+
+    // Prefer the most specific diagnostic section/line matching `full_sev` so the persisted
+    // 260-char exhaustion reason surfaces the actual quota/auth error rather than prefix noise.
+    for candidate_lines in [&stderr_lines, &header_lines, &stdout_lines] {
+        for line in candidate_lines.iter().rev() {
+            if anvil_cli_runtime::classify_quota_exhaustion_error(line) == Some(full_sev) {
+                return Some((*line).to_string());
+            }
+        }
+    }
+    if !stderr_text.is_empty()
+        && anvil_cli_runtime::classify_quota_exhaustion_error(&stderr_text) == Some(full_sev)
+    {
+        return Some(stderr_text);
+    }
+    Some(combined)
 }
 
 impl RemotePeerWorkerAdapter {
@@ -875,6 +1002,7 @@ impl RemotePeerWorkerAdapter {
             http,
             caps: RwLock::new(default_caps),
             launch_scopes: RwLock::new(HashMap::new()),
+            project_models: RwLock::new(HashMap::new()),
             events_tx,
             raw_events_tx,
             _relay_guard: relay_if_primary,
@@ -883,10 +1011,31 @@ impl RemotePeerWorkerAdapter {
         }
     }
 
+    fn record_remote_execution_quota_signal(&self, model: Option<&str>, raw_err: &str) {
+        if let Some(signal) = extract_remote_quota_signal_text(raw_err) {
+            let _ = anvil_cli_runtime::record_builder_quota_signal(
+                self.harness_kind.as_str(),
+                model.filter(|m| !m.trim().is_empty()),
+                &signal,
+                Some(1),
+                Some(1),
+            );
+        }
+    }
+
     async fn call_rpc<T: for<'de> Deserialize<'de>>(
         &self,
         req_body: PeerWorkerRpcRequest,
     ) -> WorkerResult<T> {
+        self.call_rpc_classified(req_body)
+            .await
+            .map_err(PeerRpcCallError::into_worker_error)
+    }
+
+    async fn call_rpc_classified<T: for<'de> Deserialize<'de>>(
+        &self,
+        req_body: PeerWorkerRpcRequest,
+    ) -> std::result::Result<T, PeerRpcCallError> {
         let is_mutating = req_body.is_mutating_exec();
         // AA-003: Refuse mutating remote execution locally if this node lost writable leadership
         // (allow Abort/ShutdownProject cleanup to still be attempted if needed, fenced by term).
@@ -899,11 +1048,11 @@ impl RemotePeerWorkerAdapter {
             && let Some(ref leadership) = self.leadership
             && !leadership.is_writable_leader()
         {
-            return Err(WorkerError::Process(format!(
+            return Err(PeerRpcCallError::Transport(WorkerError::Process(format!(
                 "refused mutating remote worker RPC on '{}': local node is no longer writable leader (term {})",
                 self.worker_id,
                 leadership.current_term()
-            )));
+            ))));
         }
 
         let url = format!("{}/v1/peer/worker/rpc", self.peer_addr);
@@ -919,37 +1068,37 @@ impl RemotePeerWorkerAdapter {
             req = req.header(LEADER_ID_HEADER, nid.as_str());
         }
         let resp = req.send().await.map_err(|e| {
-            WorkerError::Process(format!(
+            PeerRpcCallError::Transport(WorkerError::Process(format!(
                 "remote worker '{}' ({}) HTTP call failed: {e}",
                 self.worker_id, self.peer_addr
-            ))
+            )))
         })?;
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(WorkerError::Process(format!(
+            let body = read_bounded_http_error_body(resp, 8 * 1024).await;
+            return Err(PeerRpcCallError::Transport(WorkerError::Process(format!(
                 "remote worker '{}' returned HTTP {}: {}",
                 self.worker_id, status, body
-            )));
+            ))));
         }
         let parsed: PeerWorkerRpcResponse = resp.json().await.map_err(|e| {
-            WorkerError::Process(format!(
+            PeerRpcCallError::Transport(WorkerError::Process(format!(
                 "remote worker '{}' invalid JSON response: {e}",
                 self.worker_id
-            ))
+            )))
         })?;
         if !parsed.ok {
-            return Err(WorkerError::Process(
+            return Err(PeerRpcCallError::RemoteExecution(
                 parsed
                     .error
                     .unwrap_or_else(|| "remote worker rpc failed".to_string()),
             ));
         }
         serde_json::from_value(parsed.payload).map_err(|e| {
-            WorkerError::Process(format!(
+            PeerRpcCallError::Transport(WorkerError::Process(format!(
                 "remote worker '{}' response decode failed: {e}",
                 self.worker_id
-            ))
+            )))
         })
     }
 }
@@ -1079,13 +1228,18 @@ impl WorkerHarnessAdapter for RemotePeerWorkerAdapter {
         model: &str,
         question: &str,
     ) -> WorkerResult<String> {
-        self.call_rpc(PeerWorkerRpcRequest::ConsultSideThread {
-            harness: self.harness_kind,
-            binding: binding.clone(),
-            model: model.to_string(),
-            question: question.to_string(),
-        })
-        .await
+        let res = self
+            .call_rpc_classified(PeerWorkerRpcRequest::ConsultSideThread {
+                harness: self.harness_kind,
+                binding: binding.clone(),
+                model: model.to_string(),
+                question: question.to_string(),
+            })
+            .await;
+        if let Err(PeerRpcCallError::RemoteExecution(ref raw_err)) = res {
+            self.record_remote_execution_quota_signal(Some(model), raw_err);
+        }
+        res.map_err(PeerRpcCallError::into_worker_error)
     }
 
     async fn run_ephemeral_specialist(
@@ -1094,24 +1248,19 @@ impl WorkerHarnessAdapter for RemotePeerWorkerAdapter {
         spec: &anvil_workers::EphemeralHarnessRunSpec,
     ) -> WorkerResult<anvil_workers::EphemeralHarnessRunOutput> {
         let res = self
-            .call_rpc(PeerWorkerRpcRequest::RunEphemeralSpecialist {
+            .call_rpc_classified(PeerWorkerRpcRequest::RunEphemeralSpecialist {
                 harness: self.harness_kind,
                 binding: binding.clone(),
                 spec: spec.clone(),
             })
             .await;
-        if let Err(ref err) = res {
-            // M2: Classify remote peer ephemeral-run failures on the Leader side so quota/rate-limit/auth
-            // exhaustion recorded on remote followers updates the Leader's quota exhaustion latch too.
-            let _ = anvil_cli_runtime::record_builder_quota_signal(
-                self.harness_kind.as_str(),
-                Some(&spec.model),
-                &err.to_string(),
-                Some(1),
-                Some(1),
-            );
+        if let Err(PeerRpcCallError::RemoteExecution(ref raw_err)) = res {
+            // M2 / wi-94: Classify ONLY remote harness execution errors (never peer HTTP 401/403
+            // transport errors or salvaged QA narration) so quota/rate-limit/auth exhaustion on
+            // remote followers updates the Leader's exhaustion latch accurately.
+            self.record_remote_execution_quota_signal(Some(&spec.model), raw_err);
         }
-        res
+        res.map_err(PeerRpcCallError::into_worker_error)
     }
 
     async fn discover_external_sessions(
@@ -1142,15 +1291,23 @@ impl WorkerHarnessAdapter for RemotePeerWorkerAdapter {
             .get(project_id)
             .cloned()
             .unwrap_or_default();
-        let tracked: TrackedThread = self
-            .call_rpc(PeerWorkerRpcRequest::EnsureManagedThread {
+        let tracked_res: std::result::Result<TrackedThread, PeerRpcCallError> = self
+            .call_rpc_classified(PeerWorkerRpcRequest::EnsureManagedThread {
                 harness: self.harness_kind,
                 project_id: project_id.clone(),
                 binding: binding.clone(),
                 model: model.to_string(),
                 launch_scope: Some(requested_scope.clone()),
             })
-            .await?;
+            .await;
+        let tracked = match tracked_res {
+            Ok(t) => t,
+            Err(PeerRpcCallError::RemoteExecution(ref raw_err)) => {
+                self.record_remote_execution_quota_signal(Some(model), raw_err);
+                return Err(WorkerError::Process(raw_err.clone()));
+            }
+            Err(PeerRpcCallError::Transport(err)) => return Err(err),
+        };
         let verification = match tracked.effective_permissions.as_ref() {
             Some(perms) => perms.verify_matches(
                 requested_scope.access,
@@ -1170,6 +1327,15 @@ impl WorkerHarnessAdapter for RemotePeerWorkerAdapter {
                 self.worker_id
             )));
         }
+        let tracked_model = if !tracked.model.trim().is_empty() {
+            tracked.model.clone()
+        } else {
+            model.to_string()
+        };
+        self.project_models
+            .write()
+            .await
+            .insert(project_id.clone(), tracked_model);
         Ok(tracked)
     }
 
@@ -1179,13 +1345,19 @@ impl WorkerHarnessAdapter for RemotePeerWorkerAdapter {
         mode: DispatchMode,
         message: &str,
     ) -> WorkerResult<String> {
-        self.call_rpc(PeerWorkerRpcRequest::Dispatch {
-            harness: self.harness_kind,
-            project_id: project_id.clone(),
-            mode,
-            message: message.to_string(),
-        })
-        .await
+        let res = self
+            .call_rpc_classified(PeerWorkerRpcRequest::Dispatch {
+                harness: self.harness_kind,
+                project_id: project_id.clone(),
+                mode,
+                message: message.to_string(),
+            })
+            .await;
+        if let Err(PeerRpcCallError::RemoteExecution(ref raw_err)) = res {
+            let model = self.project_models.read().await.get(project_id).cloned();
+            self.record_remote_execution_quota_signal(model.as_deref(), raw_err);
+        }
+        res.map_err(PeerRpcCallError::into_worker_error)
     }
 
     async fn respond_to_user_input(
@@ -1473,35 +1645,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    static EXHAUSTION_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct ExhaustionEnvGuard {
+        prev: Option<String>,
+    }
+
+    impl Drop for ExhaustionEnvGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if let Some(ref v) = self.prev {
+                    std::env::set_var("ANVIL_PROVIDER_EXHAUSTION_FILE", v);
+                } else {
+                    std::env::remove_var("ANVIL_PROVIDER_EXHAUSTION_FILE");
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn phase2_remote_ephemeral_specialist_records_leader_quota_signal_on_failure() {
         use axum::routing::post;
         use axum::{Json, Router};
 
-        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        struct EnvGuard {
-            prev: Option<String>,
-        }
-        impl Drop for EnvGuard {
-            fn drop(&mut self) {
-                unsafe {
-                    if let Some(ref v) = self.prev {
-                        std::env::set_var("ANVIL_PROVIDER_EXHAUSTION_FILE", v);
-                    } else {
-                        std::env::remove_var("ANVIL_PROVIDER_EXHAUSTION_FILE");
-                    }
-                }
-            }
-        }
-
-        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = EXHAUSTION_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = std::env::temp_dir().join(format!(
             "anvil-remote-quota-{}",
             uuid::Uuid::new_v4().simple()
         ));
         std::fs::create_dir_all(&tmp).unwrap();
         let exhaustion_path = tmp.join("provider-exhaustion.json");
-        let _env_guard = EnvGuard {
+        let _env_guard = ExhaustionEnvGuard {
             prev: std::env::var("ANVIL_PROVIDER_EXHAUSTION_FILE").ok(),
         };
         unsafe {
@@ -1694,6 +1868,229 @@ mod tests {
             dead,
             "aborting/dropping an in-flight RunEphemeralSpecialist HTTP request MUST tear down remote subprocess group & setsid grandchild {gpid}"
         );
+    }
+
+    #[tokio::test]
+    async fn wi94_remote_peer_http_401_and_403_do_not_falsely_latch_provider_pool() {
+        use axum::http::StatusCode;
+        use axum::routing::post;
+        use axum::Router;
+
+        let _lock = EXHAUSTION_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!(
+            "anvil-wi94-remote-401-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let exhaustion_path = tmp.join("provider-exhaustion.json");
+        let _env_guard = ExhaustionEnvGuard {
+            prev: std::env::var("ANVIL_PROVIDER_EXHAUSTION_FILE").ok(),
+        };
+        unsafe {
+            std::env::set_var("ANVIL_PROVIDER_EXHAUSTION_FILE", &exhaustion_path);
+        }
+
+        let app = Router::new().route(
+            "/v1/peer/worker/rpc",
+            post(|| async { (StatusCode::UNAUTHORIZED, "401 Unauthorized: invalid cluster token") }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let adapter = RemotePeerWorkerAdapter::new_with_fencing(
+            WorkerId::new("peer-auth-mismatch"),
+            HarnessKind::Claude,
+            format!("http://{addr}"),
+            Some("wrong-token".into()),
+            None,
+            None,
+            None,
+        );
+        let spec = anvil_workers::EphemeralHarnessRunSpec {
+            model: "claude-opus-5-6".into(),
+            prompt: "audit".into(),
+            allow_web_research: false,
+            allow_browseros: false,
+            allow_shell: false,
+            timeout_secs: 60,
+        };
+        let err = adapter
+            .run_ephemeral_specialist(&WorkspaceBinding::local("/tmp/ws"), &spec)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("401"));
+        assert!(
+            anvil_cli_runtime::get_provider_quota_exhausted("anthropic-claude").is_none(),
+            "peer cluster-token HTTP 401 MUST NOT falsely latch AI provider pool anthropic-claude"
+        );
+
+        let side_err = adapter
+            .consult_side_thread(&WorkspaceBinding::local("/tmp/ws"), "claude-opus-5-6", "hi")
+            .await
+            .unwrap_err();
+        assert!(side_err.to_string().contains("401"));
+        assert!(
+            anvil_cli_runtime::get_provider_quota_exhausted("anthropic-claude").is_none(),
+            "peer cluster-token HTTP 401 on consult_side_thread MUST NOT latch anthropic-claude"
+        );
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn wi94_remote_narration_does_not_false_latch_while_deep_stderr_and_side_thread_do() {
+        use axum::routing::post;
+        use axum::{Json, Router};
+
+        let _lock = EXHAUSTION_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!(
+            "anvil-wi94-remote-diag-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let exhaustion_path = tmp.join("provider-exhaustion.json");
+        let _env_guard = ExhaustionEnvGuard {
+            prev: std::env::var("ANVIL_PROVIDER_EXHAUSTION_FILE").ok(),
+        };
+        unsafe {
+            std::env::set_var("ANVIL_PROVIDER_EXHAUSTION_FILE", &exhaustion_path);
+        }
+
+        // 1. Assistant narration mentioning app-side 401/429 during timeout MUST NOT latch pool.
+        let narration_err = "agy ephemeral specialist timed out (elapsed=60000ms)\n\
+                             last assistant text: The web app under test returned HTTP 401 Unauthorized and HTTP 429 Too Many Requests\n\
+                             pre-tool text: Checking login wall 403 Forbidden";
+        assert!(
+            extract_remote_quota_signal_text(narration_err).is_none(),
+            "salvaged QA narration mentioning 401/429 MUST NOT classify as provider exhaustion"
+        );
+
+        // 2. Deep stderr after >350 chars of prefix MUST classify BEFORE truncation and preserve
+        //    the real error line in the persisted reason.
+        let long_prefix = "x".repeat(380);
+        let deep_stderr = format!(
+            "claude ephemeral specialist incomplete: {long_prefix}\n\
+             stderr: telemetry header\n\
+             OAuth refresh failed: sign-in is no longer valid\n\
+             last assistant text: partial output"
+        );
+        let extracted = extract_remote_quota_signal_text(&deep_stderr)
+            .expect("deep stderr auth error must classify before truncation");
+        assert!(
+            extracted.contains("OAuth refresh failed"),
+            "extracted reason should prioritize real stderr auth error line: {extracted}"
+        );
+
+        // 3. Remote consult_side_thread and dispatch propagate quota/auth exhaustion to Leader latch.
+        let app = Router::new().route(
+            "/v1/peer/worker/rpc",
+            post(|Json(req): Json<PeerWorkerRpcRequest>| async move {
+                match req {
+                    PeerWorkerRpcRequest::ConsultSideThread { .. } => Json(
+                        PeerWorkerRpcResponse::err(
+                            "codex side consultation failed: exited with exit code: 1\n\
+                             stderr: HTTP 429 Too Many Requests: rate limit exceeded",
+                        ),
+                    ),
+                    PeerWorkerRpcRequest::EnsureManagedThread {
+                        project_id,
+                        harness,
+                        model,
+                        ..
+                    } => {
+                        let mut tracked = TrackedThread::new_managed(
+                            "thr-remote-1",
+                            project_id,
+                            WorkerId::new("peer-diag"),
+                            harness,
+                            "sess-1",
+                            model,
+                        );
+                        tracked.effective_permissions = Some(
+                            anvil_projects::EffectiveLaunchPermissions {
+                                requested_access: anvil_projects::LeaseAccess::ReadWrite,
+                                effective_access: anvil_projects::LeaseAccess::ReadWrite,
+                                sandbox_mode: "workspace-write".into(),
+                                permission_mode: "bypassPermissions".into(),
+                                enforced_allowed_tools: Vec::new(),
+                                enforced_disallowed_tools: Vec::new(),
+                                enforced_context_policy: anvil_projects::ContextPolicy::Strict,
+                                enforced_owned_paths: Vec::new(),
+                                enforced_by_worker_id: "peer-diag".into(),
+                                acknowledged_at: chrono::Utc::now(),
+                            },
+                        );
+                        Json(PeerWorkerRpcResponse::ok_val(tracked))
+                    }
+                    PeerWorkerRpcRequest::Dispatch { .. } => Json(PeerWorkerRpcResponse::err(
+                        "agy dispatch failed (signal: 15 (SIGTERM))\n\
+                         stderr: You've hit your 5-hour limit",
+                    )),
+                    _ => Json(PeerWorkerRpcResponse::ok_val(true)),
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let codex_adapter = RemotePeerWorkerAdapter::new_with_fencing(
+            WorkerId::new("peer-diag"),
+            HarnessKind::Codex,
+            format!("http://{addr}"),
+            None,
+            None,
+            None,
+            None,
+        );
+        let _ = codex_adapter
+            .consult_side_thread(&WorkspaceBinding::local("/tmp/ws"), "gpt-6.3-astra", "q")
+            .await
+            .unwrap_err();
+        let codex_latch = anvil_cli_runtime::get_provider_quota_exhausted("openai-codex")
+            .expect("consult_side_thread remote 429 must latch openai-codex on Leader");
+        assert_eq!(
+            codex_latch.severity,
+            anvil_cli_runtime::ExhaustionSeverity::TransientRateLimit
+        );
+
+        let agy_adapter = RemotePeerWorkerAdapter::new_with_fencing(
+            WorkerId::new("peer-diag"),
+            HarnessKind::Agy,
+            format!("http://{addr}"),
+            None,
+            None,
+            None,
+            None,
+        );
+        let pid = ProjectId::new("proj-remote-dispatch");
+        let _ = agy_adapter
+            .ensure_managed_thread(
+                &pid,
+                &WorkspaceBinding::local("/tmp/ws"),
+                "claude-opus-5-5-high",
+            )
+            .await
+            .expect("ensure managed thread");
+        let _ = agy_adapter
+            .dispatch(&pid, DispatchMode::Prompt, "hello")
+            .await
+            .unwrap_err();
+        let agy_3p_latch = anvil_cli_runtime::get_provider_quota_exhausted("antigravity-3p")
+            .expect("remote dispatch 5-hour limit must latch cached model pool antigravity-3p");
+        assert_eq!(
+            agy_3p_latch.severity,
+            anvil_cli_runtime::ExhaustionSeverity::BurstLimit
+        );
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
 

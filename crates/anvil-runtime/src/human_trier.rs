@@ -4631,7 +4631,10 @@ impl std::fmt::Debug for LoopbackPreviewGuard {
 
 impl Drop for LoopbackPreviewGuard {
     fn drop(&mut self) {
-        drop(self.pgid_guard.take());
+        if let Some(mut g) = self.pgid_guard.take() {
+            g.kill_now();
+            drop(g);
+        }
         let _ = self.child.start_kill();
     }
 }

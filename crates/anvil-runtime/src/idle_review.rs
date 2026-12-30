@@ -225,18 +225,23 @@ impl AnvilRuntime {
             let path = binding
                 .map(|ws| std::path::PathBuf::from(&ws.path))
                 .or_else(|| project.local_repo_path())?;
-            let output = tokio::process::Command::new("git")
-                .arg("-C")
+            let mut cmd = tokio::process::Command::new("git");
+            cmd.arg("-C")
                 .arg(path)
-                .args(["rev-parse", "--verify", "HEAD^{commit}"])
-                .kill_on_drop(true)
-                .output()
-                .await
-                .ok()?;
-            if !output.status.success() {
+                .args(["rev-parse", "--verify", "HEAD^{commit}"]);
+            let output = crate::process_util::run_bounded_command_capture(
+                &mut cmd,
+                "git rev-parse HEAD",
+                std::time::Duration::from_secs(10),
+                16 * 1024,
+                None,
+            )
+            .await
+            .ok()?;
+            if !output.success {
                 return None;
             }
-            String::from_utf8(output.stdout).ok()?.trim().to_owned()
+            output.stdout.trim().to_owned()
         };
         (matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit()))
             .then_some(head)

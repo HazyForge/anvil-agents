@@ -3172,35 +3172,47 @@ async fn run_steward_harness(
                         {
                             let repo_path = std::path::PathBuf::from(&binding.path);
                             if repo_path.is_dir() {
-                                let log_out = tokio::process::Command::new("git")
+                                let mut log_cmd = tokio::process::Command::new("git");
+                                log_cmd
                                     .args(["log", "-n", "5", "--oneline"])
-                                    .current_dir(&repo_path)
-                                    .output()
-                                    .await
-                                    .ok()
-                                    .filter(|o| o.status.success())
-                                    .map(|o| {
-                                        String::from_utf8_lossy(&o.stdout)
-                                            .lines()
-                                            .map(str::to_string)
-                                            .collect::<Vec<_>>()
-                                    })
-                                    .unwrap_or_default();
-                                let st_out = tokio::process::Command::new("git")
-                                    .args(["status", "-sb"])
-                                    .current_dir(&repo_path)
-                                    .output()
-                                    .await
-                                    .ok()
-                                    .filter(|o| o.status.success())
-                                    .map(|o| {
-                                        String::from_utf8_lossy(&o.stdout)
-                                            .lines()
-                                            .take(6)
-                                            .collect::<Vec<_>>()
-                                            .join("\n")
-                                    })
-                                    .unwrap_or_default();
+                                    .current_dir(&repo_path);
+                                let log_out = crate::process_util::run_bounded_command_capture(
+                                    &mut log_cmd,
+                                    "git log",
+                                    std::time::Duration::from_secs(10),
+                                    32 * 1024,
+                                    None,
+                                )
+                                .await
+                                .ok()
+                                .filter(|o| o.success)
+                                .map(|o| {
+                                    o.stdout
+                                        .lines()
+                                        .map(str::to_string)
+                                        .collect::<Vec<_>>()
+                                })
+                                .unwrap_or_default();
+                                let mut st_cmd = tokio::process::Command::new("git");
+                                st_cmd.args(["status", "-sb"]).current_dir(&repo_path);
+                                let st_out = crate::process_util::run_bounded_command_capture(
+                                    &mut st_cmd,
+                                    "git status",
+                                    std::time::Duration::from_secs(10),
+                                    32 * 1024,
+                                    None,
+                                )
+                                .await
+                                .ok()
+                                .filter(|o| o.success)
+                                .map(|o| {
+                                    o.stdout
+                                        .lines()
+                                        .take(6)
+                                        .collect::<Vec<_>>()
+                                        .join("\n")
+                                })
+                                .unwrap_or_default();
                                 git_info = json!({
                                     "status": st_out,
                                     "recent_commits": log_out,

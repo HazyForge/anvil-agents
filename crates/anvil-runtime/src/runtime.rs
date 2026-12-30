@@ -6127,7 +6127,13 @@ impl AnvilRuntime {
 
     /// QA reuses the scheduler's cached windows and latches without starting network probes.
     pub(crate) async fn qa_pool_available(&self, pool: &str) -> bool {
-        if anvil_categorizer::get_provider_quota_exhausted(pool).is_some() {
+        if crate::telemetry::provider_quota_exhausted_for_data_dir(
+            pool,
+            self.data_dir.as_deref(),
+            Utc::now(),
+        )
+        .is_some()
+        {
             return false;
         }
         let cfg = self.goal_director_config();
@@ -6183,9 +6189,10 @@ impl AnvilRuntime {
             {
                 let mut cached = snap.clone();
                 cached.cached = true;
-                crate::telemetry::apply_local_exhaustion_latches_to_subscriptions(
+                crate::telemetry::apply_local_exhaustion_latches_to_subscriptions_for_data_dir(
                     &mut cached.subscriptions,
                     Utc::now(),
+                    self.data_dir.as_deref(),
                 );
                 return (cached, per_node.clone());
             }
@@ -6215,9 +6222,10 @@ impl AnvilRuntime {
             {
                 let mut cached = snap.clone();
                 cached.cached = true;
-                crate::telemetry::apply_local_exhaustion_latches_to_subscriptions(
+                crate::telemetry::apply_local_exhaustion_latches_to_subscriptions_for_data_dir(
                     &mut cached.subscriptions,
                     Utc::now(),
+                    self.data_dir.as_deref(),
                 );
                 return (cached, per_node.clone());
             }
@@ -6276,7 +6284,11 @@ impl AnvilRuntime {
         // Re-overlay active local AuthError / HardQuota latches after cluster merge so a stale
         // file-existence `"ok"` card from a peer never masks a live OAuth or 429 failure observed
         // on the Leader where control-plane buildings execute.
-        crate::telemetry::apply_local_exhaustion_latches_to_subscriptions(&mut merged, Utc::now());
+        crate::telemetry::apply_local_exhaustion_latches_to_subscriptions_for_data_dir(
+            &mut merged,
+            Utc::now(),
+            self.data_dir.as_deref(),
+        );
         let snap = SubscriptionQuotasSnapshot {
             fetched_at: Utc::now().to_rfc3339(),
             cached: false,
@@ -6323,9 +6335,10 @@ impl AnvilRuntime {
                 ),
             }
         };
-        crate::telemetry::apply_local_exhaustion_latches_to_subscriptions(
+        crate::telemetry::apply_local_exhaustion_latches_to_subscriptions_for_data_dir(
             &mut cached_snap.subscriptions,
             Utc::now(),
+            self.data_dir.as_deref(),
         );
         // L4: Hold `OwnedMutexGuard` inside the spawned refresh task so concurrent callers cannot
         // spawn duplicate refreshes while the task is queued or running.
@@ -6365,9 +6378,10 @@ impl AnvilRuntime {
             }
         };
         if let Some((mut snap, per_node, stale)) = cached {
-            crate::telemetry::apply_local_exhaustion_latches_to_subscriptions(
+            crate::telemetry::apply_local_exhaustion_latches_to_subscriptions_for_data_dir(
                 &mut snap.subscriptions,
                 Utc::now(),
+                self.data_dir.as_deref(),
             );
             if stale
                 && self.enable_live_llm
@@ -6434,9 +6448,10 @@ impl AnvilRuntime {
             {
                 let mut cached = snap.clone();
                 cached.cached = true;
-                crate::telemetry::apply_local_exhaustion_latches_to_subscriptions(
+                crate::telemetry::apply_local_exhaustion_latches_to_subscriptions_for_data_dir(
                     &mut cached.subscriptions,
                     Utc::now(),
+                    self.data_dir.as_deref(),
                 );
                 return cached;
             }
@@ -24701,6 +24716,18 @@ if context_id == anvil_projects::model_routing::POLICY_ID
                             } else {
                                 let _ = rt.registry().store().upsert_thread(&persisted_thread).await;
                             }
+                            // wi-94: Propagate remote persistent worker quota/rate-limit/auth
+                            // backoff signals into the Leader's shared exhaustion latch.
+                            if rt.leadership.is_writable_leader() && !wid.is_local() {
+                                let _ = anvil_cli_runtime::record_builder_quota_signal(
+                                    harness.as_str(),
+                                    (!persisted_thread.model.trim().is_empty())
+                                        .then_some(persisted_thread.model.as_str()),
+                                    &backoff.reason,
+                                    backoff.attempt,
+                                    backoff.max_attempts,
+                                );
+                            }
                             // ANV-19: Automatically capture a checkpoint on provider quota/rate-limit
                             // backoff so another supported agent/harness can continue seamlessly.
                             if rt.leadership.is_writable_leader() {
@@ -25581,6 +25608,18 @@ if context_id == anvil_projects::model_routing::POLICY_ID
                                     }
                                 };
 
+                            // wi-94: Propagate remote persistent worker quota/auth terminal errors
+                            // into the Leader's shared exhaustion latch so fleet routing reacts
+                            // immediately even when the error occurred on a follower node.
+                            if is_leader && !wid.is_local() {
+                                let _ = anvil_cli_runtime::record_builder_quota_signal(
+                                    harness.as_str(),
+                                    (!err_model.trim().is_empty()).then_some(err_model.as_str()),
+                                    &message,
+                                    Some(1),
+                                    Some(1),
+                                );
+                            }
                             rt.finish_builder_span(
                                 project_id.as_str(),
                                 &harness.to_string(),

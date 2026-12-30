@@ -3,7 +3,6 @@ use std::time::Duration;
 
 use anvil_protocol::{DaemonEventEnvelope, NotificationHookDto, NotificationHookTarget};
 use serde_json::json;
-use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tracing::warn;
 
@@ -242,61 +241,43 @@ pub fn dispatch_notification_hooks(
                 NotificationHookTarget::Command { program, args } => {
                     let mut cmd = Command::new(&program);
                     crate::ops_code::apply_scrubbed_process_env(&mut cmd);
-                    anvil_cli_runtime::configure_process_group(&mut cmd);
-                    cmd.args(&args)
-                        .stdin(std::process::Stdio::piped())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .kill_on_drop(true);
-                    match cmd.spawn() {
-                        Ok(mut child) => {
-                            let child_pid = child.id();
-                            let mut pg_guard =
-                                anvil_cli_runtime::ProcessGroupKillGuard::new(child_pid);
-                            let res = tokio::time::timeout(COMMAND_HOOK_TIMEOUT, async {
-                                if let Some(mut stdin) = child.stdin.take()
-                                    && let Ok(bytes) = serde_json::to_vec(&body)
-                                {
-                                    let _ = stdin.write_all(&bytes).await;
-                                    let _ = stdin.shutdown().await;
-                                }
-                                child.wait().await
-                            })
-                            .await;
-                            match res {
-                                Ok(Ok(_)) => pg_guard.disarm(),
-                                Ok(Err(err)) => {
-                                    if let Some(pid) = child_pid {
-                                        anvil_cli_runtime::kill_process_group(pid);
-                                    }
-                                    pg_guard.disarm();
-                                    warn!(
-                                        hook_id = %hook.hook_id,
-                                        program = %program,
-                                        "notification command wait failed: {err}"
-                                    );
-                                }
-                                Err(_) => {
-                                    if let Some(pid) = child_pid {
-                                        anvil_cli_runtime::kill_process_group(pid);
-                                    }
-                                    pg_guard.disarm();
-                                    let _ = tokio::time::timeout(
-                                        Duration::from_secs(2),
-                                        child.wait(),
-                                    )
-                                    .await;
-                                    warn!(
-                                        hook_id = %hook.hook_id,
-                                        program = %program,
-                                        timeout_secs = COMMAND_HOOK_TIMEOUT.as_secs(),
-                                        "notification command timed out and process group was killed"
-                                    );
-                                }
-                            }
+                    cmd.args(&args);
+                    let payload = serde_json::to_vec(&body).ok();
+                    match crate::process_util::run_bounded_command_capture(
+                        &mut cmd,
+                        &format!("notification command `{program}`"),
+                        COMMAND_HOOK_TIMEOUT,
+                        16 * 1024,
+                        payload,
+                    )
+                    .await
+                    {
+                        Ok(out) if out.timed_out => {
+                            warn!(
+                                hook_id = %hook.hook_id,
+                                program = %program,
+                                timeout_secs = COMMAND_HOOK_TIMEOUT.as_secs(),
+                                reap_error = ?out.reap_error,
+                                "notification command timed out and process group was reaped"
+                            );
                         }
+                        Ok(out) if !out.success => {
+                            let diag = out.combined_diagnostics();
+                            warn!(
+                                hook_id = %hook.hook_id,
+                                program = %program,
+                                status = %out.exit_status_detail,
+                                stderr = %diag.chars().take(240).collect::<String>(),
+                                "notification command exited unsuccessfully"
+                            );
+                        }
+                        Ok(_) => {}
                         Err(err) => {
-                            warn!(hook_id = %hook.hook_id, program = %program, "notification command failed: {err}");
+                            warn!(
+                                hook_id = %hook.hook_id,
+                                program = %program,
+                                "notification command failed: {err}"
+                            );
                         }
                     }
                 }

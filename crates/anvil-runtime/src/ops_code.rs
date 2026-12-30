@@ -655,7 +655,7 @@ impl OpsCodeRunner {
 
         let pid = child.id();
         // M10: Always reap the entire process group on future drop/cancellation/panic.
-        let mut process_group_guard = anvil_cli_runtime::ProcessGroupKillGuard::new(pid);
+        let mut process_group_guard = Some(anvil_cli_runtime::ProcessGroupKillGuard::new(pid));
         struct ActivePidUnregister {
             active_pids: Arc<Mutex<HashMap<String, u32>>>,
             exec_id: String,
@@ -699,38 +699,50 @@ impl OpsCodeRunner {
 
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
-        let (chunk_tx, mut chunk_rx) = mpsc::channel::<(OpsStreamKind, String)>(128);
+        let (chunk_tx, mut chunk_rx) = mpsc::channel::<(OpsStreamKind, Vec<u8>)>(128);
 
-        let stdout_reader = spawn_pipe_reader(stdout_pipe, OpsStreamKind::Stdout, chunk_tx.clone());
-        let stderr_reader = spawn_pipe_reader(stderr_pipe, OpsStreamKind::Stderr, chunk_tx);
+        let mut stdout_reader =
+            spawn_pipe_reader(stdout_pipe, OpsStreamKind::Stdout, chunk_tx.clone());
+        let mut stderr_reader = spawn_pipe_reader(stderr_pipe, OpsStreamKind::Stderr, chunk_tx);
 
-        // Collector task handles live forwarding + output/stream capping concurrently with child.wait().
+        // Collector task handles live forwarding + bounded head/tail stdout & stderr capture
+        // concurrently with `child.wait()`. Captured bytes live in a shared mutex so even a
+        // drain timeout or cancellation preserves all diagnostics emitted so far.
+        struct OpsCapturedBuffers {
+            stdout: crate::process_util::HeadTailBuffer,
+            stderr: crate::process_util::HeadTailBuffer,
+            stream_truncated: bool,
+        }
+        let captured = Arc::new(Mutex::new(OpsCapturedBuffers {
+            stdout: crate::process_util::HeadTailBuffer::with_total_cap(policy.max_output_bytes),
+            stderr: crate::process_util::HeadTailBuffer::with_total_cap(policy.max_output_bytes),
+            stream_truncated: false,
+        }));
+
         let node_id_c = self.node_id.clone();
         let node_label_c = self.node_label.clone();
         let exec_id_c = exec_id.clone();
         let frame_tx_c = frame_tx.clone();
-        let max_output = policy.max_output_bytes;
         let max_stream = policy.max_stream_bytes;
+        let captured_c = Arc::clone(&captured);
 
-        let collector = tokio::spawn(async move {
-            let mut stdout_buf = String::new();
-            let mut stderr_buf = String::new();
-            let mut total_captured: usize = 0;
+        let mut collector = crate::process_util::AbortOnDrop::new(tokio::spawn(async move {
             let mut total_streamed: usize = 0;
-            let mut truncated = false;
             let mut seq: u64 = 0;
 
-            while let Some((stream, data)) = chunk_rx.recv().await {
-                if data.is_empty() {
+            while let Some((stream, raw_bytes)) = chunk_rx.recv().await {
+                if raw_bytes.is_empty() {
                     continue;
                 }
+                let data = String::from_utf8_lossy(&raw_bytes);
+                let mut stream_trunc = false;
                 // Forward live chunk up to max_stream_bytes.
                 if total_streamed < max_stream {
                     let remaining_stream = max_stream - total_streamed;
                     let slice = if data.len() <= remaining_stream {
-                        data.as_str()
+                        data.as_ref()
                     } else {
-                        truncated = true;
+                        stream_trunc = true;
                         clip_utf8_prefix(&data, remaining_stream)
                     };
                     if !slice.is_empty() {
@@ -748,30 +760,21 @@ impl OpsCodeRunner {
                         }
                     }
                 } else {
-                    truncated = true;
+                    stream_trunc = true;
                 }
 
-                // Capture bounded stdout/stderr for the structured return payload.
-                if total_captured < max_output {
-                    let remaining_cap = max_output - total_captured;
-                    let slice = if data.len() <= remaining_cap {
-                        data.as_str()
-                    } else {
-                        truncated = true;
-                        clip_utf8_prefix(&data, remaining_cap)
-                    };
-                    total_captured += slice.len();
-                    match stream {
-                        OpsStreamKind::Stdout => stdout_buf.push_str(slice),
-                        OpsStreamKind::Stderr => stderr_buf.push_str(slice),
-                    }
-                } else {
-                    truncated = true;
+                // Capture bounded head+tail stdout/stderr independently so noisy stdout never
+                // drops trailing stderr errors and memory stays strictly bounded.
+                let mut guard = captured_c.lock().unwrap_or_else(|p| p.into_inner());
+                if stream_trunc {
+                    guard.stream_truncated = true;
+                }
+                match stream {
+                    OpsStreamKind::Stdout => guard.stdout.push_bytes(&raw_bytes),
+                    OpsStreamKind::Stderr => guard.stderr.push_bytes(&raw_bytes),
                 }
             }
-
-            (stdout_buf, stderr_buf, truncated)
-        });
+        }));
 
         let timeout_sleep = tokio::time::sleep(Duration::from_secs(timeout_secs));
         tokio::pin!(timeout_sleep);
@@ -779,21 +782,43 @@ impl OpsCodeRunner {
         let mut timed_out = false;
         let mut cancelled = false;
         let mut exit_code: i32 = -1;
+        let mut signal_err: Option<String> = None;
         let mut wait_err: Option<String> = None;
+        let mut reap_err: Option<String> = None;
 
         tokio::select! {
             status = child.wait() => {
                 match status {
                     Ok(st) => {
-                        exit_code = st.code().unwrap_or(-1);
-                        process_group_guard.disarm();
+                        // Snapshot escaped descendants BEFORE deciding whether pipes closed cleanly.
+                        if let Some(ref mut g) = process_group_guard {
+                            g.capture_descendants();
+                        }
+                        if let Some(code) = st.code() {
+                            exit_code = code;
+                        } else if let Some((sig, _)) = crate::process_util::exit_signal_info(st) {
+                            exit_code = 128 + sig;
+                            signal_err = Some(format!(
+                                "process terminated by {}",
+                                crate::process_util::format_exit_status(st)
+                            ));
+                        } else {
+                            exit_code = -1;
+                            signal_err = Some(format!(
+                                "process terminated abnormally ({})",
+                                crate::process_util::format_exit_status(st)
+                            ));
+                        }
                     }
-                    Err(err) => wait_err = Some(format!("wait failed: {err}")),
+                    Err(err) => {
+                        wait_err = Some(format!("wait failed: {err}"));
+                        reap_err = reap_ops_process_tree(pid, &mut child, &mut process_group_guard).await;
+                    }
                 }
             }
             _ = &mut timeout_sleep => {
                 timed_out = true;
-                kill_process_tree(pid, &mut child).await;
+                reap_err = reap_ops_process_tree(pid, &mut child, &mut process_group_guard).await;
             }
             _ = async {
                 if let Some(ref mut rx) = local_cancel_rx {
@@ -803,7 +828,7 @@ impl OpsCodeRunner {
                 }
             } => {
                 cancelled = true;
-                kill_process_tree(pid, &mut child).await;
+                reap_err = reap_ops_process_tree(pid, &mut child, &mut process_group_guard).await;
             }
             _ = async {
                 if let Some(ref mut rx) = ext_cancel_rx {
@@ -813,7 +838,7 @@ impl OpsCodeRunner {
                 }
             } => {
                 cancelled = true;
-                kill_process_tree(pid, &mut child).await;
+                reap_err = reap_ops_process_tree(pid, &mut child, &mut process_group_guard).await;
             }
         }
 
@@ -821,39 +846,101 @@ impl OpsCodeRunner {
             self.unregister_cancel_handle(&exec_id);
         }
 
-        let drain_budget = if timed_out || cancelled {
+        let drain_budget = if timed_out || cancelled || wait_err.is_some() {
             Duration::from_millis(250)
         } else {
-            Duration::from_secs(5)
+            Duration::from_secs(2)
         };
-        if let Some(h) = stdout_reader {
-            let ah = h.abort_handle();
-            if tokio::time::timeout(drain_budget, h).await.is_err() {
-                ah.abort();
+        let drain_deadline = tokio::time::Instant::now() + drain_budget;
+        let mut drain_hung = false;
+        if let Some(mut h) = stdout_reader.take() {
+            if tokio::time::timeout_at(drain_deadline, &mut *h)
+                .await
+                .is_err()
+            {
+                drain_hung = true;
             }
+            drop(h);
         }
-        if let Some(h) = stderr_reader {
-            let ah = h.abort_handle();
-            if tokio::time::timeout(drain_budget, h).await.is_err() {
-                ah.abort();
+        if let Some(mut h) = stderr_reader.take() {
+            if tokio::time::timeout_at(drain_deadline, &mut *h)
+                .await
+                .is_err()
+            {
+                drain_hung = true;
             }
+            drop(h);
         }
-        let (stdout, stderr, truncated) = match tokio::time::timeout(drain_budget, collector).await
+
+        if !timed_out
+            && !cancelled
+            && wait_err.is_none()
+            && let Some(mut g) = process_group_guard.take()
         {
-            Ok(Ok(tuple)) => tuple,
-            _ => (String::new(), String::new(), false),
+            if drain_hung {
+                // A background child/grandchild inherited stdout or stderr and stayed alive
+                // after the root process exited: kill and confirm the entire process group.
+                g.kill_now();
+                if !g
+                    .confirm_gone(crate::process_util::DEFAULT_REAP_TIMEOUT)
+                    .await
+                {
+                    reap_err = Some(format!(
+                        "surviving pipe-holding process group {:?} did not exit within {}ms",
+                        pid,
+                        crate::process_util::DEFAULT_REAP_TIMEOUT.as_millis()
+                    ));
+                }
+            } else {
+                g.disarm();
+            }
+        }
+
+        // Both pipe readers are dropped now, so `chunk_tx` is closed; give collector a short
+        // grace window to finish draining queued chunks, then abort via `AbortOnDrop`.
+        let _ = tokio::time::timeout(Duration::from_millis(250), &mut *collector).await;
+        drop(collector);
+
+        let (stdout, stderr, truncated) = {
+            let guard = captured.lock().unwrap_or_else(|p| p.into_inner());
+            let stdout = guard.stdout.render_lossy("\n…[stdout truncated]…\n");
+            let stderr = guard.stderr.render_lossy("\n…[stderr truncated]…\n");
+            let truncated = guard.stream_truncated
+                || guard.stdout.is_truncated()
+                || guard.stderr.is_truncated();
+            (stdout, stderr, truncated)
         };
 
         drop(temp_script);
         drop(permit);
 
-        let ok = !timed_out && !cancelled && wait_err.is_none() && exit_code == 0;
+        let ok = !timed_out
+            && !cancelled
+            && wait_err.is_none()
+            && signal_err.is_none()
+            && exit_code == 0;
         let error = if timed_out {
-            Some(format!("execution timed out after {timeout_secs}s"))
+            Some(match reap_err {
+                Some(re) => format!("execution timed out after {timeout_secs}s (cleanup warning: {re})"),
+                None => format!("execution timed out after {timeout_secs}s"),
+            })
         } else if cancelled {
-            Some("execution cancelled".to_string())
+            Some(match reap_err {
+                Some(re) => format!("execution cancelled (cleanup warning: {re})"),
+                None => "execution cancelled".to_string(),
+            })
+        } else if let Some(we) = wait_err {
+            Some(match reap_err {
+                Some(re) => format!("{we} (cleanup warning: {re})"),
+                None => we,
+            })
+        } else if let Some(se) = signal_err {
+            Some(match reap_err {
+                Some(re) => format!("{se} (cleanup warning: {re})"),
+                None => se,
+            })
         } else {
-            wait_err
+            reap_err.map(|re| format!("cleanup warning: {re}"))
         };
 
         let result = OpsCodeNodeResult {
@@ -905,23 +992,37 @@ impl OpsCodeRunner {
     }
 }
 
-async fn kill_process_tree(pid: Option<u32>, child: &mut tokio::process::Child) {
-    #[cfg(unix)]
-    if let Some(pgid) = pid.filter(|&p| p > 1) {
-        // End option parsing so kill receives the entire negative process group ID, and guard
-        // against PID 0/1 which would broadcast to the caller's process group or init.
-        let _ = Command::new("kill")
-            .args(["-KILL", "--", &format!("-{pgid}")])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
+async fn reap_ops_process_tree(
+    pid: Option<u32>,
+    child: &mut tokio::process::Child,
+    guard: &mut Option<anvil_cli_runtime::ProcessGroupKillGuard>,
+) -> Option<String> {
+    if let Some(ref mut g) = *guard {
+        g.capture_descendants();
     }
-    #[cfg(not(unix))]
-    let _ = pid;
-    let _ = child.kill().await;
-    let _ = child.wait().await;
+    let reap_res = anvil_cli_runtime::kill_and_confirm_process_group(
+        child,
+        pid,
+        crate::process_util::DEFAULT_REAP_TIMEOUT,
+    )
+    .await;
+    let confirmed = match guard.take() {
+        Some(mut g) => {
+            if reap_res.is_err() {
+                g.kill_now();
+            }
+            g.confirm_gone(Duration::from_millis(500)).await
+        }
+        None => true,
+    };
+    match reap_res {
+        Err(err) => Some(err),
+        Ok(()) if !confirmed => Some(format!(
+            "process group {:?} still had live descendants after cleanup",
+            pid
+        )),
+        Ok(()) => None,
+    }
 }
 
 async fn wait_for_true(rx: &mut watch::Receiver<bool>) {
@@ -939,27 +1040,28 @@ async fn wait_for_true(rx: &mut watch::Receiver<bool>) {
 fn spawn_pipe_reader<R>(
     pipe: Option<R>,
     stream: OpsStreamKind,
-    tx: mpsc::Sender<(OpsStreamKind, String)>,
-) -> Option<tokio::task::JoinHandle<()>>
+    tx: mpsc::Sender<(OpsStreamKind, Vec<u8>)>,
+) -> Option<crate::process_util::AbortOnDrop<()>>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
     let mut reader = pipe?;
-    Some(tokio::spawn(async move {
-        let mut buf = [0u8; STREAM_READ_BUF_BYTES];
-        loop {
-            match reader.read(&mut buf).await {
-                Ok(0) => break,
-                Ok(n) => {
-                    let text = String::from_utf8_lossy(&buf[..n]).into_owned();
-                    if tx.send((stream, text)).await.is_err() {
-                        break;
+    Some(crate::process_util::AbortOnDrop::new(tokio::spawn(
+        async move {
+            let mut buf = [0u8; STREAM_READ_BUF_BYTES];
+            loop {
+                match reader.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx.send((stream, buf[..n].to_vec())).await.is_err() {
+                            break;
+                        }
                     }
+                    Err(_) => break,
                 }
-                Err(_) => break,
             }
-        }
-    }))
+        },
+    )))
 }
 
 fn clip_utf8_prefix(s: &str, max_bytes: usize) -> &str {
@@ -1628,5 +1730,292 @@ mod tests {
             .unwrap();
         assert!(!res.ok);
         assert!(res.cancelled, "expected cancelled=true after shutdown_all");
+    }
+
+    #[cfg(all(unix, target_os = "linux"))]
+    #[tokio::test]
+    async fn wi94_ops_code_timeout_reaps_setsid_descendants_and_preserves_partial_output() {
+        let pid_file = std::env::temp_dir().join(format!(
+            "anvil-wi94-ops-setsid-{}.pid",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let runner = OpsCodeRunner::new(
+            NodeId::new("ops-wi94"),
+            "ops-wi94".into(),
+            OpsCodePolicy {
+                mode: OpsCodeMode::Cluster,
+                require_cluster_token_for_remote: false,
+                ..OpsCodePolicy::default()
+            },
+        );
+        let res = runner
+            .execute_local_streaming(
+                OpsCodeExecRequest {
+                    exec_id: "ops-wi94-setsid-to".into(),
+                    language: OpsCodeLanguage::Python,
+                    code: format!(
+                        "import subprocess, sys, time\n\
+                         p = subprocess.Popen(['sleep', '120'], start_new_session=True)\n\
+                         open({:?}, 'w').write(str(p.pid))\n\
+                         print('ops-partial-out', flush=True)\n\
+                         print('ops-partial-err', file=sys.stderr, flush=True)\n\
+                         time.sleep(120)\n",
+                        pid_file.to_string_lossy()
+                    ),
+                    args: vec![],
+                    cwd: None,
+                    timeout_secs: Some(2),
+                    target_node: None,
+                    principal: OpsCallerPrincipal::default(),
+                },
+                false,
+                false,
+                None,
+                None,
+            )
+            .await;
+
+        assert!(!res.ok);
+        assert!(res.timed_out);
+        assert!(
+            res.stdout.contains("ops-partial-out"),
+            "partial stdout must be preserved on timeout: {:?}",
+            res.stdout
+        );
+        assert!(
+            res.stderr.contains("ops-partial-err"),
+            "partial stderr must be preserved on timeout: {:?}",
+            res.stderr
+        );
+
+        let gpid: u32 = std::fs::read_to_string(&pid_file)
+            .expect("grandchild pid file written")
+            .trim()
+            .parse()
+            .unwrap();
+        let _ = std::fs::remove_file(&pid_file);
+        assert!(
+            !anvil_cli_runtime::is_process_group_alive(gpid),
+            "setsid grandchild {gpid} must be reaped on ops_code timeout"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wi94_ops_code_surfaces_unix_signal_and_preserves_stderr_under_noisy_stdout() {
+        let runner = OpsCodeRunner::new(
+            NodeId::new("ops-wi94-sig"),
+            "ops-wi94-sig".into(),
+            OpsCodePolicy {
+                mode: OpsCodeMode::Cluster,
+                require_cluster_token_for_remote: false,
+                max_output_bytes: 4096,
+                ..OpsCodePolicy::default()
+            },
+        );
+
+        // 1. SIGKILL must surface explicit signal name in `error` and non-zero exit code.
+        let sig_res = runner
+            .execute_local_streaming(
+                OpsCodeExecRequest {
+                    exec_id: "ops-wi94-sigkill".into(),
+                    language: OpsCodeLanguage::Python,
+                    code: "import os, signal, sys\nprint('before-sigkill', file=sys.stderr, flush=True)\nos.kill(os.getpid(), signal.SIGKILL)\n".into(),
+                    args: vec![],
+                    cwd: None,
+                    timeout_secs: Some(10),
+                    target_node: None,
+                    principal: OpsCallerPrincipal::default(),
+                },
+                false,
+                false,
+                None,
+                None,
+            )
+            .await;
+        assert!(!sig_res.ok);
+        assert!(!sig_res.timed_out);
+        assert_eq!(sig_res.exit_code, 137);
+        assert!(
+            sig_res
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("SIGKILL")),
+            "expected SIGKILL in ops_code error, got {:?}",
+            sig_res.error
+        );
+        assert!(sig_res.stderr.contains("before-sigkill"));
+
+        // 2. Massive stdout MUST NOT starve stderr capture and must keep head + tail.
+        let noisy_res = runner
+            .execute_local_streaming(
+                OpsCodeExecRequest {
+                    exec_id: "ops-wi94-noisy".into(),
+                    language: OpsCodeLanguage::Python,
+                    code: "import sys\n\
+                           sys.stdout.write('OPS_HEAD\\n' + ('x' * 200000) + '\\nOPS_TAIL\\n')\n\
+                           sys.stderr.write('CRITICAL_STDERR_ERROR\\n')\n\
+                           sys.exit(2)\n"
+                        .into(),
+                    args: vec![],
+                    cwd: None,
+                    timeout_secs: Some(10),
+                    target_node: None,
+                    principal: OpsCallerPrincipal::default(),
+                },
+                false,
+                false,
+                None,
+                None,
+            )
+            .await;
+        assert!(!noisy_res.ok);
+        assert_eq!(noisy_res.exit_code, 2);
+        assert!(noisy_res.truncated);
+        assert!(noisy_res.stdout.contains("OPS_HEAD"));
+        assert!(noisy_res.stdout.contains("OPS_TAIL"));
+        assert!(
+            noisy_res.stderr.contains("CRITICAL_STDERR_ERROR"),
+            "noisy stdout must never starve stderr capture: {:?}",
+            noisy_res.stderr
+        );
+    }
+
+    #[cfg(all(unix, target_os = "linux"))]
+    #[tokio::test]
+    async fn wi94_ops_code_reaps_pipe_holding_grandchild_and_preserves_output() {
+        let pid_file = std::env::temp_dir().join(format!(
+            "anvil-wi94-ops-pipeholder-{}.pid",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let runner = OpsCodeRunner::new(
+            NodeId::new("ops-wi94-pipe"),
+            "ops-wi94-pipe".into(),
+            OpsCodePolicy {
+                mode: OpsCodeMode::Cluster,
+                require_cluster_token_for_remote: false,
+                ..OpsCodePolicy::default()
+            },
+        );
+        let started = Instant::now();
+        let res = runner
+            .execute_local_streaming(
+                OpsCodeExecRequest {
+                    exec_id: "ops-wi94-pipeholder".into(),
+                    language: OpsCodeLanguage::Python,
+                    code: format!(
+                        "import subprocess\n\
+                         p = subprocess.Popen(['sleep', '120'])\n\
+                         open({:?}, 'w').write(str(p.pid))\n\
+                         print('ops-root-done', flush=True)\n",
+                        pid_file.to_string_lossy()
+                    ),
+                    args: vec![],
+                    cwd: None,
+                    timeout_secs: Some(20),
+                    target_node: None,
+                    principal: OpsCallerPrincipal::default(),
+                },
+                false,
+                false,
+                None,
+                None,
+            )
+            .await;
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "pipe-holding child must not stall ops_code until outer 20s timeout"
+        );
+        assert!(res.ok, "root exited 0: {res:?}");
+        assert!(
+            res.stdout.contains("ops-root-done"),
+            "captured stdout must be preserved after pipe-holding child drain timeout: {:?}",
+            res.stdout
+        );
+        let gpid: u32 = std::fs::read_to_string(&pid_file)
+            .expect("grandchild pid file written")
+            .trim()
+            .parse()
+            .unwrap();
+        let _ = std::fs::remove_file(&pid_file);
+        assert!(
+            !anvil_cli_runtime::is_process_group_alive(gpid),
+            "pipe-holding grandchild {gpid} must be reaped when ops_code drain times out"
+        );
+    }
+
+    #[cfg(all(unix, target_os = "linux"))]
+    #[tokio::test]
+    async fn wi94_ops_code_future_drop_reaps_process_group_and_setsid_descendants() {
+        let pid_file = std::env::temp_dir().join(format!(
+            "anvil-wi94-ops-drop-{}.pid",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let runner = OpsCodeRunner::new(
+            NodeId::new("ops-wi94-drop"),
+            "ops-wi94-drop".into(),
+            OpsCodePolicy {
+                mode: OpsCodeMode::Cluster,
+                require_cluster_token_for_remote: false,
+                ..OpsCodePolicy::default()
+            },
+        );
+        let pid_file_c = pid_file.clone();
+        let task = tokio::spawn(async move {
+            let _ = runner
+                .execute_local_streaming(
+                    OpsCodeExecRequest {
+                        exec_id: "ops-wi94-drop".into(),
+                        language: OpsCodeLanguage::Python,
+                        code: format!(
+                            "import subprocess, time\n\
+                             p = subprocess.Popen(['sleep', '120'], start_new_session=True)\n\
+                             open({:?}, 'w').write(str(p.pid))\n\
+                             time.sleep(120)\n",
+                            pid_file_c.to_string_lossy()
+                        ),
+                        args: vec![],
+                        cwd: None,
+                        timeout_secs: Some(30),
+                        target_node: None,
+                        principal: OpsCallerPrincipal::default(),
+                    },
+                    false,
+                    false,
+                    None,
+                    None,
+                )
+                .await;
+        });
+
+        let mut gpid: Option<u32> = None;
+        for _ in 0..80 {
+            if let Ok(raw) = std::fs::read_to_string(&pid_file)
+                && let Ok(p) = raw.trim().parse::<u32>()
+            {
+                gpid = Some(p);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let gpid = gpid.expect("setsid grandchild should write its pid");
+        assert!(anvil_cli_runtime::is_process_group_alive(gpid));
+
+        task.abort();
+        let _ = task.await;
+
+        let mut dead = false;
+        for _ in 0..80 {
+            if !anvil_cli_runtime::is_process_group_alive(gpid) {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let _ = std::fs::remove_file(&pid_file);
+        assert!(
+            dead,
+            "dropping execute_local_streaming future must reap setsid grandchild {gpid}"
+        );
     }
 }

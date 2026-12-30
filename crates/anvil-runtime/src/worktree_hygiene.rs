@@ -157,17 +157,21 @@ fn open_leased_paths(leases: &[StackLease], workspace_path: &str) -> HashSet<Str
 }
 
 async fn run_git_checked(dir: &Path, args: &[&str], timeout_secs: u64) -> Option<String> {
-    let res = tokio::time::timeout(
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(dir).args(args);
+    let out = crate::process_util::run_bounded_command_capture(
+        &mut cmd,
+        "git worktree hygiene",
         Duration::from_secs(timeout_secs),
-        Command::new("git").arg("-C").arg(dir).args(args).output(),
+        128 * 1024,
+        None,
     )
-    .await;
-    match res {
-        Ok(Ok(out)) if out.status.success() => {
-            Some(String::from_utf8_lossy(&out.stdout).into_owned())
-        }
-        _ => None,
+    .await
+    .ok()?;
+    if !out.success {
+        return None;
     }
+    Some(out.stdout)
 }
 
 /// Fail-closed check: returns `true` ONLY when `wt_path` has zero uncommitted/untracked files AND

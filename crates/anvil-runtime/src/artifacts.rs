@@ -715,7 +715,8 @@ pub async fn stitch_screenshots_to_mp4(screenshots: &[PathBuf]) -> Option<(Vec<u
     let out_mp4 = tmp_dir.join("walkthrough.mp4");
     tokio::fs::write(&list_path, playlist).await.ok()?;
 
-    let status = tokio::process::Command::new(&ffmpeg_bin)
+    let mut ffmpeg_cmd = tokio::process::Command::new(&ffmpeg_bin);
+    ffmpeg_cmd
         .args([
             "-y",
             "-hide_banner",
@@ -742,15 +743,18 @@ pub async fn stitch_screenshots_to_mp4(screenshots: &[PathBuf]) -> Option<(Vec<u
             "-movflags",
             "+faststart",
         ])
-        .arg(&out_mp4)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .await
-        .ok()?;
+        .arg(&out_mp4);
+    let out = crate::process_util::run_bounded_command_capture(
+        &mut ffmpeg_cmd,
+        "ffmpeg walkthrough stitch",
+        std::time::Duration::from_secs(120),
+        32 * 1024,
+        None,
+    )
+    .await
+    .ok()?;
 
-    let bytes = if status.success() {
+    let bytes = if out.success {
         tokio::fs::read(&out_mp4).await.ok().filter(|b| !b.is_empty())
     } else {
         None
@@ -763,27 +767,29 @@ pub async fn stitch_screenshots_to_mp4(screenshots: &[PathBuf]) -> Option<(Vec<u
 /// Probe media file duration in milliseconds via `ffprobe` when available.
 pub async fn probe_media_duration_ms(path: &Path) -> Option<u64> {
     let ffprobe_bin = find_binary("ffprobe")?;
-    let out = tokio::process::Command::new(&ffprobe_bin)
-        .args([
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration",
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
-        ])
-        .arg(path)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .await
-        .ok()?;
-    if !out.status.success() {
+    let mut cmd = tokio::process::Command::new(&ffprobe_bin);
+    cmd.args([
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+    ])
+    .arg(path);
+    let out = crate::process_util::run_bounded_command_capture(
+        &mut cmd,
+        "ffprobe duration",
+        std::time::Duration::from_secs(15),
+        16 * 1024,
+        None,
+    )
+    .await
+    .ok()?;
+    if !out.success {
         return None;
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let secs: f64 = text.trim().parse().ok()?;
+    let secs: f64 = out.stdout.trim().parse().ok()?;
     if secs.is_finite() && secs > 0.0 {
         Some((secs * 1000.0).round() as u64)
     } else {

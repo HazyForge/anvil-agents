@@ -1352,11 +1352,7 @@ fn build_producer_tools(
                         .current_dir(&stage)
                         .env("TMPDIR", &stage)
                         .env("ANVIL_ARTIFACT_STAGING_DIR", &stage)
-                        .env("ANVIL_CLIENT_PROJECT", cpid.as_str())
-                        .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::piped())
-                        .stderr(std::process::Stdio::piped())
-                        .kill_on_drop(true);
+                        .env("ANVIL_CLIENT_PROJECT", cpid.as_str());
                     if let Some(ref ws) = cws {
                         cmd.env("ANVIL_CLIENT_WORKSPACE", ws);
                     }
@@ -1371,35 +1367,54 @@ fn build_producer_tools(
                     }
 
                     let started = std::time::Instant::now();
-                    let out = match tokio::time::timeout(
+                    let out = match crate::process_util::run_bounded_command_capture(
+                        &mut cmd,
+                        "production command",
                         Duration::from_secs(timeout_secs),
-                        cmd.output(),
+                        256 * 1024,
+                        None,
                     )
                     .await
                     {
-                        Ok(Ok(o)) => o,
-                        Ok(Err(e)) => {
+                        Ok(o) => o,
+                        Err(e) => {
                             return Ok(ToolOutput::error(format!(
                                 "failed spawning production command: {e}"
                             )));
                         }
-                        Err(_) => {
-                            return Ok(ToolOutput::error(format!(
-                                "production command timed out after {timeout_secs}s"
-                            )));
-                        }
                     };
+                    if out.timed_out {
+                        let diag = out.combined_diagnostics();
+                        let msg = if diag.is_empty() {
+                            format!("production command timed out after {timeout_secs}s")
+                        } else {
+                            format!(
+                                "production command timed out after {timeout_secs}s\n{}",
+                                truncate_chars(&diag, MAX_CMD_OUTPUT_CHARS / 2)
+                            )
+                        };
+                        return Ok(ToolOutput::error(msg));
+                    }
                     let dur_ms = started.elapsed().as_millis() as u64;
-                    let stdout = truncate_chars(&String::from_utf8_lossy(&out.stdout), MAX_CMD_OUTPUT_CHARS);
-                    let stderr = truncate_chars(&String::from_utf8_lossy(&out.stderr), MAX_CMD_OUTPUT_CHARS / 2);
-                    let payload = json!({
-                        "ok": out.status.success(),
-                        "exit_code": out.status.code(),
+                    let stdout = truncate_chars(&out.stdout, MAX_CMD_OUTPUT_CHARS);
+                    let stderr = truncate_chars(&out.stderr, MAX_CMD_OUTPUT_CHARS / 2);
+                    let mut payload = json!({
+                        "ok": out.success,
+                        "exit_code": out.exit_code,
+                        "exit_status": out.exit_status_detail,
                         "duration_ms": dur_ms,
                         "staging_dir": stage.display().to_string(),
                         "stdout": stdout,
                         "stderr": stderr,
                     });
+                    if let Some(sig) = out.signal
+                        && let Some(obj) = payload.as_object_mut()
+                    {
+                        obj.insert("signal".to_string(), json!(sig));
+                        if let Some(name) = out.signal_name {
+                            obj.insert("signal_name".to_string(), json!(name));
+                        }
+                    }
                     Ok(ToolOutput::text(
                         serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into()),
                     ))
@@ -1463,7 +1478,8 @@ fn build_producer_tools(
                             "_qa-frame-{}.jpg",
                             &Uuid::new_v4().simple().to_string()[..8]
                         ));
-                        let status = tokio::process::Command::new(&ffmpeg_bin)
+                        let mut ffmpeg_cmd = tokio::process::Command::new(&ffmpeg_bin);
+                        ffmpeg_cmd
                             .args([
                                 "-y",
                                 "-hide_banner",
@@ -1482,17 +1498,35 @@ fn build_producer_tools(
                                 "-q:v",
                                 "4",
                             ])
-                            .arg(&out_jpg)
-                            .stdin(std::process::Stdio::null())
-                            .stdout(std::process::Stdio::null())
-                            .stderr(std::process::Stdio::null())
-                            .status()
-                            .await;
-                        if status.is_ok_and(|s| s.success()) && out_jpg.is_file() {
+                            .arg(&out_jpg);
+                        let ffmpeg_out = crate::process_util::run_bounded_command_capture(
+                            &mut ffmpeg_cmd,
+                            "ffmpeg frame extraction",
+                            Duration::from_secs(30),
+                            32 * 1024,
+                            None,
+                        )
+                        .await;
+                        if ffmpeg_out.as_ref().is_ok_and(|o| o.success) && out_jpg.is_file() {
                             out_jpg
                         } else {
+                            let detail = match ffmpeg_out {
+                                Ok(o) => {
+                                    let err_txt = o.stderr.trim();
+                                    if err_txt.is_empty() {
+                                        o.exit_status_detail
+                                    } else {
+                                        format!(
+                                            "{}: {}",
+                                            o.exit_status_detail,
+                                            truncate_chars(err_txt, 240)
+                                        )
+                                    }
+                                }
+                                Err(e) => e,
+                            };
                             return Ok(ToolOutput::error(format!(
-                                "failed extracting frame at {ts:.2}s from `{}` (file may be shorter or undecodable)",
+                                "failed extracting frame at {ts:.2}s from `{}` ({detail})",
                                 path.display()
                             )));
                         }
@@ -2420,28 +2454,31 @@ fn resolve_staging_or_abs_path(staging_dir: &Path, raw: &str) -> PathBuf {
 
 async fn probe_video_stream_json(path: &Path) -> Option<Value> {
     let ffprobe_bin = find_binary("ffprobe")?;
-    let out = tokio::process::Command::new(&ffprobe_bin)
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=codec_name,width,height,r_frame_rate,nb_frames:format=duration,size",
-            "-of",
-            "json",
-        ])
-        .arg(path)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .await
-        .ok()?;
-    if !out.status.success() {
+    let mut cmd = tokio::process::Command::new(&ffprobe_bin);
+    cmd.args([
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=codec_name,width,height,r_frame_rate,nb_frames:format=duration,size",
+        "-of",
+        "json",
+    ])
+    .arg(path);
+    let out = crate::process_util::run_bounded_command_capture(
+        &mut cmd,
+        "ffprobe video stream",
+        Duration::from_secs(15),
+        64 * 1024,
+        None,
+    )
+    .await
+    .ok()?;
+    if !out.success {
         return None;
     }
-    serde_json::from_slice(&out.stdout).ok()
+    serde_json::from_str(&out.stdout).ok()
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {

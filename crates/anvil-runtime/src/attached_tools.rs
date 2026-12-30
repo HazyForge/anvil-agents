@@ -41,7 +41,6 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::broadcast;
 use tracing::{info, warn};
@@ -2733,8 +2732,8 @@ async fn execute_self_update_from_source(
                     .attached_tools()
                     .take_pending_self_update_if_matching(&update_id);
                 return Err(format!(
-                    "detached rollback trigger failed (exit={:?}): {}",
-                    out.exit_code, out.combined_output
+                    "detached rollback trigger failed ({}): {}",
+                    out.exit_status_detail, out.combined_output
                 ));
             }
             // Keep drain gate armed until the detached unit stops this process in `delay_secs`,
@@ -2823,8 +2822,8 @@ async fn execute_self_update_from_source(
                                 .await?;
                         if !wasm_out.success {
                             return Err(format!(
-                                "Studio WASM build failed (prod untouched, exit={:?}):\n{}",
-                                wasm_out.exit_code, wasm_out.combined_output
+                                "Studio WASM build failed (prod untouched, {}):\n{}",
+                                wasm_out.exit_status_detail, wasm_out.combined_output
                             ));
                         }
                         let ui_out =
@@ -2832,8 +2831,8 @@ async fn execute_self_update_from_source(
                                 .await?;
                         if !ui_out.success {
                             return Err(format!(
-                                "Studio UI build failed (prod untouched, exit={:?}):\n{}",
-                                ui_out.exit_code, ui_out.combined_output
+                                "Studio UI build failed (prod untouched, {}):\n{}",
+                                ui_out.exit_status_detail, ui_out.combined_output
                             ));
                         }
                         build_log.push_str("Studio WASM + UI build passed.\n");
@@ -2858,8 +2857,8 @@ async fn execute_self_update_from_source(
                 .await?;
                 if !cargo_out.success {
                     return Err(format!(
-                        "Release cargo build failed (prod untouched, exit={:?}):\n{}",
-                        cargo_out.exit_code, cargo_out.combined_output
+                        "Release cargo build failed (prod untouched, {}):\n{}",
+                        cargo_out.exit_status_detail, cargo_out.combined_output
                     ));
                 }
 
@@ -2873,8 +2872,8 @@ async fn execute_self_update_from_source(
                 .await?;
                 if !ver_out.success {
                     return Err(format!(
-                        "Built anvil-agentd --version pre-flight failed (prod untouched): {}",
-                        ver_out.combined_output
+                        "Built anvil-agentd --version pre-flight failed (prod untouched, {}): {}",
+                        ver_out.exit_status_detail, ver_out.combined_output
                     ));
                 }
                 build_log.push_str(&format!(
@@ -3010,8 +3009,8 @@ async fn execute_self_update_from_source(
                     .attached_tools()
                     .take_pending_self_update_if_matching(&update_id);
                 return Err(format!(
-                    "detached prod refresh scheduling failed (exit={:?}):\n{}",
-                    apply_out.exit_code, apply_out.combined_output
+                    "detached prod refresh scheduling failed ({}):\n{}",
+                    apply_out.exit_status_detail, apply_out.combined_output
                 ));
             }
 
@@ -3689,13 +3688,23 @@ async fn execute_attached_command_tool(
     }
 
     if detached {
-        anvil_cli_runtime::configure_process_group(&mut cmd);
+        // Put the detached child in its own process group WITHOUT `kill_on_drop(true)` so
+        // dropping the `Child` handle does not immediately SIGKILL a deliberately detached
+        // command; reap it asynchronously on exit so it never lingers as a zombie.
+        cmd.kill_on_drop(false);
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
         cmd.stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
-        let child = cmd
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("spawn detached command `{command}` failed: {e}"))?;
         let pid = child.id();
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+        });
         let payload = json!({
             "ok": true,
             "tool": tool_name,
@@ -3716,13 +3725,22 @@ async fn execute_attached_command_tool(
     )
     .await?;
 
-    let payload = json!({
+    let mut payload = json!({
         "ok": output.success,
         "tool": tool_name,
         "exit_code": output.exit_code,
+        "exit_status": output.exit_status_detail,
         "cwd": work_dir.display().to_string(),
         "output": output.combined_output,
     });
+    if let Some(sig) = output.signal
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("signal".to_string(), json!(sig));
+        if let Some(name) = output.signal_name {
+            obj.insert("signal_name".to_string(), json!(name));
+        }
+    }
     let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
     if output.success {
         Ok(text)
@@ -3991,8 +4009,9 @@ async fn git_stdout(repo_root: &Path, args: &[&str]) -> Result<String, String> {
     let out = run_command_with_timeout("git", args, repo_root, 20).await?;
     if !out.success {
         return Err(format!(
-            "git {} failed: {}",
+            "git {} failed ({}): {}",
             args.join(" "),
+            out.exit_status_detail,
             out.combined_output
         ));
     }
@@ -4002,6 +4021,9 @@ async fn git_stdout(repo_root: &Path, args: &[&str]) -> Result<String, String> {
 struct CmdRunOutput {
     success: bool,
     exit_code: Option<i32>,
+    signal: Option<i32>,
+    signal_name: Option<&'static str>,
+    exit_status_detail: String,
     stdout: String,
     combined_output: String,
 }
@@ -4016,118 +4038,41 @@ async fn run_command_with_timeout(
     run_script_with_timeout(Path::new(program), &owned, cwd, timeout_secs).await
 }
 
-async fn read_stream_bounded<R>(mut reader: R, max_bytes: usize) -> (Vec<u8>, bool)
-where
-    R: tokio::io::AsyncRead + Unpin,
-{
-    let mut out = Vec::new();
-    let mut truncated = false;
-    let mut buf = [0u8; 8192];
-    loop {
-        match reader.read(&mut buf).await {
-            Ok(0) => break,
-            Ok(n) => {
-                if out.len() < max_bytes {
-                    let take = n.min(max_bytes - out.len());
-                    out.extend_from_slice(&buf[..take]);
-                    if take < n {
-                        truncated = true;
-                    }
-                } else {
-                    truncated = true;
-                }
-            }
-            Err(_) => break,
-        }
-    }
-    (out, truncated)
-}
-
 async fn run_bounded_command_with_timeout(
     cmd: &mut Command,
     label: &str,
     timeout: Duration,
     max_stream_bytes: usize,
 ) -> Result<CmdRunOutput, String> {
-    anvil_cli_runtime::configure_process_group(cmd);
-    cmd.stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to run {label}: {e}"))?;
-    let child_pid = child.id();
-    let mut pg_guard = anvil_cli_runtime::ProcessGroupKillGuard::new(child_pid);
+    let captured = crate::process_util::run_bounded_command_capture(
+        cmd,
+        label,
+        timeout,
+        max_stream_bytes,
+        None,
+    )
+    .await?;
 
-    let stdout_task = child
-        .stdout
-        .take()
-        .map(|out| tokio::spawn(read_stream_bounded(out, max_stream_bytes)));
-    let stderr_task = child
-        .stderr
-        .take()
-        .map(|err| tokio::spawn(read_stream_bounded(err, max_stream_bytes)));
-
-    let status = match tokio::time::timeout(timeout, child.wait()).await {
-        Ok(Ok(status)) => status,
-        Ok(Err(e)) => {
-            if let Some(pid) = child_pid {
-                anvil_cli_runtime::kill_process_group(pid);
-            }
-            pg_guard.disarm();
-            let _ = child.wait().await;
-            return Err(format!("wait failed for {label}: {e}"));
+    if captured.timed_out {
+        let mut msg = format!("{label} timed out after {}s", timeout.as_secs());
+        if let Some(ref reap_err) = captured.reap_error {
+            msg.push_str(&format!(" (cleanup warning: {reap_err})"));
         }
-        Err(_) => {
-            if let Some(pid) = child_pid {
-                anvil_cli_runtime::kill_process_group(pid);
-            }
-            pg_guard.disarm();
-            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-            return Err(format!("{label} timed out after {}s", timeout.as_secs()));
+        let diag = format_command_output(&captured.stdout, &captured.stderr);
+        if !diag.is_empty() {
+            msg.push_str(&format!("\n{diag}"));
         }
-    };
-
-    let drain_timeout = Duration::from_secs(2);
-    let (stdout_bytes, stdout_trunc) = match stdout_task {
-        Some(t) => match tokio::time::timeout(drain_timeout, t).await {
-            Ok(Ok(v)) => v,
-            _ => {
-                if let Some(pid) = child_pid {
-                    anvil_cli_runtime::kill_process_group(pid);
-                }
-                (Vec::new(), true)
-            }
-        },
-        None => (Vec::new(), false),
-    };
-    let (stderr_bytes, stderr_trunc) = match stderr_task {
-        Some(t) => match tokio::time::timeout(drain_timeout, t).await {
-            Ok(Ok(v)) => v,
-            _ => {
-                if let Some(pid) = child_pid {
-                    anvil_cli_runtime::kill_process_group(pid);
-                }
-                (Vec::new(), true)
-            }
-        },
-        None => (Vec::new(), false),
-    };
-    pg_guard.disarm();
-
-    let mut stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
-    if stdout_trunc {
-        stdout.push_str("\n…[stdout capped]…");
+        return Err(msg);
     }
-    let mut stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
-    if stderr_trunc {
-        stderr.push_str("\n…[stderr capped]…");
-    }
-    let combined_output = format_command_output(&stdout, &stderr);
+
+    let combined_output = format_command_output(&captured.stdout, &captured.stderr);
     Ok(CmdRunOutput {
-        success: status.success(),
-        exit_code: status.code(),
-        stdout,
+        success: captured.success,
+        exit_code: captured.exit_code,
+        signal: captured.signal,
+        signal_name: captured.signal_name,
+        exit_status_detail: captured.exit_status_detail,
+        stdout: captured.stdout,
         combined_output,
     })
 }
@@ -4163,16 +4108,23 @@ fn format_command_output(stdout: &str, stderr: &str) -> String {
         }
         combined.push_str(stderr.trim());
     }
-    if combined.chars().count() > MAX_COMMAND_OUTPUT_CHARS {
+    let total_chars = combined.chars().count();
+    if total_chars > MAX_COMMAND_OUTPUT_CHARS {
+        let head_chars = MAX_COMMAND_OUTPUT_CHARS / 4;
+        let tail_chars = MAX_COMMAND_OUTPUT_CHARS.saturating_sub(head_chars);
+        let head: String = combined.chars().take(head_chars).collect();
         let tail: String = combined
             .chars()
             .rev()
-            .take(MAX_COMMAND_OUTPUT_CHARS)
+            .take(tail_chars)
             .collect::<String>()
             .chars()
             .rev()
             .collect();
-        format!("…[truncated to last {MAX_COMMAND_OUTPUT_CHARS} chars]…\n{tail}")
+        format!(
+            "{head}\n…[truncated {} middle chars; kept head {head_chars} + tail {tail_chars}]…\n{tail}",
+            total_chars.saturating_sub(MAX_COMMAND_OUTPUT_CHARS)
+        )
     } else {
         combined
     }
@@ -6827,5 +6779,192 @@ mod tests {
         }
 
         runtime.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wi94_detached_attached_command_survives_return_and_completes() {
+        let tmp = std::env::temp_dir().join(format!(
+            "anvil-wi94-detached-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let runtime = AnvilRuntime::start(AnvilRuntimeConfig {
+            data_dir: Some(tmp.join("data")),
+            enable_live_llm: false,
+            ..Default::default()
+        })
+        .await
+        .expect("start runtime");
+
+        let scratch = resolve_control_plane_scratch_dir(&runtime).unwrap();
+        let marker = scratch.join(format!("detached-ok-{}.txt", Uuid::new_v4().simple()));
+        let res_str = execute_attached_command_tool(
+            &runtime,
+            None,
+            "detached_marker",
+            "sh",
+            &[
+                "-c".to_string(),
+                format!(
+                    "sleep 0.15 && printf 'ALIVE' > '{}'",
+                    marker.to_string_lossy()
+                ),
+            ],
+            None,
+            10,
+            true,
+            json!({}),
+        )
+        .await
+        .expect("detached command spawn must succeed");
+        let parsed: Value = serde_json::from_str(&res_str).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["detached"], true);
+        assert!(parsed["pid"].as_u64().is_some());
+
+        // If `configure_process_group` had left `kill_on_drop(true)`, the detached child would
+        // have been SIGKILLed immediately on return and never written the marker file.
+        let mut content = None;
+        for _ in 0..60 {
+            if let Ok(raw) = std::fs::read_to_string(&marker)
+                && raw == "ALIVE"
+            {
+                content = Some(raw);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            content.as_deref(),
+            Some("ALIVE"),
+            "detached attached command must survive Child drop and complete"
+        );
+
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wi94_attached_command_timeout_signal_and_bounded_head_tail_output() {
+        let tmp = std::env::temp_dir().join(format!(
+            "anvil-wi94-attached-cmd-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let runtime = AnvilRuntime::start(AnvilRuntimeConfig {
+            data_dir: Some(tmp.join("data")),
+            enable_live_llm: false,
+            ..Default::default()
+        })
+        .await
+        .expect("start runtime");
+
+        // 1. Unix signal termination surfaces explicit signal number & name in JSON payload.
+        let sig_err = execute_attached_command_tool(
+            &runtime,
+            None,
+            "sigkill_tool",
+            "sh",
+            &[
+                "-c".to_string(),
+                "echo stderr-before-kill >&2; kill -KILL $$".to_string(),
+            ],
+            None,
+            10,
+            false,
+            json!({}),
+        )
+        .await
+        .expect_err("SIGKILLed tool must return Err");
+        let sig_json: Value = serde_json::from_str(&sig_err).expect("valid JSON error payload");
+        assert_eq!(sig_json["ok"], false);
+        assert!(sig_json["exit_code"].is_null());
+        assert_eq!(sig_json["signal"], 9);
+        assert_eq!(sig_json["signal_name"], "SIGKILL");
+        assert!(
+            sig_json["exit_status"]
+                .as_str()
+                .unwrap_or("")
+                .contains("SIGKILL")
+        );
+        assert!(
+            sig_json["output"]
+                .as_str()
+                .unwrap_or("")
+                .contains("stderr-before-kill")
+        );
+
+        // 2. Large concurrent stdout + stderr drains without deadlock and preserves head + tail.
+        let noisy_res = execute_attached_command_tool(
+            &runtime,
+            None,
+            "noisy_tool",
+            "python3",
+            &[
+                "-c".to_string(),
+                "import sys\n\
+                 sys.stdout.write('HEAD_MARK\\n' + ('a' * 300000) + '\\nTAIL_MARK\\n')\n\
+                 sys.stderr.write('ERR_HEAD\\n' + ('b' * 300000) + '\\nERR_TAIL\\n')\n"
+                    .to_string(),
+            ],
+            None,
+            15,
+            false,
+            json!({}),
+        )
+        .await
+        .expect("noisy command should succeed without deadlock");
+        let noisy_json: Value = serde_json::from_str(&noisy_res).unwrap();
+        let output = noisy_json["output"].as_str().unwrap_or("");
+        assert!(output.contains("HEAD_MARK"), "must preserve head output");
+        assert!(output.contains("ERR_TAIL"), "must preserve tail stderr");
+
+        // 3. Timeout reaps setsid() escaped descendants and preserves partial stderr diagnostics.
+        #[cfg(target_os = "linux")]
+        {
+            let pid_file = tmp.join("setsid-grandchild.pid");
+            let to_err = execute_attached_command_tool(
+                &runtime,
+                None,
+                "hang_setsid",
+                "python3",
+                &[
+                    "-c".to_string(),
+                    format!(
+                        "import subprocess, sys, time\n\
+                         p = subprocess.Popen(['sleep', '120'], start_new_session=True)\n\
+                         open({:?}, 'w').write(str(p.pid))\n\
+                         print('partial-hang-diag', file=sys.stderr, flush=True)\n\
+                         time.sleep(120)\n",
+                        pid_file.to_string_lossy()
+                    ),
+                ],
+                None,
+                2,
+                false,
+                json!({}),
+            )
+            .await
+            .expect_err("hanging command must time out");
+            assert!(to_err.contains("timed out"), "got: {to_err}");
+            assert!(
+                to_err.contains("partial-hang-diag"),
+                "timeout error must preserve partial stderr: {to_err}"
+            );
+            let gpid: u32 = std::fs::read_to_string(&pid_file)
+                .expect("setsid grandchild pid file written")
+                .trim()
+                .parse()
+                .unwrap();
+            assert!(
+                !anvil_cli_runtime::is_process_group_alive(gpid),
+                "setsid grandchild {gpid} must be reaped on attached command timeout"
+            );
+        }
+
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

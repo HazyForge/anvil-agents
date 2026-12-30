@@ -143,8 +143,42 @@ pub(crate) fn apply_local_exhaustion_latches_to_subscriptions(
     subs: &mut [SubscriptionQuotaDto],
     now: DateTime<Utc>,
 ) {
+    apply_local_exhaustion_latches_to_subscriptions_for_data_dir(subs, now, None);
+}
+
+pub(crate) fn provider_quota_exhausted_for_data_dir(
+    pool: &str,
+    data_dir: Option<&std::path::Path>,
+    now: DateTime<Utc>,
+) -> Option<anvil_cli_runtime::ProviderExhaustionRecord> {
+    let default_path = anvil_cli_runtime::default_provider_exhaustion_path();
+    let explicit_env = std::env::var("ANVIL_PROVIDER_EXHAUSTION_FILE")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    let isolated_path = if explicit_env {
+        None
+    } else {
+        data_dir
+            .map(|d| d.join("provider-exhaustion.json"))
+            .filter(|p| default_path.as_deref() != Some(p.as_path()))
+    };
+    match isolated_path.as_deref() {
+        Some(path) => anvil_cli_runtime::get_provider_quota_exhausted_at(
+            Some(path),
+            pool,
+            now.timestamp().max(0) as u64,
+        ),
+        None => anvil_categorizer::get_provider_quota_exhausted(pool),
+    }
+}
+
+pub(crate) fn apply_local_exhaustion_latches_to_subscriptions_for_data_dir(
+    subs: &mut [SubscriptionQuotaDto],
+    now: DateTime<Utc>,
+    data_dir: Option<&std::path::Path>,
+) {
     for sub in subs {
-        let Some(rec) = anvil_categorizer::get_provider_quota_exhausted(&sub.provider) else {
+        let Some(rec) = provider_quota_exhausted_for_data_dir(&sub.provider, data_dir, now) else {
             continue;
         };
         match rec.severity {
@@ -449,18 +483,29 @@ async fn probe_antigravity_quotas(source_node: &str) -> Vec<SubscriptionQuotaDto
         }];
     };
 
-    let output = tokio::time::timeout(
-        CLI_TIMEOUT,
-        tokio::process::Command::new(&bin)
-            .args(["usage", "--json"])
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await;
+    probe_antigravity_quotas_with_binary(&bin, source_node, CLI_TIMEOUT).await
+}
 
-    let out = match output {
-        Ok(Ok(o)) => o,
-        Ok(Err(err)) => {
+async fn probe_antigravity_quotas_with_binary(
+    bin: &std::path::Path,
+    source_node: &str,
+    timeout: Duration,
+) -> Vec<SubscriptionQuotaDto> {
+    let now = Utc::now();
+    let fetched_at = now.to_rfc3339();
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.args(["usage", "--json"]);
+    let out = match crate::process_util::run_bounded_command_capture(
+        &mut cmd,
+        "agy usage --json",
+        timeout,
+        256 * 1024,
+        None,
+    )
+    .await
+    {
+        Ok(o) => o,
+        Err(err) => {
             return vec![SubscriptionQuotaDto {
                 provider: "google-ai-ultra".to_string(),
                 display_name: "Antigravity · Gemini Models".to_string(),
@@ -477,33 +522,49 @@ async fn probe_antigravity_quotas(source_node: &str) -> Vec<SubscriptionQuotaDto
                 fetched_at,
             }];
         }
-        Err(_) => {
-            return vec![SubscriptionQuotaDto {
-                provider: "google-ai-ultra".to_string(),
-                display_name: "Antigravity · Gemini Models".to_string(),
-                harnesses: vec!["agy".to_string()],
-                plan: None,
-                account: None,
-                source_node: source_node.to_string(),
-                status: "error".to_string(),
-                windows: Vec::new(),
-                credits_balance: None,
-                model_availability: BTreeMap::new(),
-                pool_note: None,
-                error: Some("agy usage --json timed out".to_string()),
-                fetched_at,
-            }];
-        }
     };
 
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        let status = if stderr.to_ascii_lowercase().contains("login")
-            || stderr.to_ascii_lowercase().contains("auth")
+    if out.timed_out {
+        return vec![SubscriptionQuotaDto {
+            provider: "google-ai-ultra".to_string(),
+            display_name: "Antigravity · Gemini Models".to_string(),
+            harnesses: vec!["agy".to_string()],
+            plan: None,
+            account: None,
+            source_node: source_node.to_string(),
+            status: "error".to_string(),
+            windows: Vec::new(),
+            credits_balance: None,
+            model_availability: BTreeMap::new(),
+            pool_note: None,
+            error: Some("agy usage --json timed out".to_string()),
+            fetched_at,
+        }];
+    }
+
+    if !out.success {
+        let full_diag = crate::process_util::combine_diagnostic_signal_text(&[
+            &out.stderr,
+            &out.stdout,
+        ]);
+        let lower = full_diag.to_ascii_lowercase();
+        let status = if anvil_cli_runtime::classify_provider_auth_error(&full_diag)
+            || lower.contains("login")
+            || lower.contains("auth")
         {
             "unconfigured"
         } else {
             "error"
+        };
+        let error_msg = if full_diag.is_empty() {
+            format!("agy usage failed ({})", out.exit_status_detail)
+        } else {
+            let excerpt: String = full_diag.chars().take(240).collect();
+            if out.signal.is_some() {
+                format!("agy usage failed ({}): {excerpt}", out.exit_status_detail)
+            } else {
+                excerpt
+            }
         };
         return vec![SubscriptionQuotaDto {
             provider: "google-ai-ultra".to_string(),
@@ -517,17 +578,12 @@ async fn probe_antigravity_quotas(source_node: &str) -> Vec<SubscriptionQuotaDto
             credits_balance: None,
             model_availability: BTreeMap::new(),
             pool_note: None,
-            error: Some(if stderr.is_empty() {
-                format!("agy usage exited with {}", out.status)
-            } else {
-                stderr.chars().take(240).collect()
-            }),
+            error: Some(error_msg),
             fetched_at,
         }];
     }
 
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    parse_agy_usage_json(&stdout, source_node, now)
+    parse_agy_usage_json(&out.stdout, source_node, now)
 }
 
 /// Parse `agy usage --json` into one distinct [`SubscriptionQuotaDto`] per Antigravity quota group
@@ -3025,5 +3081,54 @@ mod tests {
             assert!(!w.metered, "auth-errored window must be marked unmetered");
             assert!(w.note.as_deref().is_some_and(|n| n.contains("AUTH ERROR")));
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wi94_agy_usage_probe_classifies_auth_before_truncation_and_formats_signal() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "anvil-wi94-telemetry-agy-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        // 1. Auth error occurring after >300 chars of stderr prefix still classifies as unconfigured.
+        let auth_bin = base.join("fake-agy-auth.py");
+        std::fs::write(
+            &auth_bin,
+            "#!/usr/bin/env python3\n\
+             import sys\n\
+             sys.stderr.write(('prefix ' * 60) + '\\nHTTP 401 Unauthorized: token_expired\\n')\n\
+             sys.exit(1)\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&auth_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let auth_res =
+            probe_antigravity_quotas_with_binary(&auth_bin, "test-node", Duration::from_secs(5))
+                .await;
+        assert_eq!(auth_res.len(), 1);
+        assert_eq!(auth_res[0].status, "unconfigured");
+
+        // 2. SIGKILL termination reports explicit signal name.
+        let sig_bin = base.join("fake-agy-sig.sh");
+        std::fs::write(&sig_bin, "#!/usr/bin/env sh\nkill -KILL $$\n").unwrap();
+        std::fs::set_permissions(&sig_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sig_res =
+            probe_antigravity_quotas_with_binary(&sig_bin, "test-node", Duration::from_secs(5))
+                .await;
+        assert_eq!(sig_res.len(), 1);
+        assert_eq!(sig_res[0].status, "error");
+        assert!(
+            sig_res[0]
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("SIGKILL")),
+            "expected SIGKILL in telemetry error, got {:?}",
+            sig_res[0].error
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

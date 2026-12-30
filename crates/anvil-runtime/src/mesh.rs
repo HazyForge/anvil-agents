@@ -102,15 +102,21 @@ impl NetBirdMeshAdapter {
     }
 
     async fn query_status_json(&self) -> Option<String> {
-        let output = Command::new(&self.binary)
-            .args(["status", "--json"])
-            .output()
-            .await
-            .ok()?;
-        if !output.status.success() {
+        let mut cmd = Command::new(&self.binary);
+        cmd.args(["status", "--json"]);
+        let output = crate::process_util::run_bounded_command_capture(
+            &mut cmd,
+            &format!("{} status --json", self.binary),
+            std::time::Duration::from_secs(2),
+            1024 * 1024,
+            None,
+        )
+        .await
+        .ok()?;
+        if !output.success || output.stdout_truncated {
             return None;
         }
-        String::from_utf8(output.stdout).ok()
+        Some(output.stdout)
     }
 }
 
@@ -179,15 +185,21 @@ impl TailscaleMeshAdapter {
     }
 
     async fn query_status_json(&self) -> Option<String> {
-        let output = Command::new(&self.binary)
-            .args(["status", "--json"])
-            .output()
-            .await
-            .ok()?;
-        if !output.status.success() {
+        let mut cmd = Command::new(&self.binary);
+        cmd.args(["status", "--json"]);
+        let output = crate::process_util::run_bounded_command_capture(
+            &mut cmd,
+            &format!("{} status --json", self.binary),
+            std::time::Duration::from_secs(2),
+            1024 * 1024,
+            None,
+        )
+        .await
+        .ok()?;
+        if !output.success || output.stdout_truncated {
             return None;
         }
-        String::from_utf8(output.stdout).ok()
+        Some(output.stdout)
     }
 }
 

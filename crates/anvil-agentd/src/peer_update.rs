@@ -2659,26 +2659,28 @@ fn set_executable_perms(path: &Path) -> Result<(), String> {
 }
 
 async fn probe_binary_version(staged_path: &Path) -> Result<String, String> {
-    let output = tokio::time::timeout(
+    let mut cmd = tokio::process::Command::new(staged_path);
+    cmd.arg("--version");
+    let output = anvil_runtime::process_util::run_bounded_command_capture(
+        &mut cmd,
+        "staged binary --version probe",
         Duration::from_secs(5),
-        tokio::process::Command::new(staged_path)
-            .arg("--version")
-            .stdin(std::process::Stdio::null())
-            .output(),
+        32 * 1024,
+        None,
     )
-    .await
-    .map_err(|_| "timed out running --version probe (5s)".to_string())?
-    .map_err(|e| format!("spawn staged binary: {e}"))?;
+    .await?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    if output.timed_out {
+        return Err("timed out running --version probe (5s)".to_string());
+    }
+    if !output.success {
         return Err(format!(
-            "--version exited with {}: {}",
-            output.status,
-            stderr.trim()
+            "--version failed ({}): {}",
+            output.exit_status_detail,
+            output.stderr.trim()
         ));
     }
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stdout = output.stdout.trim().to_string();
     if !stdout.starts_with("anvil-agentd") {
         return Err(format!("unexpected --version output: '{stdout}'"));
     }

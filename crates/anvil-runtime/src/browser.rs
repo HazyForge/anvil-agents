@@ -508,10 +508,12 @@ struct ManagedBrowserProcess {
     display: Option<String>,
     viewport_width: u32,
     viewport_height: u32,
+    // Drop order matters: guards drop BEFORE child handles so `kill_process_group` discovers
+    // Linux `/proc` descendants while the root child is still alive.
+    browser_pg_guard: Option<anvil_cli_runtime::ProcessGroupKillGuard>,
     browser_child: Child,
-    browser_pg_guard: anvil_cli_runtime::ProcessGroupKillGuard,
-    xvfb_child: Option<Child>,
     xvfb_pg_guard: Option<anvil_cli_runtime::ProcessGroupKillGuard>,
+    xvfb_child: Option<Child>,
 }
 
 impl ManagedBrowserProcess {
@@ -520,21 +522,35 @@ impl ManagedBrowserProcess {
     }
 
     async fn stop(&mut self) {
-        if let Some(pid) = self.browser_child.id() {
-            anvil_cli_runtime::kill_process_group(pid);
+        if let Some(ref mut g) = self.browser_pg_guard {
+            g.capture_descendants();
         }
-        let _ = self.browser_child.kill().await;
-        let _ = self.browser_child.wait().await;
-        self.browser_pg_guard.disarm();
+        let b_pid = self.browser_child.id();
+        let _ = anvil_cli_runtime::kill_and_confirm_process_group(
+            &mut self.browser_child,
+            b_pid,
+            crate::process_util::DEFAULT_REAP_TIMEOUT,
+        )
+        .await;
+        if let Some(mut g) = self.browser_pg_guard.take() {
+            g.kill_now();
+            let _ = g.confirm_gone(Duration::from_secs(2)).await;
+        }
+        if let Some(ref mut g) = self.xvfb_pg_guard {
+            g.capture_descendants();
+        }
         if let Some(ref mut xvfb) = self.xvfb_child {
-            if let Some(pid) = xvfb.id() {
-                anvil_cli_runtime::kill_process_group(pid);
-            }
-            let _ = xvfb.kill().await;
-            let _ = xvfb.wait().await;
+            let x_pid = xvfb.id();
+            let _ = anvil_cli_runtime::kill_and_confirm_process_group(
+                xvfb,
+                x_pid,
+                crate::process_util::DEFAULT_REAP_TIMEOUT,
+            )
+            .await;
         }
-        if let Some(ref mut guard) = self.xvfb_pg_guard {
-            guard.disarm();
+        if let Some(mut g) = self.xvfb_pg_guard.take() {
+            g.kill_now();
+            let _ = g.confirm_gone(Duration::from_secs(2)).await;
         }
     }
 }
@@ -951,24 +967,46 @@ impl BrowserRuntimeManager {
         }
 
         let mut browser_child = cmd.spawn().map_err(|e| {
+            if let Some(mut g) = xvfb_pg_guard.take() {
+                g.kill_now();
+                drop(g);
+            }
             if let Some(mut x) = xvfb_child.take() {
                 let _ = x.start_kill();
             }
-            drop(xvfb_pg_guard.take());
             format!("failed spawning browser `{browser_path}`: {e}")
         })?;
-        let browser_pg_guard = anvil_cli_runtime::ProcessGroupKillGuard::new(browser_child.id());
+        let mut browser_pg_guard = Some(anvil_cli_runtime::ProcessGroupKillGuard::new(
+            browser_child.id(),
+        ));
 
         // Wait up to 12s for CDP HTTP endpoint to expose a page target.
         let mut ready = false;
         for _ in 0..48 {
             if let Ok(Some(status)) = browser_child.try_wait() {
-                if let Some(mut x) = xvfb_child.take() {
-                    let _ = x.kill().await;
+                if let Some(mut g) = browser_pg_guard.take() {
+                    g.kill_now();
+                    let _ = g.confirm_gone(Duration::from_secs(2)).await;
                 }
-                drop(xvfb_pg_guard.take());
+                if let Some(ref mut g) = xvfb_pg_guard {
+                    g.capture_descendants();
+                }
+                if let Some(mut x) = xvfb_child.take() {
+                    let x_pid = x.id();
+                    let _ = anvil_cli_runtime::kill_and_confirm_process_group(
+                        &mut x,
+                        x_pid,
+                        crate::process_util::DEFAULT_REAP_TIMEOUT,
+                    )
+                    .await;
+                }
+                if let Some(mut g) = xvfb_pg_guard.take() {
+                    g.kill_now();
+                    let _ = g.confirm_gone(Duration::from_secs(2)).await;
+                }
                 return Err(format!(
-                    "managed browser `{browser_path}` exited early with status {status}"
+                    "managed browser `{browser_path}` exited early ({})",
+                    crate::process_util::format_exit_status(status)
                 ));
             }
             if self.find_cdp_page_ws_url(cdp_port).await.is_ok() {
@@ -979,20 +1017,36 @@ impl BrowserRuntimeManager {
         }
 
         if !ready {
-            if let Some(pid) = browser_child.id() {
-                anvil_cli_runtime::kill_process_group(pid);
+            if let Some(ref mut g) = browser_pg_guard {
+                g.capture_descendants();
             }
-            let _ = browser_child.kill().await;
-            let _ = browser_child.wait().await;
-            drop(browser_pg_guard);
+            let b_pid = browser_child.id();
+            let _ = anvil_cli_runtime::kill_and_confirm_process_group(
+                &mut browser_child,
+                b_pid,
+                crate::process_util::DEFAULT_REAP_TIMEOUT,
+            )
+            .await;
+            if let Some(mut g) = browser_pg_guard.take() {
+                g.kill_now();
+                let _ = g.confirm_gone(Duration::from_secs(2)).await;
+            }
+            if let Some(ref mut g) = xvfb_pg_guard {
+                g.capture_descendants();
+            }
             if let Some(mut x) = xvfb_child.take() {
-                if let Some(pid) = x.id() {
-                    anvil_cli_runtime::kill_process_group(pid);
-                }
-                let _ = x.kill().await;
-                let _ = x.wait().await;
+                let x_pid = x.id();
+                let _ = anvil_cli_runtime::kill_and_confirm_process_group(
+                    &mut x,
+                    x_pid,
+                    crate::process_util::DEFAULT_REAP_TIMEOUT,
+                )
+                .await;
             }
-            drop(xvfb_pg_guard.take());
+            if let Some(mut g) = xvfb_pg_guard.take() {
+                g.kill_now();
+                let _ = g.confirm_gone(Duration::from_secs(2)).await;
+            }
             return Err(format!(
                 "managed browser `{browser_path}` did not expose CDP on 127.0.0.1:{cdp_port} within 12s"
             ));
@@ -2345,7 +2399,10 @@ async fn spawn_dedicated_xvfb(
     for _ in 0..24 {
         if let Ok(Some(st)) = child.try_wait() {
             pg_guard.disarm();
-            return Err(format!("Xvfb {display_id} exited immediately with {st}"));
+            return Err(format!(
+                "Xvfb {display_id} exited immediately ({})",
+                crate::process_util::format_exit_status(st)
+            ));
         }
         if sock_path.exists() {
             debug!(xvfb_display = %display_id, "started dedicated Xvfb display for managed browser");
@@ -2359,25 +2416,25 @@ async fn spawn_dedicated_xvfb(
 }
 
 async fn read_command_first_line(bin: &str, args: &[&str]) -> Option<String> {
-    let out = tokio::time::timeout(
+    let mut cmd = Command::new(bin);
+    cmd.args(args);
+    let out = crate::process_util::run_bounded_command_capture(
+        &mut cmd,
+        bin,
         Duration::from_secs(3),
-        Command::new(bin)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output(),
+        16 * 1024,
+        None,
     )
     .await
-    .ok()?
     .ok()?;
-    let txt = String::from_utf8_lossy(&out.stdout);
-    let first = txt.lines().next().map(str::trim).unwrap_or("");
+    if out.timed_out {
+        return None;
+    }
+    let first = out.stdout.lines().next().map(str::trim).unwrap_or("");
     if !first.is_empty() {
         Some(first.to_string())
     } else {
-        let err = String::from_utf8_lossy(&out.stderr);
-        let efirst = err.lines().next().map(str::trim).unwrap_or("");
+        let efirst = out.stderr.lines().next().map(str::trim).unwrap_or("");
         (!efirst.is_empty()).then(|| efirst.to_string())
     }
 }

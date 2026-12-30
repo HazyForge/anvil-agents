@@ -872,12 +872,7 @@ impl<M: Model + Clone + 'static> HarnessChatAsideAgent<M> {
 
                         let mut cmd = tokio::process::Command::new("rg");
                         crate::ops_code::apply_scrubbed_process_env(&mut cmd);
-                        anvil_cli_runtime::configure_process_group(&mut cmd);
                         cmd.current_dir(&canon_root)
-                            .stdin(std::process::Stdio::null())
-                            .stdout(std::process::Stdio::piped())
-                            .stderr(std::process::Stdio::piped())
-                            .kill_on_drop(true)
                             .arg("--line-number")
                             .arg("--no-heading")
                             .arg("--color=never")
@@ -914,41 +909,45 @@ impl<M: Model + Clone + 'static> HarnessChatAsideAgent<M> {
                             cmd.arg(rel);
                         }
 
-                        let mut child = match cmd.spawn() {
-                            Ok(c) => c,
+                        // wi-94: Drain stdout AND stderr concurrently into bounded head/tail
+                        // buffers with confirmed process-group reaping on timeout (eliminating
+                        // unread-stderr pipe deadlocks).
+                        let out = match crate::process_util::run_bounded_command_capture(
+                            &mut cmd,
+                            "rg search",
+                            Duration::from_secs(10),
+                            256 * 1024,
+                            None,
+                        )
+                        .await
+                        {
+                            Ok(o) => o,
                             Err(e) => return Ok(ToolOutput::error(format!("rg execution failed: {e}"))),
                         };
-                        let child_pid = child.id();
-                        let mut pg_guard = anvil_cli_runtime::ProcessGroupKillGuard::new(child_pid);
-                        let out_res = tokio::time::timeout(Duration::from_secs(10), async {
-                            use tokio::io::AsyncReadExt;
-                            let mut stdout_buf = Vec::new();
-                            if let Some(out) = child.stdout.take() {
-                                let _ = out.take(256 * 1024).read_to_end(&mut stdout_buf).await;
-                            }
-                            let _ = child.wait().await;
-                            stdout_buf
-                        })
-                        .await;
-                        match out_res {
-                            Ok(stdout_bytes) => {
-                                pg_guard.disarm();
-                                let stdout = String::from_utf8_lossy(&stdout_bytes);
-                                let lines: Vec<&str> = stdout.lines().take(max_matches).collect();
-                                if lines.is_empty() {
-                                    Ok(ToolOutput::text(format!(
-                                        "No matches for `{query}` in `{resolved_pid}`."
-                                    )))
-                                } else {
-                                    Ok(ToolOutput::text(truncate_chars(&lines.join("\n"), 8000)))
-                                }
-                            }
-                            Err(_) => {
-                                if let Some(pid) = child_pid {
-                                    anvil_cli_runtime::kill_process_group(pid);
-                                }
-                                pg_guard.disarm();
-                                Ok(ToolOutput::error("rg search timed out after 10s"))
+                        if out.timed_out {
+                            return Ok(ToolOutput::error("rg search timed out after 10s"));
+                        }
+                        let lines: Vec<&str> = out.stdout.lines().take(max_matches).collect();
+                        if !lines.is_empty() {
+                            Ok(ToolOutput::text(truncate_chars(&lines.join("\n"), 8000)))
+                        } else if out.success || out.exit_code == Some(1) {
+                            // ripgrep exits 1 when no matches were found.
+                            Ok(ToolOutput::text(format!(
+                                "No matches for `{query}` in `{resolved_pid}`."
+                            )))
+                        } else {
+                            let err_detail = out.stderr.trim();
+                            if err_detail.is_empty() {
+                                Ok(ToolOutput::error(format!(
+                                    "rg search failed ({})",
+                                    out.exit_status_detail
+                                )))
+                            } else {
+                                Ok(ToolOutput::error(format!(
+                                    "rg search failed ({}): {}",
+                                    out.exit_status_detail,
+                                    truncate_chars(err_detail, 400)
+                                )))
                             }
                         }
                     }
@@ -1087,6 +1086,7 @@ impl<M: Model + Clone + 'static> HarnessChatAsideAgent<M> {
                             )));
                         };
                         let mut cmd = tokio::process::Command::new("git");
+                        crate::ops_code::apply_scrubbed_process_env(&mut cmd);
                         cmd.current_dir(&root).arg("--no-pager");
                         match kind {
                             "status" => {
@@ -1123,22 +1123,49 @@ impl<M: Model + Clone + 'static> HarnessChatAsideAgent<M> {
                             }
                         }
                         push_inspected_source(&sources, format!("{resolved_pid}:git {kind}"));
-                        match tokio::time::timeout(Duration::from_secs(10), cmd.output()).await {
-                            Ok(Ok(out)) => {
-                                let text = if out.stdout.is_empty() && !out.stderr.is_empty() {
-                                    String::from_utf8_lossy(&out.stderr).into_owned()
+                        match crate::process_util::run_bounded_command_capture(
+                            &mut cmd,
+                            &format!("git {kind}"),
+                            Duration::from_secs(10),
+                            128 * 1024,
+                            None,
+                        )
+                        .await
+                        {
+                            Ok(out) if out.timed_out => {
+                                Ok(ToolOutput::error("git timed out after 10s"))
+                            }
+                            Ok(out) if !out.success => {
+                                let diag = out.combined_diagnostics();
+                                if diag.is_empty() {
+                                    Ok(ToolOutput::error(format!(
+                                        "git {kind} failed ({})",
+                                        out.exit_status_detail
+                                    )))
                                 } else {
-                                    String::from_utf8_lossy(&out.stdout).into_owned()
+                                    Ok(ToolOutput::error(format!(
+                                        "git {kind} failed ({}): {}",
+                                        out.exit_status_detail,
+                                        truncate_chars(&diag, 1000)
+                                    )))
+                                }
+                            }
+                            Ok(out) => {
+                                let text = if out.stdout.trim().is_empty() && !out.stderr.trim().is_empty() {
+                                    out.stderr.as_str()
+                                } else {
+                                    out.stdout.as_str()
                                 };
                                 let trimmed = text.trim();
                                 if trimmed.is_empty() {
-                                    Ok(ToolOutput::text(format!("(clean / empty output for git {kind} on {resolved_pid})")))
+                                    Ok(ToolOutput::text(format!(
+                                        "(clean / empty output for git {kind} on {resolved_pid})"
+                                    )))
                                 } else {
                                     Ok(ToolOutput::text(truncate_chars(trimmed, 10_000)))
                                 }
                             }
-                            Ok(Err(e)) => Ok(ToolOutput::error(format!("git failed: {e}"))),
-                            Err(_) => Ok(ToolOutput::error("git timed out after 10s")),
+                            Err(e) => Ok(ToolOutput::error(format!("git failed: {e}"))),
                         }
                     }
                 },

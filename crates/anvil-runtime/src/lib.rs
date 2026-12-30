@@ -28,6 +28,7 @@ pub mod leadership;
 pub mod mesh;
 pub mod notifications;
 pub mod ops_code;
+pub mod process_util;
 pub mod profiles;
 pub mod prompt_overrides;
 pub mod push;
