@@ -236,6 +236,28 @@ pub trait ProjectStore: Send + Sync {
     /// Persist changes to an existing work item (status, steering notes, progress, prompt, result).
     async fn update_work_item(&self, item: &WorkItem) -> Result<()>;
 
+    /// Compare original status and revision and check lease ownership under the project lock.
+    async fn compare_and_update_work(
+        &self,
+        _changes: &[(WorkItem, WorkItem)],
+        _replacement: Option<&WorkItemId>,
+    ) -> Result<()> {
+        Err(crate::error::ProjectError::Store(
+            "atomic work updates unsupported".into(),
+        ))
+    }
+
+    async fn claim_stack_drain(
+        &self,
+        _project: &ProjectId,
+        _profile: &str,
+        _signature: &str,
+    ) -> Result<bool> {
+        Err(crate::error::ProjectError::Store(
+            "atomic drain claims unsupported".into(),
+        ))
+    }
+
     /// Atomically validate that `lease_id` is still open (and matches `expected_thread_id`, if
     /// provided) and that none of `work_ids` are claimed by a different open ReadWrite lease or
     /// assigned to a different thread, then transition `work_ids` to `target_status` (`Completed`

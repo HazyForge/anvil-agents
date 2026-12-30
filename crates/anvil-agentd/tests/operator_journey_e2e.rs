@@ -986,11 +986,16 @@ async fn aa018_complete_operator_journey_chat_placement_studio_controls_and_fail
     )
     .await
     .unwrap();
-    reg.sync_work_status(
-        &ProjectId::new("stockroom"),
-        &sr_followup.id,
+    let stockroom = ProjectId::new("stockroom");
+    let owner = reg.get_active_lease(&stockroom).await.unwrap().unwrap();
+    reg.settle_work_for_lease(
+        &stockroom,
+        &owner.lease_id,
+        Some("journey-codex-stockroom"),
+        std::slice::from_ref(&sr_followup.id),
         WorkItemStatus::Completed,
-        Some("Stockroom complete.".into()),
+        Some("Stockroom complete."),
+        Some(anvil_projects::LeaseState::Released),
     )
     .await
     .unwrap();

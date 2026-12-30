@@ -1506,18 +1506,24 @@ pub async fn reconcile_limbo_projects_once(
             return report;
         }
         report.projects_checked += 1;
-        if proj.properties.builder_paused {
+        let pid = &proj.id;
+        let Ok(active_leases) = rt.registry().list_active_leases(pid).await else {
+            continue;
+        };
+        let paused = proj.properties.builder_paused;
+        if paused && !active_leases.iter().any(|l| l.state.is_fenced()) {
             continue;
         }
-        let pid = &proj.id;
-        let active_leases = rt
-            .registry()
-            .list_active_leases(pid)
-            .await
-            .unwrap_or_default();
-
-        let mut surviving_work_ids: HashSet<WorkItemId> = HashSet::new();
-        let mut surviving_unscoped_lease = false;
+        let readers: HashSet<_> = active_leases
+            .iter()
+            .filter(|l| l.access.is_read_only())
+            .map(|l| {
+                (
+                    canonicalize_worker_id(l.worker_id.as_str(), &self_nid),
+                    l.harness_kind,
+                )
+            })
+            .collect();
         let mut released_work_ids: Vec<WorkItemId> = Vec::new();
         let mut released_thread_ids: HashSet<String> = HashSet::new();
         let mut released_slots: HashSet<(String, HarnessKind)> = HashSet::new();
@@ -1525,6 +1531,9 @@ pub async fn reconcile_limbo_projects_once(
         let mut project_had_probe_failure = false;
 
         for mut lease in active_leases {
+            if paused && !lease.state.is_fenced() {
+                continue;
+            }
             let owner_wid = canonicalize_worker_id(lease.worker_id.as_str(), &self_nid);
             let owner_online = online_nodes.contains(&owner_wid);
             let probe_failed = probe_failed_nodes.contains(&owner_wid);
@@ -1535,14 +1544,7 @@ pub async fn reconcile_limbo_projects_once(
             if (probe_failed && owner_online)
                 || rt.is_deferred_startup_remote_owner(&owner_wid).await
             {
-                project_had_probe_failure = true;
-                if lease.claimed_work_ids.is_empty() {
-                    surviving_unscoped_lease = true;
-                } else {
-                    for wid in &lease.claimed_work_ids {
-                        surviving_work_ids.insert(wid.clone());
-                    }
-                }
+                project_had_probe_failure |= !lease.access.is_read_only();
                 continue;
             }
 
@@ -1552,16 +1554,9 @@ pub async fn reconcile_limbo_projects_once(
             // process on that slot) before releasing.
             if lease.state == LeaseState::Fenced {
                 if !owner_online || probe_failed {
-                    if lease.claimed_work_ids.is_empty() {
-                        surviving_unscoped_lease = true;
-                    } else {
-                        for wid in &lease.claimed_work_ids {
-                            surviving_work_ids.insert(wid.clone());
-                        }
-                    }
                     continue;
                 }
-                if is_live {
+                {
                     let target_wid = if owner_wid == self_nid {
                         anvil_projects::WorkerId::local()
                     } else {
@@ -1572,13 +1567,6 @@ pub async fn reconcile_limbo_projects_once(
                         .shutdown_for_project_confirmed(pid, &target_wid, lease.harness_kind)
                         .await;
                     if !term.confirmed {
-                        if lease.claimed_work_ids.is_empty() {
-                            surviving_unscoped_lease = true;
-                        } else {
-                            for wid in &lease.claimed_work_ids {
-                                surviving_work_ids.insert(wid.clone());
-                            }
-                        }
                         continue;
                     }
                 }
@@ -1600,13 +1588,6 @@ pub async fn reconcile_limbo_projects_once(
                     _ => false,
                 };
                 if keep {
-                    if lease.claimed_work_ids.is_empty() {
-                        surviving_unscoped_lease = true;
-                    } else {
-                        for wid in &lease.claimed_work_ids {
-                            surviving_work_ids.insert(wid.clone());
-                        }
-                    }
                     continue;
                 }
             }
@@ -1630,6 +1611,16 @@ pub async fn reconcile_limbo_projects_once(
             };
             let released_hk = lease.harness_kind;
             let lease_claimed_work_ids = lease.claimed_work_ids.clone();
+            if !still_valid_leader() {
+                return report;
+            }
+            let _ = rt
+                .capture_execution_checkpoint(
+                    pid.as_str(),
+                    tid_opt.as_deref(),
+                    "limbo_watchdog_recovered",
+                )
+                .await;
             if !still_valid_leader() {
                 return report;
             }
@@ -1661,21 +1652,18 @@ pub async fn reconcile_limbo_projects_once(
                     String::new(),
                     Some(reason),
                 );
-                let _ = rt
-                    .capture_execution_checkpoint(
-                        pid.as_str(),
-                        tid_opt.as_deref(),
-                        "limbo_watchdog_recovered",
-                    )
-                    .await;
-            } else if lease_claimed_work_ids.is_empty() {
-                surviving_unscoped_lease = true;
-            } else {
-                for wid in lease_claimed_work_ids {
-                    surviving_work_ids.insert(wid);
-                }
             }
         }
+
+        // Re-read after releases, including any concurrent acquisition or failed release.
+        let Ok(open) = rt.registry().list_active_leases(pid).await else {
+            continue;
+        };
+        let writers = open.iter().filter(|l| !l.access.is_read_only());
+        let surviving_unscoped_lease = writers.clone().any(|l| l.claimed_work_ids.is_empty());
+        let surviving_work_ids: HashSet<_> = writers
+            .flat_map(|l| l.claimed_work_ids.iter().cloned())
+            .collect();
 
         // Reconcile stale Busy thread rows that belonged to a just-released dead lease OR
         // have no live busy builder past the grace window.
@@ -1686,11 +1674,13 @@ pub async fn reconcile_limbo_projects_once(
                 let belongs_to_released = released_thread_ids.contains(&t.thread_id)
                     || released_slots.contains(&(t_wid.clone(), t.harness_kind));
                 if t.status.is_active_turn()
-                    && (belongs_to_released || age_secs >= grace_secs)
+                    && (belongs_to_released || (!paused && age_secs >= grace_secs))
                     && !probe_failed_nodes.contains(&t_wid)
-                    && !live_busy.contains_key(&(pid.clone(), t_wid, t.harness_kind))
+                    && (belongs_to_released
+                        || !live_busy.contains_key(&(pid.clone(), t_wid, t.harness_kind)))
                 {
                     t.status = ThreadStatus::Idle;
+                    t.active_work_ids.clear();
                     t.active_tool = None;
                     t.active_turn_id = None;
                     t.provider_backoff = None;
@@ -1704,9 +1694,17 @@ pub async fn reconcile_limbo_projects_once(
 
         // Also re-queue orphaned Active work items whose lease was just released OR that have
         // no surviving open lease and no live busy builder on this project past the grace window.
-        let project_has_any_live_busy = live_busy.keys().any(|(p, _, _)| p == pid);
+        let project_has_any_live_busy = live_busy.keys().any(|(p, w, h)| {
+            p == pid
+                && !readers.contains(&(w.clone(), *h))
+                && !released_slots.contains(&(w.clone(), *h))
+        });
         let mut candidate_work_ids: Vec<WorkItemId> = released_work_ids;
-        if !project_had_probe_failure && !project_has_any_live_busy && !surviving_unscoped_lease {
+        if (!paused || project_leases_released > 0)
+            && !project_had_probe_failure
+            && !project_has_any_live_busy
+            && !surviving_unscoped_lease
+        {
             if let Ok(all_items) = rt.registry().store().list_work_items(pid).await {
                 for wi in all_items {
                     if wi.status == WorkItemStatus::Active
@@ -1743,7 +1741,7 @@ pub async fn reconcile_limbo_projects_once(
             }
         }
 
-        if project_leases_released > 0 || !requeued_for_proj.is_empty() {
+        if !paused && (project_leases_released > 0 || !requeued_for_proj.is_empty()) {
             let ids_csv = if requeued_for_proj.is_empty() {
                 "(none)".to_string()
             } else {
@@ -2169,6 +2167,17 @@ mod tests {
         tz_stale.updated_at = stale_at;
         rt.registry().store().upsert_thread(&tz_stale).await.unwrap();
 
+        let reader = StackLease::new(
+            "review",
+            pid_zombie.clone(),
+            "review",
+            WorkerId::local(),
+            HarnessKind::Pi,
+            1,
+            vec![],
+        )
+        .with_access(anvil_projects::LeaseAccess::ReadOnly);
+        rt.registry().upsert_lease(reader).await.unwrap();
         let report = reconcile_limbo_projects_once(&rt, DEFAULT_LIMBO_LEASE_GRACE_SECS).await;
         assert_eq!(report.leases_released, 1);
         assert_eq!(report.work_items_requeued, 1);
@@ -2178,7 +2187,11 @@ mod tests {
         assert!(z_threads.iter().all(|t| t.status == ThreadStatus::Idle));
 
         // Verify zombie project recovered cleanly.
-        assert!(rt.registry().list_active_leases(&pid_zombie).await.unwrap().is_empty());
+        let survivors = rt.registry().list_active_leases(&pid_zombie).await.unwrap();
+        assert_eq!(survivors.len(), 1);
+        assert!(survivors[0].access.is_read_only());
+        assert!(rt.store().list_all_execution_checkpoints().unwrap().iter()
+            .any(|cp| cp.lease_id.as_deref() == Some("lease-zombie")));
         let wz_after = rt.registry().get_work_item(&pid_zombie, &wz.id).await.unwrap().unwrap();
         assert_eq!(wz_after.status, WorkItemStatus::Queued);
         assert!(wz_after.progress_note.as_deref().unwrap_or("").contains("half done"));
@@ -2190,6 +2203,33 @@ mod tests {
             WorkItemStatus::Active
         );
         assert_eq!(rt.registry().list_active_leases(&pid_paused).await.unwrap().len(), 1);
+
+        let mut fenced = rt
+            .registry()
+            .get_active_lease(&pid_paused)
+            .await
+            .unwrap()
+            .unwrap();
+        fenced.state = anvil_projects::LeaseState::Fenced;
+        rt.registry().upsert_lease(fenced).await.unwrap();
+        let report = reconcile_limbo_projects_once(&rt, DEFAULT_LIMBO_LEASE_GRACE_SECS).await;
+        assert_eq!(report.leases_released, 1);
+        assert!(
+            rt.registry()
+                .list_active_leases(&pid_paused)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            rt.registry()
+                .get_project(&pid_paused)
+                .await
+                .unwrap()
+                .unwrap()
+                .properties
+                .builder_paused
+        );
 
         rt.shutdown().await;
     }

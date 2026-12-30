@@ -5759,6 +5759,13 @@ async fn cn1_remote_checkpoints_capture_owner_node_repo_and_surface_unavailable_
     let resolved_ref = run_git(&arch_repo, &["rev-parse", "--verify", cp_ref]).await;
     assert!(!resolved_ref.is_empty(), "checkpoint git ref must exist inside Arch's repository");
 
+    daemon_wsl.runtime.validate_execution_checkpoint(&cp, None, None, None, true)
+        .await.expect("owner validates the checkpoint pin");
+    let mut missing = cp.clone();
+    missing.git_checkpoint_ref = Some("refs/anvil/checkpoints/cp-missing".into());
+    assert!(daemon_wsl.runtime.validate_execution_checkpoint(&missing, None, None, None, true)
+        .await.is_err());
+
     // 2. Recovery assessment while Arch is online and unchanged -> clean & available!
     let assess_ok = daemon_wsl
         .runtime
@@ -5778,6 +5785,9 @@ async fn cn1_remote_checkpoints_capture_owner_node_repo_and_surface_unavailable_
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+
+    assert!(daemon_wsl.runtime.validate_execution_checkpoint(&cp, None, None, None, true)
+        .await.is_err(), "a local ref must never substitute for an unavailable owner");
 
     let cp_offline = daemon_wsl
         .runtime

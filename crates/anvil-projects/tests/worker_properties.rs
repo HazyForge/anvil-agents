@@ -1216,6 +1216,14 @@ async fn work_item_terminal_guards_readonly_lease_fencing_and_reopen_clear_assig
         vec![w1.id.clone()],
     );
     reg.upsert_lease(lease_rw.clone()).await.unwrap();
+    assert!(
+        reg.cancel(&pid, Some(&w1.id), "operator cancelled")
+            .await
+            .is_err()
+    );
+    reg.release_terminated_lease(lease_rw.clone())
+        .await
+        .unwrap();
     reg.cancel(&pid, Some(&w1.id), "operator cancelled")
         .await
         .unwrap();
@@ -1248,12 +1256,6 @@ async fn work_item_terminal_guards_readonly_lease_fencing_and_reopen_clear_assig
     );
     let w1_after = reg.get_work_item(&pid, &w1.id).await.unwrap().unwrap();
     assert_eq!(w1_after.status, WorkItemStatus::Cancelled);
-
-    // Release the cancelled item's whole-workspace ReadWrite lease before opening another RW lease
-    // on a different harness/worker in section 3 (enforced transactionally by C4).
-    let mut lease_rw_closed = lease_rw.clone();
-    lease_rw_closed.state = LeaseState::Released;
-    reg.upsert_lease(lease_rw_closed).await.unwrap();
 
     // 2. ReadOnly lease must not settle work items to Completed/Failed.
     let w2 = reg

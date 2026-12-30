@@ -7174,3 +7174,146 @@ async fn phase2_agent_hall_task_tracker_aborts_tasks_on_demotion_and_shutdown() 
     assert_eq!(rt2.active_agent_hall_task_count(), 0);
     let _ = std::fs::remove_dir_all(&dir2);
 }
+
+#[tokio::test]
+async fn fenced_work_rejects_operator_mutations_until_confirmed_resume() {
+    use anvil_projects::{
+        HarnessKind, LeaseState, NewWorkItem, Project, ProjectId, StackLease, ThreadStatus,
+        TrackedThread, WorkItemStatus, WorkerId,
+    };
+    let rt = AnvilRuntime::start(test_config(None, "fenced"))
+        .await
+        .unwrap();
+    let reg = rt.registry();
+    let pid = ProjectId::new("source");
+    let dest = ProjectId::new("destination");
+    reg.register_project(Project::new(pid.clone(), "Source"))
+        .await
+        .unwrap();
+    reg.register_project(Project::new(dest.clone(), "Destination"))
+        .await
+        .unwrap();
+    let item = reg.enqueue(&pid, NewWorkItem::new("A", "A")).await.unwrap();
+    reg.sync_work_status(&pid, &item.id, WorkItemStatus::Active, None)
+        .await
+        .unwrap();
+    reg.set_builder_paused(&pid, true).await.unwrap();
+    let mut thread = TrackedThread::new_managed(
+        "owner",
+        pid.clone(),
+        WorkerId::local(),
+        HarnessKind::Codex,
+        "s",
+        "model",
+    );
+    thread.status = ThreadStatus::Busy;
+    thread.active_work_ids.push(item.id.clone());
+    reg.upsert_thread(thread).await.unwrap();
+    let mut lease = StackLease::new(
+        "lease",
+        pid.clone(),
+        "owner",
+        WorkerId::local(),
+        HarnessKind::Codex,
+        1,
+        vec![item.id.clone()],
+    );
+    lease.state = LeaseState::Fenced;
+    reg.upsert_lease(lease).await.unwrap();
+    for request in [
+        ClientRequest::CompleteWork {
+            project_id: pid.to_string(),
+            work_item_id: None,
+            summary: "done".into(),
+        },
+        ClientRequest::FailWork {
+            project_id: pid.to_string(),
+            work_item_id: None,
+            reason: "failed".into(),
+        },
+        ClientRequest::CancelWork {
+            project_id: pid.to_string(),
+            work_item_id: None,
+            reason: "cancel".into(),
+        },
+        ClientRequest::RerouteWork {
+            from_project_id: pid.to_string(),
+            to_project_id: dest.to_string(),
+            work_item_id: None,
+            reason: None,
+        },
+    ] {
+        let response = rt
+            .execute_request(
+                ClientRequestFrame {
+                    request_id: Uuid::new_v4().to_string(),
+                    idempotency_key: None,
+                    request,
+                },
+                true,
+            )
+            .await;
+        assert!(matches!(
+            response,
+            DaemonWireFrame::Response { ok: false, .. }
+        ));
+        assert_eq!(
+            reg.get_work_item(&pid, &item.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            WorkItemStatus::Active
+        );
+        assert!(reg.project_stack(&dest).await.unwrap().is_idle());
+    }
+    rt.execute_intervention(anvil_protocol::InterventionActionDto::ResumeAgent {
+        project_id: pid.to_string(),
+        harness: Some("codex".into()),
+        thread_id: None,
+    })
+    .await
+    .unwrap();
+    assert!(reg.list_active_leases(&pid).await.unwrap().is_empty());
+    assert_eq!(
+        reg.list_threads(&pid).await.unwrap()[0].status,
+        ThreadStatus::Idle
+    );
+    assert_eq!(reg.project_stack(&pid).await.unwrap().queued[0].id, item.id);
+
+    // Implicit cancel must resolve the queued top, including a reserved claim before activation.
+    reg.upsert_lease(StackLease::new(
+        "reserved",
+        pid.clone(),
+        "reserved",
+        WorkerId::local(),
+        HarnessKind::Codex,
+        2,
+        vec![item.id.clone()],
+    ))
+    .await
+    .unwrap();
+    rt.execute_request(
+        ClientRequestFrame {
+            request_id: Uuid::new_v4().to_string(),
+            idempotency_key: None,
+            request: ClientRequest::CancelWork {
+                project_id: pid.to_string(),
+                work_item_id: None,
+                reason: "cancel reservation".into(),
+            },
+        },
+        true,
+    )
+    .await;
+    assert!(reg.list_active_leases(&pid).await.unwrap().is_empty());
+    assert_eq!(
+        reg.get_work_item(&pid, &item.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        WorkItemStatus::Cancelled
+    );
+    rt.shutdown().await;
+}

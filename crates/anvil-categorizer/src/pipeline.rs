@@ -2350,10 +2350,23 @@ impl BurstPipeline {
                                 false,
                             )])
                         } else {
-                            let cancelled = self
+                            // Resolve once. The registry checks ownership in the cancellation transaction.
+                            let target = target_id.as_ref().or_else(|| stack.top().map(|w| &w.id));
+                            let cancelled = match self
                                 .registry
-                                .cancel(&project.id, target_id.as_ref(), &clause.directive)
-                                .await?;
+                                .cancel(&project.id, target, &clause.directive)
+                                .await
+                            {
+                                Ok(item) => item,
+                                Err(anvil_projects::ProjectError::InvalidTransition(reason)) => {
+                                    return Ok(vec![(RouteAction::RoutedUnsure {
+                                        reason,
+                                        directive: clause.directive.clone(),
+                                        clarification_question: Some("Cancellation blocked. Check the work item and stop its builder before retrying.".into()),
+                                    }, false)]);
+                                }
+                                Err(err) => return Err(err.into()),
+                            };
                             Ok(vec![(
                                 RouteAction::CancelledWork {
                                     project_id: project.id,

@@ -324,6 +324,7 @@ pub fn build_http_router(state: HttpState) -> Router {
         .route("/v1/peer/fs/tree", post(peer_fs_tree))
         .route("/v1/peer/fs/diff", post(peer_fs_diff))
         // Peer-to-peer execution checkpoint capture & recovery fingerprint on workspace owner (Cross-Node #1)
+        .route("/v1/peer/workspace/checkpoint-refs", post(peer_checkpoint_refs))
         .route("/v1/peer/workspace/checkpoint", post(peer_workspace_checkpoint))
         .route("/v1/peer/workspace/fingerprint", post(peer_workspace_fingerprint))
         // Peer-to-peer read-only node resources & subscription quota telemetry
@@ -3838,6 +3839,35 @@ async fn peer_repo_export(
                 Json(serde_json::to_value(body).unwrap_or_else(|_| json!({}))),
             )
         }
+    }
+}
+
+async fn peer_checkpoint_refs(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    Json((project_id, path, op)): Json<(String, String, anvil_workers::workspace::CheckpointRefs)>,
+) -> impl IntoResponse {
+    if let Err(code) = authorize_peer(&state, &headers) {
+        return (
+            code,
+            Json(json!({ "ok": false, "error": "unauthorized peer" })),
+        );
+    }
+    if let Err((code, msg)) = authorize_leader_fencing(&state, &headers) {
+        return (code, Json(json!({ "ok": false, "error": msg })));
+    }
+    let resolved = match resolve_peer_repo_path(&state, &project_id, Some(path.as_str())) {
+        Ok(p) => p,
+        Err(err) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": err })),
+            );
+        }
+    };
+    match anvil_workers::workspace::manage_checkpoint_refs(&resolved, op).await {
+        Ok(ok) => (StatusCode::OK, Json(json!(ok))),
+        Err(e) => (StatusCode::CONFLICT, Json(json!({"error": e.to_string()}))),
     }
 }
 

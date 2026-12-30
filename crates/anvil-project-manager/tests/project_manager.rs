@@ -7891,6 +7891,7 @@ async fn read_thread_entries_enforces_output_budget_and_duplicate_read_loop_guar
 
 struct StubPolicyAdapter {
     harness: HarnessKind,
+    reject_dispatch: bool,
     changed_files: Vec<String>,
     dispatches: Arc<std::sync::Mutex<Vec<(String, String)>>>,
     ev_tx: broadcast::Sender<anvil_workers::CanonicalThreadEvent>,
@@ -7904,6 +7905,7 @@ impl StubPolicyAdapter {
         let (raw_tx, _) = broadcast::channel(16);
         Self {
             harness,
+            reject_dispatch: false,
             changed_files: Vec::new(),
             dispatches: Arc::new(std::sync::Mutex::new(Vec::new())),
             ev_tx,
@@ -8041,6 +8043,11 @@ impl anvil_workers::WorkerHarnessAdapter for StubPolicyAdapter {
             .lock()
             .unwrap()
             .push((project_id.to_string(), prompt.to_string()));
+        if self.reject_dispatch {
+            return Err(anvil_workers::WorkerError::Process(
+                "rejected test dispatch".into(),
+            ));
+        }
         Ok("dispatched".into())
     }
     async fn abort(&self, _: &ProjectId) -> anvil_workers::Result<()> {
@@ -8934,6 +8941,8 @@ async fn fast_dispatch_defers_unsafe_settlements_and_followups_to_pm() {
         Steering(&'a str),
         Claimed(LeaseState),
         PendingQuestion,
+        Draining,
+        FailedFollowUp,
     }
     use Guard::*;
     for guard in [
@@ -8954,6 +8963,8 @@ async fn fast_dispatch_defers_unsafe_settlements_and_followups_to_pm() {
         Claimed(LeaseState::Negotiating),
         Claimed(LeaseState::WaitingForUser),
         PendingQuestion,
+        Draining,
+        FailedFollowUp,
     ] {
         let implementation = matches!(guard, NoChanges);
         let pending = matches!(guard, PendingQuestion);
@@ -8967,7 +8978,10 @@ async fn fast_dispatch_defers_unsafe_settlements_and_followups_to_pm() {
         let pid = ProjectId::new("guard");
         let tmp = std::env::temp_dir().join(format!("guard-{}", uuid::Uuid::new_v4()));
         let workers = WorkerRegistry::new(tmp.clone());
-        let adapter = Arc::new(StubPolicyAdapter::new(HarnessKind::Codex));
+        workers.set_draining_for_update(matches!(guard, Draining));
+        let mut stub = StubPolicyAdapter::new(HarnessKind::Codex);
+        stub.reject_dispatch = matches!(guard, FailedFollowUp);
+        let adapter = Arc::new(stub);
         workers.register(adapter.clone()).await;
         let (events, _) = broadcast::channel(32);
         registry
@@ -9029,6 +9043,16 @@ async fn fast_dispatch_defers_unsafe_settlements_and_followups_to_pm() {
             false,
         )
         .await;
+        if matches!(guard, FailedFollowUp) {
+            let outcome = outcome.expect("successful settlement must survive failed follow-up");
+            assert!(outcome.dispatch_failed);
+            assert_eq!(outcome.settled_work_ids, vec![active.id.to_string()]);
+            assert_eq!(
+                registry.project_stack(&pid).await.unwrap().queued[0].id,
+                next.id
+            );
+            continue;
+        }
         assert!(outcome.is_none(), "{guard:?}");
         assert!(adapter.dispatches.lock().unwrap().is_empty());
         let stack = registry.project_stack(&pid).await.unwrap();
@@ -9040,7 +9064,11 @@ async fn fast_dispatch_defers_unsafe_settlements_and_followups_to_pm() {
 
 #[tokio::test]
 async fn pm_sync_work_status_reopens_terminal_work_only_with_reason() {
-    for status in [WorkItemStatus::Completed, WorkItemStatus::Failed] {
+    for status in [
+        WorkItemStatus::Completed,
+        WorkItemStatus::Failed,
+        WorkItemStatus::Cancelled,
+    ] {
         let registry = ProjectRegistry::new(
             Arc::new(InMemoryProjectStore::new()),
             Arc::new(InMemoryKnowledgeBase::new()),
@@ -10217,4 +10245,199 @@ async fn attached_entity_tools_and_usage_context_are_scoped_only_to_target_pm() 
             .all(|list| list.iter().all(|n| n != "self_update_from_source")),
         "sibling PM must NOT receive anvil-agents attached tool schema"
     );
+}
+
+#[tokio::test]
+async fn negotiation_without_busy_thread_rolls_back_round_and_state() {
+    let tmp = std::env::temp_dir().join(format!("anvil-pm-lease-{}", uuid::Uuid::new_v4()));
+    let workers = WorkerRegistry::with_local_pi(tmp.clone()).await;
+
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    let pid = ProjectId::new("slime-hq");
+    registry
+        .register_project(
+            Project::new("slime-hq", "Slime HQ").with_summary("Interactive slime recipe website"),
+        )
+        .await
+        .unwrap();
+    let wi1 = registry
+        .enqueue(&pid, NewWorkItem::new("Scaffold site", "Create index.html"))
+        .await
+        .unwrap();
+    // Initialize scratch git repo and bind workspace.
+    let scratch_path = workers.scratch_workspace_path(&pid);
+    let binding: WorkspaceBinding = workers
+        .init_git_workspace(&WorkerId::local(), HarnessKind::Pi, &scratch_path)
+        .await
+        .unwrap();
+    registry.bind_workspace(&pid, binding).await.unwrap();
+
+    // Seed stored verbatim harness events + an active lease.
+    let lease = StackLease::new(
+        "lease-slime-1",
+        pid.clone(),
+        "pi-slime-hq",
+        WorkerId::local(),
+        HarnessKind::Pi,
+        registry
+            .get_project(&pid)
+            .await
+            .unwrap()
+            .unwrap()
+            .stack_revision,
+        vec![wi1.id.clone()],
+    );
+    registry.upsert_lease(lease).await.unwrap();
+    let mock = MockModel::new();
+    mock.push_response(ModelResponse::tool_calls(
+        "",
+        vec![ToolCall::new(
+            "tc-4",
+            "negotiate_with_builder",
+            json!({
+                "message": "Should we bundle wi-2 right now?",
+                "reason": "scope unclear"
+            }),
+        )],
+    ))
+    .push_response(ModelResponse::text("No running builder."));
+
+    let outbound = OutboundChatBus::spawn(
+        Arc::new(InMemoryHistoryStore::new()),
+        None,
+        OutboundBatchConfig::default(),
+    )
+    .unwrap();
+    let organizer = HarnessProjectOrganizer::new(mock)
+        .with_workers(workers.clone())
+        .with_outbound(Arc::new(outbound));
+    let (ev_tx, _ev_rx) = broadcast::channel(32);
+
+    let out = organizer
+        .handle_trigger(
+            ProjectFloorTrigger::ThreadCheckpoint {
+                project_id: pid.clone(),
+                reason: "agent_settled".into(),
+                delta_text: "tool write ok: Wrote index.html".into(),
+            },
+            &registry,
+            &ev_tx,
+        )
+        .await
+        .unwrap()
+        .expect("checkpoint ran");
+    assert_eq!(out.tool_calls_executed, 1);
+    let current = registry.get_active_lease(&pid).await.unwrap().unwrap();
+    assert_eq!(current.state, LeaseState::Active);
+    assert_eq!(current.negotiation_round, 0);
+    assert_eq!(current.claimed_work_ids, vec![wi1.id]);
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+#[tokio::test]
+async fn dispatch_checks_dependencies_and_preserves_turn_ownership_on_followup() {
+    let tmp = std::env::temp_dir().join(format!("pm-queue-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    let pid = ProjectId::new("queue");
+    registry
+        .register_project(
+            Project::new(pid.clone(), "Queue")
+                .with_workspace(
+                    WorkspaceBinding::local(tmp.to_string_lossy().to_string())
+                        .with_git_verified(true),
+                )
+                .with_preferred_harness(HarnessKind::Codex, "gpt-6.3-astra:xhigh"),
+        )
+        .await
+        .unwrap();
+    let workers = WorkerRegistry::new(tmp.clone());
+    let adapter = Arc::new(StubPolicyAdapter::new(HarnessKind::Codex));
+    workers.register(adapter.clone()).await;
+    let first = registry
+        .enqueue(&pid, NewWorkItem::new("A", "Implement A"))
+        .await
+        .unwrap();
+    let mut blocked = NewWorkItem::new("B", "Implement B");
+    blocked.depends_on.push(first.id.clone());
+    let second = registry.enqueue(&pid, blocked).await.unwrap();
+    let third = registry
+        .enqueue(&pid, NewWorkItem::new("C", "Implement C"))
+        .await
+        .unwrap();
+    let (events, _) = broadcast::channel(64);
+    let request = |id: &str, directive: &str| ProjectOrganizeRequest {
+        call_id: id.to_string(),
+        burst_id: BurstId::generate(),
+        project_id: pid.clone(),
+        intent: ClauseIntent::Steer,
+        title: "Queue work".into(),
+        directive: directive.to_string(),
+        priority: 5,
+        target_work_id: None,
+        source_message_ids: vec![],
+        history_tail: vec![],
+        project_context: String::new(),
+        global_context: anvil_projects::GlobalProjectContext::default(),
+    };
+    for (tool, item, count) in [
+        ("feed_builder", &second, 0),
+        ("feed_builder", &first, 1),
+        ("queue_follow_up", &third, 2),
+    ] {
+        let mock = MockModel::new()
+            .with_tool_call(
+                "tc",
+                tool,
+                json!({
+                    "work_ids": [item.id.to_string()], "prompt": item.prompt, "harness": "codex"
+                }),
+            )
+            .with_text("Checked.");
+        HarnessProjectOrganizer::new(mock)
+            .with_workers(workers.clone())
+            .organize(request(item.id.as_str(), &item.prompt), &registry, &events)
+            .await
+            .unwrap();
+        assert_eq!(adapter.dispatches.lock().unwrap().len(), count);
+    }
+    let owner = registry.get_active_lease(&pid).await.unwrap().unwrap();
+    assert_eq!(owner.claimed_work_ids, vec![first.id.clone(), third.id]);
+    let threads = registry.list_threads(&pid).await.unwrap();
+    assert_eq!(threads[0].active_work_ids, vec![first.id]);
+    let mock = MockModel::new()
+        .with_tool_call(
+            "pause",
+            "set_builder_paused",
+            json!({"paused": true, "abort_active": true, "reason": "interrupt"}),
+        )
+        .with_text("Paused.");
+    HarnessProjectOrganizer::new(mock)
+        .with_workers(workers)
+        .organize(request("pause", "Pause active work"), &registry, &events)
+        .await
+        .unwrap();
+    assert!(
+        registry
+            .get_project(&pid)
+            .await
+            .unwrap()
+            .unwrap()
+            .properties
+            .builder_paused
+    );
+    assert!(registry.list_active_leases(&pid).await.unwrap().is_empty());
+    assert_eq!(registry.project_stack(&pid).await.unwrap().queued.len(), 3);
+    let threads = registry.list_threads(&pid).await.unwrap();
+    assert_eq!(threads[0].status, anvil_projects::ThreadStatus::Idle);
+    assert!(threads[0].active_work_ids.is_empty());
+    let _ = std::fs::remove_dir_all(tmp);
 }

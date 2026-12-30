@@ -307,6 +307,16 @@ pub trait PeerOpsPort: Send + Sync {
             .to_string())
     }
 
+    async fn peer_checkpoint_refs(
+        &self,
+        target_node_id: &str,
+        _project_id: &str,
+        _path: &str,
+        _op: anvil_workers::workspace::CheckpointRefs,
+    ) -> std::result::Result<bool, String> {
+        Err(format!("checkpoint owner {target_node_id} unavailable"))
+    }
+
     /// Capture an execution checkpoint snapshot on the remote peer that actually owns the workspace
     /// (`POST /v1/peer/workspace/checkpoint`) so the leader never inspects its own filesystem for
     /// a remote worker's path (Cross-Node #1).

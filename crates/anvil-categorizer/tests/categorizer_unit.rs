@@ -1905,3 +1905,91 @@ async fn aa015_completion_receipt_reports_node_cluster_scope_untruncated_caveats
         receipt.artifact_paths
     );
 }
+
+#[tokio::test]
+async fn cancel_clause_leaves_fenced_claim_untouched() {
+    let history: Arc<dyn HistoryStore> = Arc::new(InMemoryHistoryStore::new());
+    let (ingress, mut burst_rx) = MessageIngress::spawn(
+        Arc::clone(&history),
+        BurstConfig {
+            quiet_window: Duration::from_millis(20),
+            max_window: Duration::from_millis(100),
+            max_messages: 10,
+        },
+    )
+    .unwrap();
+
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(NoopGitLogReader),
+    );
+    registry
+        .register_project(
+            Project::new("hazy-trade", "Hazy Trade")
+                .with_aliases(["hazy trade"])
+                .with_summary("Rust trading engine"),
+        )
+        .await
+        .unwrap();
+    registry
+        .register_project(Project::new("hazy-chat", "Hazy Chat").with_summary("Encrypted chat app"))
+        .await
+        .unwrap();
+
+    // Scripted structured JSON response matching StrictCutBurst schema.
+    let mock_json = json!({
+        "clauses": [
+            {
+                "subject_kind": "project",
+                "project_ref": "hazy-trade",
+                "new_project_summary": null,
+                "intent": "cancel",
+                "confidence": "clear",
+                "title": "Design hazy-trade icon in hazy-chat style",
+                "directive": "Create a hazy-trade icon matching the visual style of hazy-chat.",
+                "priority": 10,
+                "target_work_id": "wi-1",
+                "source_message_ids": ["msg-1"],
+                "reasoning": "hazy-chat is only a visual style reference; deliverable belongs to hazy-trade.",
+                "clarification_question": null
+            }
+        ]
+    });
+    let pid = ProjectId::new("hazy-trade");
+    let wi = registry
+        .enqueue(&pid, anvil_projects::NewWorkItem::new("item", "test"))
+        .await
+        .unwrap();
+    let mut lease = anvil_projects::StackLease::new(
+        "lease",
+        pid.clone(),
+        "thr",
+        anvil_projects::WorkerId::local(),
+        anvil_projects::HarnessKind::Codex,
+        1,
+        vec![wi.id.clone()],
+    );
+    lease.state = anvil_projects::LeaseState::Fenced;
+    registry.upsert_lease(lease).await.unwrap();
+    let mock_model = MockModel::new().with_text(mock_json.to_string());
+    let categorizer = Arc::new(HarnessCategorizer::new(mock_model));
+    let pipeline = BurstPipeline::new(categorizer, Arc::clone(&history), registry.clone());
+    ingress
+        .ingest_user("Cancel wi-1 on hazy-trade")
+        .await
+        .unwrap();
+    let burst = ingress.flush_now().await.unwrap();
+    let _ = burst_rx.try_recv();
+    pipeline.process_burst(&burst).await.unwrap();
+    assert_eq!(registry.project_stack(&pid).await.unwrap().queued.len(), 1);
+    assert!(
+        registry
+            .get_active_lease(&pid)
+            .await
+            .unwrap()
+            .unwrap()
+            .state
+            .is_fenced()
+    );
+}

@@ -290,49 +290,52 @@ fn fnv1a64_hex(data: &[u8]) -> String {
     format!("{hash:016x}")
 }
 
-/// Non-destructively capture the full working tree (tracked + untracked non-ignored files) as a
-/// Git tree OID using a temporary `GIT_INDEX_FILE` so `HEAD`, `.git/index`, and disk are untouched.
-async fn capture_readonly_checkpoint_tree_oid(dir: &Path, has_head: bool) -> Option<String> {
-    let tmp_index = std::env::temp_dir().join(format!(
-        "anvil-cp-idx-{}",
-        uuid::Uuid::new_v4().simple()
-    ));
-    let _ = std::fs::remove_file(&tmp_index);
-    if has_head {
-        let _ = tokio::process::Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .env("GIT_INDEX_FILE", &tmp_index)
-            .args(["read-tree", "HEAD"])
-            .output()
-            .await;
+struct TemporaryIndex(PathBuf);
+
+impl Drop for TemporaryIndex {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(self.0.with_extension("lock"));
     }
-    let add_ok = tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .env("GIT_INDEX_FILE", &tmp_index)
-        .args(["add", "-A"])
-        .output()
+}
+
+async fn git_output(cmd: &mut Command) -> Result<std::process::Output> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        cmd.kill_on_drop(true).output(),
+    )
+    .await
+    .map_err(|_| WorkerError::Process("git exceeded 30 seconds".into()))?
+    .map_err(Into::into)
+}
+
+/// Snapshot through a disposable index, including when cancelled mid-command.
+async fn capture_readonly_checkpoint_tree_oid(dir: &Path, has_head: bool) -> Option<String> {
+    let index = TemporaryIndex(
+        std::env::temp_dir().join(format!("anvil-cp-idx-{}", uuid::Uuid::new_v4().simple())),
+    );
+    let mut tree = None;
+    for args in [&["read-tree", "HEAD"][..], &["add", "-A"], &["write-tree"]] {
+        if !has_head && args[0] == "read-tree" {
+            continue;
+        }
+        let output = git_output(
+            Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .env("GIT_INDEX_FILE", &index.0)
+                .args(args),
+        )
         .await
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    let tree_oid = if add_ok {
-        tokio::process::Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .env("GIT_INDEX_FILE", &tmp_index)
-            .args(["write-tree"])
-            .output()
-            .await
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .filter(|s| !s.is_empty())
-    } else {
-        None
-    };
-    let _ = std::fs::remove_file(&tmp_index);
-    tree_oid
+        .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        if args[0] == "write-tree" {
+            tree = Some(String::from_utf8_lossy(&output.stdout).trim().to_owned());
+        }
+    }
+    tree.filter(|s| !s.is_empty())
 }
 
 async fn workspace_fingerprint_for_evidence(
@@ -447,7 +450,11 @@ pub async fn capture_local_workspace_checkpoint(
     let fingerprint = workspace_fingerprint_for_evidence(&p, &evidence, tree_oid.as_deref()).await;
     let mut git_checkpoint_ref = None;
 
-    let safe_id = sanitize_worktree_slug(checkpoint_id);
+    // Preserve uniqueness even when the project name consumes the slug limit.
+    let mut safe_id = sanitize_worktree_slug(checkpoint_id);
+    if checkpoint_id.len() > 48 {
+        safe_id.push_str(&format!("-{}", uuid::Uuid::new_v4().simple()));
+    }
     let ref_name = format!("refs/anvil/checkpoints/{safe_id}");
     // Create a full non-destructive snapshot commit from the temp index tree (capturing tracked,
     // staged, AND untracked non-ignored files even on unborn HEAD); if clean and matching HEAD,
@@ -480,7 +487,7 @@ pub async fn capture_local_workspace_checkpoint(
             cmd.arg("-p").arg(parent);
         }
         cmd.arg("-m").arg(format!("anvil:checkpoint:{safe_id}"));
-        cmd.output()
+        git_output(&mut cmd)
             .await
             .ok()
             .filter(|o| o.status.success())
@@ -510,10 +517,74 @@ pub async fn capture_local_workspace_checkpoint(
 
 /// Verify that a local git checkpoint ref exists, matches the `refs/anvil/checkpoints/` namespace,
 /// and resolves to a valid git commit object without mutating the repository (`wi-68` / H3).
+fn valid_checkpoint_ref(name: &str) -> bool {
+    name.strip_prefix("refs/anvil/checkpoints/")
+        .is_some_and(|id| {
+            !id.is_empty()
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub enum CheckpointRefs {
+    Verify(String),
+    Prune {
+        expired: BTreeSet<String>,
+        retained: BTreeSet<String>,
+    },
+}
+
+/// Only touch Anvil checkpoint pins. A fresh loose ref may still be awaiting its DB insert.
+/// Compare the OID during deletion so a concurrent replacement always wins.
+pub async fn manage_checkpoint_refs(path: &str, op: CheckpointRefs) -> Result<bool> {
+    let (expired, retained) = match op {
+        CheckpointRefs::Verify(name) => return verify_local_checkpoint_ref(path, &name).await,
+        CheckpointRefs::Prune { expired, retained } => (expired, retained),
+    };
+    let dir = Path::new(path);
+    let common = run_git(dir, &["rev-parse", "--git-common-dir"]).await?;
+    let root = dir.join(common.trim());
+    let refs = run_git(
+        dir,
+        &[
+            "for-each-ref",
+            "--format=%(objectname) %(refname)",
+            "refs/anvil/checkpoints/",
+        ],
+    )
+    .await?;
+    let mut sweep_budget = 32;
+    for line in refs.lines() {
+        let Some((oid, name)) = line.split_once(' ') else {
+            continue;
+        };
+        if !valid_checkpoint_ref(name) || retained.contains(name) {
+            continue;
+        }
+        if !expired.contains(name) {
+            if sweep_budget == 0 || !name.starts_with("refs/anvil/checkpoints/cp-") {
+                continue;
+            }
+            let age = std::fs::metadata(root.join(name))
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|mtime| mtime.elapsed().ok());
+            if age.is_none_or(|d| d.as_secs() < 86400) {
+                continue;
+            }
+            sweep_budget -= 1;
+        }
+        run_git(dir, &["update-ref", "--no-deref", "-d", name, oid]).await?;
+    }
+    Ok(true)
+}
+
 pub async fn verify_local_checkpoint_ref(path: &str, git_ref: &str) -> Result<bool> {
     let trimmed_path = path.trim();
     let trimmed_ref = git_ref.trim();
-    if trimmed_path.is_empty() || !trimmed_ref.starts_with("refs/anvil/checkpoints/") {
+    if trimmed_path.is_empty() || !valid_checkpoint_ref(trimmed_ref) {
         return Ok(false);
     }
     let p = PathBuf::from(trimmed_path);
@@ -1004,12 +1075,7 @@ pub fn resolve_cli_binary(env_override: &str, bin_name: &str) -> PathBuf {
 }
 
 async fn run_git(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .await?;
+    let out = git_output(Command::new("git").arg("-C").arg(dir).args(args)).await?;
     if !out.status.success() {
         return Err(WorkerError::Process(
             String::from_utf8_lossy(&out.stderr).into_owned(),

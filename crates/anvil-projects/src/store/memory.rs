@@ -255,6 +255,42 @@ impl ProjectStore for InMemoryProjectStore {
         self.inner.get_work_item(project_id, id).await
     }
 
+    async fn prune_closed_leases(
+        &self,
+        older_than: chrono::DateTime<chrono::Utc>,
+        keep: usize,
+    ) -> Result<usize> {
+        self.inner.prune_closed_leases(older_than, keep).await
+    }
+
+    async fn prune_purged_artifacts(
+        &self,
+        older_than: chrono::DateTime<chrono::Utc>,
+    ) -> Result<usize> {
+        self.inner.prune_purged_artifacts(older_than).await
+    }
+
+    async fn compare_and_update_work(
+        &self,
+        changes: &[(WorkItem, WorkItem)],
+        replacement: Option<&WorkItemId>,
+    ) -> Result<()> {
+        self.inner
+            .compare_and_update_work(changes, replacement)
+            .await
+    }
+
+    async fn claim_stack_drain(
+        &self,
+        project: &ProjectId,
+        profile: &str,
+        signature: &str,
+    ) -> Result<bool> {
+        self.inner
+            .claim_stack_drain(project, profile, signature)
+            .await
+    }
+
     async fn update_work_item(&self, item: &WorkItem) -> Result<()> {
         self.inner.update_work_item(item).await
     }

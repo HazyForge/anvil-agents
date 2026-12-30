@@ -1479,6 +1479,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                     json!({
                         "type": "object",
                         "properties": {
+                            "superseded_by": { "type": ["string", "null"], "description": "Optional open replacement for dependent work" },
                             "work_id": { "type": ["string", "null"], "description": "Optional work_id to cancel (defaults to top open item)" },
                             "reason": { "type": "string", "description": "Reason for cancellation" }
                         },
@@ -1496,7 +1497,8 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             .filter(|s| !s.is_empty())
                             .map(WorkItemId::new);
                         let reason = args["reason"].as_str().unwrap_or("Cancelled").trim().to_string();
-                        match reg.cancel(&pid, wid.as_ref(), reason.clone()).await {
+                        let replacement = args["superseded_by"].as_str().map(WorkItemId::new);
+                        match reg.cancel_with_superseder(&pid, wid.as_ref(), reason.clone(), replacement.as_ref()).await {
                             Ok(item) => Ok(ToolOutput::text(format!(
                                 "Cancelled {} on {} ({reason})",
                                 item.id, pid
@@ -1628,10 +1630,32 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                         }
                         // Only the PM tool may reopen. Automated requeue callers must
                         // still be fenced against late updates to terminal work.
-                        let result = if status == WorkItemStatus::Queued
+                        let owner = if matches!(status, WorkItemStatus::Completed | WorkItemStatus::Failed) {
+                            match reg.list_active_leases(&pid).await {
+                                Ok(leases) => leases.into_iter().find(|l|
+                                    !l.access.is_read_only() && l.claimed_work_ids.contains(&work_id)),
+                                Err(e) => return Ok(ToolOutput::error(e.to_string())),
+                            }
+                        } else { None };
+                        let result = if let Some(lease) = owner {
+                            if lease.state.is_fenced() {
+                                return Ok(ToolOutput::error("cannot settle a fenced builder"));
+                            }
+                            if let Some(w) = &workers {
+                                match w.thread_snapshot(&pid, &lease.worker_id, lease.harness_kind).await {
+                                    Ok(Some(t)) if t.is_busy => return Ok(ToolOutput::error("builder is still busy")),
+                                    Err(e) => return Ok(ToolOutput::error(e.to_string())),
+                                    _ => {}
+                                }
+                            }
+                            let release = (lease.claimed_work_ids.len() == 1).then_some(LeaseState::Released);
+                            reg.settle_work_for_lease(&pid, &lease.lease_id, Some(&lease.thread_id),
+                                std::slice::from_ref(&work_id), status, note.as_deref(), release)
+                                .await.map(|(mut items, _)| items.remove(0))
+                        } else if status == WorkItemStatus::Queued
                             && let Some(reason) = note.as_deref().map(str::trim).filter(|s| !s.is_empty())
                             && let Ok(Some(item)) = reg.get_work_item(&pid, &work_id).await
-                            && matches!(item.status, WorkItemStatus::Completed | WorkItemStatus::Failed)
+                            && item.status.is_terminal()
                         {
                             reg.reopen(&pid, &work_id, reason, "project_manager").await
                         } else {
@@ -4964,13 +4988,18 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 if let Some(mut lease) = current {
                                     lease.note = Some(format!("Aborted by operator/manager: {reason}"));
                                     lease.updated_at = chrono::Utc::now();
-                                    if let Err(err) = reg.release_terminated_lease(lease).await {
+                                    if let Err(err) = reg.release_interrupted_lease(lease, &reason).await {
                                         return Ok(ToolOutput::error(format!(
                                             "worker terminated but failed to durably release lease: {err}"
                                         )));
                                     }
+                                } else if let Err(e) = reg.clear_interrupted_slot(&pid, &worker_id, harness, &reason).await {
+                                    return Ok(ToolOutput::error(e.to_string()));
                                 }
-                                let remaining = reg.list_active_leases(&pid).await.unwrap_or_default();
+                                let remaining = match reg.list_active_leases(&pid).await {
+                                    Ok(leases) => leases,
+                                    Err(e) => return Ok(ToolOutput::error(e.to_string())),
+                                };
                                 if remaining.is_empty() {
                                     let _ = reg.set_builder_paused(&pid, true).await;
                                     Ok(ToolOutput::text(format!(
@@ -4992,7 +5021,9 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                         "Fenced on abort_builder (termination unconfirmed): {err_msg}"
                                     ));
                                     lease.updated_at = chrono::Utc::now();
-                                    let _ = reg.upsert_lease(lease).await;
+                                    if let Err(e) = reg.upsert_lease(lease).await {
+                                        return Ok(ToolOutput::error(format!("abort unconfirmed: {err_msg}, failed to fence: {e}")));
+                                    }
                                 }
                                 Ok(ToolOutput::error(format!(
                                     "abort_builder unconfirmed on {worker_id}/{harness} ({err_msg}); lease remains fenced"
@@ -5046,71 +5077,22 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                     "resumed by operator"
                                 });
                             let abort_active = paused && args["abort_active"].as_bool().unwrap_or(false);
-                            let mut aborted_note = String::new();
-                            if abort_active
-                                && let Ok(Some(proj)) = reg.get_project(&pid).await
-                            {
-                                let wid = proj
-                                    .properties
-                                    .git_repo
-                                    .as_acquired()
-                                    .map(|b| b.worker_id.clone())
-                                    .unwrap_or_default();
-                                if let Ok(leases) = reg.list_active_leases(&pid).await {
-                                    for mut lease in leases {
-                                        let abort_wid = if !lease.worker_id.as_str().trim().is_empty() {
-                                            lease.worker_id.clone()
-                                        } else {
-                                            wid.clone()
-                                        };
-                                        let term = w
-                                            .abort_confirmed(&pid, &abort_wid, lease.harness_kind)
-                                            .await;
-                                        if term.confirmed {
-                                            lease.state = LeaseState::Released;
-                                            lease.note =
-                                                Some(format!("Aborted while pausing: {reason}"));
-                                            lease.updated_at = chrono::Utc::now();
-                                            if reg.release_terminated_lease(lease).await.is_ok() {
-                                                aborted_note.push_str(
-                                                    " Active builder confirmed stopped and lease released.",
-                                                );
-                                            } else {
-                                                aborted_note.push_str(
-                                                    " Active builder stopped but lease release write failed.",
-                                                );
-                                            }
-                                        } else {
-                                            let err_msg = term.error.unwrap_or_else(|| {
-                                                "worker termination unconfirmed".to_string()
-                                            });
-                                            lease.state = LeaseState::Fenced;
-                                            lease.note = Some(format!(
-                                                "Fenced while pausing (termination unconfirmed): {err_msg}"
-                                            ));
-                                            lease.updated_at = chrono::Utc::now();
-                                            let _ = reg.upsert_lease(lease).await;
-                                            aborted_note.push_str(&format!(
-                                                " Worker termination unconfirmed ({err_msg}); lease remains fenced."
-                                            ));
-                                        }
-                                    }
-                                }
+                            // Close admission first so released items cannot be fed during the pause.
+                            let project = match reg.set_builder_paused(&pid, paused).await {
+                                Ok(project) => project,
+                                Err(e) => return Ok(ToolOutput::error(format!("set_builder_paused failed: {e}"))),
+                            };
+                            if !paused {
+                                return Ok(ToolOutput::text(format!(
+                                    "Resumed project `{pid}` (`builder_paused=false`, reason: {reason}). Autonomous feeding and scheduled work may now proceed."
+                                )));
                             }
-                            match reg.set_builder_paused(&pid, paused).await {
-                                Ok(_) => {
-                                    if paused {
-                                        Ok(ToolOutput::text(format!(
-                                            "Paused project `{pid}` (`builder_paused=true`, reason: {reason}). Autonomous builders, scheduled sweeps, and Goal Director / Quota Strategist dispatches are suspended until resumed.{aborted_note}"
-                                        )))
-                                    } else {
-                                        Ok(ToolOutput::text(format!(
-                                            "Resumed project `{pid}` (`builder_paused=false`, reason: {reason}). Autonomous feeding and scheduled work may now proceed."
-                                        )))
-                                    }
-                                }
-                                Err(e) => Ok(ToolOutput::error(format!("set_builder_paused failed: {e}"))),
+                            if abort_active && let Err(e) = stop_paused_builders(&reg, &w, &project, reason).await {
+                                return Ok(ToolOutput::error(format!("Paused {pid} with incomplete cleanup. {e}")));
                             }
+                            Ok(ToolOutput::text(format!(
+                                "Paused project `{pid}` (`builder_paused=true`, reason: {reason}). Autonomous builders, scheduled sweeps, and Goal Director / Quota Strategist dispatches are suspended until resumed."
+                            )))
                         }
                     },
                 );
@@ -5379,7 +5361,12 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 _ => proj.properties.preferred_harness,
                             };
 
-                            let mut lease = match reg.get_active_lease_for_harness(&pid, target_harness).await.ok().flatten() {
+                            let previous = match reg.get_active_lease_for_harness(&pid, target_harness).await {
+                                Ok(Some(l)) if l.state.is_fenced() => return Ok(ToolOutput::error("cannot negotiate a fenced lease")),
+                                Ok(previous) => previous,
+                                Err(e) => return Ok(ToolOutput::error(e.to_string())),
+                            };
+                            let mut lease = match previous.clone() {
                                 Some(existing) => existing,
                                 None => {
                                     let active_ids = reg
@@ -5453,13 +5440,6 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 )));
                             }
 
-                            let _ = ev_tx.send(CategorizerEvent::NegotiationStarted {
-                                project_id: pid.to_string(),
-                                lease_id: lease.lease_id.clone(),
-                                round: next_round as u32,
-                                message_preview: truncate_str(&message, 160),
-                            });
-
                             let negotiate_prompt = format!(
                                 "[NEGOTIATE round {next_round}/{MAX_NEGOTIATION_ROUNDS} | lease={} | harness={target_harness} | stack_rev=r{}]\n\
                                  Reason: {reason}\n\
@@ -5472,7 +5452,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 .iter()
                                 .map(|w| w.to_string())
                                 .collect();
-                            dispatch_to_builder(
+                            let result = dispatch_to_builder(
                                 &reg,
                                 &w,
                                 &ev_tx,
@@ -5485,7 +5465,27 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                     ..Default::default()
                                 },
                             )
-                            .await
+                            .await;
+                            if !result.as_ref().is_ok_and(|out| !out.is_error) {
+                                let mut restored = previous.unwrap_or_else(|| {
+                                    let mut abandoned = lease.clone();
+                                    abandoned.state = LeaseState::Released;
+                                    abandoned
+                                });
+                                restored.updated_at = chrono::Utc::now();
+                                if let Err(e) = reg.upsert_lease(restored).await {
+                                    return Ok(ToolOutput::error(format!("negotiation failed and rollback was rejected: {e}")));
+                                }
+                                return result;
+                            }
+                            let _ = ev_tx.send(CategorizerEvent::NegotiationStarted {
+                                project_id: pid.to_string(),
+                                lease_id: lease.lease_id.clone(),
+                                round: next_round as u32,
+                                message_preview: truncate_str(&message, 160),
+                            });
+
+                            result
                         }
                     },
                 );
@@ -9469,6 +9469,7 @@ fn format_lease_conflict_error(
 /// Outcome of the deterministic zero-LLM post-settlement follow-up dispatcher (`AA-013`).
 #[derive(Debug, Clone)]
 pub struct FastDispatchOutcome {
+    pub dispatch_failed: bool,
     pub settled_work_ids: Vec<String>,
     pub dispatched_work_id: String,
     pub dispatched_title: String,
@@ -9761,7 +9762,7 @@ pub async fn try_fast_dispatch_next_queued_item(
     has_pending_questions: bool,
     has_sync_conflicts: bool,
 ) -> Option<FastDispatchOutcome> {
-    if has_pending_questions || has_sync_conflicts {
+    if workers.is_draining_for_update() || has_pending_questions || has_sync_conflicts {
         return None;
     }
     let proj = reg.get_project(pid).await.ok().flatten()?;
@@ -10004,6 +10005,9 @@ pub async fn try_fast_dispatch_next_queued_item(
     } else {
         summary_snippet
     };
+    if workers.is_draining_for_update() {
+        return None;
+    }
     let settled_work_ids: Vec<String> = if let Some(lease) = settling_lease {
         let fence_tid = if lease.thread_id == placeholder_tid || lease.thread_id.is_empty() {
             None
@@ -10090,10 +10094,8 @@ pub async fn try_fast_dispatch_next_queued_item(
         target,
     )
     .await;
-    let Ok(tool_out) = dispatch_res else {
-        return None;
-    };
-    if tool_out.is_error {
+    let dispatch_failed = !dispatch_res.is_ok_and(|out| !out.is_error);
+    if dispatch_failed && settled_work_ids.is_empty() {
         return None;
     }
 
@@ -10102,6 +10104,7 @@ pub async fn try_fast_dispatch_next_queued_item(
     let executing_node = workers.worker_label_for(&binding.worker_id).await;
 
     Some(FastDispatchOutcome {
+        dispatch_failed,
         settled_work_ids,
         dispatched_work_id: next_item.id.to_string(),
         dispatched_title: next_item.title,
@@ -10141,6 +10144,79 @@ fn wi71_only_frontend_or_individually_pinned_builders_can_use_claude() {
     assert!(!claude_builder_exception(Some("qa"), 0, 1));
 }
 
+/// Handle every slot independently. Failed stops retain their lease and never undo a sibling's cleanup.
+async fn stop_paused_builders(
+    reg: &ProjectRegistry,
+    workers: &WorkerRegistry,
+    project: &anvil_projects::Project,
+    reason: &str,
+) -> std::result::Result<(), String> {
+    let pid = &project.id;
+    let leases = reg
+        .list_active_leases(pid)
+        .await
+        .map_err(|e| e.to_string())?;
+    let threads = reg.list_threads(pid).await.map_err(|e| e.to_string())?;
+    let mut slots = Vec::new();
+    for lease in leases {
+        let worker = if lease.worker_id.as_str().trim().is_empty() {
+            project
+                .properties
+                .git_repo
+                .as_acquired()
+                .map(|b| b.worker_id.clone())
+                .unwrap_or_default()
+        } else {
+            lease.worker_id.clone()
+        };
+        slots.push((worker, lease.harness_kind, Some(lease)));
+    }
+    'threads: for thread in threads.into_iter().filter(|t| t.status.is_active_turn()) {
+        for (worker, harness, _) in &slots {
+            if *harness == thread.harness_kind
+                && workers.is_same_worker(worker, &thread.worker_id).await
+            {
+                continue 'threads;
+            }
+        }
+        slots.push((thread.worker_id, thread.harness_kind, None));
+    }
+    let mut errors = Vec::new();
+    for (worker, harness, lease) in slots {
+        let stop = workers.abort_confirmed(pid, &worker, harness).await;
+        if stop.confirmed {
+            let result = match lease {
+                Some(lease) => reg.release_interrupted_lease(lease, reason).await,
+                None => {
+                    reg.clear_interrupted_slot(pid, &worker, harness, reason)
+                        .await
+                }
+            };
+            if let Err(e) = result {
+                errors.push(format!("{harness}@{worker} cleanup failed: {e}"));
+            }
+        } else {
+            let detail = stop
+                .error
+                .unwrap_or_else(|| "termination unconfirmed".into());
+            errors.push(format!("{harness}@{worker}: {detail}"));
+            if let Some(mut lease) = lease {
+                lease.state = LeaseState::Fenced;
+                lease.note = Some(format!("Fenced while pausing: {detail}"));
+                lease.updated_at = chrono::Utc::now();
+                if let Err(e) = reg.upsert_lease(lease).await {
+                    errors.push(format!("failed to persist fence: {e}"));
+                }
+            }
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_to_builder(
     reg: &ProjectRegistry,
@@ -10152,6 +10228,31 @@ async fn dispatch_to_builder(
     prompt: String,
     target: BuilderDispatchTarget,
 ) -> harness::Result<ToolOutput> {
+    if mode != DispatchMode::Steer && !work_ids.is_empty() {
+        let items = match reg.list_work_items(pid).await {
+            Ok(items) => items,
+            Err(e) => return Ok(ToolOutput::error(e.to_string())),
+        };
+        for id in &work_ids {
+            let Some(item) = items
+                .iter()
+                .find(|w| w.id.as_str() == id && w.status.is_open())
+            else {
+                return Ok(ToolOutput::error(format!(
+                    "work item {id} is missing or closed"
+                )));
+            };
+            if let Some(blocker) = item.depends_on.iter().find(|dep| {
+                !items
+                    .iter()
+                    .any(|w| w.id == **dep && w.status == WorkItemStatus::Completed)
+            }) {
+                return Ok(ToolOutput::error(format!(
+                    "{id} depends_on unfinished {blocker}"
+                )));
+            }
+        }
+    }
     let _admission = if mode == DispatchMode::Steer {
         None
     } else {
@@ -10632,9 +10733,12 @@ async fn dispatch_to_builder(
     let candidate_lease: Option<StackLease> = match existing_for_harness {
         Some(mut existing) => {
             existing.worker_id = base_binding.worker_id.clone();
+            for id in work_ids.iter().cloned().map(WorkItemId::new) {
+                if !existing.claimed_work_ids.contains(&id) {
+                    existing.claimed_work_ids.push(id);
+                }
+            }
             if !work_ids.is_empty() && mode == DispatchMode::Prompt {
-                existing.claimed_work_ids =
-                    work_ids.iter().cloned().map(WorkItemId::new).collect();
                 existing.state = LeaseState::Active;
             }
             if let Some(r) = target.role.clone() {
@@ -10715,25 +10819,39 @@ async fn dispatch_to_builder(
     // remembering which items we transitioned from `Queued` so we can roll them back on failure.
     let mut newly_activated_work_ids: Vec<WorkItemId> = Vec::new();
     if mode == DispatchMode::Prompt {
-        let current_stack = reg.project_stack(pid).await.ok();
-        for wid in &work_ids {
-            let item_id = WorkItemId::new(wid.clone());
-            let was_queued = current_stack
-                .as_ref()
-                .map(|s| s.queued.iter().any(|i| i.id == item_id))
-                .unwrap_or(false);
-            if reg
+        let stack = match reg.project_stack(pid).await {
+            Ok(stack) => stack,
+            Err(e) => return Ok(ToolOutput::error(e.to_string())),
+        };
+        for id in work_ids.iter().cloned().map(WorkItemId::new) {
+            if let Err(e) = reg
                 .sync_work_status(
                     pid,
-                    &item_id,
+                    &id,
                     WorkItemStatus::Active,
                     Some(format!("dispatched to {harness} ({})", binding.worker_id)),
                 )
                 .await
-                .is_ok()
-                && was_queued
             {
-                newly_activated_work_ids.push(item_id);
+                let rollback = rollback_failed_dispatch(
+                    reg,
+                    workers,
+                    pid,
+                    &base_binding,
+                    harness,
+                    &newly_activated_work_ids,
+                    None,
+                    prior_lease.as_ref(),
+                    false,
+                    &e.to_string(),
+                )
+                .await;
+                return Ok(ToolOutput::error(format!(
+                    "cannot activate {id}: {e} ({rollback})"
+                )));
+            }
+            if stack.queued.iter().any(|w| w.id == id) {
+                newly_activated_work_ids.push(id);
             }
         }
     }
@@ -10913,15 +11031,28 @@ async fn dispatch_to_builder(
         .unwrap_or_default();
 
     // Bind the authoritative `thread_id` onto the lease if it changed from the initial placeholder.
-    let mut final_lease = active_lease;
+    let mut final_lease = active_lease.clone();
     if let Some(ref mut lease) = final_lease
         && lease.thread_id != tracked.thread_id
     {
         lease.thread_id = tracked.thread_id.clone();
         lease.updated_at = chrono::Utc::now();
         if let Err(err) = reg.upsert_lease(lease.clone()).await {
+            let rollback = rollback_failed_dispatch(
+                reg,
+                workers,
+                pid,
+                &base_binding,
+                harness,
+                &newly_activated_work_ids,
+                active_lease.as_ref(),
+                prior_lease.as_ref(),
+                true,
+                &err.to_string(),
+            )
+            .await;
             return Ok(ToolOutput::error(format!(
-                "refused dispatch after lease ownership changed: {err}"
+                "refused dispatch after lease ownership changed: {err} ({rollback})"
             )));
         }
     }
@@ -10932,7 +11063,18 @@ async fn dispatch_to_builder(
     {
         Ok(disposition) => {
             tracked.status = ThreadStatus::Busy;
-            tracked.active_work_ids = work_ids.iter().cloned().map(WorkItemId::new).collect();
+            if mode == DispatchMode::Prompt {
+                tracked.active_work_ids = final_lease
+                    .as_ref()
+                    .map(|l| l.claimed_work_ids.clone())
+                    .unwrap_or_else(|| work_ids.iter().cloned().map(WorkItemId::new).collect());
+            } else if let Ok(threads) = reg.list_threads(pid).await
+                && let Some(previous) = threads
+                    .into_iter()
+                    .find(|t| t.thread_id == tracked.thread_id)
+            {
+                tracked.active_work_ids = previous.active_work_ids;
+            }
             tracked.updated_at = chrono::Utc::now();
             let _ = reg.upsert_thread(tracked.clone()).await;
             // Keep project `preferred_harness` / `preferred_model` aligned when a primary

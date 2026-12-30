@@ -661,12 +661,7 @@ async fn execution_inbox_failed_message_work_dismissal_and_blocked_dep_cancel() 
         .claim_next(&pid)
         .await
         .expect("claim fail item");
-    rt.registry()
-        .fail(&pid, &w_fail.id, "migration script exited 1")
-        .await
-        .expect("fail item");
-
-    // 2. Dependent queued work item blocked by failed dependency surfaces with `cancel_work`.
+    // 2. Queue while the prerequisite is open, then fail it to exercise blocked-work cancellation.
     let mut dep_nwi = NewWorkItem::new("Post-migration smoke", "Verify schema");
     dep_nwi.depends_on = vec![w_fail.id.clone()];
     let w_dep = rt
@@ -674,6 +669,11 @@ async fn execution_inbox_failed_message_work_dismissal_and_blocked_dep_cancel() 
         .enqueue(&pid, dep_nwi)
         .await
         .expect("enqueue dep item");
+
+    rt.registry()
+        .fail(&pid, &w_fail.id, "migration script exited 1")
+        .await
+        .expect("fail item");
 
     // 3. Post-ingest failed chat message surfaces in FailedTask with `retry_message` and `dismiss_inbox_entry`.
     let failed_msg_id = "msg-failed-001".to_string();

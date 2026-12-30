@@ -725,6 +725,104 @@ impl ProjectRegistry {
         Ok(())
     }
 
+    /// Clear a confirmed stopped builder that had no durable lease (e.g. startup failure).
+    pub async fn clear_interrupted_slot(
+        &self,
+        pid: &ProjectId,
+        worker: &crate::WorkerId,
+        harness: HarnessKind,
+        reason: &str,
+    ) -> Result<()> {
+        let mut claims = Vec::new();
+        for t in self.list_threads(pid).await? {
+            if t.worker_id == *worker && t.harness_kind == harness {
+                claims.extend(t.active_work_ids);
+            }
+        }
+        self.cleanup_interruption(pid, worker, harness, &claims, claims.is_empty(), reason)
+            .await
+    }
+
+    /// Call only after the worker has positively acknowledged termination.
+    /// A failed release must leave both the thread and its work protected.
+    pub async fn release_interrupted_lease(
+        &self,
+        mut lease: StackLease,
+        reason: &str,
+    ) -> Result<()> {
+        lease.note = Some(format!("Interrupted: {reason}"));
+        lease.updated_at = Utc::now();
+        self.release_terminated_lease(lease.clone()).await?;
+        self.cleanup_interruption(
+            &lease.project_id,
+            &lease.worker_id,
+            lease.harness_kind,
+            &lease.claimed_work_ids,
+            !lease.access.is_read_only() && lease.claimed_work_ids.is_empty(),
+            reason,
+        )
+        .await
+    }
+
+    async fn cleanup_interruption(
+        &self,
+        pid: &ProjectId,
+        worker: &crate::WorkerId,
+        harness: HarnessKind,
+        claims: &[WorkItemId],
+        unscoped: bool,
+        reason: &str,
+    ) -> Result<()> {
+        let mut failure = None;
+        let open = self.list_active_leases(pid).await?;
+        if !open
+            .iter()
+            .any(|l| l.worker_id == *worker && l.harness_kind == harness)
+        {
+            for mut t in self.list_threads(pid).await? {
+                if t.harness_kind != harness || t.worker_id != *worker || !t.status.is_active_turn()
+                {
+                    continue;
+                }
+                t.status = crate::ThreadStatus::Idle;
+                t.active_work_ids.clear();
+                t.active_tool = None;
+                t.active_turn_id = None;
+                t.provider_backoff = None;
+                t.updated_at = Utc::now();
+                if let Err(e) = self.upsert_thread(t).await {
+                    failure = Some(e);
+                }
+            }
+        }
+        for item in self.project_stack(pid).await?.all_active() {
+            if (claims.contains(&item.id) || unscoped)
+                && !open.iter().any(|l| {
+                    !l.access.is_read_only()
+                        && (l.claimed_work_ids.is_empty() || l.claimed_work_ids.contains(&item.id))
+                })
+                && let Err(e) = self
+                    .sync_work_status(
+                        pid,
+                        &item.id,
+                        WorkItemStatus::Queued,
+                        Some(
+                            format!(
+                                "{} [Interrupted: {reason}]",
+                                item.progress_note.as_deref().unwrap_or_default()
+                            )
+                            .trim()
+                            .to_string(),
+                        ),
+                    )
+                    .await
+            {
+                failure = Some(e);
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
     /// Fetch the most recent open `StackLease` (`Active`, `Negotiating`, or `WaitingForUser`), if any.
     pub async fn get_active_lease(&self, project_id: &ProjectId) -> Result<Option<StackLease>> {
         self.store.get_active_lease(project_id).await
@@ -1296,10 +1394,11 @@ impl ProjectRegistry {
         target_status: WorkItemStatus,
         note: Option<String>,
     ) -> Result<WorkItem> {
-        let mut item = self.require_item(project_id, id).await?;
+        let before = self.require_item(project_id, id).await?;
+        let mut item = before.clone();
         let prev = item.status;
         if prev != target_status && self.list_active_leases(project_id).await?.iter().any(|l| {
-            l.state.is_fenced() && (l.claimed_work_ids.is_empty() || l.claims_item(id))
+            l.state.is_fenced() && ((!l.access.is_read_only() && l.claimed_work_ids.is_empty()) || l.claims_item(id))
         }) {
             return Err(ProjectError::InvalidTransition(format!(
                 "work item {id} is fenced pending confirmed worker termination"
@@ -1335,7 +1434,9 @@ impl ProjectRegistry {
                 {
                     item.push_lifecycle("progress", "project_manager", p.clone(), None);
                 }
-                self.store.update_work_item(&item).await?;
+                self.store
+                    .compare_and_update_work(&[(before, item.clone())], None)
+                    .await?;
                 let _ = self.store.touch_project(project_id).await;
                 if prev != WorkItemStatus::Active {
                     let _ = self.events.send(ProjectEvent::WorkActivated {
@@ -1360,7 +1461,9 @@ impl ProjectRegistry {
                 item.result_summary = Some(summary.clone());
                 item.review_status = WorkReviewStatus::PendingReview;
                 item.push_lifecycle("completed", "project_manager", summary, None);
-                self.store.update_work_item(&item).await?;
+                self.store
+                    .compare_and_update_work(&[(before, item.clone())], None)
+                    .await?;
                 let _ = self.store.touch_project(project_id).await;
                 let _ = self.events.send(ProjectEvent::WorkCompleted {
                     project_id: project_id.clone(),
@@ -1371,7 +1474,9 @@ impl ProjectRegistry {
                 let err = self
                     .record_work_failure(&mut item, "project_manager", note.as_deref())
                     .await;
-                self.store.update_work_item(&item).await?;
+                self.store
+                    .compare_and_update_work(&[(before, item.clone())], None)
+                    .await?;
                 let _ = self.store.touch_project(project_id).await;
                 let _ = self.events.send(ProjectEvent::WorkFailed {
                     project_id: project_id.clone(),
@@ -1385,7 +1490,9 @@ impl ProjectRegistry {
                     .unwrap_or_else(|| "Cancelled during stack sync".to_string());
                 item.result_summary = Some(reason.clone());
                 item.push_lifecycle("cancelled", "project_manager", reason.clone(), None);
-                self.store.update_work_item(&item).await?;
+                self.store
+                    .compare_and_update_work(&[(before, item.clone())], None)
+                    .await?;
                 let _ = self.store.touch_project(project_id).await;
                 let _ = self.events.send(ProjectEvent::WorkCancelled {
                     project_id: project_id.clone(),
@@ -1407,7 +1514,9 @@ impl ProjectRegistry {
                     format!("Returned to queued from {}", prev.as_str()),
                     note.clone(),
                 );
-                self.store.update_work_item(&item).await?;
+                self.store
+                    .compare_and_update_work(&[(before, item.clone())], None)
+                    .await?;
                 let _ = self.store.touch_project(project_id).await;
                 let _ = self.events.send(ProjectEvent::WorkAmended {
                     project_id: project_id.clone(),
@@ -1464,7 +1573,7 @@ impl ProjectRegistry {
                 _ => {}
             }
         }
-        if release_state.is_some() {
+        if release_state.is_some() || !items.is_empty() {
             let _ = self.events.send(ProjectEvent::LeaseUpdated {
                 lease: lease.clone(),
             });
@@ -1510,7 +1619,8 @@ impl ProjectRegistry {
         id: &WorkItemId,
         progress: impl Into<String>,
     ) -> Result<WorkItem> {
-        let mut item = self.require_item(project_id, id).await?;
+        let before = self.require_item(project_id, id).await?;
+        let mut item = before.clone();
         if item.status != WorkItemStatus::Active {
             return Err(ProjectError::InvalidTransition(format!(
                 "cannot update progress on {} in status '{}'",
@@ -1522,7 +1632,9 @@ impl ProjectRegistry {
         item.progress_note = Some(progress.clone());
         item.updated_at = Utc::now();
         item.push_lifecycle("progress", "builder", progress.clone(), None);
-        self.store.update_work_item(&item).await?;
+        self.store
+            .compare_and_update_work(&[(before, item.clone())], None)
+            .await?;
         let _ = self.store.touch_project(project_id).await;
         let _ = self.events.send(ProjectEvent::WorkProgressUpdated {
             project_id: project_id.clone(),
@@ -1547,7 +1659,7 @@ impl ProjectRegistry {
             ));
         }
 
-        let mut item = match target_id {
+        let before = match target_id {
             Some(id) => self.require_item(project_id, id).await?,
             None => {
                 let stack = self.project_stack(project_id).await?;
@@ -1559,6 +1671,7 @@ impl ProjectRegistry {
             }
         };
 
+        let mut item = before.clone();
         if !item.status.is_open() {
             return Err(ProjectError::InvalidTransition(format!(
                 "cannot steer terminal work item {} ('{}')",
@@ -1571,7 +1684,9 @@ impl ProjectRegistry {
         item.steering_notes.push(note.clone());
         item.updated_at = Utc::now();
         item.push_lifecycle("steered", "operator", note.directive.clone(), None);
-        self.store.update_work_item(&item).await?;
+        self.store
+            .compare_and_update_work(&[(before, item.clone())], None)
+            .await?;
         let _ = self.store.touch_project(project_id).await;
         let _ = self.events.send(ProjectEvent::WorkSteered {
             project_id: project_id.clone(),
@@ -1595,7 +1710,8 @@ impl ProjectRegistry {
                 "amended prompt must not be empty".to_string(),
             ));
         }
-        let mut item = self.require_item(project_id, id).await?;
+        let before = self.require_item(project_id, id).await?;
+        let mut item = before.clone();
         if item.status != WorkItemStatus::Queued {
             return Err(ProjectError::InvalidTransition(format!(
                 "can only amend queued work items; {} is '{}'",
@@ -1616,7 +1732,9 @@ impl ProjectRegistry {
             format!("Amended queued item `{}`", item.title),
             None,
         );
-        self.store.update_work_item(&item).await?;
+        self.store
+            .compare_and_update_work(&[(before, item.clone())], None)
+            .await?;
         let _ = self.store.touch_project(project_id).await;
         let _ = self.events.send(ProjectEvent::WorkAmended {
             project_id: project_id.clone(),
@@ -1634,7 +1752,8 @@ impl ProjectRegistry {
         updated_title: Option<String>,
         updated_prompt: Option<String>,
     ) -> Result<WorkItem> {
-        let mut item = self.require_item(project_id, id).await?;
+        let before = self.require_item(project_id, id).await?;
+        let mut item = before.clone();
         if item.status != WorkItemStatus::Queued {
             return Err(ProjectError::InvalidTransition(format!(
                 "can only reprioritize queued work items; {} is '{}'",
@@ -1660,7 +1779,9 @@ impl ProjectRegistry {
             format!("Reprioritized queued item to priority {priority}"),
             None,
         );
-        self.store.update_work_item(&item).await?;
+        self.store
+            .compare_and_update_work(&[(before, item.clone())], None)
+            .await?;
         let _ = self.store.touch_project(project_id).await;
         let _ = self.events.send(ProjectEvent::WorkAmended {
             project_id: project_id.clone(),
@@ -1677,7 +1798,8 @@ impl ProjectRegistry {
         result_summary: impl Into<String>,
         updated_project_summary: Option<String>,
     ) -> Result<WorkItem> {
-        let mut item = self.require_item(project_id, id).await?;
+        let before = self.require_item(project_id, id).await?;
+        let mut item = before.clone();
         if item.status != WorkItemStatus::Active {
             return Err(ProjectError::InvalidTransition(format!(
                 "can only complete active work items; {} is '{}'",
@@ -1691,7 +1813,9 @@ impl ProjectRegistry {
         item.review_status = WorkReviewStatus::PendingReview;
         item.updated_at = Utc::now();
         item.push_lifecycle("completed", "builder", summary_str, None);
-        self.store.update_work_item(&item).await?;
+        self.store
+            .compare_and_update_work(&[(before, item.clone())], None)
+            .await?;
 
         if let Some(summary) = updated_project_summary {
             self.update_summary(project_id, summary).await?;
@@ -1727,7 +1851,7 @@ impl ProjectRegistry {
         superseded_by: Option<&WorkItemId>,
     ) -> Result<WorkItem> {
         let reason = reason.into();
-        let mut item = match target_id {
+        let before = match target_id {
             Some(id) => self.require_item(project_id, id).await?,
             None => {
                 let stack = self.project_stack(project_id).await?;
@@ -1738,6 +1862,7 @@ impl ProjectRegistry {
                 })?
             }
         };
+        let mut item = before.clone();
         if !item.status.is_open() {
             return Err(ProjectError::InvalidTransition(format!(
                 "cannot cancel terminal work item {} ('{}')",
@@ -1755,16 +1880,18 @@ impl ProjectRegistry {
             self.require_item(project_id, rep).await?;
         }
 
-        let all_items = self.list_work_items(project_id).await.unwrap_or_default();
+        let all_items = self.list_work_items(project_id).await?;
         let mut dependents: Vec<WorkItem> = all_items
             .into_iter()
             .filter(|w| w.status.is_open() && w.id != item.id && w.depends_on.contains(&item.id))
             .collect();
 
+        let mut changes = Vec::new();
         let mut dep_note: Option<String> = None;
         if let Some(rep) = superseded_by {
             let mut remapped_ids = Vec::new();
             for dep in &mut dependents {
+                let original = dep.clone();
                 let mut next_deps: Vec<WorkItemId> = Vec::with_capacity(dep.depends_on.len());
                 for existing in &dep.depends_on {
                     let mapped = if existing == &item.id {
@@ -1784,11 +1911,7 @@ impl ProjectRegistry {
                     format!("Remapped dependency {} -> {}", item.id, rep),
                     None,
                 );
-                self.store.update_work_item(dep).await?;
-                let _ = self.events.send(ProjectEvent::WorkAmended {
-                    project_id: project_id.clone(),
-                    work_item: dep.clone(),
-                });
+                changes.push((original, dep.clone()));
                 remapped_ids.push(dep.id.to_string());
             }
             if !remapped_ids.is_empty() {
@@ -1815,7 +1938,16 @@ impl ProjectRegistry {
         });
         item.updated_at = Utc::now();
         item.push_lifecycle("cancelled", "operator", reason.clone(), dep_note);
-        self.store.update_work_item(&item).await?;
+        changes.insert(0, (before, item.clone()));
+        self.store
+            .compare_and_update_work(&changes, superseded_by)
+            .await?;
+        for (_, dep) in changes.into_iter().skip(1) {
+            let _ = self.events.send(ProjectEvent::WorkAmended {
+                project_id: project_id.clone(),
+                work_item: dep,
+            });
+        }
         let _ = self.store.touch_project(project_id).await;
         let _ = self.events.send(ProjectEvent::WorkCancelled {
             project_id: project_id.clone(),
@@ -1833,7 +1965,8 @@ impl ProjectRegistry {
         error: impl Into<String>,
     ) -> Result<WorkItem> {
         let error = error.into();
-        let mut item = self.require_item(project_id, id).await?;
+        let before = self.require_item(project_id, id).await?;
+        let mut item = before.clone();
         if item.status != WorkItemStatus::Active {
             return Err(ProjectError::InvalidTransition(format!(
                 "can only fail active work items; {} is '{}'",
@@ -1846,7 +1979,9 @@ impl ProjectRegistry {
         let error = self
             .record_work_failure(&mut item, "builder", Some(&error))
             .await;
-        self.store.update_work_item(&item).await?;
+        self.store
+            .compare_and_update_work(&[(before, item.clone())], None)
+            .await?;
         let _ = self.store.touch_project(project_id).await;
         let _ = self.events.send(ProjectEvent::WorkFailed {
             project_id: project_id.clone(),
@@ -1884,7 +2019,8 @@ impl ProjectRegistry {
                 "reopen reason must not be empty".to_string(),
             ));
         }
-        let mut item = self.require_item(project_id, id).await?;
+        let before = self.require_item(project_id, id).await?;
+        let mut item = before.clone();
         let prev = item.status;
         if prev.is_open() {
             return Err(ProjectError::InvalidTransition(format!(
@@ -1910,7 +2046,9 @@ impl ProjectRegistry {
             format!("Reopened from {} (#{}): {}", prev.as_str(), item.reopen_count, reason),
             None,
         );
-        self.store.update_work_item(&item).await?;
+        self.store
+            .compare_and_update_work(&[(before, item.clone())], None)
+            .await?;
         let _ = self.store.touch_project(project_id).await;
         let _ = self.events.send(ProjectEvent::WorkReopened {
             project_id: project_id.clone(),
@@ -1938,7 +2076,8 @@ impl ProjectRegistry {
         evidence: WorkVerificationEvidence,
         broadcast: bool,
     ) -> Result<WorkItem> {
-        let mut item = self.require_item(project_id, id).await?;
+        let before = self.require_item(project_id, id).await?;
+        let mut item = before.clone();
         let summary = format!("[{}] {}: {}", evidence.status, evidence.title, evidence.summary);
         let actor = evidence
             .recorded_by
@@ -1947,7 +2086,9 @@ impl ProjectRegistry {
         item.verification_evidence.push(evidence.clone());
         item.updated_at = Utc::now();
         item.push_lifecycle("evidence_recorded", actor, summary, None);
-        self.store.update_work_item(&item).await?;
+        self.store
+            .compare_and_update_work(&[(before, item.clone())], None)
+            .await?;
         let _ = self.store.touch_project(project_id).await;
         if broadcast {
             let _ = self.events.send(ProjectEvent::WorkEvidenceRecorded {
@@ -2011,7 +2152,8 @@ impl ProjectRegistry {
         broadcast: bool,
         admitted: impl Fn() -> bool + Send + Sync,
     ) -> Result<WorkItem> {
-        let mut item = self.require_item(project_id, id).await?;
+        let before = self.require_item(project_id, id).await?;
+        let mut item = before.clone();
         item.review_status = review_status;
         item.updated_at = Utc::now();
         let kind = match review_status {
@@ -2029,7 +2171,9 @@ impl ProjectRegistry {
                 "work review admission expired".into(),
             ));
         }
-        self.store.update_work_item(&item).await?;
+        self.store
+            .compare_and_update_work(&[(before, item.clone())], None)
+            .await?;
         if admitted() {
             let _ = self.store.touch_project(project_id).await;
         }
@@ -2055,7 +2199,13 @@ impl ProjectRegistry {
         depends_on: Option<Vec<WorkItemId>>,
         actor: impl Into<String>,
     ) -> Result<WorkItem> {
-        let mut item = self.require_item(project_id, id).await?;
+        let before = self.require_item(project_id, id).await?;
+        let mut item = before.clone();
+        if !item.status.is_open() {
+            return Err(ProjectError::InvalidTransition(format!(
+                "cannot update scope of terminal item {id}"
+            )));
+        }
         let mut changes = Vec::new();
         if let Some(t) = title
             && !t.trim().is_empty()
@@ -2087,7 +2237,9 @@ impl ProjectRegistry {
             format!("Updated scope: {}", changes.join(", ")),
             None,
         );
-        self.store.update_work_item(&item).await?;
+        self.store
+            .compare_and_update_work(&[(before, item.clone())], None)
+            .await?;
         let _ = self.store.touch_project(project_id).await;
         let _ = self.events.send(ProjectEvent::WorkAmended {
             project_id: project_id.clone(),
@@ -2106,7 +2258,8 @@ impl ProjectRegistry {
         agent_name: Option<String>,
         files_modified: Vec<String>,
     ) -> Result<WorkItem> {
-        let mut item = self.require_item(project_id, id).await?;
+        let before = self.require_item(project_id, id).await?;
+        let mut item = before.clone();
         let mut changed = false;
         if let Some(machine) = assigned_machine
             && !machine.trim().is_empty()
@@ -2142,7 +2295,9 @@ impl ProjectRegistry {
         }
         if changed {
             item.updated_at = Utc::now();
-            self.store.update_work_item(&item).await?;
+            self.store
+                .compare_and_update_work(&[(before, item.clone())], None)
+                .await?;
             let _ = self.events.send(ProjectEvent::WorkAssignmentUpdated {
                 project_id: project_id.clone(),
                 work_item: item.clone(),

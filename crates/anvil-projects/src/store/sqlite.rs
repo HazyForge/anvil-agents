@@ -802,6 +802,7 @@ impl ProjectStore for SqliteProjectStore {
                         let other = row.map_err(sqlite_err)??;
                         if other.state.is_fenced()
                             && ((other.worker_id == lease.worker_id && other.harness_kind == lease.harness_kind)
+                                || other.claimed_work_ids.is_empty()
                                 || lease.claimed_work_ids.iter().any(|id| other.claimed_work_ids.contains(id)))
                         {
                             return Err(ProjectError::InvalidTransition(format!(
@@ -1529,6 +1530,48 @@ impl ProjectStore for SqliteProjectStore {
         .await
     }
 
+    async fn claim_stack_drain(
+        &self,
+        project: &ProjectId,
+        profile: &str,
+        signature: &str,
+    ) -> Result<bool> {
+        let pid = project.to_string();
+        let profile = profile.to_owned();
+        let signature = signature.to_owned();
+        self.with_conn(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
+            if tx.query_row("SELECT 1 FROM work_items WHERE project_id = ?1 AND status IN ('queued','active')
+                    UNION ALL SELECT 1 FROM project_leases WHERE project_id = ?1
+                    AND state IN ('active','waiting_for_user','negotiating','fenced') LIMIT 1", params![&pid], |_| Ok(())).optional().map_err(sqlite_err)?.is_some() {
+                return Ok(false);
+            }
+            let raw = tx
+                .query_row(
+                    "SELECT last_drained_work_id FROM project_watermarks WHERE project_id=?1",
+                    params![&pid],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            let (value, claimed) = super::claim_signature(raw, &profile, &signature)?;
+            tx.execute(
+                "INSERT INTO project_watermarks (project_id, last_drained_work_id, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(project_id) DO UPDATE SET
+                   last_drained_work_id = excluded.last_drained_work_id,
+                   updated_at = excluded.updated_at",
+                params![&pid, value, format_ts(&Utc::now())],
+            )
+            .map_err(sqlite_err)?;
+            tx.commit().map_err(sqlite_err)?;
+            Ok(claimed)
+        })
+        .await
+    }
+
     async fn set_stack_drain_watermark(
         &self,
         project_id: &ProjectId,
@@ -1982,6 +2025,9 @@ impl ProjectStore for SqliteProjectStore {
                 created_at: now,
                 updated_at: now,
             };
+            if !item.depends_on.is_empty() {
+                super::validate_dependencies(&list_work_items_sync(&tx, item.project_id.as_str())?, &item.id, &item.depends_on)?;
+            }
             item.push_lifecycle(
                 "created",
                 origin,
@@ -2053,6 +2099,9 @@ impl ProjectStore for SqliteProjectStore {
             }
 
             // Enforce max-1 active work item per project inside the transaction.
+            if tx.query_row("SELECT 1 FROM project_leases WHERE project_id = ?1 AND state IN ('active','waiting_for_user','negotiating','fenced') AND (state='fenced' OR access='read_write') LIMIT 1", params![pid.as_str()], |_| Ok(())).optional().map_err(sqlite_err)?.is_some() {
+                return Ok(None);
+            }
             let active_count: i64 = tx
                 .query_row(
                     "SELECT COUNT(*) FROM work_items WHERE project_id = ?1 AND status = 'active'",
@@ -2154,59 +2203,108 @@ impl ProjectStore for SqliteProjectStore {
     }
 
     async fn update_work_item(&self, item: &WorkItem) -> Result<()> {
-        let item = item.clone();
+        let before = self
+            .get_work_item(&item.project_id, &item.id)
+            .await?
+            .ok_or_else(|| ProjectError::WorkItemNotFound {
+                project_id: item.project_id.to_string(),
+                work_item_id: item.id.to_string(),
+            })?;
+        if before.status.is_terminal() && before.status != item.status {
+            return Err(ProjectError::InvalidTransition(
+                "use reopen for terminal work".into(),
+            ));
+        }
+        self.compare_and_update_work(&[(before, item.clone())], None)
+            .await
+    }
+
+    async fn compare_and_update_work(
+        &self,
+        changes: &[(WorkItem, WorkItem)],
+        replacement: Option<&WorkItemId>,
+    ) -> Result<()> {
+        let Some((first, _)) = changes.first() else {
+            return Ok(());
+        };
+        let pid = first.project_id.clone();
+        let changes = changes.to_vec();
+        let replacement = replacement.cloned();
         self.with_conn(move |conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_err)?;
-            let src_json = serde_json::to_string(&item.source_message_ids)?;
-            let steer_json = serde_json::to_string(&item.steering_notes)?;
-            let metadata_json = serde_json::to_string(&WorkItemMetadata::from_item(&item))?;
-            let changed = tx
-                .execute(
-                    "UPDATE work_items
-                     SET title = ?3,
-                         prompt = ?4,
-                         status = ?5,
-                         priority = ?6,
-                         agent_name = ?7,
-                         source_message_ids_json = ?8,
-                         steering_notes_json = ?9,
-                         progress_note = ?10,
-                         result_summary = ?11,
-                         updated_at = ?12,
-                         required_harness = ?13,
-                         required_model = ?14,
-                         metadata_json = ?15
-                     WHERE project_id = ?1 AND id = ?2",
-                    params![
-                        item.project_id.as_str(),
-                        item.id.as_str(),
-                        &item.title,
-                        &item.prompt,
-                        item.status.as_str(),
-                        item.priority,
-                        &item.agent_name,
-                        src_json,
-                        steer_json,
-                        &item.progress_note,
-                        &item.result_summary,
-                        format_ts(&item.updated_at),
-                        &item.required_harness,
-                        &item.required_model,
-                        metadata_json,
-                    ],
-                )
-                .map_err(sqlite_err)?;
-            if changed == 0 {
-                return Err(ProjectError::WorkItemNotFound {
-                    project_id: item.project_id.to_string(),
-                    work_item_id: item.id.to_string(),
-                });
+            if let Some(rep) = replacement.as_ref() {
+                super::validate_remap(&list_work_items_sync(&tx, pid.as_str())?, &changes, rep)?;
+            }
+            let leases = {
+                let mut stmt = tx.prepare("SELECT state, access, claimed_work_ids_json FROM project_leases WHERE project_id = ?1 AND state IN ('active','negotiating','waiting_for_user','fenced')").map_err(sqlite_err)?;
+                stmt.query_map(params![pid.as_str()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
+                    .map_err(sqlite_err)?.collect::<std::result::Result<Vec<_>, _>>().map_err(sqlite_err)?
+            };
+            for (before, item) in &changes {
+                for (state, access, claims) in &leases {
+                    super::validate_claim(before, item, state, access, claims)?;
+                }
+                if before.project_id != pid || item.project_id != pid || before.id != item.id {
+                    return Err(ProjectError::InvalidInput("mismatched work update".into()));
+                }
+                if before.status == WorkItemStatus::Queued && item.status == WorkItemStatus::Active
+                    && !item.depends_on.is_empty()
+                {
+                    super::validate_activation(&list_work_items_sync(&tx, pid.as_str())?, item)?;
+                }
+                if before.depends_on != item.depends_on && replacement.is_none() {
+                    super::validate_dependencies(&list_work_items_sync(&tx, item.project_id.as_str())?, &item.id, &item.depends_on)?;
+                }
+                let src_json = serde_json::to_string(&item.source_message_ids)?;
+                let steer_json = serde_json::to_string(&item.steering_notes)?;
+                let metadata_json = serde_json::to_string(&WorkItemMetadata::from_item(&item))?;
+                let changed = tx
+                    .execute(
+                        "UPDATE work_items
+                         SET title = ?3,
+                             prompt = ?4,
+                             status = ?5,
+                             priority = ?6,
+                             agent_name = ?7,
+                             source_message_ids_json = ?8,
+                             steering_notes_json = ?9,
+                             progress_note = ?10,
+                             result_summary = ?11,
+                             updated_at = ?12,
+                             required_harness = ?13,
+                             required_model = ?14,
+                             metadata_json = ?15
+                         WHERE project_id = ?1 AND id = ?2 AND status = ?16 AND updated_at = ?17",
+                        params![
+                            item.project_id.as_str(),
+                            item.id.as_str(),
+                            &item.title,
+                            &item.prompt,
+                            item.status.as_str(),
+                            item.priority,
+                            &item.agent_name,
+                            src_json,
+                            steer_json,
+                            &item.progress_note,
+                            &item.result_summary,
+                            format_ts(&item.updated_at),
+                            &item.required_harness,
+                            &item.required_model,
+                            metadata_json,
+                            before.status.as_str(),
+                            format_ts(&before.updated_at),
+                        ],
+                    )
+                    .map_err(sqlite_err)?;
+                if changed == 0 {
+                    return Err(ProjectError::InvalidTransition(format!("work item {} changed concurrently", item.id)));
+                }
             }
             tx.execute(
                 "UPDATE projects SET stack_revision = stack_revision + 1, updated_at = ?2 WHERE id = ?1",
-                params![item.project_id.as_str(), format_ts(&Utc::now())],
+                params![pid.as_str(), format_ts(&Utc::now())],
             )
             .map_err(sqlite_err)?;
             tx.commit().map_err(sqlite_err)?;
@@ -2225,6 +2323,13 @@ impl ProjectStore for SqliteProjectStore {
         note: Option<&str>,
         release_state: Option<LeaseState>,
     ) -> Result<(Vec<WorkItem>, StackLease)> {
+        let mut seen = std::collections::HashSet::new();
+        let unique: Vec<_> = work_ids
+            .iter()
+            .filter(|id| seen.insert(*id))
+            .cloned()
+            .collect();
+        let work_ids = unique.as_slice();
         if !matches!(
             target_status,
             WorkItemStatus::Completed | WorkItemStatus::Failed
@@ -2322,7 +2427,7 @@ impl ProjectStore for SqliteProjectStore {
                 }
                 let mut other_stmt = tx
                     .prepare(
-                        "SELECT lease_id, worker_id, harness_kind, claimed_work_ids_json, access
+                        "SELECT lease_id, worker_id, harness_kind, claimed_work_ids_json, access, state
                          FROM project_leases
                          WHERE project_id = ?1
                            AND lease_id != ?2
@@ -2337,19 +2442,21 @@ impl ProjectStore for SqliteProjectStore {
                             r.get::<_, String>(2)?,
                             r.get::<_, String>(3)?,
                             r.get::<_, String>(4)?,
+                            r.get::<_, String>(5)?,
                         ))
                     })
                     .map_err(sqlite_err)?;
                 for row in other_rows {
-                    let (other_id, other_wid, other_hk, other_claimed_json, other_access) =
+                    let (other_id, other_wid, other_hk, other_claimed_json, other_access, state) =
                         row.map_err(sqlite_err)?;
-                    if other_access != "read_write" {
+                    let fenced = state == "fenced";
+                    if !fenced && other_access != "read_write" {
                         continue;
                     }
                     let other_claimed: Vec<WorkItemId> =
-                        serde_json::from_str(&other_claimed_json).unwrap_or_default();
+                        serde_json::from_str(&other_claimed_json)?;
                     for wid in &work_ids {
-                        if other_claimed.contains(wid) {
+                        if other_claimed.contains(wid) || (fenced && (other_claimed.is_empty() || (other_wid == lease.worker_id.as_str() && other_hk == lease.harness_kind.as_str()))) {
                             return Err(ProjectError::InvalidTransition(format!(
                                 "work item '{wid}' is currently claimed by active ReadWrite lease '{other_id}' ({other_hk}@{other_wid})"
                             )));
@@ -2467,16 +2574,19 @@ impl ProjectStore for SqliteProjectStore {
                 .map_err(sqlite_err)?;
             }
 
-            if let Some(rel) = release_state {
-                lease.state = rel;
+            if release_state.is_some() || !work_ids.is_empty() {
+                if let Some(rel) = release_state {
+                    lease.state = rel;
+                } else {
+                    lease.claimed_work_ids.retain(|id| !work_ids.contains(id));
+                }
                 lease.updated_at = now;
+                let claims = serde_json::to_string(&lease.claimed_work_ids)?;
                 tx.execute(
-                    "UPDATE project_leases
-                     SET state = ?3, updated_at = ?4
+                    "UPDATE project_leases SET state = ?3, updated_at = ?4, claimed_work_ids_json = ?5
                      WHERE project_id = ?1 AND lease_id = ?2",
-                    params![pid.as_str(), &lease.lease_id, rel.as_str(), &now_str],
-                )
-                .map_err(sqlite_err)?;
+                    params![pid.as_str(), &lease.lease_id, lease.state.as_str(), &now_str, claims],
+                ).map_err(sqlite_err)?;
             }
 
             if !items_to_update.is_empty() {

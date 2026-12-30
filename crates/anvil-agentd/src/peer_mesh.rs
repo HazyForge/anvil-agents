@@ -2725,6 +2725,43 @@ impl PeerOpsPort for PeerMeshManager {
         .map_err(|e| e.to_string())
     }
 
+    async fn peer_checkpoint_refs(
+        &self,
+        target_node_id: &str,
+        project_id: &str,
+        path: &str,
+        op: anvil_workers::workspace::CheckpointRefs,
+    ) -> std::result::Result<bool, String> {
+        let (_, _, peer_addr) = self
+            .resolve_peer_for_worker(&WorkerId::new(target_node_id))
+            .await
+            .map_err(|e| e.to_string())?;
+        let url = format!(
+            "{}/v1/peer/workspace/checkpoint-refs",
+            peer_addr.trim_end_matches('/')
+        );
+        let req_body = (project_id, path, op);
+        let resp = self
+            .with_cluster_token(self.http.post(&url).json(&req_body))
+            .header(
+                LEADER_TERM_HEADER,
+                self.runtime.leadership().current_term().to_string(),
+            )
+            .header(LEADER_ID_HEADER, self.runtime.identity().node_id.as_str())
+            .timeout(std::time::Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(|e| format!("checkpoint RPC to `{target_node_id}` ({url}) failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(format!(
+                "checkpoint RPC to `{target_node_id}` returned HTTP {status}: {text}"
+            ));
+        }
+        resp.json::<bool>().await.map_err(|e| e.to_string())
+    }
+
     async fn capture_peer_workspace_checkpoint(
         &self,
         target_node_id: &str,

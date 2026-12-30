@@ -66,5 +66,46 @@ async fn capture_workspace_checkpoint_pins_git_ref_and_detects_drift() {
     let body = std::fs::read_to_string(dir.join("README.md")).expect("read readme");
     assert!(body.contains("Further edits made"));
 
+    use anvil_workers::workspace::{
+        CheckpointRefs, manage_checkpoint_refs, verify_local_checkpoint_ref,
+    };
+    let expired = cp1.git_checkpoint_ref.unwrap();
+    let retained = cp1_repeat.git_checkpoint_ref.unwrap();
+    let orphan = cp2.git_checkpoint_ref.unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(90000);
+    std::fs::File::open(dir.join(".git").join(&orphan))
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    manage_checkpoint_refs(
+        &path_str,
+        CheckpointRefs::Prune {
+            expired: [expired.clone(), retained.clone()].into(),
+            retained: [retained.clone()].into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        !verify_local_checkpoint_ref(&path_str, &expired)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !verify_local_checkpoint_ref(&path_str, &orphan)
+            .await
+            .unwrap()
+    );
+    assert!(
+        verify_local_checkpoint_ref(&path_str, &retained)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !verify_local_checkpoint_ref(&path_str, &format!("{retained}^"))
+            .await
+            .unwrap()
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }

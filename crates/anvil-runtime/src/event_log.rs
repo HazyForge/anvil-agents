@@ -692,6 +692,7 @@ pub struct OperationalPruneSummary {
     pub burst_traces: usize,
     pub placement_decisions: usize,
     pub execution_checkpoints: usize,
+    pub(crate) expired_pins: Vec<(String, String, String, String)>,
     pub interventions: usize,
     pub completion_notifications: usize,
     pub inbox_curation_decisions: usize,
@@ -1592,27 +1593,28 @@ impl DaemonStore {
                 .map_err(sqlite_err)?;
 
             // 12. execution_checkpoints (H4): delete terminal checkpoints >30d old + cap terminal rows at 2,000 newest.
-            summary.execution_checkpoints += tx
-                .execute(
+            // Return the exact pins committed by this transaction. Git I/O runs only after commit.
+            {
+                let mut stmt = tx.prepare(
                     "DELETE FROM execution_checkpoints
                      WHERE status NOT IN ('active', 'paused', 'running', 'pending', 'resumable')
-                       AND created_at < ?1",
-                    params![&cutoff_30d],
-                )
-                .map_err(sqlite_err)?;
-            summary.execution_checkpoints += tx
-                .execute(
-                    "DELETE FROM execution_checkpoints
-                     WHERE status NOT IN ('active', 'paused', 'running', 'pending', 'resumable')
-                       AND checkpoint_id NOT IN (
+                       AND (created_at < ?1 OR checkpoint_id NOT IN (
                            SELECT checkpoint_id FROM execution_checkpoints
                            WHERE status NOT IN ('active', 'paused', 'running', 'pending', 'resumable')
-                           ORDER BY created_at DESC
-                           LIMIT ?1
-                       )",
-                    params![MAX_EXECUTION_CHECKPOINTS],
-                )
-                .map_err(sqlite_err)?;
+                           ORDER BY created_at DESC LIMIT ?2
+                       )) RETURNING checkpoint_json"
+                ).map_err(sqlite_err)?;
+                let rows = stmt.query_map(params![&cutoff_30d, MAX_EXECUTION_CHECKPOINTS],
+                    |row| row.get::<_, String>(0)).map_err(sqlite_err)?;
+                for row in rows {
+                    summary.execution_checkpoints += 1;
+                    if let Ok(cp) = serde_json::from_str::<ExecutionCheckpointDto>(&row.map_err(sqlite_err)?)
+                        && let (Some(path), Some(pin)) = (cp.workspace_path, cp.git_checkpoint_ref)
+                    {
+                        summary.expired_pins.push((cp.worker_id, cp.project_id, path, pin));
+                    }
+                }
+            }
 
             // 13. interventions (H4): delete >30d old + cap at 5,000 newest.
             summary.interventions += tx

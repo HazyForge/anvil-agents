@@ -1383,14 +1383,22 @@ async fn aa016_repeatable_multi_node_three_app_benchmark_and_report() {
         )
         .await
         .unwrap();
-        reg.sync_work_status(pid, item_id, WorkItemStatus::Completed, Some(summary))
+        let lease = reg
+            .get_active_lease(pid)
             .await
-            .unwrap();
-        for mut lease in reg.list_active_leases(pid).await.unwrap_or_default() {
-            lease.state = LeaseState::Released;
-            lease.updated_at = Utc::now();
-            let _ = reg.upsert_lease(lease).await;
-        }
+            .unwrap()
+            .expect("benchmark owner");
+        reg.settle_work_for_lease(
+            pid,
+            &lease.lease_id,
+            Some(&lease.thread_id),
+            std::slice::from_ref(item_id),
+            WorkItemStatus::Completed,
+            Some(&summary),
+            Some(LeaseState::Released),
+        )
+        .await
+        .expect("settle verified work and release its owner atomically");
     }
 
     // Verify Stockroom completion receipt preserves the durability caveat verbatim (AA-015).

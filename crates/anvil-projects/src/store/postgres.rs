@@ -964,7 +964,11 @@ impl ProjectStore for PostgresProjectStore {
                     let other = map_lease_row_pg(row)?;
                     if other.state.is_fenced()
                         && ((other.worker_id == lease.worker_id && other.harness_kind == lease.harness_kind)
-                            || lease.claimed_work_ids.iter().any(|id| other.claimed_work_ids.contains(id)))
+                            || other.claimed_work_ids.is_empty()
+                            || lease
+                                .claimed_work_ids
+                                .iter()
+                                .any(|id| other.claimed_work_ids.contains(id)))
                     {
                         return Err(ProjectError::InvalidTransition(format!(
                             "lease '{}' blocked by fenced lease '{}' awaiting confirmed termination",
@@ -1615,6 +1619,54 @@ impl ProjectStore for PostgresProjectStore {
             .map(|r| r.get(0)))
     }
 
+    async fn claim_stack_drain(
+        &self,
+        project: &ProjectId,
+        profile: &str,
+        signature: &str,
+    ) -> Result<bool> {
+        let mut client = self.pool.get().await.map_err(pool_err)?;
+        let tx = client.transaction().await.map_err(pg_err)?;
+        let pid = project.as_str();
+        tx.query_one("SELECT id FROM projects WHERE id=$1 FOR UPDATE", &[&pid])
+            .await
+            .map_err(pg_err)?;
+        if tx
+            .query_opt(
+                "SELECT 1 FROM work_items WHERE project_id = $1 AND status IN ('queued','active')
+                    UNION ALL SELECT 1 FROM project_leases WHERE project_id = $1
+                    AND state IN ('active','waiting_for_user','negotiating','fenced') LIMIT 1",
+                &[&pid],
+            )
+            .await
+            .map_err(pg_err)?
+            .is_some()
+        {
+            return Ok(false);
+        }
+        let raw = tx
+            .query_opt(
+                "SELECT last_drained_work_id FROM project_watermarks WHERE project_id=$1",
+                &[&pid],
+            )
+            .await
+            .map_err(pg_err)?
+            .map(|r| r.get(0));
+        let (value, claimed) = super::claim_signature(raw, profile, signature)?;
+        tx.execute(
+            "INSERT INTO project_watermarks (project_id, last_drained_work_id, updated_at)
+                 VALUES ($1, $2, $3)
+                 ON CONFLICT (project_id) DO UPDATE SET
+                   last_drained_work_id = EXCLUDED.last_drained_work_id,
+                   updated_at = EXCLUDED.updated_at",
+            &[&pid, &value, &format_ts(&Utc::now())],
+        )
+        .await
+        .map_err(pg_err)?;
+        tx.commit().await.map_err(pg_err)?;
+        Ok(claimed)
+    }
+
     async fn set_stack_drain_watermark(
         &self,
         project_id: &ProjectId,
@@ -1970,6 +2022,13 @@ impl ProjectStore for PostgresProjectStore {
             created_at: now,
             updated_at: now,
         };
+        if !item.depends_on.is_empty() {
+            super::validate_dependencies(
+                &list_work_items_pg(&tx, item.project_id.as_str()).await?,
+                &item.id,
+                &item.depends_on,
+            )?;
+        }
         item.push_lifecycle(
             "created",
             origin,
@@ -2037,6 +2096,9 @@ impl ProjectStore for PostgresProjectStore {
             return Err(ProjectError::ProjectNotFound(project_id.to_string()));
         }
 
+        if tx.query_opt("SELECT 1 FROM project_leases WHERE project_id = $1 AND state IN ('active','waiting_for_user','negotiating','fenced') AND (state='fenced' OR access='read_write') LIMIT 1", &[&project_id.as_str()]).await.map_err(pg_err)?.is_some() {
+            return Ok(None);
+        }
         let active_count: i64 = tx
             .query_one(
                 "SELECT COUNT(*) FROM work_items WHERE project_id = $1 AND status = 'active'",
@@ -2137,6 +2199,31 @@ impl ProjectStore for PostgresProjectStore {
     }
 
     async fn update_work_item(&self, item: &WorkItem) -> Result<()> {
+        let before = self
+            .get_work_item(&item.project_id, &item.id)
+            .await?
+            .ok_or_else(|| ProjectError::WorkItemNotFound {
+                project_id: item.project_id.to_string(),
+                work_item_id: item.id.to_string(),
+            })?;
+        if before.status.is_terminal() && before.status != item.status {
+            return Err(ProjectError::InvalidTransition(
+                "use reopen for terminal work".into(),
+            ));
+        }
+        self.compare_and_update_work(&[(before, item.clone())], None)
+            .await
+    }
+
+    async fn compare_and_update_work(
+        &self,
+        changes: &[(WorkItem, WorkItem)],
+        replacement: Option<&WorkItemId>,
+    ) -> Result<()> {
+        let Some((first, _)) = changes.first() else {
+            return Ok(());
+        };
+        let pid = first.project_id.clone();
         let mut client = self.pool.get().await.map_err(pool_err)?;
         let tx = client.transaction().await.map_err(pg_err)?;
         // H3: Acquire the project row lock FIRST to match the canonical lock order
@@ -2145,64 +2232,94 @@ impl ProjectStore for PostgresProjectStore {
         let locked_project = tx
             .query_opt(
                 "SELECT 1 FROM projects WHERE id = $1 FOR UPDATE",
-                &[&item.project_id.as_str()],
+                &[&pid.as_str()],
             )
             .await
             .map_err(pg_err)?;
         if locked_project.is_none() {
-            return Err(ProjectError::ProjectNotFound(item.project_id.to_string()));
-        }
-        let src_json = serde_json::to_string(&item.source_message_ids)?;
-        let steer_json = serde_json::to_string(&item.steering_notes)?;
-        let metadata_json = serde_json::to_string(&WorkItemMetadata::from_item(item))?;
-        let updated_str = format_ts(&item.updated_at);
-        let changed = tx
-            .execute(
-                "UPDATE work_items
-                 SET title = $3,
-                     prompt = $4,
-                     status = $5,
-                     priority = $6,
-                     agent_name = $7,
-                     source_message_ids_json = $8,
-                     steering_notes_json = $9,
-                     progress_note = $10,
-                     result_summary = $11,
-                     updated_at = $12,
-                     required_harness = $13,
-                     required_model = $14,
-                     metadata_json = $15
-                 WHERE project_id = $1 AND id = $2",
-                &[
-                    &item.project_id.as_str(),
-                    &item.id.as_str(),
-                    &item.title,
-                    &item.prompt,
-                    &item.status.as_str(),
-                    &item.priority,
-                    &item.agent_name,
-                    &src_json,
-                    &steer_json,
-                    &item.progress_note,
-                    &item.result_summary,
-                    &updated_str,
-                    &item.required_harness,
-                    &item.required_model,
-                    &metadata_json,
-                ],
-            )
-            .await
-            .map_err(pg_err)?;
-        if changed == 0 {
             return Err(ProjectError::WorkItemNotFound {
-                project_id: item.project_id.to_string(),
-                work_item_id: item.id.to_string(),
+                project_id: pid.to_string(),
+                work_item_id: changes[0].0.id.to_string(),
             });
+        }
+        if let Some(rep) = replacement.as_ref() {
+            super::validate_remap(&list_work_items_pg(&tx, pid.as_str()).await?, &changes, rep)?;
+        }
+        let leases = tx.query("SELECT state, access, claimed_work_ids_json FROM project_leases WHERE project_id = $1 AND state IN ('active','negotiating','waiting_for_user','fenced') FOR UPDATE", &[&pid.as_str()]).await.map_err(pg_err)?;
+        for (before, item) in changes {
+            for row in &leases {
+                super::validate_claim(before, item, row.get(0), row.get(1), row.get(2))?;
+            }
+            if before.project_id != pid || item.project_id != pid || before.id != item.id {
+                return Err(ProjectError::InvalidInput("mismatched work update".into()));
+            }
+            if before.status == WorkItemStatus::Queued
+                && item.status == WorkItemStatus::Active
+                && !item.depends_on.is_empty()
+            {
+                super::validate_activation(&list_work_items_pg(&tx, pid.as_str()).await?, item)?;
+            }
+            if before.depends_on != item.depends_on && replacement.is_none() {
+                super::validate_dependencies(
+                    &list_work_items_pg(&tx, item.project_id.as_str()).await?,
+                    &item.id,
+                    &item.depends_on,
+                )?;
+            }
+            let src_json = serde_json::to_string(&item.source_message_ids)?;
+            let steer_json = serde_json::to_string(&item.steering_notes)?;
+            let metadata_json = serde_json::to_string(&WorkItemMetadata::from_item(item))?;
+            let updated_str = format_ts(&item.updated_at);
+            let changed = tx
+                .execute(
+                    "UPDATE work_items
+                     SET title = $3,
+                         prompt = $4,
+                         status = $5,
+                         priority = $6,
+                         agent_name = $7,
+                         source_message_ids_json = $8,
+                         steering_notes_json = $9,
+                         progress_note = $10,
+                         result_summary = $11,
+                         updated_at = $12,
+                         required_harness = $13,
+                         required_model = $14,
+                         metadata_json = $15
+                     WHERE project_id = $1 AND id = $2 AND status = $16 AND updated_at = $17",
+                    &[
+                        &item.project_id.as_str(),
+                        &item.id.as_str(),
+                        &item.title,
+                        &item.prompt,
+                        &item.status.as_str(),
+                        &item.priority,
+                        &item.agent_name,
+                        &src_json,
+                        &steer_json,
+                        &item.progress_note,
+                        &item.result_summary,
+                        &updated_str,
+                        &item.required_harness,
+                        &item.required_model,
+                        &metadata_json,
+                        &before.status.as_str(),
+                        &format_ts(&before.updated_at),
+                    ],
+                )
+                .await
+                .map_err(pg_err)?;
+            if changed == 0 {
+                return Err(ProjectError::InvalidTransition(format!(
+                    "work item {} changed concurrently",
+                    item.id
+                )));
+            }
         }
         let now_str = format_ts(&Utc::now());
         tx.execute(
             "UPDATE projects SET stack_revision = stack_revision + 1, updated_at = $2 WHERE id = $1",
-            &[&item.project_id.as_str(), &now_str],
+            &[&pid.as_str(), &now_str],
         )
         .await
         .map_err(pg_err)?;
@@ -2220,6 +2337,13 @@ impl ProjectStore for PostgresProjectStore {
         note: Option<&str>,
         release_state: Option<LeaseState>,
     ) -> Result<(Vec<WorkItem>, StackLease)> {
+        let mut seen = std::collections::HashSet::new();
+        let unique: Vec<_> = work_ids
+            .iter()
+            .filter(|id| seen.insert(*id))
+            .cloned()
+            .collect();
+        let work_ids = unique.as_slice();
         if !matches!(
             target_status,
             WorkItemStatus::Completed | WorkItemStatus::Failed
@@ -2311,7 +2435,7 @@ impl ProjectStore for PostgresProjectStore {
             }
             let other_rows = tx
                 .query(
-                    "SELECT lease_id, worker_id, harness_kind, claimed_work_ids_json, access
+                    "SELECT lease_id, worker_id, harness_kind, claimed_work_ids_json, access, state
                      FROM project_leases
                      WHERE project_id = $1
                        AND lease_id != $2
@@ -2326,13 +2450,19 @@ impl ProjectStore for PostgresProjectStore {
                 let other_hk: String = row.get(2);
                 let other_claimed_json: String = row.get(3);
                 let other_access: String = row.get(4);
-                if other_access != "read_write" {
+                let fenced = row.get::<_, &str>(5) == "fenced";
+                if !fenced && other_access != "read_write" {
                     continue;
                 }
                 let other_claimed: Vec<WorkItemId> =
-                    serde_json::from_str(&other_claimed_json).unwrap_or_default();
+                    serde_json::from_str(&other_claimed_json)?;
                 for wid in work_ids {
-                    if other_claimed.contains(wid) {
+                    if other_claimed.contains(wid)
+                        || (fenced
+                            && (other_claimed.is_empty()
+                                || (other_wid == lease.worker_id.as_str()
+                                    && other_hk == lease.harness_kind.as_str())))
+                    {
                         return Err(ProjectError::InvalidTransition(format!(
                             "work item '{wid}' is currently claimed by active ReadWrite lease '{other_id}' ({other_hk}@{other_wid})"
                         )));
@@ -2450,14 +2580,24 @@ impl ProjectStore for PostgresProjectStore {
             .map_err(pg_err)?;
         }
 
-        if let Some(rel) = release_state {
-            lease.state = rel;
+        if release_state.is_some() || !work_ids.is_empty() {
+            if let Some(rel) = release_state {
+                lease.state = rel;
+            } else {
+                lease.claimed_work_ids.retain(|id| !work_ids.contains(id));
+            }
             lease.updated_at = now;
+            let claims = serde_json::to_string(&lease.claimed_work_ids)?;
             tx.execute(
-                "UPDATE project_leases
-                 SET state = $3, updated_at = $4
+                "UPDATE project_leases SET state = $3, updated_at = $4, claimed_work_ids_json = $5
                  WHERE project_id = $1 AND lease_id = $2",
-                &[&project_id.as_str(), &lease.lease_id, &rel.as_str(), &now_str],
+                &[
+                    &project_id.as_str(),
+                    &lease.lease_id,
+                    &lease.state.as_str(),
+                    &now_str,
+                    &claims,
+                ],
             )
             .await
             .map_err(pg_err)?;
@@ -2858,7 +2998,7 @@ async fn list_projects_pg(client: &deadpool_postgres::Client) -> Result<Vec<Proj
 }
 
 async fn list_work_items_pg(
-    client: &deadpool_postgres::Client,
+    client: &impl deadpool_postgres::GenericClient,
     project_id: &str,
 ) -> Result<Vec<WorkItem>> {
     let rows = client

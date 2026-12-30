@@ -256,3 +256,210 @@ async fn cancel_warns_on_open_dependents_and_superseder_remaps_deduplicated() {
         .iter()
         .any(|e| e.kind == "dependency_remapped"));
 }
+
+#[tokio::test]
+async fn dependency_edits_and_supersession_reject_cycles_missing_and_closed_nodes() {
+    use anvil_projects::WorkItemId;
+    let reg = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(NoopGitLogReader),
+    );
+    let pid = ProjectId::new("dag");
+    reg.register_project(Project::new(pid.clone(), "DAG"))
+        .await
+        .unwrap();
+    let mut input = NewWorkItem::new("A", "A");
+    input.depends_on = vec![WorkItemId::new("wi-1")];
+    assert!(reg.enqueue(&pid, input).await.is_err());
+    let a = reg.enqueue(&pid, NewWorkItem::new("A", "A")).await.unwrap();
+    let mut child = NewWorkItem::new("B", "B");
+    child.depends_on = vec![a.id.clone()];
+    let b = reg.enqueue(&pid, child).await.unwrap();
+    let mut grandchild = NewWorkItem::new("C", "C");
+    grandchild.depends_on = vec![b.id.clone()];
+    let c = reg.enqueue(&pid, grandchild).await.unwrap();
+    for id in [&a.id, &b.id, &c.id, &WorkItemId::new("missing")] {
+        assert!(
+            reg.cancel_with_superseder(&pid, Some(&a.id), "bad", Some(id))
+                .await
+                .is_err()
+        );
+        assert!(
+            reg.update_work_scope(
+                &pid,
+                &a.id,
+                None,
+                None,
+                None,
+                Some(vec![id.clone()]),
+                "test"
+            )
+            .await
+            .is_err()
+        );
+    }
+    for status in [
+        WorkItemStatus::Failed,
+        WorkItemStatus::Cancelled,
+        WorkItemStatus::Completed,
+    ] {
+        let d = reg.enqueue(&pid, NewWorkItem::new("D", "D")).await.unwrap();
+        reg.sync_work_status(&pid, &d.id, status, None)
+            .await
+            .unwrap();
+        assert!(
+            reg.update_work_scope(&pid, &d.id, None, None, Some(2), None, "test")
+                .await
+                .is_err()
+        );
+        assert!(
+            reg.cancel_with_superseder(&pid, Some(&a.id), "bad", Some(&d.id))
+                .await
+                .is_err()
+        );
+        let mut input = NewWorkItem::new("E", "E");
+        input.depends_on = vec![d.id];
+        assert!(reg.enqueue(&pid, input).await.is_err());
+    }
+    assert_eq!(
+        reg.get_work_item(&pid, &b.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .depends_on,
+        vec![a.id]
+    );
+}
+
+#[tokio::test]
+async fn settlement_prunes_only_completed_claims_and_stale_writes_lose() {
+    use anvil_projects::{HarnessKind, LeaseState, StackLease, WorkerId};
+    let store = Arc::new(InMemoryProjectStore::new());
+    let reg = ProjectRegistry::new(
+        store.clone(),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(NoopGitLogReader),
+    );
+    let pid = ProjectId::new("partial");
+    reg.register_project(Project::new(pid.clone(), "Partial"))
+        .await
+        .unwrap();
+    let a = reg.enqueue(&pid, NewWorkItem::new("A", "A")).await.unwrap();
+    let b = reg.enqueue(&pid, NewWorkItem::new("B", "B")).await.unwrap();
+    let stale = reg
+        .sync_work_status(&pid, &a.id, WorkItemStatus::Active, None)
+        .await
+        .unwrap();
+    reg.sync_work_status(&pid, &b.id, WorkItemStatus::Active, None)
+        .await
+        .unwrap();
+    let lease = StackLease::new(
+        "lease",
+        pid.clone(),
+        "t",
+        WorkerId::local(),
+        HarnessKind::Codex,
+        1,
+        vec![a.id.clone(), b.id.clone()],
+    );
+    reg.upsert_lease(lease).await.unwrap();
+    let (items, mut remaining) = reg
+        .settle_work_for_lease(
+            &pid,
+            "lease",
+            Some("t"),
+            &[a.id.clone(), a.id.clone()],
+            WorkItemStatus::Completed,
+            Some("done"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(remaining.claimed_work_ids, vec![b.id.clone()]);
+    let mut late = stale.clone();
+    late.progress_note = Some("late progress".into());
+    assert!(
+        store
+            .compare_and_update_work(&[(stale, late)], None)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        reg.get_work_item(&pid, &a.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        WorkItemStatus::Completed
+    );
+    reg.reopen(&pid, &a.id, "retry", "test").await.unwrap();
+    remaining.state = LeaseState::Fenced;
+    reg.upsert_lease(remaining.clone()).await.unwrap();
+    assert!(reg.claim_next(&pid).await.unwrap().is_none());
+    assert!(reg.cancel(&pid, Some(&b.id), "interrupt").await.is_err());
+    reg.release_interrupted_lease(remaining, "stop")
+        .await
+        .unwrap();
+    assert_eq!(reg.project_stack(&pid).await.unwrap().queued.len(), 2);
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn independent_connections_serialize_drain_claims_and_terminal_writers() {
+    let path = std::env::temp_dir().join(format!("cas-{}.db", Uuid::new_v4()));
+    let left = Arc::new(SqliteProjectStore::open(&path).unwrap());
+    let right = SqliteProjectStore::open(&path).unwrap();
+    let reg = ProjectRegistry::new(
+        left.clone(),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(NoopGitLogReader),
+    );
+    let pid = ProjectId::new("race");
+    reg.register_project(Project::new(pid.clone(), "Race"))
+        .await
+        .unwrap();
+    let item = reg.enqueue(&pid, NewWorkItem::new("A", "A")).await.unwrap();
+    assert!(!left.claim_stack_drain(&pid, "a", "wi-1#0").await.unwrap());
+    let mut done = item.clone();
+    done.status = WorkItemStatus::Completed;
+    done.updated_at = Utc::now();
+    let mut cancelled = done.clone();
+    cancelled.status = WorkItemStatus::Cancelled;
+    let first = [(item.clone(), done)];
+    let second = [(item.clone(), cancelled)];
+    let (a, b) = tokio::join!(
+        left.compare_and_update_work(&first, None),
+        right.compare_and_update_work(&second, None),
+    );
+    assert_ne!(a.is_ok(), b.is_ok());
+    let mut late = item.clone();
+    late.progress_note = Some("late progress".into());
+    assert!(
+        right
+            .compare_and_update_work(&[(item, late)], None)
+            .await
+            .is_err()
+    );
+    reg.set_stack_drain_watermark(&pid, "wi-1").await.unwrap();
+    assert!(
+        !left
+            .claim_stack_drain(&pid, "first", "wi-1#0")
+            .await
+            .unwrap()
+    );
+    let (a, b) = tokio::join!(
+        left.claim_stack_drain(&pid, "second", "wi-1#0"),
+        right.claim_stack_drain(&pid, "second", "wi-1#0"),
+    );
+    assert_ne!(a.unwrap(), b.unwrap());
+    assert!(
+        !right
+            .claim_stack_drain(&pid, "first", "wi-1#0")
+            .await
+            .unwrap()
+    );
+    drop((reg, left, right));
+    let _ = std::fs::remove_file(path);
+}
