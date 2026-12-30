@@ -348,6 +348,7 @@ struct ManagedMasterPair {
     pending_sub_questions: Arc<Mutex<HashMap<String, PendingSubordinateQuestion>>>,
     bridge_socket_path: PathBuf,
     bridge_task: tokio::task::JoinHandle<()>,
+    master_flush: tokio::sync::mpsc::Sender<tokio::sync::oneshot::Sender<()>>,
     master_ev_task: tokio::task::JoinHandle<()>,
     master_raw_task: tokio::task::JoinHandle<()>,
     sub_ev_task: tokio::task::JoinHandle<()>,
@@ -357,7 +358,6 @@ struct ManagedMasterPair {
 impl ManagedMasterPair {
     async fn shutdown(&self) -> Result<()> {
         self.bridge_task.abort();
-        self.master_ev_task.abort();
         self.master_raw_task.abort();
         self.sub_ev_task.abort();
         self.sub_raw_task.abort();
@@ -372,6 +372,12 @@ impl ManagedMasterPair {
         {
             errs.push(format!("master shutdown failed: {e}"));
         }
+        // The forwarder gives already-buffered master events priority over this barrier.
+        let (ack, drained) = tokio::sync::oneshot::channel();
+        if self.master_flush.send(ack).await.is_err() || drained.await.is_err() {
+            errs.push("master event forwarder stopped before shutdown drained".into());
+        }
+        self.master_ev_task.abort();
         let _ = tokio::fs::remove_file(&self.bridge_socket_path).await;
         if errs.is_empty() {
             Ok(())
@@ -800,7 +806,12 @@ struct DriverBridgeContext {
 impl DriverBridgeContext {
     async fn ensure_subordinate_ready(&self) -> Result<()> {
         let mut ensured = self.subordinate_ensured.lock().await;
-        if !*ensured {
+        if !*ensured
+            || !self
+                .subordinate_adapter
+                .managed_thread_alive(&self.project_id)
+                .await?
+        {
             self.subordinate_adapter
                 .ensure_managed_thread(&self.project_id, &self.binding, &self.spec.subordinate_model)
                 .await?;
@@ -1725,14 +1736,13 @@ impl WorkerHarnessAdapter for MasterHarnessAdapter {
         if let Some(existing) = existing {
             let same_ws = existing.binding.path == binding.path;
             let same_spec = existing.spec == spec;
-            let same_scope = !existing.outer_scope.requires_respawn_compared_to(&outer_scope);
-            let master_snap = existing
+            let same_scope = !existing
+                .outer_scope
+                .requires_respawn_compared_to(&outer_scope);
+            let master_alive = existing
                 .master_adapter
-                .thread_snapshot(project_id)
-                .await
-                .ok()
-                .flatten();
-            let master_alive = master_snap.is_some();
+                .managed_thread_alive(project_id)
+                .await?;
             let is_busy = existing.state.read().await.is_busy;
 
             if same_ws && same_spec && same_scope && master_alive {
@@ -1889,6 +1899,8 @@ impl WorkerHarnessAdapter for MasterHarnessAdapter {
         }
 
         // Forward Master canonical events -> outer HarnessKind::Master stream + PairedHarnessState.
+        let (master_flush, mut flush_rx) =
+            tokio::sync::mpsc::channel::<tokio::sync::oneshot::Sender<()>>(1);
         let master_ev_task = {
             let pid = project_id.clone();
             let wid = self.worker_id.clone();
@@ -1897,10 +1909,32 @@ impl WorkerHarnessAdapter for MasterHarnessAdapter {
             let tx = self.events_tx.clone();
             let master_h = spec.master_harness;
             tokio::spawn(async move {
+                let mut flushing: Option<tokio::sync::oneshot::Sender<()>> = None;
+                let mut remaining = 0;
                 loop {
-                    let ev = match master_rx.recv().await {
+                    let next = if remaining > 0 {
+                        remaining -= 1;
+                        master_rx.recv().await
+                    } else {
+                        if let Some(ack) = flushing.take() {
+                            let _ = ack.send(());
+                        }
+                        tokio::select! {
+                            event = master_rx.recv() => event,
+                            request = flush_rx.recv() => {
+                                let Some(ack) = request else { break };
+                                // Freeze the backlog at shutdown. Traffic from other projects
+                                // on this shared adapter must not keep the pair alive.
+                                remaining = master_rx.len();
+                                flushing = Some(ack);
+                                continue;
+                            }
+                        }
+                    };
+                    let ev = match next {
                         Ok(ev) => ev,
                         Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            remaining = remaining.min(master_rx.len());
                             warn!(project_id = %pid, skipped, "master event forwarder lagged; continuing");
                             continue;
                         }
@@ -2495,6 +2529,7 @@ impl WorkerHarnessAdapter for MasterHarnessAdapter {
             pending_sub_questions,
             bridge_socket_path: socket_path,
             bridge_task,
+            master_flush,
             master_ev_task,
             master_raw_task,
             sub_ev_task,
@@ -2557,14 +2592,33 @@ impl WorkerHarnessAdapter for MasterHarnessAdapter {
             )
             .await;
 
-        {
+        let previous = {
             let mut st = pair.state.write().await;
+            let previous = (
+                st.is_busy,
+                st.paired_state.as_ref().map(|p| p.master_status),
+            );
             st.is_busy = true;
-            if let Some(ref mut p) = st.paired_state {
+            if let Some(p) = &mut st.paired_state {
                 p.master_status = ThreadStatus::Busy;
             }
+            previous
+        };
+        let result = pair
+            .master_adapter
+            .dispatch(project_id, mode, message)
+            .await;
+        if result.is_err() {
+            let mut st = pair.state.write().await;
+            // Preserve a terminal event delivered while dispatch was in flight.
+            if st.is_busy {
+                st.is_busy = previous.0;
+                if let (Some(p), Some(status)) = (&mut st.paired_state, previous.1) {
+                    p.master_status = status;
+                }
+            }
         }
-        pair.master_adapter.dispatch(project_id, mode, message).await
+        result
     }
 
     async fn respond_to_user_input(

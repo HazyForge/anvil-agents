@@ -152,6 +152,11 @@ pub trait WorkerHarnessAdapter: Send + Sync {
     /// Clear any pending steering or follow-up queue on `project_id`'s managed thread.
     async fn clear_queue(&self, project_id: &ProjectId) -> Result<()>;
 
+    /// A retained diagnostic snapshot can outlive the underlying process.
+    async fn managed_thread_alive(&self, project_id: &ProjectId) -> Result<bool> {
+        Ok(self.thread_snapshot(project_id).await?.is_some())
+    }
+
     /// Read the current compact runtime snapshot of `project_id`'s managed thread (if running).
     async fn thread_snapshot(&self, project_id: &ProjectId) -> Result<Option<ThreadSnapshot>>;
 

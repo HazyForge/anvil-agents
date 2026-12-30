@@ -1392,3 +1392,30 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 10, "cac
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[path = "support/consult.rs"]
+mod consult;
+
+#[tokio::test]
+async fn codex_reject_partial_answers() {
+    consult::reject_partial_answers(
+        |dir, bin| Box::new(CodexLocalAdapter::new(dir.join("sessions")).with_codex_binary(bin)),
+        "gpt-6.3-astra",
+        json!({"type":"item.completed","item":{"type":"agent_message","text":"edited"}}),
+        json!({"type":"turn.completed"}),
+    )
+    .await;
+}
+
+#[path = "support/queue.rs"]
+mod queue;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_follow_up_racing_settlement_drains_once() {
+    queue::race_settlement(
+        |dir, bin| Box::new(CodexLocalAdapter::new(dir.join("sessions")).with_codex_binary(bin)),
+        "gpt-6.3-astra",
+        json!({"method":"turn/completed","params":{"turn":{"id":"turn","status":"completed"}}}),
+    )
+    .await;
+}

@@ -76,7 +76,7 @@ impl ManagedClaudeProcess {
 
     async fn is_alive(&self) -> bool {
         let mut child = self.child.lock().await;
-        matches!(child.try_wait(), Ok(None))
+        !self.reader_task.is_finished() && matches!(child.try_wait(), Ok(None))
     }
 
     async fn shutdown(&self) -> Result<()> {
@@ -154,7 +154,7 @@ pub struct ClaudeLocalAdapter {
     external_projects_root: Option<PathBuf>,
     events_tx: broadcast::Sender<CanonicalThreadEvent>,
     raw_events_tx: broadcast::Sender<RawHarnessEmit>,
-    processes: RwLock<HashMap<ProjectId, Arc<ManagedClaudeProcess>>>,
+    processes: Arc<RwLock<HashMap<ProjectId, Arc<ManagedClaudeProcess>>>>,
     launch_scopes: RwLock<HashMap<ProjectId, BuilderLaunchScope>>,
     last_session_ids: Arc<RwLock<HashMap<ProjectId, (String, String)>>>,
     admission: Arc<std::sync::RwLock<Option<WorkloadAdmissionHandle>>>,
@@ -178,7 +178,7 @@ impl ClaudeLocalAdapter {
             external_projects_root: default_claude_projects_root(),
             events_tx,
             raw_events_tx,
-            processes: RwLock::new(HashMap::new()),
+            processes: Arc::default(),
             launch_scopes: RwLock::new(HashMap::new()),
             last_session_ids: Arc::new(RwLock::new(HashMap::new())),
             admission: Arc::new(std::sync::RwLock::new(None)),
@@ -373,17 +373,20 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
                 truncate_line(detail, 240)
             )));
         }
-        if summary.timed_out && !outcome.saw_result {
+        if summary.timed_out {
             return Err(WorkerError::Process(
                 "claude read-only side consultation timed out after 60s".into(),
             ));
         }
-        if let Some(answer) = outcome.final_answer() {
-            return Ok(answer.to_string());
+        if outcome.saw_result {
+            summary.check_result_exit("claude", outcome.final_answer())?;
+            if let Some(answer) = outcome.final_answer() {
+                return Ok(answer.to_string());
+            }
         }
         if !outcome.saw_result
-            && (summary.exit_status.is_some_and(|s| !s.success())
-                || !summary.stderr.trim().is_empty())
+            || summary.exit_status.is_some_and(|s| !s.success())
+            || !summary.stderr.trim().is_empty()
         {
             let detail = summary.failure_detail(
                 outcome.last_any_assistant_text.as_deref(),
@@ -861,8 +864,11 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
 
         let contract_path = self.project_contract_path(project_id);
         let recovery_path = self.deferred_follow_up_recovery_path(project_id);
+        // Publish the process before the reader can evict it on an init mismatch.
+        let mut processes = self.processes.write().await;
         let reader_task = spawn_claude_stdout_reader(
             ClaudeReaderCtx {
+                processes: Arc::downgrade(&self.processes),
                 project_id: project_id.clone(),
                 worker_id: self.worker_id.clone(),
                 stdin: Arc::clone(&stdin_arc),
@@ -937,10 +943,8 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
             req_seq,
         });
 
-        self.processes
-            .write()
-            .await
-            .insert(project_id.clone(), Arc::clone(&proc_handle));
+        processes.insert(project_id.clone(), Arc::clone(&proc_handle));
+        drop(processes);
 
         let st = state.read().await;
         let _ = self.events_tx.send(CanonicalThreadEvent::ThreadStarted {
@@ -982,10 +986,8 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
             .cloned()
             .ok_or_else(|| WorkerError::ThreadNotRunning(project_id.to_string()))?;
 
-        let (thread_id, is_busy) = {
-            let st = proc_handle.state.read().await;
-            (st.thread_id.clone(), st.is_busy)
-        };
+        let mut st = proc_handle.state.write().await;
+        let thread_id = st.thread_id.clone();
 
         let _ = self.raw_events_tx.send(RawHarnessEmit {
             project_id: project_id.clone(),
@@ -1004,10 +1006,9 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
         });
 
         match mode {
-            DispatchMode::FollowUp | DispatchMode::Prompt if is_busy => {
+            DispatchMode::FollowUp | DispatchMode::Prompt if st.is_busy => {
                 // Adapter-emulated Layer 2 follow-up queue: never disturb an active Claude turn!
                 let pending = {
-                    let mut st = proc_handle.state.write().await;
                     st.queued_follow_ups.push_back(message.to_string());
                     let count = st.queued_follow_ups.len();
                     st.pending_follow_up = count;
@@ -1025,14 +1026,13 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
                 });
                 Ok("queued_follow_up".to_string())
             }
-            DispatchMode::Steer if is_busy => {
+            DispatchMode::Steer if st.is_busy => {
                 // Request interrupt on active turn and prioritize the steer message immediately on `result`.
                 let req_id = format!(
                     "anvil-int-{}",
                     proc_handle.req_seq.fetch_add(1, Ordering::SeqCst) + 1
                 );
                 let pending = {
-                    let mut st = proc_handle.state.write().await;
                     st.queued_follow_ups.push_front(message.to_string());
                     let count = st.queued_follow_ups.len();
                     st.pending_follow_up = count;
@@ -1048,7 +1048,6 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
                     }))
                     .await
                 {
-                    let mut st = proc_handle.state.write().await;
                     st.queued_follow_ups.pop_front();
                     st.pending_follow_up = st.queued_follow_ups.len();
                     st.pending_steering = st.pending_steering.saturating_sub(1);
@@ -1063,6 +1062,8 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
                 Ok("steered".to_string())
             }
             _ => {
+                st.is_busy = true;
+                drop(st);
                 let effective_msg = format_turn_with_contract_delta(
                     &self.project_contract_path(project_id),
                     &proc_handle.state,
@@ -1073,29 +1074,28 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
                 )
                 .await;
 
-                {
-                    let mut st = proc_handle.state.write().await;
-                    st.is_busy = true;
-                    proc_handle.aborted_flag.store(false, Ordering::SeqCst);
-                    st.push_note(format!(
-                        "dispatched ({}): {}",
-                        mode.as_str(),
-                        truncate_line(message, 140)
-                    ));
-                }
-
-                let _ = self.events_tx.send(CanonicalThreadEvent::TurnStarted {
-                    project_id: project_id.clone(),
-                    thread_id,
-                });
-
+                // Serialize publication with the reader so an immediate result cannot
+                // overtake TurnStarted, and a failed write never publishes a start.
+                let mut st = proc_handle.state.write().await;
+                proc_handle.aborted_flag.store(false, Ordering::SeqCst);
                 match proc_handle
                     .write_json_line(&claude_user_turn_json(&effective_msg))
                     .await
                 {
-                    Ok(()) => Ok("started".to_string()),
+                    Ok(()) => {
+                        st.push_note(format!(
+                            "dispatched ({}): {}",
+                            mode.as_str(),
+                            truncate_line(message, 140)
+                        ));
+                        let _ = self.events_tx.send(CanonicalThreadEvent::TurnStarted {
+                            project_id: project_id.clone(),
+                            thread_id,
+                        });
+                        Ok("started".to_string())
+                    }
                     Err(e) => {
-                        proc_handle.state.write().await.is_busy = false;
+                        st.is_busy = false;
                         Err(e)
                     }
                 }
@@ -1240,6 +1240,14 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
         Ok(())
     }
 
+    async fn managed_thread_alive(&self, project_id: &ProjectId) -> Result<bool> {
+        let process = self.processes.read().await.get(project_id).cloned();
+        Ok(match process {
+            Some(process) => process.is_alive().await,
+            None => false,
+        })
+    }
+
     async fn thread_snapshot(&self, project_id: &ProjectId) -> Result<Option<ThreadSnapshot>> {
         let Some(proc_handle) = self.processes.read().await.get(project_id).cloned() else {
             return Ok(None);
@@ -1304,6 +1312,9 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
             let (was_busy, thread_id, last_text) = {
                 let mut st = proc_handle.state.write().await;
                 let b = st.is_busy;
+                st.queued_follow_ups.clear();
+                st.pending_follow_up = 0;
+                st.pending_steering = 0;
                 st.is_busy = false;
                 st.active_tool = None;
                 st.active_turn_id = None;
@@ -1539,6 +1550,7 @@ fn claude_effective_allowed_tools(scope: &BuilderLaunchScope) -> Vec<String> {
 }
 
 struct ClaudeReaderCtx {
+    processes: std::sync::Weak<RwLock<HashMap<ProjectId, Arc<ManagedClaudeProcess>>>>,
     project_id: ProjectId,
     worker_id: WorkerId,
     stdin: Arc<Mutex<ChildStdin>>,
@@ -1755,9 +1767,33 @@ fn spawn_claude_stdout_reader(
                         );
                         st.push_note(err_msg.clone());
                         ctx.aborted_flag.store(true, Ordering::SeqCst);
+                        let thread_id = st.thread_id.clone();
+                        drop(st);
+                        if let Some(processes) = ctx.processes.upgrade() {
+                            let mut processes = processes.write().await;
+                            if processes
+                                .get(&ctx.project_id)
+                                .is_some_and(|p| Arc::ptr_eq(&p.state, &ctx.state))
+                                && let Some(process) = processes.remove(&ctx.project_id)
+                            {
+                                drop(processes);
+                                // shutdown() aborts this reader, so reap the child directly.
+                                let mut child = process.child.lock().await;
+                                if let Err(error) =
+                                    anvil_cli_runtime::kill_and_confirm_process_group(
+                                        &mut child,
+                                        process.pgid,
+                                        Duration::from_secs(5),
+                                    )
+                                    .await
+                                {
+                                    tracing::warn!(%error, "Claude model mismatch termination unconfirmed");
+                                }
+                            }
+                        }
                         let _ = ctx.events_tx.send(CanonicalThreadEvent::Error {
                             project_id: ctx.project_id.clone(),
-                            thread_id: st.thread_id.clone(),
+                            thread_id,
                             message: err_msg,
                         });
                         break;
@@ -2026,6 +2062,10 @@ fn spawn_claude_stdout_reader(
                     }
                     CanonicalThreadEvent::Error { message, .. } => {
                         let mut st = ctx.state.write().await;
+                        st.is_busy = false;
+                        st.active_turn_id = None;
+                        st.active_tool = None;
+                        st.pending_steering = 0;
                         st.provider_backoff = None;
                         st.push_note(format!("claude error: {}", truncate_line(message, 160)));
                         let _ = ctx.events_tx.send(ev);
@@ -2067,6 +2107,10 @@ fn spawn_claude_stdout_reader(
                             st.pending_steering = 0;
                             thread_id = st.thread_id.clone();
 
+                            if was_aborted {
+                                st.queued_follow_ups.clear();
+                                st.pending_follow_up = 0;
+                            }
                             if !was_aborted && !st.queued_follow_ups.is_empty() {
                                 let admission_res = if had_pending_steer {
                                     // Mid-turn cooperative steer already delivered an interrupt for
@@ -2169,10 +2213,6 @@ fn spawn_claude_stdout_reader(
                                 &next_msg,
                             )
                             .await;
-                            let _ = ctx.events_tx.send(CanonicalThreadEvent::TurnStarted {
-                                project_id: ctx.project_id.clone(),
-                                thread_id: thread_id.clone(),
-                            });
                             if let Err(err) =
                                 write_claude_json_line(&ctx.stdin, &claude_user_turn_json(&effective))
                                     .await
@@ -2182,6 +2222,11 @@ fn spawn_claude_stdout_reader(
                                     project_id: ctx.project_id.clone(),
                                     thread_id: thread_id.clone(),
                                     message: format!("failed to send queued follow_up to claude: {err}"),
+                                });
+                            } else {
+                                let _ = ctx.events_tx.send(CanonicalThreadEvent::TurnStarted {
+                                    project_id: ctx.project_id.clone(),
+                                    thread_id: thread_id.clone(),
                                 });
                             }
                         } else {
@@ -2486,6 +2531,7 @@ pub fn parse_claude_stream_events(
                         .clone()
                         .unwrap_or_else(|| format!("claude result error ({subtype})")),
                 });
+                return out;
             }
 
             if let Some((input_tokens, output_tokens, cached_input_tokens)) =
@@ -2503,11 +2549,10 @@ pub fn parse_claude_stream_events(
                 });
             }
 
-            let aborted = non_success_subtype
-                || val
-                    .get("terminal_reason")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|r| r.contains("interrupt") || r.contains("abort"));
+            let aborted = val
+                .get("terminal_reason")
+                .and_then(|v| v.as_str())
+                .is_some_and(|r| r.contains("interrupt") || r.contains("abort"));
             out.push(CanonicalThreadEvent::AgentSettled {
                 project_id: project_id.clone(),
                 thread_id: thread_id.to_string(),

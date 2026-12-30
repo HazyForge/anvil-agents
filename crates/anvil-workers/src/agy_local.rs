@@ -58,7 +58,7 @@ impl ManagedAgyProcess {
 
     async fn is_alive(&self) -> bool {
         let mut child = self.child.lock().await;
-        matches!(child.try_wait(), Ok(None))
+        !self.reader_task.is_finished() && matches!(child.try_wait(), Ok(None))
     }
 
     async fn shutdown(&self) -> Result<()> {
@@ -399,6 +399,7 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
                 ))
             })?;
 
+        let mut saw_result = false;
         let mut result_answer: Option<String> = None;
         let mut result_err: Option<String> = None;
         let mut streamed_text_buf = String::new();
@@ -433,6 +434,7 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
                         false
                     }
                     Some("result") => {
+                        saw_result = true;
                         let res = val.get("result").unwrap_or(&val);
                         if res
                             .get("status")
@@ -478,19 +480,24 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
                 truncate_line(&err_msg, 240)
             )));
         }
-        if let Some(ans) = result_answer {
-            return Ok(ans);
-        }
-        let joined = streamed_text_buf.trim().to_string();
-        if !joined.is_empty() {
-            return Ok(joined);
-        }
         if summary.timed_out {
             return Err(WorkerError::Process(
                 "agy read-only side consultation timed out after 60s".into(),
             ));
         }
-        if summary.exit_status.is_some_and(|s| !s.success())
+        if saw_result {
+            summary
+                .check_result_exit("agy", result_answer.as_deref().or(Some(&streamed_text_buf)))?;
+            if let Some(ans) = result_answer {
+                return Ok(ans);
+            }
+            let joined = streamed_text_buf.trim().to_string();
+            if !joined.is_empty() {
+                return Ok(joined);
+            }
+        }
+        if !saw_result
+            || summary.exit_status.is_some_and(|s| !s.success())
             || !summary.stderr.trim().is_empty()
             || summary.stdin_write_err.is_some()
             || summary.stdout_read_err.is_some()
@@ -1198,10 +1205,8 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
             .cloned()
             .ok_or_else(|| WorkerError::ThreadNotRunning(project_id.to_string()))?;
 
-        let (thread_id, is_busy) = {
-            let st = proc_handle.state.read().await;
-            (st.thread_id.clone(), st.is_busy)
-        };
+        let mut st = proc_handle.state.write().await;
+        let thread_id = st.thread_id.clone();
 
         let _ = self.raw_events_tx.send(RawHarnessEmit {
             project_id: project_id.clone(),
@@ -1220,10 +1225,9 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
         });
 
         match mode {
-            DispatchMode::FollowUp | DispatchMode::Prompt if is_busy => {
+            DispatchMode::FollowUp | DispatchMode::Prompt if st.is_busy => {
                 // Adapter-emulated Layer 2 follow-up queue: never disturb an active agy turn.
                 let pending = {
-                    let mut st = proc_handle.state.write().await;
                     st.queued_follow_ups.push_back(message.to_string());
                     let count = st.queued_follow_ups.len();
                     st.pending_follow_up = count;
@@ -1241,11 +1245,10 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
                 });
                 Ok("queued_follow_up".to_string())
             }
-            DispatchMode::Steer if is_busy => {
+            DispatchMode::Steer if st.is_busy => {
                 // `agy --input-format stream-json` rejects control_request frames with exit code 2,
                 // so prioritize steer turns at the front of the adapter queue to run immediately on `result`.
                 let pending = {
-                    let mut st = proc_handle.state.write().await;
                     st.queued_follow_ups.push_front(message.to_string());
                     let count = st.queued_follow_ups.len();
                     st.pending_follow_up = count;
@@ -1262,6 +1265,8 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
                 Ok("steered".to_string())
             }
             _ => {
+                st.is_busy = true;
+                drop(st);
                 let effective_msg = format_turn_with_contract_delta(
                     &self.project_contract_path(project_id),
                     &proc_handle.state,
@@ -1272,29 +1277,28 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
                 )
                 .await;
 
-                {
-                    let mut st = proc_handle.state.write().await;
-                    st.is_busy = true;
-                    proc_handle.aborted_flag.store(false, Ordering::SeqCst);
-                    st.push_note(format!(
-                        "dispatched ({}): {}",
-                        mode.as_str(),
-                        truncate_line(message, 140)
-                    ));
-                }
-
-                let _ = self.events_tx.send(CanonicalThreadEvent::TurnStarted {
-                    project_id: project_id.clone(),
-                    thread_id,
-                });
-
+                // Serialize publication with the reader so an immediate result cannot
+                // overtake TurnStarted, and a failed write never publishes a start.
+                let mut st = proc_handle.state.write().await;
+                proc_handle.aborted_flag.store(false, Ordering::SeqCst);
                 match proc_handle
                     .write_json_line(&agy_user_turn_json(&effective_msg))
                     .await
                 {
-                    Ok(()) => Ok("started".to_string()),
+                    Ok(()) => {
+                        st.push_note(format!(
+                            "dispatched ({}): {}",
+                            mode.as_str(),
+                            truncate_line(message, 140)
+                        ));
+                        let _ = self.events_tx.send(CanonicalThreadEvent::TurnStarted {
+                            project_id: project_id.clone(),
+                            thread_id,
+                        });
+                        Ok("started".to_string())
+                    }
                     Err(e) => {
-                        proc_handle.state.write().await.is_busy = false;
+                        st.is_busy = false;
                         Err(e)
                     }
                 }
@@ -1367,6 +1371,14 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
         st.pending_steering = 0;
         st.pending_follow_up = 0;
         Ok(())
+    }
+
+    async fn managed_thread_alive(&self, project_id: &ProjectId) -> Result<bool> {
+        let process = self.processes.read().await.get(project_id).cloned();
+        Ok(match process {
+            Some(process) => process.is_alive().await,
+            None => false,
+        })
     }
 
     async fn thread_snapshot(&self, project_id: &ProjectId) -> Result<Option<ThreadSnapshot>> {
@@ -1747,6 +1759,10 @@ fn spawn_agy_stdout_reader(
                     }
                     CanonicalThreadEvent::Error { message, .. } => {
                         let mut st = ctx.state.write().await;
+                        st.is_busy = false;
+                        st.active_turn_id = None;
+                        st.active_tool = None;
+                        st.pending_steering = 0;
                         st.provider_backoff = None;
                         st.push_note(format!("agy error: {}", truncate_line(message, 160)));
                         let _ = ctx.events_tx.send(ev);
@@ -1883,10 +1899,6 @@ fn spawn_agy_stdout_reader(
                                 &next_msg,
                             )
                             .await;
-                            let _ = ctx.events_tx.send(CanonicalThreadEvent::TurnStarted {
-                                project_id: ctx.project_id.clone(),
-                                thread_id: thread_id.clone(),
-                            });
                             if let Err(err) =
                                 write_agy_json_line(&ctx.stdin, &agy_user_turn_json(&effective))
                                     .await
@@ -1896,6 +1908,11 @@ fn spawn_agy_stdout_reader(
                                     project_id: ctx.project_id.clone(),
                                     thread_id: thread_id.clone(),
                                     message: format!("failed to send queued follow_up to agy: {err}"),
+                                });
+                            } else {
+                                let _ = ctx.events_tx.send(CanonicalThreadEvent::TurnStarted {
+                                    project_id: ctx.project_id.clone(),
+                                    thread_id: thread_id.clone(),
                                 });
                             }
                         } else {
@@ -2261,6 +2278,16 @@ pub fn parse_agy_stream_events(
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
 
+            if status == "ERROR" || error_text.is_some() {
+                out.push(CanonicalThreadEvent::Error {
+                    project_id: project_id.clone(),
+                    thread_id: thread_id.to_string(),
+                    message: error_text.unwrap_or_else(|| format!("agy result error ({status})")),
+                });
+                parser_state.reset_turn();
+                return out;
+            }
+
             if !parser_state.emitted_assistant_for_turn
                 && let Some(ref txt) = response_text
             {
@@ -2268,15 +2295,6 @@ pub fn parse_agy_stream_events(
                     project_id: project_id.clone(),
                     thread_id: thread_id.to_string(),
                     text: txt.clone(),
-                });
-            }
-
-            if status == "ERROR" || error_text.is_some() {
-                out.push(CanonicalThreadEvent::Error {
-                    project_id: project_id.clone(),
-                    thread_id: thread_id.to_string(),
-                    message: error_text
-                        .unwrap_or_else(|| format!("agy result error ({status})")),
                 });
             }
 

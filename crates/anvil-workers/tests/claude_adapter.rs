@@ -176,11 +176,9 @@ fn claude_stream_json_parser_maps_tools_todos_text_and_results() {
         "result": "Command interrupted"
     });
     let err_evs = parse_claude_stream_events(&pid, "claude-s1", &result_err, &mut tool_names);
-    assert_eq!(err_evs.len(), 2);
-    assert!(matches!(&err_evs[0], CanonicalThreadEvent::Error { .. }));
     assert!(matches!(
-        &err_evs[1],
-        CanonicalThreadEvent::AgentSettled { aborted: true, .. }
+        err_evs.as_slice(),
+        [CanonicalThreadEvent::Error { .. }]
     ));
 
     let ndjson = format!("{init_val}\n{assistant_text}\n{result_ok}\n");
@@ -662,7 +660,12 @@ for i, a in enumerate(argv):
     if a == "--model" and i + 1 < len(argv):
         model = argv[i + 1]
 
-reported = "claude-sonnet-4-wrong" if model == "force-substitute-claude" else model
+import pathlib
+marker = pathlib.Path("substituted")
+reported = model
+if model == "force-substitute-claude" and not marker.exists():
+    reported = "claude-sonnet-4-wrong"
+    marker.touch()
 print(json.dumps({{"type":"system","subtype":"init","session_id":"sess-web-1","model":reported,"permissionMode":"plan","tools":["Read","Grep","Glob","WebSearch","WebFetch"]}}), flush=True)
 for raw in sys.stdin:
     line = raw.strip()
@@ -749,6 +752,24 @@ for raw in sys.stdin:
         saw_sub_error,
         "expected CanonicalThreadEvent::Error when Claude silently substitutes model"
     );
+
+    assert!(adapter.thread_snapshot(&pid).await.unwrap().is_none());
+    adapter
+        .ensure_managed_thread(&pid, &binding, "force-substitute-claude")
+        .await
+        .unwrap();
+    adapter
+        .dispatch(&pid, DispatchMode::Prompt, "retry")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !matches!(
+            rx.recv().await.unwrap(),
+            CanonicalThreadEvent::AgentSettled { aborted: false, .. }
+        ) {}
+    })
+    .await
+    .unwrap();
 
     adapter.shutdown_project(&pid).await.unwrap();
     let _ = std::fs::remove_dir_all(&tmp);
@@ -1017,7 +1038,7 @@ fn claude_stream_outcome_ignores_pre_tool_narration_and_rejects_error_subtypes_a
     assert!(max_turns_outcome.final_answer().is_none());
     assert!(parse_claude_stream_last_result(&max_turns).is_none());
 
-    // Also verify `parse_claude_stream_events` surfaces `error_max_turns` as Error + aborted=true.
+    // Also verify `parse_claude_stream_events` surfaces `error_max_turns` as Error only.
     let pid = ProjectId::new("audit-proj");
     let mut tool_names = HashMap::new();
     let max_turns_evs = parse_claude_stream_events(
@@ -1030,18 +1051,10 @@ fn claude_stream_outcome_ignores_pre_tool_narration_and_rejects_error_subtypes_a
         }),
         &mut tool_names,
     );
-    assert!(
-        max_turns_evs
-            .iter()
-            .any(|e| matches!(e, CanonicalThreadEvent::Error { .. })),
-        "error_max_turns must emit Error event: {max_turns_evs:?}"
-    );
-    assert!(
-        max_turns_evs
-            .iter()
-            .any(|e| matches!(e, CanonicalThreadEvent::AgentSettled { aborted: true, .. })),
-        "error_max_turns must settle with aborted=true: {max_turns_evs:?}"
-    );
+    assert!(matches!(
+        max_turns_evs.as_slice(),
+        [CanonicalThreadEvent::Error { .. }]
+    ));
 
     // 3. Truncated mid-turn stream (early EOF after pre-tool narration + tool_use/tool_result, no
     //    `result` event) MUST NOT return the pre-tool narration as a final result.
@@ -1574,4 +1587,52 @@ elif "MODE=stderr_429" in prompt:
     );
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[path = "support/consult.rs"]
+mod consult;
+
+#[tokio::test]
+async fn claude_reject_partial_answers() {
+    consult::reject_partial_answers(
+        |dir, bin| Box::new(ClaudeLocalAdapter::new(dir.join("sessions")).with_claude_binary(bin)),
+        "claude-sonnet-5-5",
+        json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"edited"}]}}),
+        json!({"type":"result","subtype":"success","result":"done"}),
+    ).await;
+}
+
+#[path = "support/persistent.rs"]
+mod persistent;
+
+#[tokio::test]
+async fn claude_error_stops_queue() {
+    persistent::error_stops_queue(
+        |dir, bin| Box::new(ClaudeLocalAdapter::new(dir.join("sessions")).with_claude_binary(bin)),
+        "claude-sonnet-5-5",
+        json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"edited"}]}}),
+        json!({"type":"result","subtype":"success","is_error":true,"result":"failed"}),
+    ).await;
+}
+
+#[path = "support/queue.rs"]
+mod queue;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_follow_up_racing_settlement_drains_once() {
+    queue::race_settlement(
+        |dir, bin| Box::new(ClaudeLocalAdapter::new(dir.join("sessions")).with_claude_binary(bin)),
+        "claude-sonnet-5-5",
+        json!({"type":"result","subtype":"success","result":"done"}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn claude_failed_write_has_no_start() {
+    persistent::failed_write_has_no_start(
+        |dir, bin| Box::new(ClaudeLocalAdapter::new(dir.join("sessions")).with_claude_binary(bin)),
+        "claude-sonnet-5-5",
+    )
+    .await;
 }

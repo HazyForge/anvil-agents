@@ -149,7 +149,7 @@ impl ManagedPiProcess {
 
     async fn is_alive(&self) -> bool {
         let mut child = self.child.lock().await;
-        matches!(child.try_wait(), Ok(None))
+        !self.reader_task.is_finished() && matches!(child.try_wait(), Ok(None))
     }
 
     async fn shutdown(&self) -> Result<()> {
@@ -405,19 +405,23 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
                 truncate_line(&err, 240)
             )));
         }
-        if summary.timed_out && !acc.saw_agent_end {
+        if summary.timed_out {
             return Err(WorkerError::Process(
                 "read-only side consultation timed out after 45s".into(),
             ));
         }
-        if let Some(answer) = acc.last_final_assistant {
-            return Ok(answer);
+        if acc.saw_agent_end {
+            summary.check_result_exit("pi", acc.last_final_assistant.as_deref())?;
+            if let Some(answer) = acc.last_final_assistant.as_deref() {
+                return Ok(answer.to_string());
+            }
         }
-        if summary.exit_status.is_some_and(|s| !s.success()) || !summary.stderr.trim().is_empty() {
-            let detail = summary.failure_detail(
-                acc.last_any_assistant.as_deref(),
-                "an agent_end event",
-            );
+        if !acc.saw_agent_end
+            || summary.exit_status.is_some_and(|s| !s.success())
+            || !summary.stderr.trim().is_empty()
+        {
+            let detail =
+                summary.failure_detail(acc.last_any_assistant.as_deref(), "an agent_end event");
             let signal_text = if !summary.stderr.trim().is_empty() {
                 summary.stderr.as_str()
             } else {
@@ -983,10 +987,11 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
             .cloned()
             .ok_or_else(|| WorkerError::ThreadNotRunning(project_id.to_string()))?;
 
-        let is_busy = proc_handle.state.read().await.is_busy;
+        let mut st = proc_handle.state.write().await;
+        let was_busy = st.is_busy;
         let rpc_cmd = match mode {
             DispatchMode::Prompt => {
-                if is_busy {
+                if was_busy {
                     // Never crash a busy pi thread: fall back safely to undisturbed `follow_up`.
                     json!({
                         "type": "prompt",
@@ -1001,7 +1006,7 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
                 }
             }
             DispatchMode::FollowUp => {
-                if is_busy {
+                if was_busy {
                     json!({
                         "type": "follow_up",
                         "message": message
@@ -1014,7 +1019,7 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
                 }
             }
             DispatchMode::Steer => {
-                if is_busy {
+                if was_busy {
                     json!({
                         "type": "steer",
                         "message": message
@@ -1028,19 +1033,14 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
             }
         };
 
-        let set_busy = matches!(mode, DispatchMode::Prompt) || !is_busy;
-        let thread_id = {
-            let mut st = proc_handle.state.write().await;
-            st.push_note(format!(
-                "dispatched ({}): {}",
-                mode.as_str(),
-                truncate_line(message, 140)
-            ));
-            if set_busy {
-                st.is_busy = true;
-            }
-            st.thread_id.clone()
-        };
+        st.push_note(format!(
+            "dispatched ({}): {}",
+            mode.as_str(),
+            truncate_line(message, 140)
+        ));
+        st.is_busy = true;
+        let thread_id = st.thread_id.clone();
+        drop(st);
 
         let _ = self.raw_events_tx.send(RawHarnessEmit {
             project_id: project_id.clone(),
@@ -1060,7 +1060,7 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
         let resp = match proc_handle.send_rpc(rpc_cmd).await {
             Ok(resp) => resp,
             Err(err) => {
-                if set_busy {
+                if !was_busy {
                     proc_handle.state.write().await.is_busy = false;
                 }
                 return Err(err);
@@ -1204,6 +1204,14 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
         st.pending_steering = 0;
         st.pending_follow_up = 0;
         Ok(())
+    }
+
+    async fn managed_thread_alive(&self, project_id: &ProjectId) -> Result<bool> {
+        let process = self.processes.read().await.get(project_id).cloned();
+        Ok(match process {
+            Some(process) => process.is_alive().await,
+            None => false,
+        })
     }
 
     async fn thread_snapshot(&self, project_id: &ProjectId) -> Result<Option<ThreadSnapshot>> {

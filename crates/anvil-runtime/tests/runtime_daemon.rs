@@ -4197,6 +4197,15 @@ async fn anv13_unavailable_provider_stops_buffering_emits_failed_stage_and_retri
 
 #[tokio::test]
 async fn aa012_and_aa013_compact_pm_context_token_separation_and_zero_llm_fast_followup_dispatch() {
+    exercise_fast_dispatch(false).await;
+}
+
+#[tokio::test]
+async fn error_then_settlement_preserves_failed_thread_and_blocks_fast_dispatch() {
+    exercise_fast_dispatch(true).await;
+}
+
+async fn exercise_fast_dispatch(fail_turn: bool) {
     use anvil_categorizer::{
         CategorizerEvent, ProjectFloorTrigger, ProjectOrganizeRequest, ProjectOrganizerOutput,
         ProjectStackOrganizer,
@@ -4559,6 +4568,86 @@ async fn aa012_and_aa013_compact_pm_context_token_separation_and_zero_llm_fast_f
         vec![w1.id.clone()],
     );
     rt.registry().upsert_lease(lease).await.unwrap();
+
+    if fail_turn {
+        std::fs::create_dir_all(ws_path.join("src")).unwrap();
+        std::fs::write(ws_path.join("src/db.rs"), "// incomplete edit").unwrap();
+        let tid = "thr-fast-stockroom";
+        for event in [
+            CanonicalThreadEvent::TurnStarted {
+                project_id: pid.clone(),
+                thread_id: tid.into(),
+            },
+            CanonicalThreadEvent::AssistantMessage {
+                project_id: pid.clone(),
+                thread_id: tid.into(),
+                text: "Edited src/db.rs".into(),
+            },
+            CanonicalThreadEvent::Error {
+                project_id: pid.clone(),
+                thread_id: tid.into(),
+                message: "test builder failed after editing src/db.rs".into(),
+            },
+            CanonicalThreadEvent::AgentSettled {
+                project_id: pid.clone(),
+                thread_id: tid.into(),
+                aborted: false,
+                last_assistant_text: Some("Edited src/db.rs".into()),
+            },
+            // A second project provides an ordered barrier through the same event loop.
+            CanonicalThreadEvent::TurnStarted {
+                project_id: ProjectId::new("forgeplan"),
+                thread_id: "codex-barrier".into(),
+            },
+        ] {
+            ev_tx.send(event).unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while rt
+                .registry()
+                .list_threads(&ProjectId::new("forgeplan"))
+                .await
+                .unwrap()
+                .iter()
+                .all(|t| t.thread_id != "codex-barrier")
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let thread = rt
+            .registry()
+            .list_threads(&pid)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|t| t.thread_id == tid)
+            .unwrap();
+        assert_eq!(thread.status, anvil_projects::ThreadStatus::Error);
+        assert_ne!(
+            rt.registry()
+                .get_work_item(&pid, &w1.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            WorkItemStatus::Completed
+        );
+        assert_eq!(
+            rt.registry()
+                .get_work_item(&pid, &w2.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            WorkItemStatus::Queued
+        );
+        assert!(dispatched_prompts.lock().unwrap().is_empty());
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
 
     // Emit clean AgentSettled for W1 -> MUST trigger deterministic 0-LLM fast-path dispatch of W2!
     let settled_at = std::time::Instant::now();

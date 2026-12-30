@@ -419,6 +419,8 @@ while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
   if printf '%s' "$line" | grep -q '"type":"get_state"'; then
     printf '{{"type":"response","id":"%s","success":true,"data":{{"sessionId":"sess-err-test","sessionFile":"/tmp/sess.jsonl","model":{{"id":"mock-pi"}}}}}}\n' "$id"
+  elif printf '%s' "$line" | grep -q 'accepted prompt'; then
+    printf '{{"type":"response","id":"%s","success":true}}\n' "$id"
   else
     printf '{{"type":"response","id":"%s","success":false,"error":"simulated prompt rejection"}}\n' "$id"
   fi
@@ -449,6 +451,25 @@ done
     assert!(
         !snap.is_busy,
         "PiLocalAdapter::dispatch must reset is_busy=false when send_rpc fails"
+    );
+
+    adapter
+        .dispatch(&pid, DispatchMode::Prompt, "accepted prompt")
+        .await
+        .unwrap();
+    assert!(
+        adapter
+            .dispatch(&pid, DispatchMode::Prompt, "rejected")
+            .await
+            .is_err()
+    );
+    assert!(
+        adapter
+            .thread_snapshot(&pid)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_busy
     );
 
     let gpid: u32 = std::fs::read_to_string(&grandchild_pid_file)
@@ -842,4 +863,17 @@ elif "MODE=transient_error_recovered" in prompt:
     assert_eq!(recovered.output_tokens, 12);
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[path = "support/consult.rs"]
+mod consult;
+
+#[tokio::test]
+async fn pi_reject_partial_answers() {
+    consult::reject_partial_answers(
+        |dir, bin| Box::new(PiLocalAdapter::new(dir.join("sessions")).with_pi_binary(bin)),
+        "mock-pi",
+        json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"edited"}]}}),
+        json!({"type":"agent_end","messages":[{"role":"assistant","content":[{"type":"text","text":"done"}]}]}),
+    ).await;
 }

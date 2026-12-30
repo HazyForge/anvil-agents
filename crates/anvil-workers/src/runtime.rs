@@ -100,9 +100,27 @@ pub(crate) async fn run_agy_streaming_process(
         .stderr
         .take()
         .ok_or_else(|| crate::error::WorkerError::Process("agy stderr unavailable".into()))?;
+    // Keep the first and last 512 KiB, continuing to drain even after truncation.
+    const HALF: usize = 512 * 1024;
     let mut bytes = Vec::new();
+    let mut tail = VecDeque::<u8>::new();
+    let mut truncated = false;
     let mut summary = {
-        let drain = pipe.read_to_end(&mut bytes);
+        let drain = async {
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = pipe.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                let keep = n.min(HALF - bytes.len());
+                bytes.extend_from_slice(&chunk[..keep]);
+                tail.extend(&chunk[keep..n]);
+                if tail.len() > HALF {
+                    truncated = true;
+                    tail.drain(..tail.len() - HALF);
+                }
+            }
+        };
         // agy may flush a result before its print-timeout diagnostic and exit.
         let run = drive_ephemeral_process(
             child,
@@ -120,6 +138,10 @@ pub(crate) async fn run_agy_streaming_process(
             _ = &mut drain => run.await?,
         }
     };
+    if truncated {
+        bytes.extend_from_slice(b"\n[stderr truncated]\n");
+    }
+    bytes.extend(tail);
     summary.stderr = String::from_utf8_lossy(&bytes).into_owned();
     Ok(summary)
 }

@@ -24892,6 +24892,14 @@ impl AnvilRuntime {
                                 );
                                 continue;
                             }
+                            // Error already closed this turn. Only a new turn may reopen it.
+                            if rt.registry().list_threads(&project_id).await.is_ok_and(|threads| {
+                                threads.iter().any(|t| {
+                                    t.thread_id == thread_id && t.status == ThreadStatus::Error
+                                })
+                            }) {
+                                continue;
+                            }
                             // AA-003: ONLY the writable Leader calls destructive `take_delta_since_last_check`
                             // so executing Followers never starve the Leader's remote delta fetch!
                             let snap_and_delta = if is_leader {

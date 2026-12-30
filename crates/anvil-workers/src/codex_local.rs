@@ -112,7 +112,7 @@ impl ManagedCodexProcess {
 
     async fn is_alive(&self) -> bool {
         let mut child = self.child.lock().await;
-        matches!(child.try_wait(), Ok(None))
+        !self.reader_task.is_finished() && matches!(child.try_wait(), Ok(None))
     }
 
     async fn shutdown(&self) -> Result<()> {
@@ -553,15 +553,21 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
                 truncate_line(&err_msg, 240)
             )));
         }
-        if summary.timed_out && !acc.saw_turn_completed {
+        if summary.timed_out {
             return Err(WorkerError::Process(
                 "codex read-only side consultation timed out after 45s".into(),
             ));
         }
-        if let Some(answer) = acc.last_final_agent_message {
-            return Ok(answer);
+        if acc.saw_turn_completed {
+            summary.check_result_exit("codex", acc.last_final_agent_message.as_deref())?;
+            if let Some(answer) = acc.last_final_agent_message.as_deref() {
+                return Ok(answer.to_string());
+            }
         }
-        if summary.exit_status.is_some_and(|s| !s.success()) || !summary.stderr.trim().is_empty() {
+        if !acc.saw_turn_completed
+            || summary.exit_status.is_some_and(|s| !s.success())
+            || !summary.stderr.trim().is_empty()
+        {
             let detail = summary.failure_detail(
                 acc.last_any_agent_message.as_deref(),
                 "a turn.completed event",
@@ -1177,10 +1183,8 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
             .cloned()
             .ok_or_else(|| WorkerError::ThreadNotRunning(project_id.to_string()))?;
 
-        let (thread_id, is_busy, active_turn_id) = {
-            let st = proc_handle.state.read().await;
-            (st.thread_id.clone(), st.is_busy, st.active_turn_id.clone())
-        };
+        let mut st = proc_handle.state.write().await;
+        let thread_id = st.thread_id.clone();
 
         let _ = self.raw_events_tx.send(RawHarnessEmit {
             project_id: project_id.clone(),
@@ -1199,10 +1203,9 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
         });
 
         match mode {
-            DispatchMode::FollowUp | DispatchMode::Prompt if is_busy => {
+            DispatchMode::FollowUp | DispatchMode::Prompt if st.is_busy => {
                 // Adapter-emulated follow-up queue (Layer 2): never disturb an active Codex turn!
                 let pending = {
-                    let mut st = proc_handle.state.write().await;
                     st.queued_follow_ups.push_back(message.to_string());
                     let count = st.queued_follow_ups.len();
                     st.pending_follow_up = count;
@@ -1220,8 +1223,9 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
                 });
                 Ok("queued_follow_up".to_string())
             }
-            DispatchMode::Steer if is_busy => {
-                if let Some(turn_id) = active_turn_id {
+            DispatchMode::Steer if st.is_busy => {
+                if let Some(turn_id) = st.active_turn_id.clone() {
+                    drop(st);
                     let _ = proc_handle
                         .send_rpc(
                             "turn/steer",
@@ -1237,13 +1241,14 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
                     Ok("steered".to_string())
                 } else {
                     // Turn is starting/settling without turn_id yet: queue safely as follow-up.
-                    let mut st = proc_handle.state.write().await;
                     st.queued_follow_ups.push_back(message.to_string());
                     st.pending_follow_up = st.queued_follow_ups.len();
                     Ok("queued_follow_up".to_string())
                 }
             }
             _ => {
+                st.is_busy = true;
+                drop(st);
                 // Belt-and-suspenders: if context compaction invalidated the cached developer
                 // stack contract and background re-injection has not completed yet, re-inject the
                 // latest authoritative `stack-contract.md` right before `turn/start`.
@@ -1298,7 +1303,6 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
                 // Idle: launch turn immediately via `turn/start`.
                 {
                     let mut st = proc_handle.state.write().await;
-                    st.is_busy = true;
                     st.push_note(format!(
                         "dispatched ({}): {}",
                         mode.as_str(),
@@ -1488,6 +1492,14 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
         st.pending_steering = 0;
         st.pending_follow_up = 0;
         Ok(())
+    }
+
+    async fn managed_thread_alive(&self, project_id: &ProjectId) -> Result<bool> {
+        let process = self.processes.read().await.get(project_id).cloned();
+        Ok(match process {
+            Some(process) => process.is_alive().await,
+            None => false,
+        })
     }
 
     async fn thread_snapshot(&self, project_id: &ProjectId) -> Result<Option<ThreadSnapshot>> {

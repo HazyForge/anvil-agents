@@ -921,6 +921,9 @@ elif "MODE=timeout" in prompt:
         print("[agy] print timeout after 11m25s with turn in progress; returning partial output", file=sys.stderr)
     print("AGY_ERROR: " + json.dumps(dict(short_error="print timeout", detail="z" * 45000 + "END")), file=sys.stderr)
     sys.exit(0 if "partial" in prompt else 9)
+elif "MODE=huge_stderr" in prompt:
+    sys.stderr.write("x" * 2000000)
+    sys.exit(7)
 elif "MODE=exit_failure" in prompt:
     print(json.dumps(dict(event="result", result=dict(status="SUCCESS", response="apparent pass"))))
     sys.stderr.write("start\n" + "x" * 50000 + "stderr tail")
@@ -1077,6 +1080,13 @@ elif "MODE=result_error_quota" in prompt:
     assert!(error.contains("exit status: 7") && error.contains("stderr tail"));
     assert!(error.contains("apparent pass"));
     assert!(error.contains(&"x".repeat(50000)));
+    let noisy = adapter
+        .run_ephemeral_specialist(&binding, &run("MODE=huge_stderr"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(noisy.contains("[stderr truncated]"));
+    assert!(noisy.len() < 1_100_000);
     for (mode, code) in [("MODE=timeout partial", 0), ("MODE=timeout empty", 9)] {
         let err = adapter
             .run_ephemeral_specialist(&binding, &run(mode))
@@ -1229,4 +1239,69 @@ elif "MODE=result_error_quota" in prompt:
     );
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[path = "support/consult.rs"]
+mod consult;
+
+#[tokio::test]
+async fn agy_reject_partial_answers() {
+    consult::reject_partial_answers(
+        |dir, bin| Box::new(AgyLocalAdapter::new(dir.join("sessions")).with_agy_binary(bin)),
+        "gemini-4-neon-high",
+        json!({"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"edited"}}),
+        json!({"event":"result","result":{"status":"SUCCESS","response":"done"}}),
+    ).await;
+}
+
+#[path = "support/persistent.rs"]
+mod persistent;
+
+#[tokio::test]
+async fn agy_error_stops_queue() {
+    persistent::error_stops_queue(
+        |dir, bin| Box::new(AgyLocalAdapter::new(dir.join("sessions")).with_agy_binary(bin)),
+        "gemini-4-neon-high",
+        json!({"event":"step_update","step_update":{"step_type":"agent_response","state":"DONE","text_delta":"edited"}}),
+        json!({"event":"result","result":{"status":"ERROR","error":"failed"}}),
+    ).await;
+}
+
+#[path = "support/queue.rs"]
+mod queue;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agy_follow_up_racing_settlement_drains_once() {
+    queue::race_settlement(
+        |dir, bin| Box::new(AgyLocalAdapter::new(dir.join("sessions")).with_agy_binary(bin)),
+        "gemini-4-neon-high",
+        json!({"event":"result","result":{"status":"SUCCESS","response":"done"}}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn agy_failed_write_has_no_start() {
+    persistent::failed_write_has_no_start(
+        |dir, bin| Box::new(AgyLocalAdapter::new(dir.join("sessions")).with_agy_binary(bin)),
+        "gemini-4-neon-high",
+    )
+    .await;
+}
+
+#[test]
+fn agy_error_status_or_error_text_alone_is_terminal() {
+    let mut state = AgyStreamParserState::default();
+    for result in [
+        json!({"status": "ERROR", "response": "partial"}),
+        json!({"status": "SUCCESS", "error": "failed", "response": "partial"}),
+    ] {
+        let events = parse_agy_stream_events(
+            &ProjectId::new("failed"),
+            "agy",
+            &json!({"event": "result", "result": result}),
+            &mut state,
+        );
+        assert!(matches!(events.as_slice(), [CanonicalThreadEvent::Error { .. }]));
+    }
 }

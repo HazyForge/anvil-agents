@@ -32,6 +32,7 @@ struct MockChildAdapter {
     ephemeral_calls: Mutex<Vec<anvil_workers::EphemeralHarnessRunSpec>>,
     ephemeral_resolved_model_override: Mutex<Option<String>>,
     answered: Mutex<Vec<(String, BuilderUserInputResolution)>>,
+    exited: Mutex<bool>,
     aborted: Mutex<usize>,
     shutdowns: Mutex<usize>,
     /// When true, `dispatch` triggers a mid-turn `UserInputRequested` question until `respond_to_user_input` resolves it.
@@ -53,6 +54,7 @@ impl MockChildAdapter {
             ephemeral_calls: Mutex::new(Vec::new()),
             ephemeral_resolved_model_override: Mutex::new(None),
             answered: Mutex::new(Vec::new()),
+            exited: Mutex::new(false),
             aborted: Mutex::new(0),
             shutdowns: Mutex::new(0),
             pause_for_question,
@@ -182,6 +184,10 @@ impl WorkerHarnessAdapter for MockChildAdapter {
         Ok(Vec::new())
     }
 
+    async fn managed_thread_alive(&self, project_id: &ProjectId) -> anvil_workers::Result<bool> {
+        Ok(!*self.exited.lock().await && self.snapshots.read().await.contains_key(project_id))
+    }
+
     async fn ensure_managed_thread(
         &self,
         project_id: &ProjectId,
@@ -189,6 +195,7 @@ impl WorkerHarnessAdapter for MockChildAdapter {
         model: &str,
     ) -> anvil_workers::Result<TrackedThread> {
         let tid = format!("mock-{}-{project_id}", self.harness.as_str());
+        *self.exited.lock().await = false;
         let snap = ThreadSnapshot {
             project_id: project_id.clone(),
             thread_id: tid.clone(),
@@ -231,6 +238,11 @@ impl WorkerHarnessAdapter for MockChildAdapter {
         mode: DispatchMode,
         message: &str,
     ) -> anvil_workers::Result<String> {
+        if message == "reject" || !self.managed_thread_alive(project_id).await? {
+            return Err(anvil_workers::WorkerError::ThreadNotRunning(
+                project_id.to_string(),
+            ));
+        }
         self.dispatches
             .lock()
             .await
@@ -335,9 +347,7 @@ impl WorkerHarnessAdapter for MockChildAdapter {
 
     async fn abort(&self, project_id: &ProjectId) -> anvil_workers::Result<()> {
         *self.aborted.lock().await += 1;
-        if let Some(snap) = self.snapshots.write().await.get_mut(project_id) {
-            snap.is_busy = false;
-        }
+        self.snapshots.write().await.remove(project_id);
         Ok(())
     }
 
@@ -367,7 +377,16 @@ impl WorkerHarnessAdapter for MockChildAdapter {
 
     async fn shutdown_project(&self, project_id: &ProjectId) -> anvil_workers::Result<()> {
         *self.shutdowns.lock().await += 1;
-        self.snapshots.write().await.remove(project_id);
+        if let Some(snap) = self.snapshots.write().await.remove(project_id)
+            && snap.is_busy
+        {
+            let _ = self.events_tx.send(CanonicalThreadEvent::AgentSettled {
+                project_id: project_id.clone(),
+                thread_id: snap.thread_id,
+                aborted: true,
+                last_assistant_text: None,
+            });
+        }
         Ok(())
     }
 }
@@ -558,10 +577,30 @@ async fn master_adapter_drives_subordinate_through_uds_bridge_and_tracks_paired_
     );
     assert!(snap_bo.provider_backoff.is_some());
 
+    let aborted = send_driver_bridge_request(&sock_path, &token, DriverBridgeRequest::Abort)
+        .await
+        .unwrap();
+    assert!(aborted.ok);
+    assert!(mock_sub.thread_snapshot(&pid).await.unwrap().is_none());
+    let retry = send_driver_bridge_request(
+        &sock_path,
+        &token,
+        DriverBridgeRequest::Send {
+            prompt: "retry after abort".into(),
+            mode: DispatchMode::Prompt,
+            wait: false,
+            timeout_secs: 5,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(retry.ok, "{retry:?}");
+    assert!(mock_sub.managed_thread_alive(&pid).await.unwrap());
+
     // Abort must abort BOTH Master and Subordinate cleanly.
     adapter.abort(&pid).await.unwrap();
     assert_eq!(*mock_master.aborted.lock().await, 1);
-    assert_eq!(*mock_sub.aborted.lock().await, 1);
+    assert_eq!(*mock_sub.aborted.lock().await, 2);
 
     // Shutdown cleans up both children and removes the UDS socket file.
     adapter.shutdown_project(&pid).await.unwrap();
@@ -644,4 +683,62 @@ async fn master_ephemeral_specialist_propagates_effort_allow_shell_and_single_pr
     assert!(claude_calls[0].allow_shell);
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn master_recovers_from_dispatch_failure_and_eof_and_forwards_shutdown() {
+    let tmp = std::env::temp_dir().join(format!("master-recovery-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let master = Arc::new(MockChildAdapter::new(HarnessKind::Claude, false));
+    let sub = Arc::new(MockChildAdapter::new(HarnessKind::Codex, false));
+    let mut children: HashMap<HarnessKind, Arc<dyn WorkerHarnessAdapter>> = HashMap::new();
+    children.insert(HarnessKind::Claude, master.clone());
+    children.insert(HarnessKind::Codex, sub);
+    let adapter = MasterHarnessAdapter::with_child_adapters(tmp.clone(), children);
+    let pid = ProjectId::new("recovery");
+    let binding = WorkspaceBinding::local(tmp.to_string_lossy().to_string());
+    let spec = "claude:claude-opus-5-5 -> codex:gpt-6.3-astra";
+    adapter
+        .ensure_managed_thread(&pid, &binding, spec)
+        .await
+        .unwrap();
+    assert!(
+        adapter
+            .dispatch(&pid, DispatchMode::Prompt, "reject")
+            .await
+            .is_err()
+    );
+    let snap = adapter.thread_snapshot(&pid).await.unwrap().unwrap();
+    assert!(!snap.is_busy);
+    assert_eq!(snap.paired_state.unwrap().master_status, ThreadStatus::Idle);
+    adapter
+        .dispatch(&pid, DispatchMode::Prompt, "retry")
+        .await
+        .unwrap();
+
+    // EOF leaves a diagnostic snapshot behind.
+    *master.exited.lock().await = true;
+    assert!(master.thread_snapshot(&pid).await.unwrap().is_some());
+    adapter
+        .ensure_managed_thread(&pid, &binding, spec)
+        .await
+        .unwrap();
+    assert_eq!(*master.shutdowns.lock().await, 1);
+    let mut events = adapter.subscribe();
+    adapter
+        .dispatch(&pid, DispatchMode::Prompt, "after restart")
+        .await
+        .unwrap();
+    adapter.shutdown_project(&pid).await.unwrap();
+    let mut aborted = 0;
+    while let Ok(event) = events.try_recv() {
+        if matches!(
+            event,
+            CanonicalThreadEvent::AgentSettled { aborted: true, .. }
+        ) {
+            aborted += 1;
+        }
+    }
+    assert_eq!(aborted, 1);
+    std::fs::remove_dir_all(tmp).unwrap();
 }

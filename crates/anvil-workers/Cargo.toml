@@ -20,3 +20,6 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "net"] }
 tracing.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
