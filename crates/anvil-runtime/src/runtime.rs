@@ -2161,7 +2161,9 @@ impl AnvilRuntime {
                 "lane_q".to_string()
             } else if span.building_id == "lane_unsure" {
                 "lane_unsure".to_string()
-            } else if span.building_id == "agent_hall" {
+            } else if span.building_id == "agent_hall"
+                || span.building_id.starts_with("agent_hall:")
+            {
                 "agent_profile".to_string()
             } else {
                 normalize_proof_role(&span.building_id)
@@ -17856,6 +17858,34 @@ impl AnvilRuntime {
                 let pid = ProjectId::new(project_id);
                 match self.registry().get_project(&pid).await {
                     Ok(Some(proj)) => {
+                        let evidence = if let Some(binding) = proj.properties.git_repo.as_acquired()
+                        {
+                            let worker = self
+                                .leadership
+                                .resolve_worker_id(Some(binding.worker_id.as_str()));
+                            let result = if self.workers().is_local_worker(&worker).await {
+                                anvil_workers::inspect_local_workspace_diff(&binding.path).await
+                            } else {
+                                self.workers()
+                                    .inspect_workspace_diff(
+                                        &worker,
+                                        proj.properties.preferred_harness,
+                                        &binding.path,
+                                    )
+                                    .await
+                            };
+                            match result {
+                                Ok(evidence) => Some(evidence),
+                                Err(err) => {
+                                    return DaemonWireFrame::err(
+                                        req_id,
+                                        WireError::new(WireErrorCode::Internal, err.to_string()),
+                                    );
+                                }
+                            }
+                        } else {
+                            None
+                        };
                         let stack = self.registry().project_stack(&pid).await.ok();
                         let threads = self
                             .registry()
@@ -17877,6 +17907,7 @@ impl AnvilRuntime {
                         DaemonWireFrame::ok(
                             req_id,
                             ClientResponsePayload::Json(json!({
+                                "evidence": evidence,
                                 "project": proj,
                                 "stack": stack,
                                 "threads": threads,
@@ -26579,7 +26610,13 @@ impl AnvilRuntime {
         self.active_spans.read().ok().and_then(|guard| {
             guard
                 .values()
-                .find(|s| s.building_id == building_id)
+                .filter(|s| {
+                    s.building_id == building_id
+                        || (building_id == "agent_hall" && s.building_id.starts_with("agent_hall:"))
+                        || (building_id == "human_trier"
+                            && s.building_id == "agent_hall:human-trier")
+                })
+                .max_by_key(|s| (s.building_id == building_id, s.started_at))
                 .cloned()
                 .map(|mut span| {
                     if span.finished_at.is_none() {

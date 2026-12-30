@@ -5580,6 +5580,73 @@ async fn run_git(dir: &std::path::Path, args: &[&str]) -> String {
 }
 
 #[tokio::test]
+async fn project_evidence_reads_bound_git_workspace_on_each_request() {
+    let _slot = acquire_e2e_slot().await;
+    let dir = temp_dir("project-evidence");
+    let cfg = fast_node_config(dir.clone(), "solo-git", free_local_port(), vec![], None);
+    let daemon = DaemonServer::start(cfg).await.unwrap();
+    let client = DaemonClient::unix(daemon.socket_path.as_ref().unwrap());
+    client
+        .call(
+            ClientRequest::RegisterProject {
+                id: "demo".into(),
+                name: None,
+                summary: None,
+                aliases: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let unbound = client.get_project_evidence("demo").await.unwrap();
+    assert_eq!(unbound.get("evidence"), Some(&serde_json::Value::Null));
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    run_git(&repo, &["init", "-b", "main"]).await;
+    run_git(
+        &repo,
+        &[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "seed",
+        ],
+    )
+    .await;
+    client
+        .call(
+            ClientRequest::BindWorkspace {
+                project_id: "demo".into(),
+                path: repo.to_string_lossy().into_owned(),
+                worker_id: Some("solo-git".into()),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let bound = client.get_project_evidence("demo").await.unwrap();
+    assert!(bound["stack"].is_object());
+    assert_eq!(bound["evidence"]["branch"], "main");
+    assert_eq!(bound["evidence"]["is_git_repo"], true);
+    assert!(bound["evidence"]["head_commit"].is_string());
+    std::fs::write(repo.join("new.txt"), "changed").unwrap();
+    let refreshed = client.get_project_evidence("demo").await.unwrap();
+    assert!(
+        refreshed["evidence"]["changed_files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|path| path == "new.txt")
+    );
+    daemon.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
 async fn cn1_remote_checkpoints_capture_owner_node_repo_and_surface_unavailable_when_offline() {
     let _e2e_slot = acquire_e2e_slot().await;
     use anvil_projects::{ProjectId, WorkerId, WorkspaceBinding};

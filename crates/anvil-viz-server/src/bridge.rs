@@ -1105,7 +1105,7 @@ impl LiveBridge {
             .unwrap_or(anvil_protocol::DEFAULT_PROFILE_ID)
             .to_string();
         let initial_profile = (initial_profile_id, health.state_epoch, health.head_cursor.seq);
-        let global_context_cache: Arc<RwLock<Option<(GlobalProjectContext, String, Instant)>>> =
+        let global_context_cache: AttachedContext =
             Arc::new(RwLock::new(None));
         let recordings_dir = crate::recordings::default_recordings_dir(data_dir.as_deref());
         let archives_dir = crate::archives::default_archives_dir(data_dir.as_deref());
@@ -1454,8 +1454,7 @@ impl LiveBridge {
                                 Arc::clone(&fs_inflight),
                                 Arc::clone(&log),
                                 tx.clone(),
-                                global_context_prompt.clone(),
-                                global_context.clone(),
+                                Arc::clone(&gc_cache),
                                 pid_str,
                                 wid_str,
                                 ws_path,
@@ -1756,8 +1755,7 @@ impl LiveBridge {
                                 Arc::clone(&fs_inflight),
                                 Arc::clone(&log),
                                 tx.clone(),
-                                global_context_prompt.clone(),
-                                global_context.clone(),
+                                Arc::clone(&gc_cache),
                                 pid_str,
                                 wid_str,
                                 ws_path,
@@ -1810,7 +1808,6 @@ impl LiveBridge {
                                 .collect()
                         };
                         if !missing_scans.is_empty() {
-                            let (gc, gcp) = crate::daemon_attach::fetch_daemon_global_context(&cli).await;
                             for (pid_str, wid_str, ws_path) in missing_scans {
                                 spawn_attached_node_fs_scan(
                                     cli.clone(),
@@ -1818,8 +1815,7 @@ impl LiveBridge {
                                     Arc::clone(&fs_inflight),
                                     Arc::clone(&log),
                                     tx.clone(),
-                                    gcp.clone(),
-                                    gc.clone(),
+                                    Arc::clone(&gc_cache),
                                     pid_str,
                                     wid_str,
                                     ws_path,
@@ -8079,9 +8075,10 @@ impl LiveBridge {
     ) -> Result<Option<WorkspaceEvidence>, String> {
         if let Some(ref cli) = self.daemon_client {
             let val = cli.get_project_evidence(&project_id).await?;
-            let ev: Option<WorkspaceEvidence> =
-                serde_json::from_value(val["evidence"].clone()).unwrap_or(None);
-            return Ok(ev);
+            let evidence = val
+                .get("evidence")
+                .ok_or("daemon omitted workspace evidence")?;
+            return serde_json::from_value(evidence.clone()).map_err(|e| e.to_string());
         }
         let (reg, workers) = {
             let g = self.inner.read().await;
@@ -11204,6 +11201,28 @@ fn canonicalize_attached_worker_id(raw: &str, self_node_id: &str) -> String {
     }
 }
 
+type AttachedContext = Arc<RwLock<Option<(GlobalProjectContext, String, Instant)>>>;
+
+// A scan can outlive a work transition. Publish with the latest stack, keeping
+// the read guard through broadcast so a newer context cannot overtake it.
+async fn publish_workspace_event(
+    log: &RwLock<EventRecorder>,
+    tx: &broadcast::Sender<ServerWireMsg>,
+    cache: &AttachedContext,
+    event: VizEvent,
+) {
+    let mut recorder = log.write().await;
+    let current = cache.read().await;
+    if let Some((context, prompt, _)) = current.as_ref() {
+        recorder.push(event.clone());
+        let _ = tx.send(ServerWireMsg::Event {
+            event,
+            global_context_prompt: prompt.clone(),
+            global_context: context.clone(),
+        });
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn spawn_attached_node_fs_scan(
     cli: anvil_agentd::DaemonClient,
@@ -11211,8 +11230,7 @@ async fn spawn_attached_node_fs_scan(
     fs_inflight: Arc<Mutex<std::collections::HashSet<String>>>,
     log: Arc<RwLock<EventRecorder>>,
     tx: broadcast::Sender<ServerWireMsg>,
-    global_context_prompt: String,
-    global_context: GlobalProjectContext,
+    cache: AttachedContext,
     pid_str: String,
     wid_str: String,
     ws_path: String,
@@ -11286,12 +11304,7 @@ async fn spawn_attached_node_fs_scan(
                 workspace_path: resolved_ws.clone(),
                 entries,
             };
-            log.write().await.push(snap_viz.clone());
-            let _ = tx.send(ServerWireMsg::Event {
-                event: snap_viz,
-                global_context_prompt: global_context_prompt.clone(),
-                global_context: global_context.clone(),
-            });
+            publish_workspace_event(&log, &tx, &cache, snap_viz).await;
 
             if !is_initial_bind && !changed_paths.is_empty() {
                 let mut diff_previews = Vec::new();
@@ -11347,12 +11360,7 @@ async fn spawn_attached_node_fs_scan(
                     removed_lines: total_removed,
                     diff_previews,
                 };
-                log.write().await.push(edit_viz.clone());
-                let _ = tx.send(ServerWireMsg::Event {
-                    event: edit_viz,
-                    global_context_prompt: global_context_prompt.clone(),
-                    global_context: global_context.clone(),
-                });
+                publish_workspace_event(&log, &tx, &cache, edit_viz).await;
             }
 
             if !worktrees.is_empty() {
@@ -11364,12 +11372,7 @@ async fn spawn_attached_node_fs_scan(
                     worktrees,
                     desired_worktree_limit: anvil_projects::DEFAULT_DESIRED_WORKTREE_LIMIT,
                 };
-                log.write().await.push(wt_viz.clone());
-                let _ = tx.send(ServerWireMsg::Event {
-                    event: wt_viz,
-                    global_context_prompt,
-                    global_context,
-                });
+                publish_workspace_event(&log, &tx, &cache, wt_viz).await;
             }
         }
     });
@@ -12613,6 +12616,34 @@ mod tests {
     use anvil_messages::{InboundMessage, MessageBurst};
     use anvil_projects::{GlobalProjectContext, NewWorkItem};
     use async_trait::async_trait;
+
+    #[tokio::test]
+    async fn delayed_workspace_scan_uses_latest_stack_context() {
+        let log = RwLock::new(EventRecorder::new());
+        let (tx, mut rx) = broadcast::channel(2);
+        let cache = Arc::new(RwLock::new(Some((
+            GlobalProjectContext::default(),
+            "queued".into(),
+            Instant::now(),
+        ))));
+        let scan_cache = Arc::clone(&cache);
+        *cache.write().await = Some((
+            GlobalProjectContext::default(),
+            "active".into(),
+            Instant::now(),
+        ));
+        let event = VizEvent::WorkspaceTreeSnapshot {
+            project_id: "demo".into(),
+            worker_id: None,
+            workspace_path: "/repo".into(),
+            entries: vec![],
+        };
+        publish_workspace_event(&log, &tx, &scan_cache, event).await;
+        assert!(
+            matches!(rx.try_recv(), Ok(ServerWireMsg::Event { global_context_prompt, .. })
+            if global_context_prompt == "active")
+        );
+    }
 
     struct MultiHookNewProjectCategorizer;
 

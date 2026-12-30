@@ -72,8 +72,7 @@ pub async fn build_agent_directory(runtime: &AnvilRuntime) -> AgentDirectoryDto 
 
     // Aggregate recent execution span telemetry per building_id for live HUD stats.
     let mut stats_by_building: HashMap<String, SpanStats> = HashMap::new();
-    let since_iso = (now - chrono::Duration::days(7)).to_rfc3339();
-    if let Ok(spans) = runtime.store().list_recent_execution_spans(&since_iso, 250) {
+    if let Ok(spans) = runtime.store().directory_execution_spans(25) {
         for s in spans {
             let entry = stats_by_building.entry(s.building_id.clone()).or_default();
             entry.runs += 1;
@@ -580,6 +579,20 @@ pub async fn build_agent_directory(runtime: &AnvilRuntime) -> AgentDirectoryDto 
                 last_active_at: stats.and_then(|s| s.last_active),
                 removable: prof.origin != AgentOrigin::Builtin,
             });
+        }
+    }
+
+    // Running spans are held in memory until completion. Keep them separate
+    // from recent_runs, which counts the persisted telemetry list.
+    for entity in &mut entities {
+        if entity.live_status != "disabled"
+            && let Some(span) = runtime.find_in_flight_span_for_building(&entity.building_id)
+        {
+            entity.live_status = "running".into();
+            entity.last_active_at = entity.last_active_at.max(Some(span.started_at));
+            if span.harness.is_some() {
+                entity.harness = span.harness;
+            }
         }
     }
 
@@ -1898,6 +1911,106 @@ mod tests {
         AnvilRuntime::start_with_overrides(cfg, AnvilRuntimeOverrides::default())
             .await
             .expect("start test runtime")
+    }
+
+    #[tokio::test]
+    async fn human_trier_directory_tracks_live_hall_and_per_building_failures() {
+        let rt = test_runtime().await;
+        let update = |status: &str| anvil_categorizer::CategorizerEvent::SpecialistAgentUpdated {
+            call_id: Some("qa".into()),
+            requested_model: None,
+            project_id: "demo".into(),
+            profile_id: "human-trier".into(),
+            profile_name: "Human Trier".into(),
+            trigger: "human_trier:pm_qa_dispatch".into(),
+            access: "read_only".into(),
+            status: status.into(),
+            target_harness: Some("agy".into()),
+            skills: vec![],
+            summary: status.into(),
+            findings: vec![],
+            model: None,
+            input_tokens: 0,
+            output_tokens: 0,
+        };
+        rt.record_categorizer_span(&update("running"));
+        let live = build_agent_directory(&rt).await;
+        for id in ["human_trier", "agent_hall:human-trier"] {
+            let row = live.entities.iter().find(|e| e.entity_id == id).unwrap();
+            assert_eq!(row.live_status, "running");
+            assert_eq!(row.harness.as_deref(), Some("agy"));
+            assert!(row.last_active_at.is_some());
+        }
+        rt.record_categorizer_span(&update("failed"));
+        let mut span = rt
+            .store()
+            .list_execution_spans_for_building("agent_hall", 1)
+            .unwrap()
+            .pop()
+            .unwrap();
+        span.building_id = "human_trier".into();
+        for n in 0..26 {
+            span.span_id = format!("qa-{n}");
+            span.started_at = Utc::now() - chrono::Duration::days(9) + chrono::Duration::seconds(n);
+            span.status = if n < 6 { "failed" } else { "completed" }.into();
+            rt.store().upsert_execution_span(&span).unwrap();
+        }
+        let dir = build_agent_directory(&rt).await;
+        for (id, runs, errors) in [("human_trier", 25, 5), ("agent_hall:human-trier", 1, 1)] {
+            let row = dir.entities.iter().find(|e| e.entity_id == id).unwrap();
+            let debug = rt.inspect_building_execution(id, 25).await.unwrap();
+            assert_ne!(row.live_status, "running");
+            assert_eq!((row.recent_runs, row.recent_errors), (runs, errors));
+            assert_eq!(debug.recent_spans.len(), runs);
+            assert_eq!(
+                debug
+                    .recent_spans
+                    .iter()
+                    .filter(|s| s.status == "failed")
+                    .count(),
+                errors
+            );
+        }
+        rt.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn linked_qa_activation_is_durable_and_matches_context() {
+        use anvil_projects::{NewWorkItem, Project, ProjectId, WorkItemStatus};
+        let rt = test_runtime().await;
+        let pid = ProjectId::new("demo");
+        let reg = rt.registry();
+        reg.register_project(Project::new(pid.clone(), "Demo"))
+            .await
+            .unwrap();
+        let work = reg
+            .enqueue(
+                &pid,
+                NewWorkItem::human_trier_review("QA", "Verify drawers"),
+            )
+            .await
+            .unwrap();
+        reg.sync_work_status(
+            &pid,
+            &work.id,
+            WorkItemStatus::Active,
+            Some("dispatched to human_trier `human-trier`".into()),
+        )
+        .await
+        .unwrap();
+        rt.flush_project_events().await;
+        let events = rt.store().all_events_after(0, 100).unwrap();
+        assert!(events.iter().any(|e| matches!(&e.event,
+            anvil_protocol::DaemonEvent::WorkItemChanged {
+                status, work_item_id, prompt: Some(_), work_item_json: Some(item), ..
+            } if status == "active" && work_item_id == work.id.as_str() && item["status"] == "active"
+        )));
+        let context = serde_json::to_value(reg.global_context().await.unwrap()).unwrap();
+        let stack = &context["projects"][0]["stack"];
+        assert_eq!(stack["active"]["status"], "active");
+        assert_eq!(stack["active_items"][0]["id"], work.id.as_str());
+        assert_eq!(stack["queued"], serde_json::json!([]));
+        rt.shutdown().await;
     }
 
     #[tokio::test]

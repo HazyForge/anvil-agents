@@ -422,6 +422,27 @@ pub struct PeerUpdateManager {
     skip_version_probe: bool,
 }
 
+// A successful receipt belongs to one binary. Manual installs can supersede it
+// without replacing the on-disk history, including on peers running older daemons.
+fn reconcile_verified_build(status: &mut PeerUpdateNodeStatus, build: &NodeBuildInfo) {
+    if status.state != PeerUpdateStateKind::Succeeded {
+        return;
+    }
+    let mismatch = |target: Option<&str>, current: &str| {
+        target.is_some_and(|t| {
+            !t.is_empty() && !current.is_empty() && !t.eq_ignore_ascii_case(current)
+        })
+    };
+    if mismatch(status.target_sha256.as_deref(), &build.binary_sha256)
+        || mismatch(status.target_git_sha.as_deref(), &build.git_sha)
+    {
+        status.state = PeerUpdateStateKind::Idle;
+        status.target_sha256 = None;
+        status.target_git_sha = None;
+        status.detail = None;
+    }
+}
+
 impl PeerUpdateManager {
     pub fn new(
         runtime: AnvilRuntime,
@@ -504,6 +525,7 @@ impl PeerUpdateManager {
             initial_status.updated_at = outcome.updated_at;
         }
 
+        reconcile_verified_build(&mut initial_status, &self_build);
         runtime.leadership().set_self_build(self_build.clone());
         runtime
             .leadership()
@@ -928,6 +950,10 @@ impl PeerUpdateManager {
                 outdated_peer_count += 1;
             }
             let attempt = attempts_snapshot.get(&peer.node_id);
+            let mut update_status = peer.update_status.clone();
+            if let (Some(status), Some(build)) = (&mut update_status, &peer.build) {
+                reconcile_verified_build(status, build);
+            }
             peers_out.push(PeerUpdateSummaryDto {
                 node_id: peer.node_id.clone(),
                 label: peer.label.clone(),
@@ -939,7 +965,7 @@ impl PeerUpdateManager {
                 staged_release,
                 up_to_date,
                 update_available,
-                update_status: peer.update_status.clone(),
+                update_status,
                 last_attempt_at: attempt.map(|a| a.attempted_at),
                 last_result: attempt.map(|a| a.last_result.clone()),
             });
@@ -2792,6 +2818,36 @@ fn load_last_outcome(data_dir: &Path) -> Option<LastUpdateOutcome> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn successful_receipts_only_describe_the_verified_build() {
+        let mut build = current_node_build_info();
+        build.binary_sha256 = "c89dd228".repeat(8);
+        build.git_sha = "39ebe6cc477e".into();
+        let mut status = PeerUpdateNodeStatus {
+            state: PeerUpdateStateKind::Succeeded,
+            target_sha256: Some("b2cf1b93".repeat(8)),
+            detail: Some("verified healthy on v0.1.0@ffeb9add880d (b2cf1b93)".into()),
+            can_rollback: true,
+            ..Default::default()
+        };
+        let mut failed = status.clone();
+        failed.state = PeerUpdateStateKind::Failed;
+        reconcile_verified_build(&mut failed, &build);
+        assert_eq!(failed.state, PeerUpdateStateKind::Failed);
+        assert!(failed.detail.is_some());
+        reconcile_verified_build(&mut status, &build);
+        assert_eq!(status.state, PeerUpdateStateKind::Idle);
+        assert!(status.can_rollback && status.detail.is_none() && status.target_sha256.is_none());
+        status.state = PeerUpdateStateKind::Succeeded;
+        status.target_git_sha = Some(build.git_sha.clone());
+        status.detail = Some("verified".into());
+        reconcile_verified_build(&mut status, &build);
+        assert_eq!(status.detail.as_deref(), Some("verified"));
+        build.git_sha = "other".into();
+        reconcile_verified_build(&mut status, &build);
+        assert!(status.detail.is_none());
+    }
 
     #[test]
     fn prev_backup_path_preserves_extensions() {

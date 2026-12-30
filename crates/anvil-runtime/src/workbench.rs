@@ -996,7 +996,7 @@ impl AnvilRuntime {
                 if status == "running" {
                     let span = ExecutionSpanDto {
                         span_id: format!("{key}-{}", &Uuid::new_v4().simple().to_string()[..6]),
-                        building_id: "agent_hall".to_string(),
+                        building_id: format!("agent_hall:{profile_id}"),
                         building_label: format!("Specialist: {profile_name} ({project_id})"),
                         kind: "specialist".to_string(),
                         project_id: Some(project_id.clone()),
@@ -1036,7 +1036,7 @@ impl AnvilRuntime {
                 } else {
                     let mut span = self.take_in_flight_span(&key).unwrap_or_else(|| ExecutionSpanDto {
                         span_id: format!("{key}-{}", &Uuid::new_v4().simple().to_string()[..6]),
-                        building_id: "agent_hall".to_string(),
+                        building_id: format!("agent_hall:{profile_id}"),
                         building_label: format!("Specialist: {profile_name} ({project_id})"),
                         kind: "specialist".to_string(),
                         project_id: Some(project_id.clone()),
@@ -1586,7 +1586,8 @@ impl AnvilRuntime {
 
         let current_model = match active_span.as_ref().or_else(|| spans.first()) {
             Some(span)
-                if matches!(normalized_id.as_str(), "agent_hall" | "human_trier")
+                if (matches!(normalized_id.as_str(), "agent_hall" | "human_trier")
+                    || normalized_id.starts_with("agent_hall:"))
                     && !span.model.is_empty() =>
             {
                 Some(span.model.clone())

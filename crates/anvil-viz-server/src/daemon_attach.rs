@@ -1333,6 +1333,48 @@ pub enum DaemonPumpUpdate {
     },
 }
 
+// Backfill can start after WorkActivated. A progress-only event cannot move
+// a queued item in Iso, so recover the first missing activation from the
+// authoritative item snapshot without replaying it on every progress tick.
+fn project_daemon_event(
+    active: &mut HashSet<(String, String)>,
+    env: &DaemonEventEnvelope,
+) -> Vec<VizEvent> {
+    let mut mapped = map_daemon_event_to_viz(env);
+    if let DaemonEvent::WorkItemChanged {
+        project_id,
+        work_item_id,
+        title,
+        status,
+        agent_name,
+        work_item_json,
+        ..
+    } = &env.event
+    {
+        let key = (project_id.clone(), work_item_id.clone());
+        if status != "active" {
+            active.remove(&key);
+        } else if matches!(mapped.first(), Some(VizEvent::WorkActivated { .. })) {
+            active.insert(key);
+        } else if work_item_json
+            .as_ref()
+            .is_some_and(|item| item["status"] == "active")
+            && active.insert(key)
+        {
+            mapped.insert(
+                0,
+                VizEvent::WorkActivated {
+                    project_id: project_id.clone(),
+                    work_id: work_item_id.clone(),
+                    title: title.clone(),
+                    agent_name: agent_name.clone(),
+                },
+            );
+        }
+    }
+    mapped
+}
+
 /// Continuously tail all events from the attached `anvil-agentd` daemon with automatic cursor
 /// resume across reconnects/failovers, batched initial hydration, and persisted Event Archive
 /// watermark skipping so restarts never replay tens of thousands of archived historical events.
@@ -1361,11 +1403,13 @@ where
         let mut reload_archive_state: Option<crate::archives::ProfileArchiveStateDto> = None;
         let mut reload_events: Vec<(VizEvent, Option<u64>)> = Vec::new();
         let mut reload_ops_events: Vec<OpsCodeStreamEventDto> = Vec::new();
+        let mut active_work = HashSet::new();
         let mut seen_categorizer_outcomes: HashSet<(String, bool)> = HashSet::new();
         loop {
             let mut immediate_reconnect = false;
             if state_reload_pending {
                 cursor = EventCursor::ZERO;
+                active_work.clear();
                 reload_baseline.clear();
                 reload_base_cutoff_seq = 0;
                 reload_archive_state = None;
@@ -1491,7 +1535,7 @@ where
                                                 }
                                                 let mapped = dedup_categorizer_outcomes(
                                                     &mut seen_categorizer_outcomes,
-                                                    map_daemon_event_to_viz(&env),
+                                                    project_daemon_event(&mut active_work, &env),
                                                 );
                                                 if state_reload_pending {
                                                     reload_events.extend(
@@ -1626,7 +1670,7 @@ where
                                         reload_events.extend(
                                             dedup_categorizer_outcomes(
                                                 &mut seen_categorizer_outcomes,
-                                                map_daemon_event_to_viz(&envelope),
+                                                project_daemon_event(&mut active_work, &envelope),
                                             )
                                             .into_iter()
                                             .map(|v| (v, seq_opt)),
@@ -1703,7 +1747,7 @@ where
                                     }
                                     for viz in dedup_categorizer_outcomes(
                                         &mut seen_categorizer_outcomes,
-                                        map_daemon_event_to_viz(&envelope),
+                                        project_daemon_event(&mut active_work, &envelope),
                                     ) {
                                         on_update(DaemonPumpUpdate::Viz {
                                             event: viz,
@@ -1751,7 +1795,7 @@ where
                                             std::sync::atomic::Ordering::SeqCst,
                                         );
                                     }
-                                    for viz in map_daemon_event_to_viz(&envelope) {
+                                    for viz in project_daemon_event(&mut active_work, &envelope) {
                                         on_update(DaemonPumpUpdate::Viz {
                                             event: viz,
                                             daemon_seq: seq_opt,
@@ -1774,7 +1818,7 @@ where
                                             std::sync::atomic::Ordering::SeqCst,
                                         );
                                     }
-                                    for viz in map_daemon_event_to_viz(&envelope) {
+                                    for viz in project_daemon_event(&mut active_work, &envelope) {
                                         on_update(DaemonPumpUpdate::Viz {
                                             event: viz,
                                             daemon_seq: seq_opt,
@@ -1802,7 +1846,7 @@ where
                                     }
                                     for viz in dedup_categorizer_outcomes(
                                         &mut seen_categorizer_outcomes,
-                                        map_daemon_event_to_viz(&envelope),
+                                        project_daemon_event(&mut active_work, &envelope),
                                     ) {
                                         on_update(DaemonPumpUpdate::Viz {
                                             event: viz,
@@ -1948,7 +1992,7 @@ where
                                             std::sync::atomic::Ordering::SeqCst,
                                         );
                                     }
-                                    for viz in map_daemon_event_to_viz(&envelope) {
+                                    for viz in project_daemon_event(&mut active_work, &envelope) {
                                         on_update(DaemonPumpUpdate::Viz {
                                             event: viz,
                                             daemon_seq: seq_opt,
@@ -1967,7 +2011,7 @@ where
                                     }
                                     for viz in dedup_categorizer_outcomes(
                                         &mut seen_categorizer_outcomes,
-                                        map_daemon_event_to_viz(&envelope),
+                                        project_daemon_event(&mut active_work, &envelope),
                                     ) {
                                         on_update(DaemonPumpUpdate::Viz {
                                             event: viz,
@@ -2004,6 +2048,42 @@ mod tests {
             destination: event.destination().map(ToString::to_string),
             event,
         }
+    }
+
+    #[test]
+    fn active_human_trier_progress_recovers_missing_activation_once() {
+        let mut active = HashSet::new();
+        let mut scene = anvil_iso::IsoSceneEngine::new();
+        let change = |status: &str| {
+            wrap_event(
+                42,
+                DaemonEvent::WorkItemChanged {
+                    project_id: "demo".into(),
+                    work_item_id: "wi-72".into(),
+                    title: "Verify drawers".into(),
+                    status: status.into(),
+                    priority: 4,
+                    summary: "dispatched to human_trier".into(),
+                    stack_revision: 2,
+                    prompt: None,
+                    agent_name: "human_trier".into(),
+                    origin: "user".into(),
+                    work_item_json: Some(serde_json::json!({"status": status})),
+                },
+            )
+        };
+        for status in ["queued", "active", "active"] {
+            for event in project_daemon_event(&mut active, &change(status)) {
+                scene.apply(event);
+            }
+        }
+        let state = scene.inspect_state_at_cursor(4, 4);
+        assert_eq!(state.projects[0].active_count, 1);
+        assert_eq!(state.projects[0].queued_count, 0);
+        assert!(matches!(
+            project_daemon_event(&mut active, &change("active")).as_slice(),
+            [VizEvent::WorkProgressUpdated { .. }]
+        ));
     }
 
     fn make_belt_span(burst_id: &str, status: &str, output_text: &str) -> ExecutionSpanDto {

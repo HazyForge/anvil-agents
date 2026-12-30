@@ -39,6 +39,20 @@ use crate::sql_backend::{
 const REVIEW_HISTORY_SQL: &str = r#"SELECT dispatch_json FROM goal_dispatches
     WHERE dispatch_json LIKE '%"review_commit"%' OR dispatch_json LIKE '%"qa_pass"%'"#;
 
+/// Directory polling needs counters, never full prompts or tool transcripts.
+#[derive(serde::Deserialize)]
+pub(crate) struct DirectorySpan {
+    pub building_id: String,
+    pub status: String,
+    pub started_at: DateTime<Utc>,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cached_input_tokens: u64,
+}
+
 /// Lightweight raw row from `daemon_events` for fast filtered diagnostic inspection.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct StoredDaemonEventRow {
@@ -6583,6 +6597,36 @@ impl DaemonStore {
         })
     }
 
+    /// Match Forge Deck's per-building telemetry window even on busy fleets.
+    pub(crate) fn directory_execution_spans(&self, limit: usize) -> Result<Vec<DirectorySpan>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT span_json FROM execution_spans WHERE span_id IN (
+                    SELECT span_id FROM (
+                        SELECT span_id, ROW_NUMBER() OVER (
+                            PARTITION BY building_id ORDER BY started_at DESC, span_id DESC
+                        ) AS position_in_building FROM execution_spans
+                    ) ranked WHERE position_in_building <= ?1
+                )",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(params![limit as i64], |r| r.get::<_, String>(0))
+                .map_err(sqlite_err)?;
+            let mut spans = Vec::new();
+            for row in rows {
+                if let Ok(mut span) =
+                    serde_json::from_str::<DirectorySpan>(&row.map_err(sqlite_err)?)
+                {
+                    span.cached_input_tokens = span.cached_input_tokens.min(span.input_tokens);
+                    spans.push(span);
+                }
+            }
+            Ok(spans)
+        })
+    }
+
     pub fn list_execution_spans_for_building(
         &self,
         building_id: &str,
@@ -6594,7 +6638,8 @@ impl DaemonStore {
                 .prepare(
                     "SELECT span_json FROM execution_spans
                      WHERE building_id = ?1
-                     ORDER BY started_at DESC
+                        OR (?1 = 'agent_hall' AND substr(building_id, 1, 11) = 'agent_hall:')
+                     ORDER BY started_at DESC, span_id DESC
                      LIMIT ?2",
                 )
                 .map_err(sqlite_err)?;
