@@ -99,6 +99,11 @@ pub struct ProjectHumanTrierReport {
 /// Human Trier QA harness (`human_trier`, wired by `anvil-runtime`).
 #[async_trait]
 pub trait ProjectHumanTrierPort: Send + Sync {
+    /// Check before activating linked work so a held checkpoint stays queued.
+    async fn automatic_skip_reason(&self, _project_id: &ProjectId) -> Option<String> {
+        None
+    }
+
     async fn dispatch_human_trier(
         &self,
         req: ProjectHumanTrierRequest,
@@ -2751,6 +2756,14 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                     "agent profile `{profile_id}` is a Human Trier profile, but the Human Trier bridge is not attached"
                                 )));
                             };
+                            if let Some(reason) = port.automatic_skip_reason(&pid).await {
+                                return Ok(ToolOutput::text(json!({
+                                    "agent_kind": "human_trier",
+                                    "verdict": "skipped",
+                                    "dispatched_async": false,
+                                    "summary": reason,
+                                }).to_string()));
+                            }
                             let mut newly_activated: Vec<WorkItemId> = Vec::new();
                             for wid in &linked_work_ids {
                                 let item_id = WorkItemId::new(wid.clone());

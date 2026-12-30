@@ -679,6 +679,7 @@ pub struct AnvilRuntime {
     building_models_fallback: Arc<std::sync::RwLock<BTreeMap<String, String>>>,
     tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
     agent_hall_tasks: AgentHallTaskTracker,
+    pub(crate) qa_runs: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     /// Tracks detached control-plane turns (PM floor turns, SystemOps scheduled/async turns,
     /// Efficiency Architect sidecar turns, post-builder evidence/placement tasks, answered question
     /// follow-ups) so leadership demotion, shutdown, and runtime reset/replace abort them cleanly (`H15`).
@@ -1204,6 +1205,7 @@ impl AnvilRuntime {
             building_models_fallback,
             tasks: Arc::new(Mutex::new(Vec::new())),
             agent_hall_tasks: AgentHallTaskTracker::default(),
+            qa_runs: Default::default(),
             control_plane_tasks: AgentHallTaskTracker::default(),
             host_status_cache: Arc::new(Mutex::new(HashMap::new())),
             review_drains: Arc::default(),
@@ -8486,6 +8488,11 @@ impl AnvilRuntime {
         origin: GoalDispatchOrigin,
         drain_campaign_id: Option<String>,
     ) -> Result<GoalDispatchDto> {
+        if dispatch_mode == QuotaDispatchMode::QaPass
+            && let Some(reason) = self.qa_skip_reason(project_id.trim()).await
+        {
+            return Err(RuntimeError::Conflict(reason));
+        }
         let guarded_qa =
             dispatch_mode == QuotaDispatchMode::QaPass && self.registry().model_routing().active();
         let (provider, window_id, required_harness, required_model) = if guarded_qa {
@@ -9223,6 +9230,11 @@ impl AnvilRuntime {
         // A veto countdown or approval may outlive the policy or quota that selected
         // the original target. Operator approval of a goal is not a per-run model override.
         let policy = self.registry().model_routing().clone();
+        if latest.dispatch_mode == QuotaDispatchMode::QaPass
+            && let Some(reason) = self.qa_skip_reason(&latest.project_id).await
+        {
+            return self.mark_goal_dispatch_skipped(latest, reason).await;
+        }
         let qa_target = if policy.active() && latest.dispatch_mode == QuotaDispatchMode::QaPass {
             self.inspect_subscription_quotas(false).await;
             let Some(target) = self.qa_target(Some(&latest.project_id), None, false).await else {
@@ -23457,6 +23469,18 @@ impl AnvilRuntime {
                                 .filter(|p| p.enabled && p.is_human_trier())
                         {
                             if let Some(trier_agent) = rt.resolve_human_trier_agent() {
+                                let manual = wake_req.source_kind == "scheduler"
+                                    && wake_req.trigger_reason == "manual_fire";
+                                if !manual && let Some(reason) = rt.qa_skip_reason(pid.as_str()).await {
+                                    tracing::info!(wake_id = %wake_req.wake_id, "{reason}");
+                                    if let Some(guard) = _sched_guard.as_mut() && guard.admitted() {
+                                        guard.mark_executed();
+                                    }
+                                    if let Some(ref did) = quota_dispatch_id {
+                                        rt.reconcile_goal_dispatch_from_agent_wake(did, false, "qa_deferred", &reason).await;
+                                    }
+                                    return;
+                                }
                                 // Pass ONLY explicit per-wake overrides (never pre-fill `profile.*`
                                 // defaults here so `HarnessHumanTrierAgent` applies canonical
                                 // `call override > project tuning > profile default` — H1).
@@ -23538,7 +23562,19 @@ impl AnvilRuntime {
                                     global_context: scoped_context,
                                 };
                                 if wake_fence.is_some_and(|f| !f.admits_schedule(&rt)) { return; }
-                                match trier_agent.handle(req, Some(&ev_tx)).await {
+                                let outcome = if manual {
+                                    // A manual schedule fire resets the build hold. Stored pins
+                                    // are still automatic policy choices, not operator overrides.
+                                    let mut req = req;
+                                    if rt.registry().model_routing().active() {
+                                        req.harness_override = None;
+                                        req.model_override = None;
+                                    }
+                                    trier_agent.handle_operator_request(req, Some(&ev_tx)).await
+                                } else {
+                                    trier_agent.handle(req, Some(&ev_tx)).await
+                                };
+                                match outcome {
                                     Ok(out) => {
                                         if let Some(guard) = _sched_guard.as_mut() && guard.admitted() { guard.mark_executed(); }
                                         let summary_for_quota = out.content.clone();
@@ -23563,8 +23599,12 @@ impl AnvilRuntime {
                                     }
                                     Err(err) => {
                                         let err_str = err.to_string();
-                                        if err_str == crate::human_trier::QA_DEFERRED {
-                                            // An unavailable provider isn't a login wall on the product.
+                                        if err_str == crate::human_trier::QA_DEFERRED || err_str.starts_with(crate::human_trier::QA_SKIPPED) {
+                                            if err_str.starts_with(crate::human_trier::QA_SKIPPED)
+                                                && let Some(guard) = _sched_guard.as_mut() && guard.admitted()
+                                            {
+                                                guard.mark_executed();
+                                            }
                                             tracing::info!(wake_id = %wake_req.wake_id, "{err_str}");
                                             if let Some(ref did) = quota_dispatch_id {
                                                 rt.reconcile_goal_dispatch_from_agent_wake(did, false, "qa_deferred", &err_str).await;
@@ -32371,7 +32411,7 @@ mod builder_error_tests {
                 &*dispatch.required_harness,
                 dispatch.required_model.as_deref()
             ),
-            ("google-ai-ultra", "agy", Some("gemini-4-neon-xhigh"))
+            ("google-ai-ultra", "agy", Some("gemini-4-hydrogen"))
         );
         assert_ne!(dispatch.window_id.as_deref(), Some("old-window"));
         rt.set_test_quotas(quotas(0., 90.)).await;

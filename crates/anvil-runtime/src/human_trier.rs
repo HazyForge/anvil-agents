@@ -220,7 +220,10 @@ pub(crate) fn build_external_human_trier_prompt(
     prompt.push_str(
         r#"
 ## Required final response
-After cleanup, return only ONE fenced ```json block using the report schema above.
+Stop testing after 8 minutes or 16 focused tool calls, whichever comes first.
+Batch related checks. Reserve the remaining time for cleanup and a compact report.
+Skip narration, Markdown scorecards and screenshot galleries. List unfinished
+checks in a blocked verdict. After cleanup, return only ONE fenced ```json block using the report schema above.
 Choose exactly one verdict string (looks_good, issues_found, blocked, needs_clarification)
 and include a non-empty summary of actual results. Put the scorecard in observations
 and steps_taken, with open_questions and recommended_focus as needed. Use [] for empty
@@ -601,6 +604,8 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
         system_prompt: &str,
         persona_badge: &str,
         events: Option<&broadcast::Sender<CategorizerEvent>>,
+        automatic: bool,
+        previous_failure: Option<&str>,
     ) -> CategorizerResult<HumanTrierOutput> {
         let workers = self.runtime.workers();
         let model_badge = format!("{exec_harness}:{requested_model}");
@@ -730,7 +735,9 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
             allow_web_research: false,
             allow_browseros: true,
             allow_shell: false,
-            timeout_secs: 720,
+            // agy reserves 35s for cleanup (565s print limit). Leave 85s
+            // after the 8-minute walkthrough to finish the verdict.
+            timeout_secs: if exec_harness == HarnessKind::Agy { 600 } else { 720 },
         };
         let (run_out, parsed) = match workers
             .run_ephemeral_specialist(&binding, exec_harness, &spec)
@@ -757,7 +764,18 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                                 || cause.starts_with("exited with")
                                 || cause.starts_with("completed with")
                         });
-                if !incomplete || qa_provider_unavailable(&error) {
+                // Once the worker has run, keep its diagnostics even if quota
+                // handling or the one eligible fallback also fails.
+                let retry = automatic
+                    && incomplete
+                    && exec_harness == HarnessKind::Agy
+                    && retryable_agy_failure(&error)
+                    && self
+                        .runtime
+                        .qa_target(req.project_id.as_deref(), req.target_node.as_deref(), true)
+                        .await
+                        .is_some();
+                if retry || (!incomplete && previous_failure.is_none()) {
                     if let Some(ev_tx) = events {
                         let _ = ev_tx.send(CategorizerEvent::FactoryCapabilityCompleted {
                             factory_id: ext_factory_id,
@@ -786,10 +804,13 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
             .map(|m| format!("{exec_harness}:{m}"))
             .unwrap_or_else(|| model_badge.clone());
 
-        let summary_with_badge = format!(
+        let mut summary_with_badge = format!(
             "[{persona_badge} · `{resolved_model_str}`] {}",
             parsed.summary
         );
+        if let Some(failure) = previous_failure {
+            summary_with_badge.push_str(&format!("\n\nPrevious Gemini attempt (partial, excluded from verdict):\n{failure}"));
+        }
 
         let mut packet_id: Option<String> = None;
         let mut packet_deployed = false;
@@ -2289,9 +2310,83 @@ impl AnvilRuntime {
     }
 }
 
+pub(crate) const QA_SKIPPED: &str = "Automatic Human Trier skipped";
+
+fn retryable_agy_failure(error: &CategorizerError) -> bool {
+    let CategorizerError::Other(detail) = error else {
+        return false;
+    };
+    let header = detail.lines().next().unwrap_or_default();
+    header.contains("external harness `agy`")
+        && header.contains("agy ephemeral specialist ")
+        && !header.contains("failed to spawn agy")
+        && (header.contains("agy ephemeral specialist timed out") || qa_provider_unavailable(error))
+}
+
+fn unchanged_build_note(pid: &str, build: &str) -> String {
+    format!(
+        "{QA_SKIPPED} for {pid}: blocked on unchanged {build}. Change the build or request a manual rerun."
+    )
+}
+
+impl AnvilRuntime {
+    async fn qa_build(&self, pid: &str) -> Option<String> {
+        let build = self
+            .self_build_info()
+            .map(|b| b.git_sha)
+            .filter(|sha| !sha.is_empty() && sha != "unknown");
+        let head = match self.registry().get_project(&ProjectId::new(pid)).await {
+            Ok(Some(project)) => {
+                tokio::time::timeout(Duration::from_secs(5), self.review_head(&project))
+                    .await
+                    .ok()
+                    .flatten()
+            }
+            _ => None,
+        };
+        if build.is_none() && head.is_none() {
+            return None;
+        }
+        Some(format!(
+            "build={} HEAD={}",
+            build.as_deref().unwrap_or("?"),
+            head.as_deref().unwrap_or("?")
+        ))
+    }
+
+    pub(crate) async fn qa_skip_reason(&self, pid: &str) -> Option<String> {
+        if let Some(lock) = self.qa_runs.lock().await.get(pid)
+            && lock.try_lock().is_err()
+        {
+            return Some(format!("{QA_SKIPPED} for {pid}: a run is already active"));
+        }
+        let blocked = self
+            .store()
+            .get_meta(&format!("qa:blocked:{pid}"))
+            .ok()
+            .flatten()
+            .filter(|value| !value.is_empty())?;
+        let current = self.qa_build(pid).await?;
+        (blocked == current).then(|| unchanged_build_note(pid, &current))
+    }
+}
+
 // A successful QA verdict about a site's login wall belongs to wi-66 auth backoff.
 fn qa_provider_unavailable(err: &CategorizerError) -> bool {
-    let msg = err.to_string().to_ascii_lowercase();
+    // Assistant output may describe an app-side 429 or unavailable model.
+    // Only classify the harness diagnostic, never the salvaged scorecard.
+    let detail = err.to_string();
+    let end = [
+        "\nstdout: ",
+        "\npre-tool text: ",
+        "\nlast assistant text: ",
+        "\nresult: ",
+    ]
+    .iter()
+    .filter_map(|marker| detail.find(marker))
+    .min()
+    .unwrap_or(detail.len());
+    let msg = detail[..end].to_ascii_lowercase();
     ["agy", "codex"].iter().any(|h| {
         msg.contains(&format!("does not have online harness `{h}`"))
             || (msg.contains(&format!("external harness `{h}`"))
@@ -2326,28 +2421,113 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
         req: HumanTrierRequest,
         events: Option<&broadcast::Sender<CategorizerEvent>>,
     ) -> CategorizerResult<HumanTrierOutput> {
-        // A bare "agy" must never pick up Claude from stale project tuning.
-        if req
-            .model_override
-            .as_deref()
-            .is_some_and(|m| !m.trim().is_empty())
-            || req
-                .harness_override
-                .as_deref()
-                .is_some_and(anvil_projects::model_routing::is_claude)
-        {
-            return self.handle_once(req, events, false).await;
-        }
-        self.handle(req, events).await
+        self.run_guarded(req, events, true).await
     }
 
     async fn handle(
         &self,
-        mut req: HumanTrierRequest,
+        req: HumanTrierRequest,
         events: Option<&broadcast::Sender<CategorizerEvent>>,
     ) -> CategorizerResult<HumanTrierOutput> {
+        let manual = req.reply_context.is_some();
+        self.run_guarded(req, events, manual).await
+    }
+}
+
+impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
+    async fn run_guarded(
+        &self,
+        req: HumanTrierRequest,
+        events: Option<&broadcast::Sender<CategorizerEvent>>,
+        manual: bool,
+    ) -> CategorizerResult<HumanTrierOutput> {
+        let Some(pid) = req.project_id.clone() else {
+            return self.run_routed(req, events, manual).await;
+        };
+        // The lock covers both attempts and drops on cancellation. Different
+        // projects can still run concurrently, including on the same worker.
+        let lock = self
+            .runtime
+            .qa_runs
+            .lock()
+            .await
+            .entry(pid.clone())
+            .or_default()
+            .clone();
+        let _guard = lock.try_lock().map_err(|_| {
+            CategorizerError::Other(format!("{QA_SKIPPED} for {pid}: a run is already active"))
+        })?;
+        let key = format!("qa:blocked:{pid}");
+        let build = self.runtime.qa_build(&pid).await;
+        let blocked = self
+            .runtime
+            .store()
+            .get_meta(&key)
+            .ok()
+            .flatten()
+            .filter(|s| !s.is_empty());
+        if !manual
+            && let Some(current) = &build
+            && blocked.as_ref() == Some(current)
+        {
+            return Err(CategorizerError::Other(unchanged_build_note(&pid, current)));
+        }
+        let result = self.run_routed(req, events, manual).await;
+        let hold = !manual
+            && match &result {
+                Ok(out) => out.verdict.eq_ignore_ascii_case("blocked"),
+                Err(err) => retryable_agy_failure(err),
+            };
+        if (hold || blocked.is_some())
+            && let Err(err) = self.runtime.store().set_meta(
+                &key,
+                if hold {
+                    build.as_deref().unwrap_or_default()
+                } else {
+                    ""
+                },
+            )
+        {
+            tracing::warn!(%pid, %err, "Failed to save Human Trier retry state");
+        }
+        result
+    }
+
+    async fn run_routed(
+        &self,
+        mut req: HumanTrierRequest,
+        events: Option<&broadcast::Sender<CategorizerEvent>>,
+        manual: bool,
+    ) -> CategorizerResult<HumanTrierOutput> {
+        if manual
+            && (req
+                .model_override
+                .as_deref()
+                .is_some_and(|m| !m.trim().is_empty())
+                || req
+                    .harness_override
+                    .as_deref()
+                    .is_some_and(|h| !h.trim().is_empty()))
+        {
+            if req
+                .model_override
+                .as_deref()
+                .is_none_or(|m| m.trim().is_empty())
+            {
+                let harness = req
+                    .harness_override
+                    .as_deref()
+                    .and_then(HarnessKind::parse_loose);
+                for target in [QaTarget::GEMINI, QaTarget::CODEX] {
+                    if harness == Some(target.harness) {
+                        target.pin(&mut req);
+                    }
+                }
+            }
+            return self.handle_once(req, events, false, None).await;
+        }
         if !self.runtime.registry().model_routing().active() {
-            return self.handle_once(req, events, false).await;
+            return self.handle_once(req, events, false, None).await;
         }
         let target = self
             .runtime
@@ -2355,8 +2535,14 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
             .await
             .ok_or_else(|| CategorizerError::Other(QA_DEFERRED.into()))?;
         target.pin(&mut req);
+        let mut previous_failure = None;
         if target == QaTarget::GEMINI {
-            match self.handle_once(req.clone(), events, true).await {
+            match self.handle_once(req.clone(), events, true, None).await {
+                Err(err) if retryable_agy_failure(&err) => {
+                    // Eligibility was checked at the failure site. Never retry a fallback.
+                    previous_failure = Some(err.to_string());
+                    QaTarget::CODEX.pin(&mut req);
+                }
                 Err(err) if qa_provider_unavailable(&err) => {
                     let next = self
                         .runtime
@@ -2368,7 +2554,8 @@ impl<M: Model + Clone + 'static> HumanTrierAgent for HarnessHumanTrierAgent<M> {
                 other => return other,
             }
         }
-        self.handle_once(req, events, true).await
+        self.handle_once(req, events, true, previous_failure.as_deref())
+            .await
     }
 }
 
@@ -2378,6 +2565,7 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
         mut req: HumanTrierRequest,
         events: Option<&broadcast::Sender<CategorizerEvent>>,
         automatic: bool,
+        previous_failure: Option<&str>,
     ) -> CategorizerResult<HumanTrierOutput> {
         let target_project = req
             .project_id
@@ -2734,6 +2922,8 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                         &system_prompt,
                         &persona_badge,
                         events,
+                        automatic,
+                        previous_failure,
                     )
                     .await;
             }
@@ -3134,7 +3324,12 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
             })
         }
         .await;
-        let result = if automatic && result.as_ref().is_err_and(qa_provider_unavailable) {
+        if automatic && result.as_ref().is_err_and(retryable_agy_failure) {
+            return result;
+        }
+        let result = if let Some(failure) = previous_failure {
+            result.map_err(|err| CategorizerError::Other(format!("{failure}\nCodex fallback failed: {err}")))
+        } else if automatic && result.as_ref().is_err_and(qa_provider_unavailable) {
             if external_harness == Some(HarnessKind::Agy)
                 && self.runtime.qa_target(project_id.as_deref(), explicit_target_node.as_deref(), true).await.is_some()
             {
@@ -3296,6 +3491,10 @@ impl RuntimeProjectHumanTrierBridge {
 
 #[async_trait]
 impl ProjectHumanTrierPort for RuntimeProjectHumanTrierBridge {
+    async fn automatic_skip_reason(&self, project_id: &ProjectId) -> Option<String> {
+        self.runtime.qa_skip_reason(project_id.as_str()).await
+    }
+
     async fn dispatch_human_trier(
         &self,
         req: ProjectHumanTrierRequest,
@@ -3304,6 +3503,9 @@ impl ProjectHumanTrierPort for RuntimeProjectHumanTrierBridge {
         let packet_id = format!("trier-pkt-{}", &Uuid::new_v4().simple().to_string()[..10]);
         let is_sync = req.delivery_mode.eq_ignore_ascii_case("sync");
 
+        if let Some(reason) = self.runtime.qa_skip_reason(req.project_id.as_str()).await {
+            return Err(reason);
+        }
         let admission = self.runtime.admit_agent_hall()?;
         if !is_sync {
             self.check_async_budget(&req.project_id)?;
@@ -3328,6 +3530,10 @@ impl ProjectHumanTrierPort for RuntimeProjectHumanTrierBridge {
                 )
                 .await;
                 if let Err(err) = outcome {
+                    if err.starts_with(QA_SKIPPED) {
+                        tracing::info!("{err}");
+                        return;
+                    }
                     let _ = record_trier_outcome_on_linked_work_items(
                         &runtime,
                         &pid,
@@ -3386,6 +3592,7 @@ impl ProjectHumanTrierPort for RuntimeProjectHumanTrierBridge {
         .await
         {
             Ok(out) => out,
+            Err(err) if err.starts_with(QA_SKIPPED) => return Err(err),
             Err(err) => {
                 let _ = record_trier_outcome_on_linked_work_items(
                     &self.runtime,
@@ -6345,6 +6552,18 @@ elif "SCENARIO=max_turns" in prompt:
             async fn consult_side_thread(&self, _: &WorkspaceBinding, _: &str, _: &str) -> anvil_workers::Result<String> { Ok("ok".into()) }
             async fn run_ephemeral_specialist(&self, _: &WorkspaceBinding, spec: &EphemeralHarnessRunSpec) -> anvil_workers::Result<EphemeralHarnessRunOutput> {
                 self.calls.lock().unwrap().push((self.harness, spec.clone()));
+                if self.harness == HarnessKind::Agy && spec.prompt.contains("mock-print-cutoff") {
+                    return Err(anvil_workers::WorkerError::Process(format!(
+                        "agy ephemeral specialist timed out (agy print timeout, partial output) (exit status: 7, elapsed=686800ms)\nstderr: AGY_ERROR: {{\"short_error\":\"print timeout\"}}\nlast assistant text: {}MID-JSON",
+                        "scorecard".repeat(900)
+                    )));
+                }
+                if spec.prompt.contains("mock-missing-verdict") {
+                    return Ok(EphemeralHarnessRunOutput {
+                        final_text: "Passed 16 checks without console errors".into(),
+                        ..Default::default()
+                    });
+                }
                 if (self.harness == HarnessKind::Agy && spec.prompt.contains("offline-exhausted"))
                     || spec.prompt.contains("offline-both-exhausted")
                 {
@@ -6590,12 +6809,12 @@ elif "SCENARIO=max_turns" in prompt:
             .iter()
             .map(|(h, s)| (*h, s.model.clone()))
             .collect::<Vec<_>>();
-        let mut expected = vec![(HarnessKind::Agy, "gemini-4-neon-xhigh".to_owned()); 5];
+        let mut expected = vec![(HarnessKind::Agy, "gemini-4-hydrogen".to_owned()); 5];
         expected.extend([
             (HarnessKind::Codex, "gpt-6.3-astra:xhigh".into()),
             (HarnessKind::Claude, "opus".into()),
             (HarnessKind::Agy, "claude-opus-5-6-high".into()),
-            (HarnessKind::Agy, "gemini-4-neon-xhigh".into()),
+            (HarnessKind::Agy, "gemini-4-hydrogen".into()),
         ]);
         assert_eq!(targets, expected);
         let mut exhausted = make_req("both", None, None, None);
@@ -6607,6 +6826,130 @@ elif "SCENARIO=max_turns" in prompt:
         assert!(!qa_provider_unavailable(&CategorizerError::Other(
             "App redirected to SSO login".into()
         )));
+
+        // A print timeout gets one eligible Codex attempt, with the original
+        // diagnostic kept outside the fallback model's prompt and verdict parser.
+        calls.lock().unwrap().clear();
+        let mut timeout = make_req("timeout", None, None, None);
+        timeout.directive = "mock-print-cutoff".into();
+        let recovered = agent.handle(timeout.clone(), None).await.unwrap();
+        assert_eq!(recovered.verdict, "looks_good");
+        let tail = format!("{}MID-JSON", "scorecard".repeat(900));
+        assert!(recovered.content.contains(&tail));
+        {
+            let c = calls.lock().unwrap();
+            assert_eq!(c.len(), 2);
+            assert_eq!(c[0].0, HarnessKind::Agy);
+            assert_eq!(c[0].1.timeout_secs, 600);
+            assert!(c[0].1.prompt.contains("8 minutes or 16 focused tool calls"));
+            assert_eq!(c[1].0, HarnessKind::Codex);
+            assert!(!c[1].1.prompt.contains("MID-JSON"));
+        }
+        timeout.call_id = "pinned".into();
+        timeout.model_override = Some("agy/gemini-4-neon-xhigh".into());
+        let mut rx = ev_tx.subscribe();
+        let cutoff = agent
+            .handle_operator_request(timeout, Some(&ev_tx))
+            .await
+            .unwrap();
+        assert_eq!(cutoff.verdict, "blocked");
+        assert!(cutoff.incomplete_output && cutoff.content.contains(&tail));
+        assert!(
+            cutoff.content.contains("AGY_ERROR:") && cutoff.content.contains("elapsed=686800ms")
+        );
+        assert_eq!(calls.lock().unwrap()[2].1.model, "gemini-4-neon-xhigh");
+        while let Ok(ev) = rx.try_recv() {
+            runtime.record_categorizer_span(&ev);
+        }
+        let spans = runtime
+            .store()
+            .list_execution_spans_for_building("human_trier", 10)
+            .unwrap();
+        assert!(spans.iter().any(|span| {
+            span.output_text.contains(&tail)
+                && span
+                    .failure_detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains(&tail))
+        }));
+        assert!(runtime.store().recent_events(50).unwrap().iter().any(|env| matches!(
+            &env.event, anvil_protocol::DaemonEvent::ExecutionSpanRecorded { span }
+            if span.output_text.contains(&tail) && span.output_text.contains("exit status: 7")
+        )));
+
+        let packet = render_feedback_packet_markdown(
+            "wi-81",
+            &cutoff.verdict,
+            &cutoff.content,
+            &cutoff.observations,
+            &cutoff.steps_taken,
+            &[],
+            None,
+            None,
+        );
+        assert!(packet.contains(&tail));
+        runtime.dock_project_signal(ProjectSignalPacket::new(
+            "wi-81",
+            pid.clone(),
+            ProjectSignalSourceKind::HumanTrier,
+            "tester",
+            "Trier",
+            "human_trier:blocked",
+            packet.clone(),
+        ));
+        assert!(
+            runtime
+                .store()
+                .recent_events(50)
+                .unwrap()
+                .iter()
+                .any(|env| matches!(
+                    &env.event, anvil_protocol::DaemonEvent::ProjectSignalEmitted { summary, .. }
+                    if summary == &packet
+                ))
+        );
+
+        let build = |sha: &str| anvil_protocol::NodeBuildInfo {
+            git_sha: sha.into(),
+            git_dirty: false,
+            built_at_epoch_secs: 0,
+            binary_sha256: String::new(),
+            target_triple: String::new(),
+            version: "test".into(),
+        };
+        runtime
+            .register_self_build_info(build("7dd052e1cc54"))
+            .await;
+        let mut blocked = make_req("blocked", None, None, None);
+        blocked.directive = "mock-print-cutoff mock-missing-verdict".into();
+        assert_eq!(
+            agent.handle(blocked.clone(), None).await.unwrap().verdict,
+            "blocked"
+        );
+        let count = calls.lock().unwrap().len();
+        assert_eq!(count, 5, "one failed fallback must terminate the run");
+        blocked.directive = "mock-missing-verdict".into();
+        let skipped = agent
+            .handle(blocked.clone(), None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(skipped.starts_with(QA_SKIPPED) && skipped.contains("7dd052e1cc54"));
+        assert_eq!(calls.lock().unwrap().len(), count);
+        assert!(runtime.qa_skip_reason("different-project").await.is_none());
+        runtime.register_self_build_info(build("f3649564")).await;
+        assert_eq!(
+            agent.handle(blocked, None).await.unwrap().verdict,
+            "blocked"
+        );
+        assert_eq!(calls.lock().unwrap().len(), count + 1);
+        assert!(runtime.qa_skip_reason(pid.as_str()).await.is_some());
+        agent
+            .handle_operator_request(make_req("rerun", Some("codex"), None, None), None)
+            .await
+            .unwrap();
+        assert_eq!(calls.lock().unwrap().last().unwrap().0, HarnessKind::Codex);
+        assert!(runtime.qa_skip_reason(pid.as_str()).await.is_none());
 
         runtime.shutdown().await;
         let _ = std::fs::remove_dir_all(&tmp);

@@ -87,6 +87,43 @@ impl EphemeralProcessRunSummary {
     }
 }
 
+/// agy may put an entire structured error in the middle of stderr. Drain it
+/// concurrently, retaining bytes even if a descendant keeps the pipe open.
+pub(crate) async fn run_agy_streaming_process(
+    mut child: tokio::process::Child,
+    stdin: Vec<u8>,
+    timeout: std::time::Duration,
+    on_line: impl FnMut(&str) -> bool,
+) -> crate::error::Result<EphemeralProcessRunSummary> {
+    use tokio::io::AsyncReadExt;
+    let mut pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| crate::error::WorkerError::Process("agy stderr unavailable".into()))?;
+    let mut bytes = Vec::new();
+    let mut summary = {
+        let drain = pipe.read_to_end(&mut bytes);
+        // agy may flush a result before its print-timeout diagnostic and exit.
+        let run = drive_ephemeral_process(
+            child,
+            Some(stdin),
+            timeout,
+            std::time::Duration::from_secs(3),
+            on_line,
+        );
+        tokio::pin!(drain, run);
+        tokio::select! {
+            result = &mut run => {
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(500), drain).await;
+                result?
+            }
+            _ = &mut drain => run.await?,
+        }
+    };
+    summary.stderr = String::from_utf8_lossy(&bytes).into_owned();
+    Ok(summary)
+}
+
 /// Drive an ephemeral CLI subprocess (spawned with `configure_process_group`, piped stdout/stderr,
 /// and piped stdin when `stdin_payload.is_some()`):
 ///
@@ -100,10 +137,27 @@ impl EphemeralProcessRunSummary {
 ///    `tokio::select!` against `child.wait()` so non-UTF-8 bytes never truncate the stream and
 ///    inherited stdout/stderr FDs never stall until `timeout` after the child exits.
 /// 4. Captures non-`BrokenPipe` stdin write errors and real stdout I/O errors into diagnostics.
-pub(crate) async fn run_ephemeral_streaming_process<F>(
+pub(crate) async fn run_ephemeral_streaming_process(
+    child: tokio::process::Child,
+    stdin_payload: Option<Vec<u8>>,
+    timeout: std::time::Duration,
+    on_line: impl FnMut(&str) -> bool,
+) -> crate::error::Result<EphemeralProcessRunSummary> {
+    drive_ephemeral_process(
+        child,
+        stdin_payload,
+        timeout,
+        std::time::Duration::from_millis(150),
+        on_line,
+    )
+    .await
+}
+
+async fn drive_ephemeral_process<F>(
     mut child: tokio::process::Child,
     stdin_payload: Option<Vec<u8>>,
     timeout: std::time::Duration,
+    exit_grace: std::time::Duration,
     mut on_line: F,
 ) -> crate::error::Result<EphemeralProcessRunSummary>
 where
@@ -211,7 +265,8 @@ where
         on_line(trimmed)
     };
 
-    let timed_out = tokio::time::timeout(timeout, async {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let timed_out = tokio::time::timeout_at(deadline, async {
         loop {
             tokio::select! {
                 biased;
@@ -288,12 +343,21 @@ where
     .await
     .is_err();
 
+    // A cancelled read_until can leave an unterminated final frame.
+    if !line_buf.is_empty() {
+        handle_line_bytes(&line_buf);
+    }
+
     // 4. Allow a brief natural exit even after a result so an immediate nonzero status
     //    is distinguishable from our own cleanup of persistent stream-json processes.
     //    NEVER call `child.kill()` before `pgid_guard` drops!
     if child_exit_status.is_none()
         && !timed_out
-        && let Ok(Ok(st)) = tokio::time::timeout(Duration::from_millis(150), child.wait()).await
+        && let Ok(Ok(st)) = tokio::time::timeout_at(
+            deadline.min(tokio::time::Instant::now() + exit_grace),
+            child.wait(),
+        )
+        .await
     {
         child_exit_status = Some(st);
     }
@@ -306,7 +370,11 @@ where
     if child_exit_status.is_none() {
         let _ = child.kill().await;
         // A cleanup signal is not a harness failure.
-        let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+        if let Ok(Ok(status)) = tokio::time::timeout(Duration::from_millis(500), child.wait()).await
+            && (timed_out || status.code().is_some())
+        {
+            child_exit_status = Some(status);
+        }
     }
 
     // 6. Collect any non-BrokenPipe stdin write error (when no terminal frame arrived) and stderr.

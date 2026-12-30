@@ -913,6 +913,14 @@ elif "MODE=snapshot" in prompt:
     print(json.dumps(dict(event="step_update", step_update=dict(step_type="agent_response", text_delta="final"))))
     print(json.dumps(dict(event="assistant", message=dict(content="final answer"))))
     print(json.dumps(dict(event="result", result=dict(status="SUCCESS", response="final"))))
+elif "MODE=timeout" in prompt:
+    if "partial" in prompt:
+        print(json.dumps(dict(event="assistant", text="scorecard" * 900 + "MID-JSON")))
+        print(json.dumps(dict(event="result", result=dict(status="SUCCESS", response="stale"))), flush=True)
+        time.sleep(0.25)
+        print("[agy] print timeout after 11m25s with turn in progress; returning partial output", file=sys.stderr)
+    print("AGY_ERROR: " + json.dumps(dict(short_error="print timeout", detail="z" * 45000 + "END")), file=sys.stderr)
+    sys.exit(0 if "partial" in prompt else 9)
 elif "MODE=exit_failure" in prompt:
     print(json.dumps(dict(event="result", result=dict(status="SUCCESS", response="apparent pass"))))
     sys.stderr.write("start\n" + "x" * 50000 + "stderr tail")
@@ -1068,6 +1076,30 @@ elif "MODE=result_error_quota" in prompt:
         .to_string();
     assert!(error.contains("exit status: 7") && error.contains("stderr tail"));
     assert!(error.contains("apparent pass"));
+    assert!(error.contains(&"x".repeat(50000)));
+    for (mode, code) in [("MODE=timeout partial", 0), ("MODE=timeout empty", 9)] {
+        let err = adapter
+            .run_ephemeral_specialist(&binding, &run(mode))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("timed out (agy print timeout"));
+        assert!(err.contains(&format!("exit status: {code}")));
+        assert!(err.contains("elapsed=") && !err.contains("empty final result"));
+        let json = err
+            .split_once("AGY_ERROR: ")
+            .unwrap()
+            .1
+            .lines()
+            .next()
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed["detail"], format!("{}END", "z".repeat(45000)));
+        if code == 0 {
+            assert!(err.contains("returning partial output"));
+            assert!(err.contains(&format!("{}MID-JSON", "scorecard".repeat(900))));
+        }
+    }
 
     // 3. H2: >128 KiB stdin + stalled child times out promptly at 2s (no pre-timeout stdin deadlock).
     let stall_start = std::time::Instant::now();

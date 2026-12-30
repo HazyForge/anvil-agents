@@ -7,7 +7,7 @@ use std::sync::{
 };
 
 pub const POLICY_ID: &str = "claude-ui-only-qa-model-policy";
-pub const QA_GEMINI: &str = "gemini-4-neon-xhigh";
+pub const QA_GEMINI: &str = "gemini-4-hydrogen";
 pub const QA_CODEX: &str = "gpt-6.3-astra:xhigh";
 
 /// Shared by live model resolvers and the project registry, including after a state swap.

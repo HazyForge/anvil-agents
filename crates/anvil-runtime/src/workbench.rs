@@ -873,6 +873,9 @@ impl AnvilRuntime {
                     span.model = model.clone();
                 }
                 span.status = "failed".to_string();
+                if lane == "human_trier" {
+                    span.output_text = error.clone();
+                }
                 span.failure_detail = Some(error.clone());
                 span.finished_at = Some(now);
                 span.duration_ms = now

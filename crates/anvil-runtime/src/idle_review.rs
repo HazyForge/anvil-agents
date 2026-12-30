@@ -205,7 +205,7 @@ pub(crate) fn trier_auth_wall(out: &HumanTrierOutput) -> bool {
 }
 
 impl AnvilRuntime {
-    async fn review_head(&self, project: &Project) -> Option<String> {
+    pub(crate) async fn review_head(&self, project: &Project) -> Option<String> {
         let binding = project.properties.git_repo.as_acquired();
         let head = if let Some(ws) = binding
             && !ws.worker_id.is_local()

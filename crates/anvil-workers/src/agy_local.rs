@@ -581,6 +581,7 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
             })?;
         turn_line.push('\n');
 
+        let started = std::time::Instant::now();
         let child = cmd.spawn().map_err(|e| {
             WorkerError::Process(format!(
                 "failed to spawn agy ephemeral specialist ({}): {e}",
@@ -600,17 +601,22 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
         let mut result_err: Option<String> = None;
         let mut saw_result_frame = false;
 
-        let summary = run_ephemeral_streaming_process(
+        let mut raw_output = String::new();
+        let mut prior_output = String::new();
+        let summary = crate::runtime::run_agy_streaming_process(
             child,
-            Some(turn_line.into_bytes()),
+            turn_line.into_bytes(),
             Duration::from_secs(timeout_secs),
             |trimmed| {
-                if !trimmed.starts_with('{') {
-                    return false;
-                }
                 let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                    raw_output.push_str(trimmed);
+                    raw_output.push('\n');
                     return false;
                 };
+                if val.get("event").is_none() {
+                    raw_output.push_str(trimmed);
+                    raw_output.push('\n');
+                }
                 if let Some((di, do_, dc)) = extract_agy_result_usage(&val) {
                     in_tok = in_tok.saturating_add(di);
                     out_tok = out_tok.saturating_add(do_);
@@ -703,6 +709,8 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
                                 Some("tool" | "tool_call" | "tool_result" | "command") => {
                                     if !streamed_text_buf.is_empty() {
                                         pre_tool_text = std::mem::take(&mut streamed_text_buf);
+                                        prior_output.push_str(&pre_tool_text);
+                                        prior_output.push('\n');
                                     }
                                 }
                                 _ => {} // Usage and reasoning updates are not tool boundaries.
@@ -742,17 +750,41 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
             } else {
                 answer
             };
-        if saw_result_frame && result_err.is_none() {
-            summary.check_result_exit("agy", Some(final_text))?;
+        let mut agy_error = false;
+        let mut print_timeout = false;
+        for line in summary
+            .stderr
+            .lines()
+            .chain(raw_output.lines())
+            .chain(result_err.as_deref())
+        {
+            let lower = line.to_ascii_lowercase();
+            print_timeout |= lower.contains("print timeout") || lower.contains("print_timeout");
+            if let Some((_, raw)) = line.split_once("AGY_ERROR:") {
+                agy_error = true;
+                // Keep the original envelope intact below, even for malformed
+                // JSON or a newer CLI that uses different field names.
+                let payload = serde_json::from_str::<Value>(raw.trim()).ok();
+                let cause = payload
+                    .as_ref()
+                    .and_then(|v| v["short_error"].as_str())
+                    .unwrap_or(raw)
+                    .to_ascii_lowercase();
+                print_timeout |= cause.contains("timeout") || cause.contains("timed out");
+            }
         }
-        let failure = if summary.timed_out {
-            format!("timed out after {timeout_secs}s before emitting a final result")
-        } else if let Some(err) = result_err {
-            format!("error: {err}")
+        let failure = if print_timeout {
+            "timed out (agy print timeout, partial output)"
+        } else if summary.timed_out {
+            "timed out (Anvil deadline, partial output)"
+        } else if summary.exit_status.is_some_and(|s| !s.success()) {
+            "exited with failure"
+        } else if agy_error || result_err.is_some() {
+            "incomplete (agy error)"
         } else if !saw_result_frame {
-            "incomplete".to_owned()
+            "incomplete (missing result frame)"
         } else if final_text.is_empty() {
-            "completed with empty final result".to_owned()
+            "completed with empty final result"
         } else {
             return Ok(crate::types::EphemeralHarnessRunOutput {
                 final_text: final_text.to_owned(),
@@ -762,28 +794,42 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
                 cached_input_tokens: cached_tok,
             });
         };
-        let mut detail = format!("agy ephemeral specialist {failure}");
-        let last_text = if streamed.is_empty() {
-            pre_tool_text.trim()
-        } else {
-            streamed
-        };
-        if !saw_result_frame {
-            detail.push_str(": ");
-            detail.push_str(&summary.failure_detail(Some(last_text), "a final result event"));
-        } else {
-            if !summary.stderr.trim().is_empty() {
-                detail.push_str(&format!("\nstderr: {}", summary.stderr.trim()));
-            }
-            if !final_text.is_empty() {
-                detail.push_str(&format!("\nlast assistant text: {final_text}"));
-            } else if !last_text.is_empty() {
-                detail.push_str(&format!("\nlast pre-tool text: {last_text}"));
+        let status = summary
+            .exit_status
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "exit status unavailable (cleanup)".into());
+        let mut detail = format!(
+            "agy ephemeral specialist {failure} ({status}, elapsed={}ms, print limit={inner_timeout_secs}s, deadline={timeout_secs}s)",
+            started.elapsed().as_millis()
+        );
+        for err in result_err
+            .iter()
+            .chain(&summary.stdin_write_err)
+            .chain(&summary.stdout_read_err)
+        {
+            detail.push_str(&format!("\n{err}"));
+        }
+        for (label, text) in [
+            ("stderr", summary.stderr.as_str()),
+            ("stdout", raw_output.as_str()),
+            ("pre-tool text", prior_output.as_str()),
+            ("last assistant text", streamed),
+            (
+                "result",
+                if streamed.starts_with(answer) {
+                    ""
+                } else {
+                    answer
+                },
+            ),
+        ] {
+            if !text.is_empty() {
+                detail.push_str(&format!("\n{label}: {text}"));
             }
         }
-        if !summary.timed_out {
+        if !summary.timed_out && !print_timeout {
             let signal = if summary.stderr.trim().is_empty() {
-                detail.lines().next().unwrap_or_default()
+                result_err.as_deref().unwrap_or_default()
             } else {
                 summary.stderr.as_str()
             };

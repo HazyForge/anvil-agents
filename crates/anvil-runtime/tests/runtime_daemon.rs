@@ -6261,7 +6261,7 @@ async fn verify_qa_wake(guarded: bool, gemini_exhausted: bool) {
     let (pool, harness, model) = if gemini_exhausted {
         ("openai-codex", "codex", "gpt-6.3-astra:xhigh")
     } else if guarded {
-        ("google-ai-ultra", "agy", "gemini-4-neon-xhigh")
+        ("google-ai-ultra", "agy", "gemini-4-hydrogen")
     } else {
         ("google-ai-ultra", "agy", "gemini-4-neon-high")
     };
