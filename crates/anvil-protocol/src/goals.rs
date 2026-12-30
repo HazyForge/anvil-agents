@@ -479,8 +479,8 @@ pub struct GoalDispatchDto {
     pub dispatched_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_at: Option<DateTime<Utc>>,
-    /// Includes the reported diagnostic for failed dispatches. Older ledgers
-    /// may contain only a preview or omit the note.
+    /// Full multiline settlement text for every outcome. Older ledgers may
+    /// contain only a preview or omit the note.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolution_note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

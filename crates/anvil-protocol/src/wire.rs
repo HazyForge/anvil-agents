@@ -1212,6 +1212,8 @@ pub enum ClientRequest {
     ListAllWorkItems {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", alias = "work_id")]
+        work_item_id: Option<String>,
     },
     /// Attach structured verification evidence to a work item (`ANV-23`).
     RecordWorkEvidence {

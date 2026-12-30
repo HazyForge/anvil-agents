@@ -7211,37 +7211,77 @@ impl AnvilRuntime {
         self.daemon_store.list_goal_dispatches(limit)
     }
 
-    /// Older ledgers stored only a 280-character preview, or no error at all.
-    /// Recover it from the exact linked attempt without rewriting historical rows.
+    /// Recover only verifiable legacy previews. Never rewrite replicated rows
+    /// or borrow a result from a later attempt on a reopened work item.
     pub(crate) async fn studio_goal_dispatches(&self) -> Vec<GoalDispatchDto> {
         let mut dispatches = self.list_goal_dispatches(50).unwrap_or_default();
-        for dispatch in dispatches.iter_mut().filter(|d| d.is_coding_failure()) {
-            let note = dispatch.resolution_note.as_deref().unwrap_or_default();
-            let missing = WorkItem::is_failure_placeholder(note);
-            if !missing && note.chars().count() != 280 {
+        let mut unresolved = Vec::new();
+        for dispatch in &mut dispatches {
+            if !matches!(
+                dispatch.status,
+                GoalDispatchStatus::Failed
+                    | GoalDispatchStatus::Skipped
+                    | GoalDispatchStatus::Completed
+            ) {
                 continue;
             }
-            let Some(id) = dispatch.work_item_id.as_deref() else {
+            let note = dispatch.resolution_note.as_deref().unwrap_or_default();
+            let missing = note.is_empty()
+                || (dispatch.status == GoalDispatchStatus::Failed
+                    && WorkItem::is_failure_placeholder(note));
+            let length = if missing { 0 } else { note.chars().count() };
+            if !missing && length != 280 && !(length == 4096 && note.ends_with('…')) {
                 continue;
+            }
+            let prefix = if missing {
+                ""
+            } else {
+                note.strip_suffix('…').unwrap_or(note)
             };
-            let Ok(Some(item)) = self
-                .registry()
-                .get_work_item(&ProjectId::new(&dispatch.project_id), &WorkItemId::new(id))
-                .await
-            else {
-                continue;
-            };
-            if item.status != anvil_projects::WorkItemStatus::Failed
-                || item.lifecycle_history.iter().any(|e| {
+            if dispatch.dispatch_mode == QuotaDispatchMode::PmReviewBrief
+                && let Some(id) = dispatch.work_item_id.as_deref()
+                && let Ok(Some(item)) = self
+                    .registry()
+                    .get_work_item(&ProjectId::new(&dispatch.project_id), &WorkItemId::new(id))
+                    .await
+                && item.status.is_terminal()
+                && Self::work_dispatch_status(&item) == dispatch.status
+                && !item.lifecycle_history.iter().any(|e| {
                     e.kind == "reopened" && dispatch.resolved_at.is_none_or(|at| e.timestamp > at)
                 })
-            {
-                continue;
-            }
-            if let Some(reason) = item.failure_reason()
-                && (missing || reason.trim().starts_with(note))
+                && let Some(reason) = item.outcome_summary()
+                && reason.trim_start().starts_with(prefix)
+                && reason.chars().count() > length
             {
                 dispatch.resolution_note = Some(reason.to_owned());
+                continue;
+            }
+            let prefix = prefix.to_owned();
+            unresolved.push((dispatch, prefix, length));
+        }
+        if !unresolved.is_empty() {
+            let ids: Vec<_> = unresolved.iter().map(|(d, _, _)| d.id.as_str()).collect();
+            let events = self
+                .daemon_store
+                .goal_dispatch_events(&ids)
+                .unwrap_or_default();
+            for (dispatch, prefix, length) in unresolved {
+                if let Some(full) = events
+                    .iter()
+                    .filter(|saved| {
+                        saved.id == dispatch.id
+                            && saved.project_id == dispatch.project_id
+                            && saved.status == dispatch.status
+                            && saved.resolved_at == dispatch.resolved_at
+                            && saved.dispatched_at == dispatch.dispatched_at
+                            && saved.created_at == dispatch.created_at
+                    })
+                    .filter_map(|saved| saved.resolution_note.as_ref())
+                    .filter(|text| text.trim_start().starts_with(&prefix) && text.chars().count() > length)
+                    .max_by_key(|text| text.len())
+                {
+                    dispatch.resolution_note = Some(full.clone());
+                }
             }
         }
         dispatches
@@ -9047,8 +9087,7 @@ impl AnvilRuntime {
     ) -> Result<GoalDispatchDto> {
         let now = Utc::now();
         let note = reason
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "Stopped by user before dispatch".to_string());
         let dispatch = self
             .daemon_store
@@ -9592,18 +9631,9 @@ impl AnvilRuntime {
         let now = Utc::now();
         dispatch.status = status;
         dispatch.resolved_at = Some(now);
-        // The dispatch feeds Studio's failure detail. Only the rolling progress
-        // log needs a preview; never replace a diagnostic with that preview.
-        let summary = if status == GoalDispatchStatus::Completed {
-            truncate_chars(reason.trim(), 280)
-        } else {
-            diagnostic_preview(reason)
-        };
-        dispatch.resolution_note = Some(if status == GoalDispatchStatus::Failed {
-            reason.to_owned()
-        } else {
-            summary.clone()
-        });
+        // Only the goal's rolling progress log is a preview. The dispatch,
+        // replicated event and Studio detail all carry the original text.
+        dispatch.resolution_note = Some(reason.to_owned());
         if !self
             .daemon_store
             .update_goal_dispatch_if_current(&dispatch, expected)?
@@ -9620,6 +9650,7 @@ impl AnvilRuntime {
             if status == GoalDispatchStatus::Completed {
                 goal.completed_count = goal.completed_count.saturating_add(1);
             }
+            let summary = diagnostic_preview(reason);
             goal.push_note(GoalProgressNoteDto {
                 id: format!("gn-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
                 timestamp: now,
@@ -9672,6 +9703,29 @@ impl AnvilRuntime {
             .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
             .any(|token| token == dispatch.id)
             || title.eq_ignore_ascii_case(&dispatch.title)
+    }
+
+    // A linked result can age out of the bounded project stack before a
+    // restart or reconciliation sweep. Only fall back to an exact work ID.
+    async fn terminal_dispatch_work(
+        &self,
+        dispatch: &GoalDispatchDto,
+        recent: &[WorkItem],
+    ) -> Option<WorkItem> {
+        let started = dispatch.dispatched_at.unwrap_or(dispatch.created_at);
+        if let Some(done) = recent.iter().find(|wi| {
+            wi.updated_at >= started
+                && Self::matches_dispatch(dispatch, wi.id.as_str(), &wi.title, &wi.prompt)
+        }) {
+            return Some(done.clone());
+        }
+        let id = dispatch.work_item_id.as_deref()?;
+        self.registry()
+            .get_work_item(&ProjectId::new(&dispatch.project_id), &WorkItemId::new(id))
+            .await
+            .ok()
+            .flatten()
+            .filter(|wi| wi.status.is_terminal() && wi.updated_at >= started)
     }
 
     async fn reconcile_goal_dispatch_from_work_event(&self, item: &WorkItem, summary: &str) {
@@ -9768,8 +9822,8 @@ impl AnvilRuntime {
             }
             .into(),
         );
-        let note = if auth_blocked {
-            format!("QA paused for 4h after an authentication wall. {summary}")
+        let note = if auth_blocked && summary.trim().is_empty() {
+            "QA paused for 4h after an authentication wall.".to_owned()
         } else if summary.trim().is_empty() {
             format!("{} {pm_outcome}", dispatch.dispatch_mode.as_str())
         } else {
@@ -10050,17 +10104,11 @@ impl AnvilRuntime {
         let summary_trimmed = out.summary.trim();
         let upper = summary_trimmed.to_ascii_uppercase();
         if upper.contains("DEFERRED_BY_PM:") || out.tool_calls_executed == 0 {
-            let note = summary_trimmed
-                .strip_prefix("DEFERRED_BY_PM:")
-                .or_else(|| summary_trimmed.strip_prefix("deferred_by_pm:"))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(if summary_trimmed.is_empty() {
-                    "Project Manager deferred review brief"
-                } else {
-                    summary_trimmed
-                })
-                .to_string();
+            let note = if summary_trimmed.is_empty() {
+                "Project Manager deferred review brief".to_owned()
+            } else {
+                out.summary.clone()
+            };
             dispatch.pm_outcome = Some("deferred_by_pm".to_string());
             let _ = self.mark_goal_dispatch_skipped(dispatch, note).await;
         } else {
@@ -10070,7 +10118,7 @@ impl AnvilRuntime {
                 dispatch_id,
                 true,
                 "accepted_specialist",
-                summary_trimmed,
+                &out.summary,
             )
             .await;
         }
@@ -10153,17 +10201,12 @@ impl AnvilRuntime {
         let pid = ProjectId::new(dispatch.project_id.clone());
         let snap = self.registry().project_snapshot(&pid).await.ok().flatten();
 
-        let match_item =
-            |wi: &WorkItem| Self::matches_dispatch(dispatch, wi.id.as_str(), &wi.title, &wi.prompt);
-
         let mut terminal: Option<(GoalDispatchStatus, Option<String>, String)> = None;
 
         if let Some(ref snap) = snap {
-            if let Some(done) = snap
-                .stack
-                .recent_terminal
-                .iter()
-                .find(|wi| match_item(wi) && wi.updated_at >= started_at)
+            if let Some(done) = self
+                .terminal_dispatch_work(dispatch, &snap.stack.recent_terminal)
+                .await
             {
                 let is_ok = done.status == anvil_projects::WorkItemStatus::Completed;
                 let summary = done.outcome_summary().map(str::to_owned).unwrap_or_else(|| {
@@ -10174,7 +10217,7 @@ impl AnvilRuntime {
                     }
                 });
                 terminal = Some((
-                    Self::work_dispatch_status(done),
+                    Self::work_dispatch_status(&done),
                     Some(done.id.to_string()),
                     summary,
                 ));
@@ -14909,11 +14952,9 @@ impl AnvilRuntime {
             };
 
             if let Some(ref snap) = snap {
-                if let Some(done) = snap
-                    .stack
-                    .recent_terminal
-                    .iter()
-                    .find(|wi| match_item(wi) && wi.updated_at >= started_at)
+                if let Some(done) = self
+                    .terminal_dispatch_work(&dispatch, &snap.stack.recent_terminal)
+                    .await
                 {
                     dispatch.work_item_id = Some(done.id.to_string());
                     let note = done
@@ -14924,7 +14965,7 @@ impl AnvilRuntime {
                         .settle_goal_dispatch(
                             dispatch,
                             GoalDispatchStatus::Dispatched,
-                            Self::work_dispatch_status(done),
+                            Self::work_dispatch_status(&done),
                             &note,
                         )
                         .is_ok()
@@ -20945,8 +20986,18 @@ impl AnvilRuntime {
                     WireError::new(WireErrorCode::Internal, err.to_string()),
                 ),
             },
-            ClientRequest::ListAllWorkItems { project_id } => {
-                match Box::pin(self.list_all_work_items_json(project_id.as_deref())).await {
+            ClientRequest::ListAllWorkItems {
+                project_id,
+                work_item_id,
+            } => {
+                match Box::pin(
+                    self.list_work_items_filtered_json(
+                        project_id.as_deref(),
+                        work_item_id.as_deref(),
+                    ),
+                )
+                .await
+                {
                     Ok(val) => DaemonWireFrame::ok(req_id, ClientResponsePayload::Json(val)),
                     Err(err) => DaemonWireFrame::err(
                         req_id,
@@ -26615,6 +26666,8 @@ impl AnvilRuntime {
                         || (building_id == "agent_hall" && s.building_id.starts_with("agent_hall:"))
                         || (building_id == "human_trier"
                             && s.building_id == "agent_hall:human-trier")
+                        || (building_id == "agent_hall:human-trier"
+                            && s.building_id == "human_trier")
                 })
                 .max_by_key(|s| (s.building_id == building_id, s.started_at))
                 .cloned()
@@ -32596,6 +32649,55 @@ mod builder_error_tests {
         rt.registry().cancel(&pid, None, "test").await.unwrap();
         let staged = review_brief(&rt, &goal).await.unwrap();
         assert!(staged.rationale.contains("21600s fallback"));
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn direct_qa_notes_survive_settlement_and_legacy_event_recovery() {
+        let dir = std::env::temp_dir().join(format!("anvil-qa-notes-{}", uuid::Uuid::new_v4()));
+        let rt = review_fixture(&dir).await;
+        for (label, success, expected) in [
+            ("qa_auth_blocked", false, GoalDispatchStatus::Skipped),
+            ("qa_blocked", false, GoalDispatchStatus::Skipped),
+            ("qa_delivered_to_pm", true, GoalDispatchStatus::Completed),
+            ("agent_error", false, GoalDispatchStatus::Failed),
+        ] {
+            let id = format!("gd-{label}");
+            let dispatch: GoalDispatchDto = serde_json::from_value(json!({
+                "id": id, "goal_id": "g", "project_id": "demo", "goal_title": "Review",
+                "title": "QA", "prompt": "Verify", "provider": "test", "required_harness": "agy",
+                "dispatch_mode": "qa_pass", "rationale": "test", "status": "dispatched",
+                "created_at": Utc::now(), "dispatched_at": Utc::now(),
+            }))
+            .unwrap();
+            rt.store().upsert_goal_dispatch(&dispatch).unwrap();
+            let report = format!("  {label}\n{}\n  final note\n", "🦀".repeat(5000));
+            assert!(rt.record_goal_dispatch_from_agent_wake(&id, success, label, &report));
+            let mut saved = rt.store().get_goal_dispatch(&id).unwrap().unwrap();
+            assert_eq!(saved.status, expected);
+            assert_eq!(saved.resolution_note.as_ref(), Some(&report));
+            let preview = truncate_chars(report.trim(), 280);
+            saved.resolution_note = Some(preview.clone());
+            rt.store().upsert_goal_dispatch(&saved).unwrap();
+            let restored = rt
+                .studio_goal_dispatches()
+                .await
+                .into_iter()
+                .find(|d| d.id == id)
+                .unwrap();
+            assert_eq!(restored.resolution_note.as_ref(), Some(&report));
+            // Same ID, different attempt. Do not reconstruct from the earlier receipt.
+            saved.resolved_at = Some(Utc::now() + chrono::Duration::hours(1));
+            rt.store().upsert_goal_dispatch(&saved).unwrap();
+            let other = rt
+                .studio_goal_dispatches()
+                .await
+                .into_iter()
+                .find(|d| d.id == id)
+                .unwrap();
+            assert_eq!(other.resolution_note, Some(preview));
+        }
         rt.shutdown().await;
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -2302,8 +2302,19 @@ impl DaemonClient {
         &self,
         project_id: Option<String>,
     ) -> Result<serde_json::Value, String> {
+        self.list_work_items_filtered(project_id, None).await
+    }
+
+    pub async fn list_work_items_filtered(
+        &self,
+        project_id: Option<String>,
+        work_item_id: Option<String>,
+    ) -> Result<serde_json::Value, String> {
         self.call_json(
-            ClientRequest::ListAllWorkItems { project_id },
+            ClientRequest::ListAllWorkItems {
+                project_id,
+                work_item_id,
+            },
             "list_all_work_items",
             false,
         )

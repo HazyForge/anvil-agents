@@ -42,6 +42,8 @@ const REVIEW_HISTORY_SQL: &str = r#"SELECT dispatch_json FROM goal_dispatches
 /// Directory polling needs counters, never full prompts or tool transcripts.
 #[derive(serde::Deserialize)]
 pub(crate) struct DirectorySpan {
+    span_id: String,
+    project_id: Option<String>,
     pub building_id: String,
     pub status: String,
     pub started_at: DateTime<Utc>,
@@ -51,6 +53,44 @@ pub(crate) struct DirectorySpan {
     pub output_tokens: u64,
     #[serde(default)]
     pub cached_input_tokens: u64,
+}
+
+// The built-in Trier has two views of the same calls. Older runs have only
+// a control-plane receipt. Prefer that receipt over a matching Hall mirror,
+// keeping standalone profile calls and never merging by title or timestamp.
+fn trier_window<T>(
+    mut rows: Vec<T>,
+    limit: usize,
+    fields: impl Fn(&T) -> (&str, &str, Option<&str>, DateTime<Utc>),
+) -> Vec<T> {
+    let responders: std::collections::HashSet<_> = rows
+        .iter()
+        .filter_map(|row| {
+            let (building, id, _, _) = fields(row);
+            (building == "human_trier").then(|| id.to_owned())
+        })
+        .collect();
+    rows.retain(|row| {
+        let ("agent_hall:human-trier", id, Some(project), _) = fields(row) else {
+            return true;
+        };
+        let Some((call, suffix)) = id
+            .strip_prefix(&format!("specialist-{project}-human-trier-"))
+            .and_then(|s| s.rsplit_once('-'))
+        else {
+            return true;
+        };
+        suffix.len() != 6
+            || !suffix.bytes().all(|b| b.is_ascii_hexdigit())
+            || !responders.contains(&format!("resp-{call}"))
+    });
+    rows.sort_by(|a, b| {
+        let (_, a_id, _, a_time) = fields(a);
+        let (_, b_id, _, b_time) = fields(b);
+        (b_time, b_id).cmp(&(a_time, a_id))
+    });
+    rows.truncate(limit);
+    rows
 }
 
 /// Lightweight raw row from `daemon_events` for fast filtered diagnostic inspection.
@@ -5379,6 +5419,43 @@ impl DaemonStore {
         })
     }
 
+    /// Fetch retained receipts in one pass, independent of the event page size.
+    /// LIKE is only a prefilter. The caller checks the complete attempt identity.
+    pub(crate) fn goal_dispatch_events(&self, ids: &[&str]) -> Result<Vec<GoalDispatchDto>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_conn(|conn| {
+            let predicates = (1..=ids.len())
+                .map(|n| format!("envelope_json LIKE ?{n}"))
+                .collect::<Vec<_>>()
+                .join(" OR ");
+            let values: Vec<_> = ids
+                .iter()
+                .map(|id| DbValue::Text(format!(r#"%"{id}"%"#)))
+                .collect();
+            let sql = format!(
+                "SELECT envelope_json FROM daemon_events WHERE event_kind = 'goal_dispatch_updated'
+                 AND ({predicates})"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(params_from_iter(values.iter()), |r| r.get::<_, String>(0))
+                .map_err(sqlite_err)?;
+            let mut receipts = Vec::new();
+            for row in rows {
+                if let Ok(DaemonEventEnvelope {
+                    event: DaemonEvent::GoalDispatchUpdated { dispatch },
+                    ..
+                }) = serde_json::from_str(&row.map_err(sqlite_err)?)
+                {
+                    receipts.push(dispatch);
+                }
+            }
+            Ok(receipts)
+        })
+    }
+
     pub fn get_goal_dispatch(&self, dispatch_id: &str) -> Result<Option<GoalDispatchDto>> {
         self.with_conn(|conn| {
             let raw: Option<String> = conn
@@ -6615,13 +6692,32 @@ impl DaemonStore {
                 .query_map(params![limit as i64], |r| r.get::<_, String>(0))
                 .map_err(sqlite_err)?;
             let mut spans = Vec::new();
+            let mut trier = Vec::new();
             for row in rows {
                 if let Ok(mut span) =
                     serde_json::from_str::<DirectorySpan>(&row.map_err(sqlite_err)?)
                 {
                     span.cached_input_tokens = span.cached_input_tokens.min(span.input_tokens);
-                    spans.push(span);
+                    if matches!(
+                        span.building_id.as_str(),
+                        "human_trier" | "agent_hall:human-trier"
+                    ) {
+                        trier.push(span);
+                    } else {
+                        spans.push(span);
+                    }
                 }
+            }
+            for mut span in trier_window(trier, limit, |s| {
+                (
+                    &s.building_id,
+                    &s.span_id,
+                    s.project_id.as_deref(),
+                    s.started_at,
+                )
+            }) {
+                span.building_id = "human_trier".into();
+                spans.push(span);
             }
             Ok(spans)
         })
@@ -6632,7 +6728,23 @@ impl DaemonStore {
         building_id: &str,
         limit: usize,
     ) -> Result<Vec<ExecutionSpanDto>> {
-        let cap = limit.clamp(1, 200) as i64;
+        let limit = limit.clamp(1, 200);
+        if matches!(building_id, "human_trier" | "agent_hall:human-trier") {
+            let mut rows = self.building_spans("human_trier", limit as i64)?;
+            rows.extend(self.building_spans("agent_hall:human-trier", limit as i64)?);
+            return Ok(trier_window(rows, limit, |s| {
+                (
+                    &s.building_id,
+                    &s.span_id,
+                    s.project_id.as_deref(),
+                    s.started_at,
+                )
+            }));
+        }
+        self.building_spans(building_id, limit as i64)
+    }
+
+    fn building_spans(&self, building_id: &str, cap: i64) -> Result<Vec<ExecutionSpanDto>> {
         self.with_conn(|conn| {
             let mut stmt = conn
                 .prepare(

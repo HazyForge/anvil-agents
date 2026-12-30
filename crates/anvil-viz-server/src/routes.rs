@@ -4034,15 +4034,23 @@ async fn resolve_pending_reply_api(
     }
 }
 
+#[derive(Deserialize)]
+struct WorkItemsQuery {
+    #[serde(alias = "project")]
+    project_id: Option<String>,
+    #[serde(alias = "work_id")]
+    work_item_id: Option<String>,
+}
+
 async fn list_all_work_items_api(
     State(bridge): State<LiveBridge>,
-    Query(q): Query<OptionalProjectQuery>,
+    Query(q): Query<WorkItemsQuery>,
 ) -> impl IntoResponse {
     let cli = match require_daemon(&bridge) {
         Ok(c) => c,
         Err(resp) => return resp,
     };
-    match cli.list_all_work_items(q.project_id).await {
+    match cli.list_work_items_filtered(q.project_id, q.work_item_id).await {
         Ok(val) => (StatusCode::OK, Json(json!({ "ok": true, "items": val["items"] }))),
         Err(err) => daemon_err_resp(err),
     }

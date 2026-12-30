@@ -510,7 +510,11 @@ pub async fn build_agent_directory(runtime: &AnvilRuntime) -> AgentDirectoryDto 
             } else {
                 "custom"
             };
-            let stats = stats_by_building.get(&entity_id);
+            let stats = stats_by_building.get(if entity_id == "agent_hall:human-trier" {
+                "human_trier"
+            } else {
+                &entity_id
+            });
             let prompt_id = format!("agent_profile:{}", prof.id);
             let has_ov = active_overrides.contains_key(&prompt_id);
             let pinned = active_overrides
@@ -1949,6 +1953,13 @@ mod tests {
             .pop()
             .unwrap();
         span.building_id = "human_trier".into();
+        span.span_id = "resp-qa".into();
+        rt.store().upsert_execution_span(&span).unwrap();
+        for id in ["human_trier", "agent_hall:human-trier"] {
+            let debug = rt.inspect_building_execution(id, 25).await.unwrap();
+            assert_eq!(debug.recent_spans.len(), 1, "paired calls must count once");
+            assert_eq!(debug.recent_spans[0].span_id, "resp-qa");
+        }
         for n in 0..26 {
             span.span_id = format!("qa-{n}");
             span.started_at = Utc::now() - chrono::Duration::days(9) + chrono::Duration::seconds(n);
@@ -1956,7 +1967,7 @@ mod tests {
             rt.store().upsert_execution_span(&span).unwrap();
         }
         let dir = build_agent_directory(&rt).await;
-        for (id, runs, errors) in [("human_trier", 25, 5), ("agent_hall:human-trier", 1, 1)] {
+        for (id, runs, errors) in [("human_trier", 25, 5), ("agent_hall:human-trier", 25, 5)] {
             let row = dir.entities.iter().find(|e| e.entity_id == id).unwrap();
             let debug = rt.inspect_building_execution(id, 25).await.unwrap();
             assert_ne!(row.live_status, "running");

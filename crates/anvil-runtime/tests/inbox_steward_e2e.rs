@@ -298,6 +298,7 @@ async fn check_failure_reason_round_trip(database_url: Option<String>) {
     let ClientResponsePayload::Json(list) = rpc_ok(
         &rt,
         ClientRequest::ListAllWorkItems {
+            work_item_id: None,
             project_id: Some(pid.to_string()),
         },
     )

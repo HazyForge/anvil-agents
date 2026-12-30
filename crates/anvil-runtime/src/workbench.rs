@@ -5733,42 +5733,38 @@ impl AnvilRuntime {
             .await
             .map_err(|e| RuntimeError::Storage(e.to_string()))?
             .ok_or_else(|| RuntimeError::NotFound(format!("project '{project_id}' not found")))?;
-        let all_items = self
-            .registry()
-            .list_work_items(&pid)
+        let registry = self.registry();
+        let item = registry
+            .get_work_item(&pid, &wid)
             .await
-            .map_err(|e| RuntimeError::Storage(e.to_string()))?;
-        let item = all_items
-            .iter()
-            .find(|w| w.id == wid)
-            .cloned()
+            .map_err(|e| RuntimeError::Storage(e.to_string()))?
             .ok_or_else(|| {
                 RuntimeError::NotFound(format!(
                     "work item '{work_item_id}' not found in project '{project_id}'"
                 ))
             })?;
 
-        let dependencies = item
-            .depends_on
-            .iter()
-            .map(|dep_id| {
-                if let Some(dep) = all_items.iter().find(|w| &w.id == dep_id) {
-                    WorkDependencyStatusDto {
-                        work_item_id: dep.id.to_string(),
-                        title: dep.title.clone(),
-                        status: dep.status.as_str().to_string(),
-                        satisfied: dep.status == WorkItemStatus::Completed,
-                    }
-                } else {
-                    WorkDependencyStatusDto {
-                        work_item_id: dep_id.to_string(),
-                        title: "(unknown work item)".to_string(),
-                        status: "missing".to_string(),
-                        satisfied: false,
-                    }
-                }
-            })
-            .collect();
+        let mut dependencies = Vec::with_capacity(item.depends_on.len());
+        for dep_id in &item.depends_on {
+            let dep = registry
+                .get_work_item(&pid, dep_id)
+                .await
+                .map_err(|e| RuntimeError::Storage(e.to_string()))?;
+            dependencies.push(match dep {
+                Some(dep) => WorkDependencyStatusDto {
+                    work_item_id: dep.id.to_string(),
+                    title: dep.title,
+                    status: dep.status.as_str().to_string(),
+                    satisfied: dep.status == WorkItemStatus::Completed,
+                },
+                None => WorkDependencyStatusDto {
+                    work_item_id: dep_id.to_string(),
+                    title: "(unknown work item)".to_string(),
+                    status: "missing".to_string(),
+                    satisfied: false,
+                },
+            });
+        }
 
         // Resolve original source messages from daemon event log (works at any log scale!)
         let mut source_messages = Vec::new();
@@ -5918,6 +5914,14 @@ impl AnvilRuntime {
         &self,
         project_id: Option<&str>,
     ) -> Result<serde_json::Value> {
+        self.list_work_items_filtered_json(project_id, None).await
+    }
+
+    pub(crate) async fn list_work_items_filtered_json(
+        &self,
+        project_id: Option<&str>,
+        work_item_id: Option<&str>,
+    ) -> Result<serde_json::Value> {
         let projects = match project_id {
             Some(pid) => self
                 .registry()
@@ -5934,11 +5938,15 @@ impl AnvilRuntime {
         };
         let mut rows = Vec::new();
         for p in projects {
-            let items = self
-                .registry()
-                .list_work_items(&p.id)
-                .await
-                .unwrap_or_default();
+            let items = if let Some(id) = work_item_id {
+                self.registry()
+                    .get_work_item(&p.id, &WorkItemId::new(id))
+                    .await
+                    .map(|item| item.into_iter().collect())
+            } else {
+                self.registry().list_work_items(&p.id).await
+            }
+            .map_err(|e| RuntimeError::Storage(e.to_string()))?;
             for wi in items {
                 rows.push(json!({
                     "project_id": p.id.as_str(),
