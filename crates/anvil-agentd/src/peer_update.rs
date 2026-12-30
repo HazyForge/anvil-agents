@@ -1956,8 +1956,8 @@ impl PeerUpdateManager {
             attempts: 0,
             argv: std::env::args().collect(),
         };
-        if let Err(e) = write_pending_verify(&pending_file, &pending_state) {
-            self.fail_update(&format!("write pending-verify marker: {e}"));
+        if let Err(e) = commit_update_marker(&pending_file, &pending_state) {
+            self.fail_update(&e);
             return;
         }
 
@@ -2866,6 +2866,13 @@ fn save_policy(data_dir: &Path, policy: &ClusterUpdatePolicy) -> Result<(), Stri
         .map_err(|e| format!("atomic write policy {}: {e}", path.display()))
 }
 
+fn commit_update_marker(path: &Path, state: &PendingVerifyState) -> Result<(), String> {
+    write_pending_verify(path, state).map_err(|e| {
+        let rollback = restore_backup_atomically(&state.backup_bin, &state.target_bin);
+        format!("write pending-verify marker: {e}; binary rollback: {rollback:?}")
+    })
+}
+
 fn write_pending_verify(path: &Path, state: &PendingVerifyState) -> Result<(), String> {
     let bytes =
         serde_json::to_vec_pretty(state).map_err(|e| format!("serialize pending-verify: {e}"))?;
@@ -3162,6 +3169,13 @@ mod tests {
             },
         )
         .unwrap();
+
+        let marker: PendingVerifyState =
+            serde_json::from_slice(&std::fs::read(&pending_file).unwrap()).unwrap();
+        assert!(commit_update_marker(&updates_dir, &marker).is_err());
+        assert_eq!(std::fs::read(&tramp_bin).unwrap(), b"prev-v1-binary");
+        std::fs::write(&tramp_bin, b"new-v2-binary").unwrap();
+        std::fs::write(&backup_bin, b"prev-v1-binary").unwrap();
 
         // Boot #1 from read-only base binary -> MUST hand off to trampoline WITHOUT incrementing attempts!
         match evaluate_startup_update_guard(&dir, Some(&ro_base)) {

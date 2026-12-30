@@ -3884,7 +3884,7 @@ mod tests {
                 .unwrap();
             match change {
                 "term" => {
-                    rt.leadership().begin_election(rt.head_cursor());
+                    rt.leadership().begin_election(rt.head_cursor()).unwrap();
                 }
                 "epoch" => {
                     rt.store()

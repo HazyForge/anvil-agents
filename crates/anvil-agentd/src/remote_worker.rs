@@ -19,7 +19,7 @@ use anvil_workers::{
 };
 use async_trait::async_trait;
 use axum::extract::ws::{Message as AxumWsMessage, WebSocket as AxumWebSocket};
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{RwLock, broadcast};
@@ -183,7 +183,11 @@ impl PeerWorkerRpcResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "stream", rename_all = "snake_case")]
 pub enum PeerWorkerEventFrame {
-    Canonical { event: CanonicalThreadEvent },
+    Canonical {
+        event: CanonicalThreadEvent,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        terminal_id: Option<uuid::Uuid>,
+    },
     Raw { event: RawHarnessEmit },
 }
 
@@ -574,7 +578,17 @@ async fn clear_local_thread_busy(
 /// builder harnesses over `GET /v1/peer/worker/ws`.
 pub async fn serve_peer_worker_events_ws(runtime: AnvilRuntime, mut socket: AxumWebSocket) {
     let self_wid = WorkerId::new(runtime.identity().node_id.as_str());
-    let mut canonical_rx = runtime.workers().subscribe_local();
+    let (mut canonical_rx, terminals) = runtime.workers().subscribe_local_with_terminals().await;
+    for (terminal_id, event) in terminals {
+        let Ok(txt) =
+            serde_json::to_string(&PeerWorkerEventFrame::Canonical { event, terminal_id })
+        else {
+            return;
+        };
+        if socket.send(AxumWsMessage::Text(txt.into())).await.is_err() {
+            return;
+        }
+    }
     let mut raw_rx = runtime.workers().subscribe_local_raw();
 
     // ANV-30 / ANV-33: On WS connect/reconnect, immediately replay active live turn and provider
@@ -595,7 +609,10 @@ pub async fn serve_peer_worker_events_ws(runtime: AnvilRuntime, mut socket: Axum
                 thread_id: snap.thread_id,
             }
         };
-        let frame = PeerWorkerEventFrame::Canonical { event: catchup_ev };
+        let frame = PeerWorkerEventFrame::Canonical {
+            event: catchup_ev,
+            terminal_id: None,
+        };
         if let Ok(txt) = serde_json::to_string(&frame) {
             if socket.send(AxumWsMessage::Text(txt.into())).await.is_err() {
                 return;
@@ -607,7 +624,7 @@ pub async fn serve_peer_worker_events_ws(runtime: AnvilRuntime, mut socket: Axum
         tokio::select! {
             res = canonical_rx.recv() => {
                 match res {
-                    Ok(mut ev) => {
+                    Ok((terminal_id,mut ev)) => {
                         match &mut ev {
                             CanonicalThreadEvent::ThreadStarted { worker_id, .. }
                             | CanonicalThreadEvent::TokenUsageReported { worker_id, .. }
@@ -616,13 +633,13 @@ pub async fn serve_peer_worker_events_ws(runtime: AnvilRuntime, mut socket: Axum
                             }
                             _ => {}
                         }
-                        let frame = PeerWorkerEventFrame::Canonical { event: ev };
+                        let frame = PeerWorkerEventFrame::Canonical { event: ev,terminal_id };
                         let Ok(txt) = serde_json::to_string(&frame) else { continue };
                         if socket.send(AxumWsMessage::Text(txt.into())).await.is_err() {
                             break;
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_)) => break,
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
@@ -658,6 +675,7 @@ pub async fn serve_peer_worker_events_ws(runtime: AnvilRuntime, mut socket: Axum
 /// Shared reconnecting WebSocket event relay for one remote peer host (avoids N duplicate streams
 /// when registering multiple harnesses like `pi`, `codex`, `claude`, `agy` for the same peer).
 pub struct PeerWorkerEventRelay {
+    pub peer_addr: String,
     pub events_tx: broadcast::Sender<CanonicalThreadEvent>,
     pub raw_events_tx: broadcast::Sender<RawHarnessEmit>,
     _task: JoinHandle<()>,
@@ -674,7 +692,10 @@ impl PeerWorkerEventRelay {
         let ev_tx = events_tx.clone();
         let raw_tx = raw_events_tx.clone();
 
+        let address = peer_addr.clone();
         let task = tokio::spawn(async move {
+            let mut settled = std::collections::HashSet::new();
+            let mut recent = std::collections::VecDeque::new();
             let ws_base = peer_addr
                 .trim_end_matches('/')
                 .replacen("https://", "wss://", 1)
@@ -696,15 +717,48 @@ impl PeerWorkerEventRelay {
                     req.headers_mut().insert(CLUSTER_TOKEN_HEADER, val);
                 }
 
-                match tokio_tungstenite::connect_async(req).await {
-                    Ok((ws_stream, _)) => {
+                match tokio::time::timeout(
+                    Duration::from_secs(5),
+                    tokio_tungstenite::connect_async(req),
+                )
+                .await
+                {
+                    Ok(Ok((ws_stream, _))) => {
                         debug!(peer = %peer_id, url = %ws_url, "connected remote worker event stream");
-                        let (_, mut read) = ws_stream.split();
-                        while let Some(msg) = read.next().await {
+                        let (mut write, mut read) = ws_stream.split();
+                        let mut ping = tokio::time::interval(Duration::from_secs(5));
+                        let mut last_read = tokio::time::Instant::now();
+                        loop {
+                            let msg = tokio::select! {
+                                _=ping.tick()=>{
+                                    if last_read.elapsed()>=Duration::from_secs(15) {break;}
+                                    let frame=tokio_tungstenite::tungstenite::Message::Ping(Default::default());
+                                    if !matches!(tokio::time::timeout(Duration::from_secs(3),write.send(frame)).await,Ok(Ok(()))) { break; }
+                                    continue;
+                                }
+                                frame=read.next()=>match frame {Some(msg)=>msg,None=>break},
+                            };
+                            last_read = tokio::time::Instant::now();
                             match msg {
                                 Ok(tokio_tungstenite::tungstenite::Message::Text(txt)) => {
                                     match serde_json::from_str::<PeerWorkerEventFrame>(&txt) {
-                                        Ok(PeerWorkerEventFrame::Canonical { event }) => {
+                                        Ok(PeerWorkerEventFrame::Canonical {
+                                            event,
+                                            terminal_id,
+                                        }) => {
+                                            // A thread can finish a whole new turn during an outage. Only
+                                            // suppress an exact replay of the previous terminal receipt.
+                                            if let Some(id) = terminal_id {
+                                                if !settled.insert(id) {
+                                                    continue;
+                                                }
+                                                recent.push_back(id);
+                                                if recent.len() > 4096
+                                                    && let Some(old) = recent.pop_front()
+                                                {
+                                                    settled.remove(&old);
+                                                }
+                                            }
                                             let _ = ev_tx.send(event);
                                         }
                                         Ok(PeerWorkerEventFrame::Raw { event }) => {
@@ -721,7 +775,8 @@ impl PeerWorkerEventRelay {
                             }
                         }
                     }
-                    Err(err) => {
+                    Err(_) => debug!(peer=%peer_id,"worker websocket connect timeout"),
+                    Ok(Err(err)) => {
                         debug!(peer = %peer_id, url = %ws_url, "remote worker ws connect failed (will retry): {err}");
                     }
                 }
@@ -732,6 +787,7 @@ impl PeerWorkerEventRelay {
         Arc::new(Self {
             events_tx,
             raw_events_tx,
+            peer_addr: address,
             _task: task,
         })
     }
@@ -1639,4 +1695,26 @@ mod tests {
             "aborting/dropping an in-flight RunEphemeralSpecialist HTTP request MUST tear down remote subprocess group & setsid grandchild {gpid}"
         );
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn wi90_half_open_worker_stream_is_replaced() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = format!("http://{}", listener.local_addr().unwrap());
+    let relay = PeerWorkerEventRelay::spawn(WorkerId::new("half-open"), addr, None);
+    let (socket, _) = listener.accept().await.unwrap();
+    let mut server = tokio_tungstenite::accept_async(socket).await.unwrap();
+    let ping = tokio::time::timeout(Duration::from_secs(6), server.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(ping.is_ping());
+    // Leave both the buffered pong and all subsequent pings untouched.
+    let _retry = tokio::time::timeout(Duration::from_secs(24), listener.accept())
+        .await
+        .expect("relay did not reconnect after read deadline")
+        .unwrap();
+    relay.abort();
 }

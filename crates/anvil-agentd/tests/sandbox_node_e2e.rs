@@ -286,6 +286,31 @@ async fn sandbox_node_attaches_non_voting_skips_replication_and_jails_ops_and_fs
     assert_eq!(body.get("ok").and_then(|v| v.as_bool()), Some(true));
 
     sandbox.shutdown().await;
+    leader.runtime.remove_peer("node-sandbox").await.unwrap();
+    assert!(
+        !leader
+            .runtime
+            .persisted_peer_endpoints()
+            .contains_key("node-sandbox")
+    );
+    assert!(
+        !leader
+            .runtime
+            .workers()
+            .has_adapter(
+                &anvil_projects::WorkerId::new("node-sandbox"),
+                anvil_projects::HarnessKind::Master
+            )
+            .await
+    );
+    assert!(
+        !leader
+            .runtime
+            .leadership()
+            .peers_snapshot()
+            .iter()
+            .any(|p| p.node_id.as_str() == "node-sandbox")
+    );
     leader.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
 }

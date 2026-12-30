@@ -193,6 +193,9 @@ pub struct PeerConnectResult {
 /// attached to [`AnvilRuntime`] so the `SystemOps` gate can probe, discover, and join peers live.
 #[async_trait]
 pub trait PeerOpsPort: Send + Sync {
+    async fn adopt_leader_snapshot(&self) -> std::result::Result<(), String> {
+        Err("snapshot adoption unavailable".into())
+    }
     async fn probe_peer(&self, target: &str) -> PeerProbeReport;
     async fn discover_and_probe_mesh(&self) -> Vec<MeshDiscoveryProbe>;
     async fn connect_peer(&self, addr: &str) -> PeerConnectResult;

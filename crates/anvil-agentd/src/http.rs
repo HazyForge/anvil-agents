@@ -3180,6 +3180,7 @@ async fn peer_heartbeat(
     let my_cursor = state.mesh.runtime().head_cursor();
     let my_epoch = state.mesh.runtime().state_epoch();
     let my_mesh = Some(state.mesh.runtime().mesh().provider_kind());
+    let previous = state.mesh.runtime().leadership().peers_snapshot();
     let (resp, role_changed) = state
         .mesh
         .runtime()
@@ -3192,20 +3193,51 @@ async fn peer_heartbeat(
     if resp.accepted && leader_state_epoch != my_epoch {
         state.mesh.invalidate_snapshot_sync();
     }
-    let effective_leader_addr = state
-        .mesh
-        .resolve_effective_peer_addr(&leader_id, &leader_addr)
-        .await;
-    state
-        .mesh
-        .ensure_remote_peer_workers_registered(
-            &leader_id,
-            &leader_label,
-            &effective_leader_addr,
-            &leader_harnesses,
-            Some(&leader_platform),
-        )
-        .await;
+    if resp.accepted {
+        let current = state.mesh.runtime().leadership().peers_snapshot();
+        let previous_leader_addr = previous
+            .iter()
+            .find(|p| p.node_id.as_str() == leader_id)
+            .map(|p| p.advertise_addr.clone());
+        for peer in previous {
+            if !current.iter().any(|p| p.node_id == peer.node_id) {
+                if let Err(e) = state
+                    .mesh
+                    .forget_remote(peer.node_id.as_str(), &peer.advertise_addr)
+                    .await
+                {
+                    tracing::warn!(%e,"failed to forget removed peer");
+                }
+            }
+        }
+        // Never block the heartbeat response on network discovery. The relay reconnects
+        // independently, and the replication loop probes fallback addresses when necessary.
+        let effective_leader_addr = if previous_leader_addr
+            .as_deref()
+            .is_some_and(|a| a != leader_addr)
+        {
+            state
+                .mesh
+                .remember_reachable_peer_addr(&leader_id, &leader_addr)
+                .await;
+            leader_addr
+        } else {
+            state
+                .mesh
+                .resolve_reachable_peer_addr(Some(&leader_id), &leader_addr)
+                .await
+        };
+        state
+            .mesh
+            .ensure_remote_peer_workers_registered(
+                &leader_id,
+                &leader_label,
+                &effective_leader_addr,
+                &leader_harnesses,
+                Some(&leader_platform),
+            )
+            .await;
+    }
     if role_changed {
         // H2: Same-node dual-leader / stale-takeover term bumps keep this node as continuous
         // Leader; skip destructive takeover reconciliation while still emitting `LeadershipChanged`.

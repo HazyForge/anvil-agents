@@ -590,7 +590,10 @@ async fn snapshot_replication_leader_failover_and_host_offline_handling() {
 
     // Simulate Node A going offline -> Node B runs availability failover election with 0 reachable peers!
     rt_b.leadership().mark_node_offline(&NodeId::new("node-a"));
-    let vote_req = rt_b.leadership().begin_election(rt_b.head_cursor());
+    let vote_req = rt_b
+        .leadership()
+        .begin_election(rt_b.head_cursor())
+        .unwrap();
     assert_eq!(vote_req.term, 2);
     let won = rt_b.leadership().complete_election(2, 1, 0, 2);
     assert_eq!(won, Some(2));
@@ -3970,7 +3973,7 @@ async fn anv07_quorum_lease_fences_partitioned_leader_and_requires_explicit_reco
     let rt = AnvilRuntime::start(cfg).await.expect("start 3-node quorum runtime");
 
     // Promote node-a to Leader with valid 3-node quorum (3/3 votes -> writable!).
-    let vote_req = rt.leadership().begin_election(EventCursor::ZERO);
+    let vote_req = rt.leadership().begin_election(EventCursor::ZERO).unwrap();
     let elected = rt.leadership().complete_election_with_lease(
         vote_req.term,
         3,
@@ -4044,7 +4047,7 @@ async fn anv07_quorum_lease_fences_partitioned_leader_and_requires_explicit_reco
         leader_seq: 18,
         reason: "Divergent log term detected after 3-node partition healed".into(),
         recovery_snapshot_id: None,
-    });
+    }).unwrap();
     assert_eq!(
         rt.leadership().cluster_health(),
         ClusterHealthState::Reconciling
@@ -6406,7 +6409,8 @@ async fn flag_partition_divergence_never_freezes_leader_and_deduplicates_followe
             5,
             "stale follower check".into(),
         )
-        .await;
+        .await
+        .unwrap();
     assert!(
         leader.leadership().pending_reconciliation().is_none(),
         "stale divergence flag must never freeze an active Leader"
@@ -6458,6 +6462,7 @@ async fn flag_partition_divergence_never_freezes_leader_and_deduplicates_followe
             "diverged at 42".into()
         ),
     );
+    let (s1, s2, s3) = (s1.unwrap(), s2.unwrap(), s3.unwrap());
     assert!(follower.leadership().pending_reconciliation().is_some());
     assert_eq!(s1.local_seq, 42);
     assert_eq!(s2.local_seq, 42);
@@ -6485,7 +6490,8 @@ async fn flag_partition_divergence_never_freezes_leader_and_deduplicates_followe
             40,
             "diverged at 42 again".into(),
         )
-        .await;
+        .await
+        .unwrap();
     assert_eq!(
         s4.recovery_snapshot_id.as_deref(),
         Some(first_backup_id.as_str()),

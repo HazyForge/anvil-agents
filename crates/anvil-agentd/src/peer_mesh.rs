@@ -250,7 +250,7 @@ impl PeerMeshManager {
         let adv = advertised_addr.trim().trim_end_matches('/');
         if !clean_id.is_empty()
             && let Some(cached) = self.reachable_peer_addrs.lock().await.get(clean_id).cloned()
-            && !cached.is_empty()
+            && cached == adv && !cached.is_empty()
         {
             return cached;
         }
@@ -408,6 +408,22 @@ impl PeerMeshManager {
         }))
     }
 
+    pub async fn forget_remote(&self, id: &str, addr: &str) -> Result<(), String> {
+        let mut relays = self.remote_worker_relays.lock().await;
+        if let Some(relay) = relays.remove(id) {
+            relay.abort();
+        }
+        self.runtime
+            .workers()
+            .unregister_remote_host(&WorkerId::new(id))
+            .await;
+        self.reachable_peer_addrs.lock().await.remove(id);
+        self.clear_missed_heartbeats(addr).await;
+        self.runtime
+            .forget_peer_endpoint(id, addr)
+            .map_err(|e| e.to_string())
+    }
+
     /// Abort and clear all active remote peer worker WebSocket event relays on daemon shutdown.
     pub async fn shutdown_remote_relays(&self) {
         let relays: Vec<Arc<PeerWorkerEventRelay>> = self
@@ -464,14 +480,6 @@ impl PeerMeshManager {
         {
             return handled;
         }
-        let is_reconcile = matches!(
-            frame.request,
-            ClientRequest::ReconcileCluster {
-                strategy: anvil_protocol::ReconciliationStrategy::BackupAndAdoptLeader
-                    | anvil_protocol::ReconciliationStrategy::AdoptLeader,
-            }
-        );
-
         // Non-voting workers (`--worker-only` / `--sandbox`, which do not replicate control-plane
         // SQLite DBs) and reconciling Followers (whose local DB is frozen due to divergence) must
         // transparently forward cluster-state reads to the authoritative Leader rather than serving
@@ -516,23 +524,6 @@ impl PeerMeshManager {
             .await;
         self.enrich_leader_response(&mut resp);
 
-        if is_reconcile && matches!(&resp, DaemonWireFrame::Response { ok: true, .. }) {
-            // Only Followers should adopt a remote Leader's snapshot; if this node IS the current
-            // Leader (e.g. clearing a stale reconciliation banner), never replicate from ourselves.
-            let is_self_leader = self.runtime.leadership().is_leader()
-                || self.runtime.leadership().leader_id().as_ref()
-                    == Some(&self.runtime.identity().node_id);
-            if !is_self_leader {
-                // Operator explicitly approved adopting the authoritative leader state; force full snapshot replace (AA-006/AA-007).
-                self.force_full_snapshot_replace.store(true, Ordering::SeqCst);
-                self.snapshot_synced.store(false, Ordering::SeqCst);
-                if let Some(leader_addr) = self.runtime.leadership().leader_addr() {
-                    let _ = self.replicate_once_from_leader(&leader_addr).await;
-                }
-            }
-            return resp;
-        }
-
         if let DaemonWireFrame::Response {
             ok: false,
             error:
@@ -555,7 +546,9 @@ impl PeerMeshManager {
                         && !self.runtime.leadership().is_non_voting()
                         && self.runtime.leadership().pending_reconciliation().is_none()
                     {
-                        let _ = self.replicate_once_from_leader(leader_addr).await;
+                        if let Err(err) = self.replicate_once_from_leader(leader_addr).await {
+                            warn!(%err,"post-forward catch-up failed");
+                        }
                     }
                     return forwarded;
                 }
@@ -755,7 +748,7 @@ impl PeerMeshManager {
             Err(primary_err) => {
                 // Only fall back to alternate peer addresses on connect/DNS failures — never
                 // re-send a request that already reached the leader and timed out mid-execution.
-                if !primary_err.is_timeout()
+                if primary_err.is_connect()
                     && let Some(fallback_base) = self
                         .discover_fallback_peer_addr(leader_id.as_deref(), &primary_base)
                         .await
@@ -918,7 +911,9 @@ impl PeerMeshManager {
                         continue;
                     }
                     if let Some(leader_addr) = mgr.runtime.leadership().leader_addr() {
-                        let _ = mgr.replicate_once_from_leader(&leader_addr).await;
+                        if let Err(err) = mgr.replicate_once_from_leader(&leader_addr).await {
+                            warn!(%err,"replication failed; retrying next tick");
+                        }
                     }
                 }
             }));
@@ -1229,13 +1224,22 @@ impl PeerMeshManager {
             harnesses.push(HarnessKind::Master);
         }
 
+        let mut relays = self.remote_worker_relays.lock().await;
+        if relays
+            .get(peer_node_id)
+            .is_some_and(|relay| relay.peer_addr != peer_addr)
+        {
+            if let Some(old) = relays.remove(peer_node_id) {
+                old.abort();
+            }
+            workers.unregister_remote_host(&wid).await;
+        }
         let mut registered_any = false;
         for kind in harnesses {
             if workers.has_adapter(&wid, kind).await {
                 continue;
             }
             let relay_if_primary = {
-                let mut relays = self.remote_worker_relays.lock().await;
                 if relays.contains_key(peer_node_id) {
                     None
                 } else {
@@ -1308,17 +1312,29 @@ impl PeerMeshManager {
         // If we previously followed a leader that stopped heartbeating, mark that node offline now.
         if let Some(prev_leader) = self.runtime.leadership().leader_id()
             && prev_leader != self.runtime.identity().node_id
-            && let Some(offline) = self.runtime.leadership().mark_node_offline(&prev_leader)
         {
+            self.runtime
+                .workers()
+                .set_worker_host_online(&WorkerId::new(prev_leader.as_str()), false)
+                .await;
+            if let Some(offline) = self.runtime.leadership().mark_node_offline(&prev_leader) {
             let _ = self
                 .runtime
                 .emit_event(DaemonEvent::PeerStatusChanged { peer: offline });
+            }
         }
 
         let vote_req = self
             .runtime
             .leadership()
             .begin_election(self.runtime.head_cursor());
+        let vote_req = match vote_req {
+            Ok(req) => req,
+            Err(err) => {
+                warn!(%err,"failed to persist election");
+                return;
+            }
+        };
         let election_term = vote_req.term;
         debug!(
             node = %self.runtime.identity().node_id,
@@ -1489,13 +1505,21 @@ impl PeerMeshManager {
     }
 
     pub async fn replicate_once_from_leader(&self, leader_addr: &str) -> Result<usize, String> {
+        self.replicate_inner(leader_addr, false).await
+    }
+
+    async fn replicate_inner(&self, leader_addr: &str, adopt: bool) -> Result<usize, String> {
         // C3: Serialize all snapshot and incremental replication runs so concurrent callers
         // (periodic loop, ReconcileCluster, post-forward catch-up) cannot interleave out of order
         // or race on `force_full_snapshot_replace`.
         let _rep_guard = self.replication_lock.lock().await;
-        // ANV-07: Never replicate from a remote leader if we are currently Leader ourselves, and
-        // do NOT silently overwrite diverged local state while explicit reconciliation is pending.
-        if self.runtime.leadership().is_leader()
+        if adopt {
+            if self.runtime.leadership().is_leader()
+                || self.runtime.leadership().leader_addr().as_deref() != Some(leader_addr)
+            {
+                return Err("leadership changed during reconciliation".into());
+            }
+        } else if self.runtime.leadership().is_leader()
             || self.runtime.leadership().pending_reconciliation().is_some()
         {
             return Ok(0);
@@ -1510,7 +1534,7 @@ impl PeerMeshManager {
             .await;
         let head = self.runtime.head_cursor();
         let local_epoch = self.runtime.state_epoch();
-        let force_replace = self.force_full_snapshot_replace.load(Ordering::SeqCst);
+        let force_replace = adopt || self.force_full_snapshot_replace.load(Ordering::SeqCst);
 
         // AA-007: Even on restart (`!snapshot_synced`) when local log is non-empty (`head.seq > 0`)
         // and no explicit reconciliation was forced, check term divergence first so diverged
@@ -1519,18 +1543,33 @@ impl PeerMeshManager {
         // events (e.g. `LeadershipChanged`, `ClusterQuorumChanged`, `WorkspaceHostStatusChanged`),
         // cleanly force-adopt the new Leader's authoritative snapshot instead of false-freezing!
         if !self.snapshot_synced.load(Ordering::SeqCst) && head.seq > 0 && !force_replace {
-            let probe_url = format!(
-                "{base}/v1/peer/events?after_seq={}&after_seq_term={}&limit=1&state_epoch={}",
-                head.seq, head.term, local_epoch
-            );
-            let mut req = self.http.get(&probe_url).timeout(Duration::from_secs(5));
-            if let Some(tok) = &self.cluster_token {
-                req = req.header(CLUSTER_TOKEN_HEADER, tok);
+            let probe = |url: String| async move {
+                let mut req = self.http.get(format!("{url}/v1/peer/events?after_seq={}&after_seq_term={}&limit=1&state_epoch={}",head.seq,head.term,local_epoch)).timeout(Duration::from_secs(5));
+                if let Some(tok) = &self.cluster_token {
+                    req = req.header(CLUSTER_TOKEN_HEADER, tok);
+                }
+                req.send()
+                    .await?
+                    .error_for_status()?
+                    .json::<PeerEventsResponse>()
+                    .await
+            };
+            let batch = match probe(base.clone()).await {
+                Ok(batch) => batch,
+                Err(e) => {
+                    base = self
+                        .discover_fallback_peer_addr(leader_id.as_deref(), &base)
+                        .await
+                        .ok_or_else(|| format!("divergence probe: {e}"))?;
+                    probe(base.clone())
+                        .await
+                        .map_err(|e| format!("fallback divergence probe: {e}"))?
+                }
+            };
+            if batch.term < self.runtime.leadership().current_term() || batch.term < head.term {
+                return Err("stale divergence probe".into());
             }
-            if let Ok(resp) = req.send().await
-                && resp.status().is_success()
-                && let Ok(batch) = resp.json::<PeerEventsResponse>().await
-                && batch.state_epoch == local_epoch
+            if batch.state_epoch == local_epoch
                 && batch.term >= self.runtime.leadership().current_term()
                 && batch.term >= head.term
                 && (batch.term_diverged || head.seq > batch.head_cursor.seq)
@@ -1569,14 +1608,15 @@ impl PeerMeshManager {
                             batch.head_cursor.seq,
                             reason,
                         )
-                        .await;
+                        .await
+                        .map_err(|e| e.to_string())?;
                     return Ok(0);
                 }
             }
         }
 
         // First join or empty local log: pull a full portable snapshot to hydrate projects, KB, messages, and events.
-        if !self.snapshot_synced.load(Ordering::SeqCst) || head.seq == 0 {
+        if adopt || !self.snapshot_synced.load(Ordering::SeqCst) || head.seq == 0 {
             let fetch_snap = |target_base: &str| {
                 let snap_url = format!("{target_base}/v1/peer/snapshot");
                 let mut req = self
@@ -1631,19 +1671,23 @@ impl PeerMeshManager {
                     // or applying snapshot so an in-flight pull can never overwrite a newly elected
                     // Leader's commits.
                     if self.runtime.leadership().is_leader()
+                        || leader_id
+                            .as_deref()
+                            .is_some_and(|id| snap.origin_node.as_str() != id)
                         || snap.term < self.runtime.leadership().current_term()
                     {
-                        return Ok(0);
+                        return Err("leadership changed before snapshot adoption".into());
                     }
                     let do_force = self
                         .force_full_snapshot_replace
-                        .swap(false, Ordering::SeqCst);
+                        .swap(false, Ordering::SeqCst)
+                        || adopt;
                     if let Err(err) = self
                         .runtime
                         .apply_snapshot_with_options(snap, do_force)
                         .await
                     {
-                        if do_force && !self.runtime.leadership().is_leader() {
+                        if do_force && !adopt && !self.runtime.leadership().is_leader() {
                             self.force_full_snapshot_replace
                                 .store(true, Ordering::SeqCst);
                         }
@@ -1653,7 +1697,7 @@ impl PeerMeshManager {
                     return Ok(count);
                 }
                 Ok(r) => {
-                    warn!(status = %r.status(), "leader snapshot pull failed");
+                    return Err(format!("leader snapshot pull failed: {}", r.status()));
                 }
                 Err(err) => return Err(err.to_string()),
             }
@@ -1747,7 +1791,8 @@ impl PeerMeshManager {
                         batch.head_cursor.seq,
                         reason,
                     )
-                    .await;
+                    .await
+                    .map_err(|e| e.to_string())?;
                 return Ok(total_applied);
             }
 
@@ -1888,6 +1933,15 @@ impl PeerMeshManager {
 
 #[async_trait]
 impl PeerOpsPort for PeerMeshManager {
+    async fn adopt_leader_snapshot(&self) -> Result<(), String> {
+        let addr = self
+            .runtime
+            .leadership()
+            .leader_addr()
+            .ok_or("no leader address")?;
+        self.replicate_inner(&addr, true).await.map(|_| ())
+    }
+
     async fn probe_peer(&self, target: &str) -> PeerProbeReport {
         let cluster = self.runtime.cluster_status().await;
         let matched = cluster.peers.iter().find(|p| {
@@ -2268,14 +2322,8 @@ impl PeerOpsPort for PeerMeshManager {
             .remove_peer(addr_or_node)
             .ok_or_else(|| format!("peer '{addr_or_node}' not found in cluster configuration"))?;
         if let Some(peer) = matched {
-            self.reachable_peer_addrs
-                .lock()
-                .await
-                .remove(peer.node_id.as_str());
-            self.runtime
-                .workers()
-                .set_worker_host_online(&WorkerId::new(peer.node_id.as_str()), false)
-                .await;
+            self.forget_remote(peer.node_id.as_str(), &peer.advertise_addr)
+                .await?;
             let mut offline_peer = peer.clone();
             offline_peer.online = false;
             let _ = self
@@ -3000,9 +3048,8 @@ impl PeerMeshManager {
     }
 }
 
-#[async_trait]
-impl WorkspaceReplicationPort for PeerMeshManager {
-    async fn replicate_workspace_with_options(
+impl PeerMeshManager {
+    async fn transfer_workspace(
         &self,
         project_id: &ProjectId,
         source_worker: &WorkerId,
@@ -3010,6 +3057,7 @@ impl WorkspaceReplicationPort for PeerMeshManager {
         target_worker: &WorkerId,
         target_path: Option<&str>,
         options: WorkspaceReplicationOptions,
+        track_conflict: bool,
     ) -> anvil_workers::Result<WorkspaceReplicationReport> {
         let workers = self.runtime.workers();
         let source_is_local = workers.is_local_worker(source_worker).await;
@@ -3268,7 +3316,9 @@ impl WorkspaceReplicationPort for PeerMeshManager {
             if c.target_label.is_empty() {
                 c.target_label = dst_label.clone();
             }
-            self.runtime.record_workspace_sync_conflict(c.clone());
+            if track_conflict {
+                self.runtime.record_workspace_sync_conflict(c.clone());
+            }
         }
 
         Ok(WorkspaceReplicationReport {
@@ -3291,6 +3341,31 @@ impl WorkspaceReplicationPort for PeerMeshManager {
             backup_ref: applied.backup_ref,
             conflict: applied.conflict,
         })
+    }
+
+}
+
+#[async_trait]
+impl WorkspaceReplicationPort for PeerMeshManager {
+    async fn replicate_workspace_with_options(
+        &self,
+        project_id: &ProjectId,
+        source_worker: &WorkerId,
+        source_path: &str,
+        target_worker: &WorkerId,
+        target_path: Option<&str>,
+        options: WorkspaceReplicationOptions,
+    ) -> anvil_workers::Result<WorkspaceReplicationReport> {
+        self.transfer_workspace(
+            project_id,
+            source_worker,
+            source_path,
+            target_worker,
+            target_path,
+            options,
+            true,
+        )
+        .await
     }
 
     async fn sync_path_between_nodes(
@@ -3340,12 +3415,10 @@ impl WorkspaceReplicationPort for PeerMeshManager {
                     path: Some(src_trimmed.to_string()),
                 },
             )
-            .await
-            .ok()
+            .await?
         } else {
             inspect_local_repo_state(src_trimmed)
                 .await
-                .ok()
                 .map(|s| PeerRepoStateResponse {
                     resolved_path: s.resolved_path,
                     exists: s.exists,
@@ -3361,27 +3434,22 @@ impl WorkspaceReplicationPort for PeerMeshManager {
                     has_staged_changes: s.has_staged_changes,
                     integrity_issues: s.integrity_issues,
                     detected_toolchains: s.detected_toolchains,
-                })
+                })?
         };
 
-        if let Some(ref st) = src_git_state
-            && st.exists
-            && st.is_git_repo
+        if src_git_state.exists && src_git_state.is_git_repo
             && canonical_src != canonical_dst
         {
-            let synthetic_pid = ProjectId::new(
-                std::path::Path::new(dst_trimmed)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("synced-repo"),
-            );
+            let synthetic_pid = ProjectId::new(format!("path-sync-{}",uuid::Uuid::new_v4()));
             let rep = self
-                .replicate_workspace(
+                .transfer_workspace(
                     &synthetic_pid,
                     &canonical_src,
                     src_trimmed,
                     &canonical_dst,
                     Some(dst_trimmed),
+                    WorkspaceReplicationOptions::default(),
+                    false,
                 )
                 .await?;
             if let Some(conflict) = rep.conflict {
@@ -3565,4 +3633,64 @@ fn random_election_jitter_ms(max_jitter_ms: u64) -> u64 {
         bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
     ]);
     raw % max_jitter_ms.max(1)
+}
+
+#[cfg(test)]
+mod wi90_tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn wi90_forward_response_reset_does_not_probe_or_replay() {
+        let primary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fallback = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("http://{}", primary.local_addr().unwrap());
+        let rt = AnvilRuntime::start(anvil_runtime::AnvilRuntimeConfig {
+            static_peers: vec![format!("http://{}", fallback.local_addr().unwrap())],
+            enable_live_llm: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let d = Duration::from_secs(1);
+        let manager = PeerMeshManager::new(
+            rt.clone(),
+            PeerUpdateManager::new(rt.clone(), None, None, None, true),
+            None,
+            d,
+            d,
+            d,
+            d,
+        );
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = primary.accept().await.unwrap();
+            let mut buf = [0; 4096];
+            let n = socket.read(&mut buf).await.unwrap();
+            assert!(String::from_utf8_lossy(&buf[..n]).contains("/v1/peer/forward"));
+            // The server received the mutation. Drop the connection without a response.
+        });
+        let request = ClientRequestFrame {
+            request_id: "r".into(),
+            idempotency_key: None,
+            request: ClientRequest::EnqueueWork {
+                project_id: "p".into(),
+                title: "title".into(),
+                prompt: "prompt".into(),
+                priority: 1,
+            },
+        };
+        assert!(
+            manager
+                .forward_to_leader(&addr, request, &[], None)
+                .await
+                .is_err()
+        );
+        server.await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), fallback.accept())
+                .await
+                .is_err()
+        );
+        rt.shutdown().await;
+    }
 }

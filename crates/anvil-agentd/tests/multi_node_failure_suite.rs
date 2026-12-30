@@ -657,6 +657,15 @@ async fn aa017_01_leader_shutdown_during_active_execution() {
     ubuntu.shutdown().await;
     wait_leader(&arch, 6).await;
 
+    assert!(
+        arch.runtime
+            .workers()
+            .list_worker_hosts()
+            .await
+            .iter()
+            .any(|w| w.worker_id.as_str() == "ubuntu-wsl" && !w.online),
+        "former leader must be offline in placement registry"
+    );
     // Live worker on Arch was still running -> takeover reconciliation preserves live owner without duplicate execution!
     let leases = arch.runtime.registry().list_leases(&fault_pid, 10).await.unwrap();
     assert_eq!(leases.len(), 1, "active live lease on surviving node must not be duplicated");

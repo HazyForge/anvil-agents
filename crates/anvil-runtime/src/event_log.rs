@@ -2191,126 +2191,7 @@ impl DaemonStore {
 
         // C7: Restore `burst_traces`, `inbox_dismissals`, `watcher_cooldowns`, and
         // `inbox_curation_decisions` inside the same ACID transaction.
-        for row in &extra_rows.burst_traces {
-            if let (Some(bid), Some(cj), Some(rj), Some(ua)) = (
-                row.get("burst_id").and_then(|v| v.as_str()),
-                row.get("clauses_json").and_then(|v| v.as_str()),
-                row.get("routes_json").and_then(|v| v.as_str()),
-                row.get("updated_at").and_then(|v| v.as_str()),
-            ) {
-                tx.execute(
-                    "INSERT INTO burst_traces (burst_id, clauses_json, routes_json, updated_at)
-                     VALUES (?1, ?2, ?3, ?4)
-                     ON CONFLICT(burst_id) DO UPDATE SET
-                        clauses_json = excluded.clauses_json,
-                        routes_json = excluded.routes_json,
-                        updated_at = excluded.updated_at",
-                    params![bid, cj, rj, ua],
-                )
-                .map_err(sqlite_err)?;
-            }
-        }
-        for row in &extra_rows.inbox_dismissals {
-            if let (Some(eid), Some(fp), Some(da)) = (
-                row.get("entry_id").and_then(|v| v.as_str()),
-                row.get("fingerprint").and_then(|v| v.as_str()),
-                row.get("dismissed_at").and_then(|v| v.as_str()),
-            ) {
-                let exp = row.get("expires_at").and_then(|v| v.as_str());
-                tx.execute(
-                    "INSERT INTO inbox_dismissals (entry_id, fingerprint, expires_at, dismissed_at)
-                     VALUES (?1, ?2, ?3, ?4)
-                     ON CONFLICT(entry_id) DO UPDATE SET
-                        fingerprint = excluded.fingerprint,
-                        expires_at = excluded.expires_at,
-                        dismissed_at = excluded.dismissed_at",
-                    params![eid, fp, exp, da],
-                )
-                .map_err(sqlite_err)?;
-            }
-        }
-        for row in &extra_rows.watcher_cooldowns {
-            if let (Some(wid), Some(sk), Some(fp), Some(na), Some(cu)) = (
-                row.get("watcher_id").and_then(|v| v.as_str()),
-                row.get("scope_key").and_then(|v| v.as_str()),
-                row.get("fingerprint").and_then(|v| v.as_str()),
-                row.get("notified_at").and_then(|v| v.as_str()),
-                row.get("cooldown_until").and_then(|v| v.as_str()),
-            ) {
-                tx.execute(
-                    "INSERT INTO watcher_cooldowns (watcher_id, scope_key, fingerprint, notified_at, cooldown_until)
-                     VALUES (?1, ?2, ?3, ?4, ?5)
-                     ON CONFLICT(watcher_id, scope_key) DO UPDATE SET
-                        fingerprint = excluded.fingerprint,
-                        notified_at = excluded.notified_at,
-                        cooldown_until = excluded.cooldown_until",
-                    params![wid, sk, fp, na, cu],
-                )
-                .map_err(sqlite_err)?;
-            }
-        }
-        for row in &extra_rows.inbox_curation_decisions {
-            if let (Some(eid), Some(fp), Some(dk), Some(reason), Some(cb), Some(ca), Some(ua)) = (
-                row.get("entry_id").and_then(|v| v.as_str()),
-                row.get("fingerprint").and_then(|v| v.as_str()),
-                row.get("decision_kind").and_then(|v| v.as_str()),
-                row.get("reason").and_then(|v| v.as_str()),
-                row.get("curated_by").and_then(|v| v.as_str()),
-                row.get("created_at").and_then(|v| v.as_str()),
-                row.get("updated_at").and_then(|v| v.as_str()),
-            ) {
-                let ur = row.get("user_restored").and_then(|v| v.as_i64()).unwrap_or(0);
-                tx.execute(
-                    "INSERT INTO inbox_curation_decisions (
-                        entry_id, fingerprint, decision_kind, canonical_entry_id, group_key,
-                        override_title, override_summary, override_severity, operator_brief_json,
-                        original_title, original_category, project_id, reason, law_id,
-                        curated_by, expires_at, user_restored, created_at, updated_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
-                     ON CONFLICT(entry_id) DO UPDATE SET
-                        fingerprint = excluded.fingerprint,
-                        decision_kind = excluded.decision_kind,
-                        canonical_entry_id = excluded.canonical_entry_id,
-                        group_key = excluded.group_key,
-                        override_title = excluded.override_title,
-                        override_summary = excluded.override_summary,
-                        override_severity = excluded.override_severity,
-                        operator_brief_json = excluded.operator_brief_json,
-                        original_title = excluded.original_title,
-                        original_category = excluded.original_category,
-                        project_id = excluded.project_id,
-                        reason = excluded.reason,
-                        law_id = excluded.law_id,
-                        curated_by = excluded.curated_by,
-                        expires_at = excluded.expires_at,
-                        user_restored = excluded.user_restored,
-                        updated_at = excluded.updated_at",
-                    params![
-                        eid,
-                        fp,
-                        dk,
-                        row.get("canonical_entry_id").and_then(|v| v.as_str()),
-                        row.get("group_key").and_then(|v| v.as_str()),
-                        row.get("override_title").and_then(|v| v.as_str()),
-                        row.get("override_summary").and_then(|v| v.as_str()),
-                        row.get("override_severity").and_then(|v| v.as_str()),
-                        row.get("operator_brief_json").and_then(|v| v.as_str()),
-                        row.get("original_title").and_then(|v| v.as_str()),
-                        row.get("original_category").and_then(|v| v.as_str()),
-                        row.get("project_id").and_then(|v| v.as_str()),
-                        reason,
-                        row.get("law_id").and_then(|v| v.as_str()),
-                        cb,
-                        row.get("expires_at").and_then(|v| v.as_str()),
-                        ur,
-                        ca,
-                        ua,
-                    ],
-                )
-                .map_err(sqlite_err)?;
-            }
-        }
-
+        Self::merge_extra_rows(tx, extra_rows)?;
         if std::env::var("ANVIL_TEST_FAIL_REPLACE_AT_STAGE")
             .ok()
             .as_deref()
@@ -2617,6 +2498,159 @@ impl DaemonStore {
     /// If a stale lower-term event occupies `seq` (e.g. a diverged local event from a former leader
     /// before failover), the higher-term Leader event authoritatively replaces it.
     /// Returns `Ok(true)` if newly inserted or replaced, `Ok(false)` if already present at `>= term`.
+    pub(crate) fn restore_extra_rows(&self, rows: &ExtraDaemonRuntimeRows) -> Result<()> {
+        self.with_conn(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
+            Self::merge_extra_rows(&tx, rows)?;
+            tx.commit().map_err(sqlite_err)
+        })
+    }
+
+    fn merge_extra_rows(tx: &Transaction<'_>, extra_rows: &ExtraDaemonRuntimeRows) -> Result<()> {
+        for row in &extra_rows.burst_traces {
+            if let (Some(bid), Some(cj), Some(rj), Some(ua)) = (
+                row.get("burst_id").and_then(|v| v.as_str()),
+                row.get("clauses_json").and_then(|v| v.as_str()),
+                row.get("routes_json").and_then(|v| v.as_str()),
+                row.get("updated_at").and_then(|v| v.as_str()),
+            ) {
+                tx.execute(
+                    "INSERT INTO burst_traces (burst_id, clauses_json, routes_json, updated_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(burst_id) DO UPDATE SET
+                        clauses_json = excluded.clauses_json,
+                        routes_json = excluded.routes_json,
+                        updated_at = excluded.updated_at",
+                    params![bid, cj, rj, ua],
+                )
+                .map_err(sqlite_err)?;
+            } else {
+                return Err(RuntimeError::Storage(
+                    "malformed snapshot domain row".into(),
+                ));
+            }
+        }
+        for row in &extra_rows.inbox_dismissals {
+            if let (Some(eid), Some(fp), Some(da)) = (
+                row.get("entry_id").and_then(|v| v.as_str()),
+                row.get("fingerprint").and_then(|v| v.as_str()),
+                row.get("dismissed_at").and_then(|v| v.as_str()),
+            ) {
+                let exp = row.get("expires_at").and_then(|v| v.as_str());
+                tx.execute(
+                    "INSERT INTO inbox_dismissals (entry_id, fingerprint, expires_at, dismissed_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(entry_id) DO UPDATE SET
+                        fingerprint = excluded.fingerprint,
+                        expires_at = excluded.expires_at,
+                        dismissed_at = excluded.dismissed_at",
+                    params![eid, fp, exp, da],
+                )
+                .map_err(sqlite_err)?;
+            } else {
+                return Err(RuntimeError::Storage(
+                    "malformed snapshot domain row".into(),
+                ));
+            }
+        }
+        for row in &extra_rows.watcher_cooldowns {
+            if let (Some(wid), Some(sk), Some(fp), Some(na), Some(cu)) = (
+                row.get("watcher_id").and_then(|v| v.as_str()),
+                row.get("scope_key").and_then(|v| v.as_str()),
+                row.get("fingerprint").and_then(|v| v.as_str()),
+                row.get("notified_at").and_then(|v| v.as_str()),
+                row.get("cooldown_until").and_then(|v| v.as_str()),
+            ) {
+                tx.execute(
+                    "INSERT INTO watcher_cooldowns (watcher_id, scope_key, fingerprint, notified_at, cooldown_until)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(watcher_id, scope_key) DO UPDATE SET
+                        fingerprint = excluded.fingerprint,
+                        notified_at = excluded.notified_at,
+                        cooldown_until = excluded.cooldown_until",
+                    params![wid, sk, fp, na, cu],
+                )
+                .map_err(sqlite_err)?;
+            } else {
+                return Err(RuntimeError::Storage(
+                    "malformed snapshot domain row".into(),
+                ));
+            }
+        }
+        for row in &extra_rows.inbox_curation_decisions {
+            if let (Some(eid), Some(fp), Some(dk), Some(reason), Some(cb), Some(ca), Some(ua)) = (
+                row.get("entry_id").and_then(|v| v.as_str()),
+                row.get("fingerprint").and_then(|v| v.as_str()),
+                row.get("decision_kind").and_then(|v| v.as_str()),
+                row.get("reason").and_then(|v| v.as_str()),
+                row.get("curated_by").and_then(|v| v.as_str()),
+                row.get("created_at").and_then(|v| v.as_str()),
+                row.get("updated_at").and_then(|v| v.as_str()),
+            ) {
+                let ur = row
+                    .get("user_restored")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                tx.execute(
+                    "INSERT INTO inbox_curation_decisions (
+                        entry_id, fingerprint, decision_kind, canonical_entry_id, group_key,
+                        override_title, override_summary, override_severity, operator_brief_json,
+                        original_title, original_category, project_id, reason, law_id,
+                        curated_by, expires_at, user_restored, created_at, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                     ON CONFLICT(entry_id) DO UPDATE SET
+                        fingerprint = excluded.fingerprint,
+                        decision_kind = excluded.decision_kind,
+                        canonical_entry_id = excluded.canonical_entry_id,
+                        group_key = excluded.group_key,
+                        override_title = excluded.override_title,
+                        override_summary = excluded.override_summary,
+                        override_severity = excluded.override_severity,
+                        operator_brief_json = excluded.operator_brief_json,
+                        original_title = excluded.original_title,
+                        original_category = excluded.original_category,
+                        project_id = excluded.project_id,
+                        reason = excluded.reason,
+                        law_id = excluded.law_id,
+                        curated_by = excluded.curated_by,
+                        expires_at = excluded.expires_at,
+                        user_restored = excluded.user_restored,
+                        updated_at = excluded.updated_at",
+                    params![
+                        eid,
+                        fp,
+                        dk,
+                        row.get("canonical_entry_id").and_then(|v| v.as_str()),
+                        row.get("group_key").and_then(|v| v.as_str()),
+                        row.get("override_title").and_then(|v| v.as_str()),
+                        row.get("override_summary").and_then(|v| v.as_str()),
+                        row.get("override_severity").and_then(|v| v.as_str()),
+                        row.get("operator_brief_json").and_then(|v| v.as_str()),
+                        row.get("original_title").and_then(|v| v.as_str()),
+                        row.get("original_category").and_then(|v| v.as_str()),
+                        row.get("project_id").and_then(|v| v.as_str()),
+                        reason,
+                        row.get("law_id").and_then(|v| v.as_str()),
+                        cb,
+                        row.get("expires_at").and_then(|v| v.as_str()),
+                        ur,
+                        ca,
+                        ua,
+                    ],
+                )
+                .map_err(sqlite_err)?;
+            } else {
+                return Err(RuntimeError::Storage(
+                    "malformed snapshot domain row".into(),
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
     pub fn insert_replicated_event(&self, envelope: &DaemonEventEnvelope) -> Result<bool> {
         let fail_gp_meta = self.should_fail_global_pause_meta_write();
         self.with_conn(|conn| {
@@ -3956,8 +3990,9 @@ impl DaemonStore {
             conn.execute(
                 "INSERT INTO idempotency_keys (key, response_json, created_at)
                  VALUES (?1, ?2, ?3)
-                 ON CONFLICT(key) DO NOTHING",
-                params![key, response_json, now],
+                 ON CONFLICT(key) DO UPDATE SET response_json=excluded.response_json, created_at=excluded.created_at
+                 WHERE idempotency_keys.created_at < ?4",
+                params![key, response_json, now, format_ts(&(Utc::now()-Duration::days(7)))],
             )
             .map_err(sqlite_err)?;
             Ok(())

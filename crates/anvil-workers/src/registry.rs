@@ -31,6 +31,7 @@ use crate::workspace_sync::{
 };
 
 type AdapterKey = (WorkerId, HarnessKind);
+type RelayEvent = (Option<uuid::Uuid>, CanonicalThreadEvent);
 type AdapterMap = HashMap<AdapterKey, Arc<dyn WorkerHarnessAdapter>>;
 
 /// Sentinel path prefix passed to a remote worker's `InitGitWorkspace` RPC when no explicit
@@ -101,6 +102,10 @@ pub struct WorkerRegistry {
     local_worker_ids: Arc<RwLock<std::collections::HashSet<WorkerId>>>,
     events_tx: broadcast::Sender<CanonicalThreadEvent>,
     raw_events_tx: broadcast::Sender<RawHarnessEmit>,
+    // Latest terminal state per local harness. Subscribe under the same lock as publication
+    // so a terminal transition is delivered exactly once across the replay/live boundary.
+    local_terminals: Arc<RwLock<HashMap<(ProjectId, HarnessKind), RelayEvent>>>,
+    relay_tx: broadcast::Sender<RelayEvent>,
     local_events_tx: broadcast::Sender<CanonicalThreadEvent>,
     local_raw_events_tx: broadcast::Sender<RawHarnessEmit>,
     scratch_workspaces_root: PathBuf,
@@ -376,6 +381,8 @@ impl WorkerRegistry {
             local_worker_ids: Arc::new(RwLock::new(local_ids)),
             events_tx,
             raw_events_tx,
+            local_terminals: Default::default(),
+            relay_tx: broadcast::channel(512).0,
             local_events_tx,
             local_raw_events_tx,
             scratch_workspaces_root,
@@ -976,12 +983,30 @@ impl WorkerRegistry {
         let mut rx = adapter.subscribe();
         let tx = self.events_tx.clone();
         let local_tx = is_local.then(|| self.local_events_tx.clone());
+        let terminals = self.local_terminals.clone();
+        let relay = self.relay_tx.clone();
         let key_canon = key.clone();
         tokio::spawn(async move {
             loop {
                 match rx.recv().await {
                     Ok(ev) => {
                         if let Some(ref ltx) = local_tx {
+                            let mut latest = terminals.write().await;
+                            let slot = (ev.project_id().clone(), key_canon.1);
+                            let mut id = None;
+                            match &ev {
+                                CanonicalThreadEvent::Error { .. }
+                                | CanonicalThreadEvent::AgentSettled { .. } => {
+                                    id = Some(uuid::Uuid::new_v4());
+                                    latest.insert(slot, (id, ev.clone()));
+                                }
+                                CanonicalThreadEvent::TurnStarted { .. }
+                                | CanonicalThreadEvent::ThreadStarted { .. } => {
+                                    latest.remove(&slot);
+                                }
+                                _ => (),
+                            }
+                            let _ = relay.send((id, ev.clone()));
                             let _ = ltx.send(ev.clone());
                         }
                         let _ = tx.send(ev);
@@ -1040,6 +1065,31 @@ impl WorkerRegistry {
 
     pub fn subscribe_raw(&self) -> broadcast::Receiver<RawHarnessEmit> {
         self.raw_events_tx.subscribe()
+    }
+
+    pub async fn subscribe_local_with_terminals(
+        &self,
+    ) -> (broadcast::Receiver<RelayEvent>, Vec<RelayEvent>) {
+        let latest = self.local_terminals.read().await;
+        (
+            self.relay_tx.subscribe(),
+            latest.values().cloned().collect(),
+        )
+    }
+
+    pub async fn unregister_remote_host(&self, wid: &WorkerId) {
+        if self.is_local_worker(wid).await {
+            return;
+        }
+        self.adapters
+            .write()
+            .await
+            .retain(|_, adapter| adapter.worker_id() != wid);
+        self.worker_hosts.write().await.remove(wid);
+        self.launch_scope_cache
+            .write()
+            .await
+            .retain(|(_, id, _), _| id != wid);
     }
 
     /// Subscribe ONLY to canonical events produced by local adapters on this machine (used by

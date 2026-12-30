@@ -98,7 +98,7 @@ impl AnvilRuntime {
             .store()
             .list_active_leases(pid)
             .await
-            .unwrap_or_default();
+            .map_err(|e| RuntimeError::Storage(e.to_string()))?;
         let offline_primary_open_leases: Vec<String> = active_leases
             .iter()
             .filter(|l| {
@@ -114,7 +114,12 @@ impl AnvilRuntime {
         let mut hint_parts = vec![proj.name.clone(), proj.summary.clone()];
         let mut required_harnesses = BTreeSet::<String>::new();
         required_harnesses.insert(proj.properties.preferred_harness.as_str().to_string());
-        if let Ok(stack) = self.registry().project_stack(pid).await {
+        {
+            let stack = self
+                .registry()
+                .project_stack(pid)
+                .await
+                .map_err(|e| RuntimeError::Storage(e.to_string()))?;
             for wi in stack.all_active().into_iter().chain(stack.queued.iter()) {
                 hint_parts.push(wi.title.clone());
                 hint_parts.push(wi.prompt.clone());
@@ -581,15 +586,25 @@ impl AnvilRuntime {
                 ))
             })?;
 
+        // Zero requests a fresh generation from the registry's latest project row.
+        if force {
+            promoted.sync_generation = 0;
+        }
         promoted.worker_id = WorkerId::new(selected.worker_id.clone());
         promoted.worker_label = selected.worker_label.clone();
         promoted.last_synced_at = Utc::now();
 
-        self.registry()
+        let updated = self
+            .registry()
             .record_workspace_replica(project_id, promoted.clone(), true)
             .await
             .map_err(|e| RuntimeError::Storage(e.to_string()))?;
 
+        promoted = updated
+            .properties
+            .replica_for_worker(promoted.worker_id.as_str())
+            .cloned()
+            .ok_or_else(|| RuntimeError::Storage("promoted replica missing after update".into()))?;
         let _ = self.emit_event(DaemonEvent::WorkspaceHostStatusChanged {
             project_id: project_id.to_string(),
             host_id: NodeId::new(selected.worker_id.clone()),
@@ -602,7 +617,7 @@ impl AnvilRuntime {
         tracing::info!(
             project_id = %project_id,
             promoted_worker = %selected.worker_label,
-            sync_generation = selected.sync_generation,
+            sync_generation = promoted.sync_generation,
             force = force,
             "AA-008: safely promoted verified workspace replica to primary"
         );

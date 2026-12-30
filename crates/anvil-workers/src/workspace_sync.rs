@@ -319,6 +319,62 @@ pub fn sanitize_sync_ref_segment(raw: &str) -> String {
     }
 }
 
+// Only the documented "false" status of a predicate is a negative result.
+// Spawn failures, repository errors and invalid objects must stop preflight.
+async fn git_predicate(dir: &Path, args: &[&str]) -> Result<bool> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .await?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(WorkerError::Process(format!(
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ))),
+    }
+}
+
+async fn inspect_head(dir: &Path) -> Result<(Option<String>, Option<String>, Option<String>)> {
+    let branch = if git_predicate(dir, &["symbolic-ref", "-q", "HEAD"]).await? {
+        let reference = git_ok(dir, &["symbolic-ref", "HEAD"]).await?;
+        let short = git_ok(dir, &["symbolic-ref", "--short", "HEAD"])
+            .await?
+            .trim()
+            .to_string();
+        if !git_predicate(dir, &["show-ref", "--quiet", "--verify", reference.trim()]).await? {
+            return Ok((Some(short), None, None));
+        }
+        Some(short)
+    } else {
+        None
+    };
+    let commit = git_ok(dir, &["rev-parse", "--verify", "HEAD^{commit}"]).await?;
+    let tree = git_ok(dir, &["rev-parse", "--verify", "HEAD^{tree}"]).await?;
+    Ok((branch, Some(commit.trim().into()), Some(tree.trim().into())))
+}
+
+async fn is_work_tree(dir: &Path) -> Result<bool> {
+    let out = Command::new("git")
+        .env("LC_ALL", "C")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output()
+        .await?;
+    if out.status.success() {
+        return Ok(out.stdout.starts_with(b"true"));
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    if err.contains("not a git repository") && !dir.join(".git").try_exists()? {
+        return Ok(false);
+    }
+    Err(WorkerError::Process(format!("git preflight: {err}")))
+}
+
 /// Inspect a local workspace directory and return its current git refs, `HEAD`, dirty status,
 /// and all existing commit OIDs (`known_oids`) for incremental delta bundle negotiation.
 pub async fn inspect_local_repo_state(path: &str) -> Result<LocalRepoSyncState> {
@@ -348,10 +404,7 @@ pub async fn inspect_local_repo_state(path: &str) -> Result<LocalRepoSyncState> 
         });
     }
 
-    let is_git = git_ok(&p, &["rev-parse", "--is-inside-work-tree"])
-        .await
-        .map(|s| s.trim() == "true")
-        .unwrap_or(false);
+    let is_git = is_work_tree(&p).await?;
     if !is_git {
         return Ok(LocalRepoSyncState {
             resolved_path,
@@ -371,50 +424,20 @@ pub async fn inspect_local_repo_state(path: &str) -> Result<LocalRepoSyncState> 
         });
     }
 
-    let branch = git_ok(&p, &["symbolic-ref", "--short", "HEAD"])
-        .await
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let head_commit = git_ok(&p, &["rev-parse", "--verify", "HEAD^{commit}"])
-        .await
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-
-    let head_tree = if head_commit.is_some() {
-        git_ok(&p, &["rev-parse", "--verify", "HEAD^{tree}"])
-            .await
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-    } else {
-        None
-    };
-
-    let dirty_files = inspect_dirty_files(&p).await;
-    let staged_files = inspect_staged_files(&p).await;
-    let real_index = inspect_real_index_state(&p, head_tree.as_deref()).await;
+    let (branch, head_commit, head_tree) = inspect_head(&p).await?;
+    let dirty_files = inspect_dirty_files(&p).await?;
+    let staged_files = inspect_staged_files(&p).await?;
+    let real_index = inspect_real_index_state(&p, head_tree.as_deref()).await?;
     let has_staged_changes = !staged_files.is_empty() || real_index.differs_from_head;
     let is_dirty = !dirty_files.is_empty() || has_staged_changes;
     let changed_files_count = dirty_files.len();
-    let working_tree_oid = match capture_working_tree_oid_readonly(&p, head_commit.is_some()).await
-    {
-        Ok(oid) => Some(oid),
-        Err(err) => {
-            tracing::warn!(
-                path = %p.display(),
-                error = %err,
-                "Failed to capture read-only working_tree_oid during repo state inspection"
-            );
-            None
-        }
-    };
+    let working_tree_oid =
+        Some(capture_working_tree_oid_readonly(&p, head_commit.is_some()).await?);
     let integrity_issues = inspect_repo_integrity_issues(&p, head_commit.is_some()).await;
 
     let mut known_set: BTreeSet<String> = BTreeSet::new();
     let mut latest_sync_commit: Option<String> = None;
-    if let Ok(refs_raw) = git_ok(
+    { let refs_raw = git_ok(
         &p,
         &[
             "for-each-ref",
@@ -424,8 +447,7 @@ pub async fn inspect_local_repo_state(path: &str) -> Result<LocalRepoSyncState> 
             "refs/anvil/sync",
         ],
     )
-    .await
-    {
+    .await?;
         for line in refs_raw.lines() {
             let mut parts = line.split_whitespace();
             let Some(refname) = parts.next() else {
@@ -537,32 +559,15 @@ pub async fn export_local_repo_bundle(
         .into_owned();
     let repo_dir = PathBuf::from(&resolved_path);
 
-    let is_git = git_ok(&repo_dir, &["rev-parse", "--is-inside-work-tree"])
-        .await
-        .map(|s| s.trim() == "true")
-        .unwrap_or(false);
+    let is_git = is_work_tree(&repo_dir).await?;
     if !is_git {
         return Err(WorkerError::InvalidArgument(format!(
             "source workspace `{resolved_path}` is not a git repository"
         )));
     }
 
-    let branch = git_ok(&repo_dir, &["symbolic-ref", "--short", "HEAD"])
-        .await
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let head_commit = git_ok(&repo_dir, &["rev-parse", "--verify", "HEAD^{commit}"])
-        .await
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let head_tree = git_ok(&repo_dir, &["rev-parse", "--verify", "HEAD^{tree}"])
-        .await
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-
+    let (branch, head_commit, head_tree) = inspect_head(&repo_dir).await?;
+    inspect_real_index_state(&repo_dir, head_tree.as_deref()).await?;
     let ev = inspect_local_workspace_diff(&resolved_path).await?;
     let changed_files = ev.changed_files;
 
@@ -638,7 +643,7 @@ pub async fn export_local_repo_bundle(
     let mut source_tag_refs: BTreeMap<String, String> = BTreeMap::new();
     let mut annotated_tag_oids: BTreeSet<String> = BTreeSet::new();
 
-    if let Ok(heads_raw) = git_ok(
+    { let heads_raw = git_ok(
         &repo_dir,
         &[
             "for-each-ref",
@@ -647,8 +652,7 @@ pub async fn export_local_repo_bundle(
             "refs/tags",
         ],
     )
-    .await
-    {
+    .await?;
         for line in heads_raw.lines() {
             let mut parts = line.split_whitespace();
             if let (Some(r), Some(obj_type), Some(oid)) = (parts.next(), parts.next(), parts.next())
@@ -864,22 +868,19 @@ pub async fn apply_local_repo_bundle_with_options(
         ));
     }
     let p = PathBuf::from(trimmed);
-    let existed_dir = p.is_dir();
     tokio::fs::create_dir_all(&p).await?;
 
     // M10: Serialize concurrent bundle applications targeting the same canonical repo path
     // so git refs, index, and working-tree mutations never race.
     let _repo_sync_guard = repo_sync_mutex(&p).lock_owned().await;
 
-    let target_existed_git = existed_dir
-        && git_ok(&p, &["rev-parse", "--is-inside-work-tree"])
-            .await
-            .map(|s| s.trim() == "true")
-            .unwrap_or(false);
+    let existed_dir = p.is_dir();
+    let target_existed_git = existed_dir && is_work_tree(&p).await?;
 
     // Protect pre-existing non-git target directories containing local files from being
     // initialized and wiped by `git clean -fd` (AA-001).
-    if existed_dir && !target_existed_git && !options.force_overwrite {
+    if existed_dir && !target_existed_git && (!options.force_overwrite || options.create_backup_ref)
+    {
         let existing_entries = list_non_git_dir_entries(&p, 64);
         if !existing_entries.is_empty() {
             let resolved_path = std::fs::canonicalize(&p)
@@ -956,54 +957,67 @@ pub async fn apply_local_repo_bundle_with_options(
     // before inspecting `.git/index`, so wedged staged entries from a crashed sync are restored
     // cleanly to HEAD without raising false staged-index conflicts.
     if target_existed_git {
-        recover_interrupted_sync_sentinel(&repo_dir).await;
+        recover_interrupted_sync_sentinel(&repo_dir).await?;
     }
 
     // M10: Isolate each sync's fetched refs under a unique UUID prefix so concurrent or
     // interrupted syncs never collide or delete each other's incoming refs.
     let incoming_prefix = format!("refs/anvil/incoming/{}", Uuid::new_v4().simple());
 
+    let result = apply_staged_bundle(
+        resolved_path,
+        target_existed_git,
+        branch,
+        head_commit,
+        sync_ref,
+        sync_commit,
+        has_dirty_snapshot,
+        empty_repo,
+        bundle_bytes,
+        options,
+        &incoming_prefix,
+    )
+    .await;
+    // All error paths (including a partially successful fetch) converge here.
+    cleanup_incoming_refs_prefix(&repo_dir, &incoming_prefix).await?;
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_staged_bundle(
+    resolved_path: String,
+    target_existed_git: bool,
+    branch: Option<&str>,
+    head_commit: Option<&str>,
+    sync_ref: Option<&str>,
+    sync_commit: Option<&str>,
+    has_dirty_snapshot: bool,
+    empty_repo: bool,
+    bundle_bytes: &[u8],
+    options: ApplyRepoBundleOptions,
+    incoming_prefix: &str,
+) -> Result<AppliedRepoBundle> {
+    let repo_dir = PathBuf::from(&resolved_path);
     // Inspect target's live state BEFORE mutating any branch, ref, index, or working-tree file.
-    let target_branch_before = if target_existed_git {
-        git_ok(&repo_dir, &["symbolic-ref", "--short", "HEAD"])
-            .await
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+    let (target_branch_before, target_head_before, target_head_tree_before) = if target_existed_git
+    {
+        inspect_head(&repo_dir).await?
     } else {
-        None
-    };
-    let target_head_before = if target_existed_git {
-        git_ok(&repo_dir, &["rev-parse", "--verify", "HEAD^{commit}"])
-            .await
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-    } else {
-        None
-    };
-    let target_head_tree_before = if target_head_before.is_some() {
-        git_ok(&repo_dir, &["rev-parse", "--verify", "HEAD^{tree}"])
-            .await
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-    } else {
-        None
+        (None, None, None)
     };
     let target_dirty_before = if target_existed_git {
-        inspect_dirty_files(&repo_dir).await
+        inspect_dirty_files(&repo_dir).await?
     } else {
         Vec::new()
     };
     let target_staged_before = if target_existed_git {
-        inspect_staged_files(&repo_dir).await
+        inspect_staged_files(&repo_dir).await?
     } else {
         Vec::new()
     };
     // ANV-25: Inspect and compare the REAL Git index separately from HEAD and working disk!
     let target_real_index_before = if target_existed_git {
-        inspect_real_index_state(&repo_dir, target_head_tree_before.as_deref()).await
+        inspect_real_index_state(&repo_dir, target_head_tree_before.as_deref()).await?
     } else {
         RealIndexState::default()
     };
@@ -1011,9 +1025,7 @@ pub async fn apply_local_repo_bundle_with_options(
     let target_has_staged_changes =
         !target_staged_before.is_empty() || target_real_index_before.differs_from_head;
     let target_tree_before = if target_existed_git {
-        capture_working_tree_oid_readonly(&repo_dir, target_head_before.is_some())
-            .await
-            .ok()
+        Some(capture_working_tree_oid_readonly(&repo_dir, target_head_before.is_some()).await?)
     } else {
         None
     };
@@ -1029,12 +1041,11 @@ pub async fn apply_local_repo_bundle_with_options(
         tokio::fs::write(&tmp_bundle, bundle_bytes).await?;
 
         let apply_res =
-            fetch_bundle_into_incoming(&repo_dir, &tmp_bundle, &incoming_prefix).await;
+            fetch_bundle_into_incoming(&repo_dir, &tmp_bundle, incoming_prefix).await;
         let _ = std::fs::remove_file(&tmp_bundle);
         fetched = match apply_res {
             Ok(f) => f,
             Err(err) => {
-                cleanup_incoming_refs_prefix(&repo_dir, &incoming_prefix).await;
                 return Err(err);
             }
         };
@@ -1073,11 +1084,10 @@ pub async fn apply_local_repo_bundle_with_options(
         if let Some(oid) = resolved_sync_oid {
             Some(oid)
         } else if let Some(sref) = sync_ref {
-            let incoming_sync_ref = incoming_sync_ref_name(&incoming_prefix, sref);
+            let incoming_sync_ref = incoming_sync_ref_name(incoming_prefix, sref);
             git_ok(&repo_dir, &["rev-parse", "--verify", &incoming_sync_ref])
                 .await
                 .ok()
-                .or_else(|| None)
                 .map(|s| s.trim().to_string())
                 .filter(|s| is_valid_oid(s))
         } else {
@@ -1087,6 +1097,12 @@ pub async fn apply_local_repo_bundle_with_options(
         None
     };
 
+    if has_dirty_snapshot && effective_sync_oid.is_none() {
+        return Err(WorkerError::Process("missing dirty snapshot object".into()));
+    }
+    for oid in target_head_oid.iter().chain(effective_sync_oid.iter()) {
+        git_ok(&repo_dir, &["cat-file", "-e", &format!("{oid}^{{tree}}")]).await?;
+    }
     let desired_source_tree_oid = if let Some(ref tree) = options.source_tree_oid {
         Some(tree.clone())
     } else if has_dirty_snapshot {
@@ -1137,8 +1153,8 @@ pub async fn apply_local_repo_bundle_with_options(
     // Collect existing destination branches & tags once for complete preflight + D/F collision checks (ANV-26).
     let mut dest_existing_heads: BTreeMap<String, String> = BTreeMap::new();
     let mut dest_existing_tags: BTreeMap<String, String> = BTreeMap::new();
-    if target_existed_git
-        && let Ok(raw) = git_ok(
+    if target_existed_git {
+        let raw = git_ok(
             &repo_dir,
             &[
                 "for-each-ref",
@@ -1147,8 +1163,7 @@ pub async fn apply_local_repo_bundle_with_options(
                 "refs/tags",
             ],
         )
-        .await
-    {
+        .await?;
         for line in raw.lines() {
             let mut parts = line.split_whitespace();
             if let (Some(r), Some(oid)) = (parts.next(), parts.next())
@@ -1191,12 +1206,11 @@ pub async fn apply_local_repo_bundle_with_options(
             match dest_existing_heads.get(br_name) {
                 Some(dest_oid) if dest_oid == incoming_oid => {}
                 Some(dest_oid) => {
-                    let is_ff = git_ok(
+                    let is_ff = git_predicate(
                         &repo_dir,
                         &["merge-base", "--is-ancestor", dest_oid, incoming_oid],
                     )
-                    .await
-                    .is_ok();
+                    .await?;
                     if is_ff {
                         other_refs_need_update = true;
                     } else {
@@ -1208,11 +1222,11 @@ pub async fn apply_local_repo_bundle_with_options(
                                 &format!("{incoming_oid}..{dest_oid}"),
                             ],
                         )
-                        .await
-                        .ok()
-                        .and_then(|s| s.trim().parse::<usize>().ok())
-                        .filter(|&n| n > 0)
-                        .unwrap_or(1);
+                        .await?
+                        .trim()
+                        .parse::<usize>()
+                        .map_err(|e| WorkerError::Process(e.to_string()))?
+                        .max(1);
                         diverged_other_branches.push((
                             br_name.clone(),
                             dest_oid.clone(),
@@ -1256,7 +1270,6 @@ pub async fn apply_local_repo_bundle_with_options(
         && !target_has_unmerged
         && (target_branch.is_none() || target_branch_before == target_branch)
     {
-        cleanup_incoming_refs_prefix(&repo_dir, &incoming_prefix).await;
         return Ok(AppliedRepoBundle {
             resolved_path,
             branch: target_branch_before.or(target_branch),
@@ -1286,7 +1299,6 @@ pub async fn apply_local_repo_bundle_with_options(
         && target_tree_before == desired_source_tree_oid
         && (target_branch.is_none() || target_branch_before == target_branch)
     {
-        cleanup_incoming_refs_prefix(&repo_dir, &incoming_prefix).await;
         return Ok(AppliedRepoBundle {
             resolved_path,
             branch: target_branch_before.or(target_branch),
@@ -1307,19 +1319,14 @@ pub async fn apply_local_repo_bundle_with_options(
         // Compute HEAD divergence (used both for conflict detection and branch backup on force-overwrite).
         match (&target_head_before, &target_head_oid) {
             (Some(th), Some(sh)) if th != sh => {
-                let is_ancestor = git_ok(&repo_dir, &["merge-base", "--is-ancestor", th, sh])
-                    .await
-                    .is_ok();
+                let is_ancestor =
+                    git_predicate(&repo_dir, &["merge-base", "--is-ancestor", th, sh]).await?;
                 if !is_ancestor {
                     head_commits_ahead = git_ok(
                         &repo_dir,
                         &["rev-list", "--count", &format!("{sh}..{th}")],
                     )
-                    .await
-                    .ok()
-                    .and_then(|s| s.trim().parse::<usize>().ok())
-                    .filter(|&n| n > 0)
-                    .unwrap_or(1);
+                    .await?.trim().parse::<usize>().map_err(|e|WorkerError::Process(e.to_string()))?.max(1);
                 }
             }
             (Some(_), None) => {
@@ -1364,7 +1371,7 @@ pub async fn apply_local_repo_bundle_with_options(
                 target_matches_known_sync_baseline = true;
             } else if target_strictly_behind
                 && let Some(ref th) = target_head_before
-                && matches_existing_sync_ref_tree(&repo_dir, th, t_tree).await
+                && matches_existing_sync_ref_tree(&repo_dir, th, t_tree).await?
             {
                 // Target exported this exact dirty snapshot earlier and source advanced past it.
                 target_matches_known_sync_baseline = true;
@@ -1655,7 +1662,6 @@ pub async fn apply_local_repo_bundle_with_options(
                 detected_at: Utc::now(),
             };
 
-            cleanup_incoming_refs_prefix(&repo_dir, &incoming_prefix).await;
             return Ok(AppliedRepoBundle {
                 resolved_path,
                 branch: target_branch_before,
@@ -1673,13 +1679,12 @@ pub async fn apply_local_repo_bundle_with_options(
 
     if empty_repo {
         if let Some(br) = branch.filter(|b| !b.trim().is_empty()) {
-            let _ = git_ok(
+            git_ok(
                 &repo_dir,
                 &["symbolic-ref", "HEAD", &format!("refs/heads/{br}")],
             )
-            .await;
+            .await?;
         }
-        cleanup_incoming_refs_prefix(&repo_dir, &incoming_prefix).await;
         return Ok(AppliedRepoBundle {
             resolved_path,
             branch: branch.map(ToString::to_string),
@@ -1718,13 +1723,13 @@ pub async fn apply_local_repo_bundle_with_options(
             if let Some(ref h) = target_head_before {
                 idx_parents.push(h.as_str());
             }
-            if let Ok(idx_oid) = create_sync_snapshot_commit_with_parents(
+            let idx_oid = create_sync_snapshot_commit_with_parents(
                 &repo_dir,
                 idx_tree,
                 &idx_parents,
                 "anvil:backup-staged-index",
             )
-            .await
+            .await?;
             {
                 backup_updates.push((format!("{base_ref}-index"), idx_oid.clone()));
                 index_backup_oid = Some(idx_oid);
@@ -1732,9 +1737,8 @@ pub async fn apply_local_repo_bundle_with_options(
         }
 
         if target_has_unmerged
-            && let Ok(Some(unmerged_oid)) =
-                create_unmerged_stages_backup_commit(&repo_dir, target_head_before.as_deref()).await
-        {
+            { let unmerged_oid =
+                create_unmerged_stages_backup_commit(&repo_dir, target_head_before.as_deref()).await?.ok_or_else(|| WorkerError::Process("missing unmerged backup".into()))?;
             backup_updates.push((format!("{base_ref}-unmerged"), unmerged_oid));
         }
 
@@ -1746,13 +1750,13 @@ pub async fn apply_local_repo_bundle_with_options(
             if let Some(ref idx_oid) = index_backup_oid {
                 wt_parents.push(idx_oid.as_str());
             }
-            if let Ok(backup_oid) = create_sync_snapshot_commit_with_parents(
+            let backup_oid = create_sync_snapshot_commit_with_parents(
                 &repo_dir,
                 t_tree,
                 &wt_parents,
                 "anvil:backup-working-tree",
             )
-            .await
+            .await?;
             {
                 backup_updates.push((base_ref.clone(), backup_oid));
             }
@@ -1777,11 +1781,15 @@ pub async fn apply_local_repo_bundle_with_options(
             ));
         }
 
-        if !backup_updates.is_empty()
-            && apply_atomic_ref_updates(&repo_dir, &backup_updates, &[]).await.is_ok()
-        {
-            backup_ref = Some(base_ref);
+        for (_, existing) in &df_ref_collisions {
+            let name = format!("{base_ref}-refs/{existing}");
+            if !backup_updates.iter().any(|(r, _)| r == &name) {
+                let oid = git_ok(&repo_dir, &["rev-parse", "--verify", existing]).await?;
+                backup_updates.push((name, oid.trim().to_string()));
+            }
         }
+        apply_atomic_ref_updates(&repo_dir, &backup_updates, &[]).await?;
+        backup_ref = Some(base_ref);
     }
 
     // Remove any D/F-colliding destination refs ONLY after explicit force_overwrite + backup succeeded.
@@ -1803,19 +1811,20 @@ pub async fn apply_local_repo_bundle_with_options(
     // Build ONE atomic `git update-ref --stdin` transaction for all tags, sync refs, and non-HEAD branches (ANV-26).
     let mut ref_updates: Vec<(String, String)> = Vec::new();
     for (tag_name, oid) in &incoming_tags {
-        if git_ok(&repo_dir, &["cat-file", "-e", oid]).await.is_ok() {
+        {
+            git_ok(&repo_dir, &["cat-file", "-e", oid]).await?;
             ref_updates.push((format!("refs/tags/{tag_name}"), oid.clone()));
         }
     }
     for (orig_sync_ref, oid) in &fetched.sync_refs {
-        if git_ok(&repo_dir, &["cat-file", "-e", oid]).await.is_ok() {
+        {
+            git_ok(&repo_dir, &["cat-file", "-e", oid]).await?;
             ref_updates.push((orig_sync_ref.clone(), oid.clone()));
         }
     }
     for (br_name, oid) in &incoming_heads {
         if checkout_branch_opt.as_deref() != Some(br_name.as_str())
-            && git_ok(&repo_dir, &["cat-file", "-e", oid]).await.is_ok()
-        {
+        { git_ok(&repo_dir, &["cat-file", "-e", oid]).await?;
             ref_updates.push((format!("refs/heads/{br_name}"), oid.clone()));
         }
     }
@@ -1832,17 +1841,17 @@ pub async fn apply_local_repo_bundle_with_options(
         )
         .await?;
         // Clean stale non-ignored untracked files from any previous sync (keeps gitignored caches!).
-        let _ = git_ok(&repo_dir, &["clean", "-fd"]).await;
+        git_ok(&repo_dir, &["clean", "-fd"]).await?;
     } else {
         // Unborn repository (0 commits yet)
         if let Some(ref br) = target_branch {
-            let _ = git_ok(
+            git_ok(
                 &repo_dir,
                 &["symbolic-ref", "HEAD", &format!("refs/heads/{br}")],
             )
-            .await;
+            .await?;
         }
-        let _ = git_ok(&repo_dir, &["clean", "-fd"]).await;
+        git_ok(&repo_dir, &["clean", "-fd"]).await?;
     }
 
     // Materialize dirty working-tree edits transparently without adding any WIP commit to `git log`!
@@ -1852,15 +1861,17 @@ pub async fn apply_local_repo_bundle_with_options(
     {
         // M10: Write `.git/anvil-sync-in-progress` BEFORE `read-tree --reset -u` and remove it
         // ONLY after `reset --mixed` restores the index, so a crash mid-window is recovered cleanly.
-        let sentinel_path = sync_sentinel_path(&repo_dir).await;
+        let sentinel_path = sync_sentinel_path(&repo_dir)
+            .await
+            .ok_or_else(|| WorkerError::Process("git dir unavailable".into()))?;
         let sentinel_body = target_head_oid.as_deref().unwrap_or("unborn");
-        if let Some(ref sp) = sentinel_path {
-            let _ = tokio::fs::write(sp, format!("{sentinel_body}\n")).await;
+        {
+            let sp = &sentinel_path;
+            tokio::fs::write(sp, format!("{sentinel_body}\n")).await?;
         }
         // 1. Materialize exact snapshot tree (modifications, additions, AND deletions) onto disk.
         let read_res = git_ok(&repo_dir, &["read-tree", "--reset", "-u", sync_oid]).await;
         if let Err(err) = read_res {
-            cleanup_incoming_refs_prefix(&repo_dir, &incoming_prefix).await;
             return Err(err);
         }
         // 2. Restore index & HEAD back to clean HEAD (or unborn empty index) so dirty edits appear
@@ -1871,24 +1882,20 @@ pub async fn apply_local_repo_bundle_with_options(
             git_ok(&repo_dir, &["rm", "--cached", "-r", "-q", "--ignore-unmatch", "."]).await
         };
         if let Err(err) = reset_res {
-            cleanup_incoming_refs_prefix(&repo_dir, &incoming_prefix).await;
             return Err(err);
         }
-        if let Some(ref sp) = sentinel_path {
-            let _ = tokio::fs::remove_file(sp).await;
+        {
+            let sp = &sentinel_path;
+            tokio::fs::remove_file(sp).await?;
         }
         dirty_restored = true;
     }
 
-    // Clean up temporary incoming staging refs.
-    cleanup_incoming_refs_prefix(&repo_dir, &incoming_prefix).await;
 
     let final_ev = inspect_local_workspace_diff(&resolved_path).await?;
     let restored_files_count = final_ev.changed_files.len();
     let final_tree_oid =
-        capture_working_tree_oid_readonly(&repo_dir, target_head_oid.is_some())
-            .await
-            .ok();
+        Some(capture_working_tree_oid_readonly(&repo_dir, target_head_oid.is_some()).await?);
 
     Ok(AppliedRepoBundle {
         resolved_path,
@@ -1947,22 +1954,25 @@ async fn sync_sentinel_path(repo_dir: &Path) -> Option<PathBuf> {
     Some(resolved.join("anvil-sync-in-progress"))
 }
 
-async fn recover_interrupted_sync_sentinel(repo_dir: &Path) {
+async fn recover_interrupted_sync_sentinel(repo_dir: &Path) -> Result<()> {
     let Some(sentinel) = sync_sentinel_path(repo_dir).await else {
-        return;
+        return Err(WorkerError::Process("cannot resolve git directory".into()));
     };
-    if !sentinel.is_file() {
-        return;
+    if !sentinel.try_exists()? {
+        return Ok(());
     }
-    let head_exists = git_ok(repo_dir, &["rev-parse", "--verify", "HEAD^{commit}"])
-        .await
-        .is_ok();
+    let head_exists = inspect_head(repo_dir).await?.1.is_some();
     if head_exists {
-        let _ = git_ok(repo_dir, &["reset", "--mixed", "HEAD"]).await;
+        git_ok(repo_dir, &["reset", "--mixed", "HEAD"]).await?;
     } else {
-        let _ = git_ok(repo_dir, &["rm", "--cached", "-r", "-q", "--ignore-unmatch", "."]).await;
+        git_ok(
+            repo_dir,
+            &["rm", "--cached", "-r", "-q", "--ignore-unmatch", "."],
+        )
+        .await?;
     }
-    let _ = tokio::fs::remove_file(&sentinel).await;
+    tokio::fs::remove_file(&sentinel).await?;
+    Ok(())
 }
 
 async fn fetch_bundle_into_incoming(
@@ -1970,7 +1980,7 @@ async fn fetch_bundle_into_incoming(
     bundle_path: &Path,
     incoming_prefix: &str,
 ) -> Result<FetchedBundleRefs> {
-    cleanup_incoming_refs_prefix(repo_dir, incoming_prefix).await;
+    cleanup_incoming_refs_prefix(repo_dir, incoming_prefix).await?;
 
     let bundle_str = bundle_path.to_string_lossy().into_owned();
     let heads_listing = git_ok(repo_dir, &["bundle", "list-heads", &bundle_str]).await?;
@@ -2028,7 +2038,7 @@ async fn fetch_bundle_into_incoming(
 
     let mut result = FetchedBundleRefs::default();
     let heads_strip = format!("{heads_prefix}/");
-    if let Ok(raw) = git_ok(
+    { let raw = git_ok(
         repo_dir,
         &[
             "for-each-ref",
@@ -2036,8 +2046,7 @@ async fn fetch_bundle_into_incoming(
             &heads_prefix,
         ],
     )
-    .await
-    {
+    .await?;
         for line in raw.lines() {
             let mut parts = line.split_whitespace();
             if let (Some(r), Some(oid)) = (parts.next(), parts.next())
@@ -2049,7 +2058,7 @@ async fn fetch_bundle_into_incoming(
         }
     }
     let tags_strip = format!("{tags_prefix}/");
-    if let Ok(raw) = git_ok(
+    { let raw = git_ok(
         repo_dir,
         &[
             "for-each-ref",
@@ -2057,8 +2066,7 @@ async fn fetch_bundle_into_incoming(
             &tags_prefix,
         ],
     )
-    .await
-    {
+    .await?;
         for line in raw.lines() {
             let mut parts = line.split_whitespace();
             if let (Some(r), Some(oid)) = (parts.next(), parts.next())
@@ -2070,7 +2078,8 @@ async fn fetch_bundle_into_incoming(
         }
     }
     for (orig, incoming) in sync_refs {
-        if let Ok(oid) = git_ok(repo_dir, &["rev-parse", "--verify", &incoming]).await {
+        {
+            let oid = git_ok(repo_dir, &["rev-parse", "--verify", &incoming]).await?;
             let trimmed = oid.trim().to_string();
             if is_valid_oid(&trimmed) {
                 result.sync_refs.push((orig, trimmed));
@@ -2094,10 +2103,18 @@ struct RealIndexState {
 async fn inspect_real_index_state(
     repo_dir: &Path,
     head_tree_oid: Option<&str>,
-) -> RealIndexState {
+) -> Result<RealIndexState> {
+    let lock = git_ok(repo_dir, &["rev-parse", "--git-path", "index.lock"]).await?;
+    if repo_dir.join(lock.trim()).try_exists()? {
+        return Err(WorkerError::Process("git index.lock present".into()));
+    }
     let mut unmerged_set: BTreeSet<String> = BTreeSet::new();
-    if let Ok(raw) = git_ok(repo_dir, &["-c", "core.quotepath=false", "ls-files", "--unmerged"]).await
     {
+        let raw = git_ok(
+            repo_dir,
+            &["-c", "core.quotepath=false", "ls-files", "--unmerged"],
+        )
+        .await?;
         for line in raw.lines() {
             if let Some((_, path)) = line.split_once('\t') {
                 let trimmed = path.trim().trim_matches('"');
@@ -2109,18 +2126,14 @@ async fn inspect_real_index_state(
     }
     let unmerged_paths: Vec<String> = unmerged_set.into_iter().collect();
     if !unmerged_paths.is_empty() {
-        return RealIndexState {
+        return Ok(RealIndexState {
             index_tree_oid: None,
             unmerged_paths,
             differs_from_head: true,
-        };
+        });
     }
 
-    let index_tree_oid = git_ok(repo_dir, &["write-tree"])
-        .await
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| is_valid_oid(s));
+    let index_tree_oid = Some(git_ok(repo_dir, &["write-tree"]).await?.trim().to_string());
 
     let differs_from_head = match (index_tree_oid.as_deref(), head_tree_oid) {
         (Some(idx), Some(head)) => idx != head,
@@ -2128,11 +2141,11 @@ async fn inspect_real_index_state(
         (None, _) => false,
     };
 
-    RealIndexState {
+    Ok(RealIndexState {
         index_tree_oid,
         unmerged_paths,
         differs_from_head,
-    }
+    })
 }
 
 fn is_unmerged_xy(xy: &str) -> bool {
@@ -2272,15 +2285,12 @@ async fn create_unmerged_stages_backup_commit(
     Ok(Some(oid))
 }
 
-async fn inspect_dirty_files(repo_dir: &Path) -> Vec<WorkspaceDirtyFile> {
-    let Ok(raw) = git_ok(
+async fn inspect_dirty_files(repo_dir: &Path) -> Result<Vec<WorkspaceDirtyFile>> {
+    let raw = git_ok(
         repo_dir,
         &["-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall"],
     )
-    .await
-    else {
-        return Vec::new();
-    };
+    .await?;
     let mut out = Vec::new();
     for line in raw.lines() {
         if line.len() < 4 {
@@ -2314,18 +2324,15 @@ async fn inspect_dirty_files(repo_dir: &Path) -> Vec<WorkspaceDirtyFile> {
             status: status.to_string(),
         });
     }
-    out
+    Ok(out)
 }
 
-async fn inspect_staged_files(repo_dir: &Path) -> Vec<WorkspaceDirtyFile> {
-    let Ok(raw) = git_ok(
+async fn inspect_staged_files(repo_dir: &Path) -> Result<Vec<WorkspaceDirtyFile>> {
+    let raw = git_ok(
         repo_dir,
         &["-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall"],
     )
-    .await
-    else {
-        return Vec::new();
-    };
+    .await?;
     let mut out = Vec::new();
     for line in raw.lines() {
         if line.len() < 4 {
@@ -2363,7 +2370,7 @@ async fn inspect_staged_files(repo_dir: &Path) -> Vec<WorkspaceDirtyFile> {
             status: status.to_string(),
         });
     }
-    out
+    Ok(out)
 }
 
 async fn inspect_repo_integrity_issues(repo_dir: &Path, has_head: bool) -> Vec<String> {
@@ -2456,8 +2463,8 @@ async fn matches_existing_sync_ref_tree(
     repo_dir: &Path,
     expected_parent: &str,
     target_tree_oid: &str,
-) -> bool {
-    let Ok(raw) = git_ok(
+) -> Result<bool> {
+    let raw = git_ok(
         repo_dir,
         &[
             "for-each-ref",
@@ -2465,10 +2472,7 @@ async fn matches_existing_sync_ref_tree(
             "refs/anvil/sync",
         ],
     )
-    .await
-    else {
-        return false;
-    };
+    .await?;
     for oid in raw.lines().map(str::trim).filter(|s| is_valid_oid(s)) {
         let tree_ok = git_ok(repo_dir, &["rev-parse", "--verify", &format!("{oid}^{{tree}}")])
             .await
@@ -2486,23 +2490,23 @@ async fn matches_existing_sync_ref_tree(
             .as_deref()
             == Some(expected_parent);
         if parent_ok {
-            return true;
+            return Ok(true);
         }
     }
-    false
+    Ok(false)
 }
 
-async fn cleanup_incoming_refs_prefix(repo_dir: &Path, prefix: &str) {
-    if let Ok(raw) = git_ok(
+async fn cleanup_incoming_refs_prefix(repo_dir: &Path, prefix: &str) -> Result<()> {
+    { let raw = git_ok(
         repo_dir,
         &["for-each-ref", "--format=%(refname)", prefix],
     )
-    .await
-    {
+    .await?;
         for refname in raw.lines().map(str::trim).filter(|s| !s.is_empty()) {
-            let _ = git_ok(repo_dir, &["update-ref", "-d", refname]).await;
+            git_ok(repo_dir, &["update-ref", "-d", refname]).await?;
         }
     }
+    Ok(())
 }
 
 async fn capture_working_tree_oid(
@@ -2511,13 +2515,19 @@ async fn capture_working_tree_oid(
     has_head: bool,
 ) -> Result<String> {
     if has_head {
-        let _ = Command::new("git")
+        let read = Command::new("git")
             .arg("-C")
             .arg(repo_dir)
             .env("GIT_INDEX_FILE", tmp_index)
             .args(["read-tree", "HEAD"])
             .output()
-            .await;
+            .await?;
+        if !read.status.success() {
+            return Err(WorkerError::Process(format!(
+                "git read-tree HEAD: {}",
+                String::from_utf8_lossy(&read.stderr)
+            )));
+        }
     }
 
     let add_out = Command::new("git")
@@ -2735,14 +2745,8 @@ pub async fn export_local_path_archive(
                     WorkerError::Process(format!("failed reading dir '{}': {e}", dir.display()))
                 })?;
                 for entry_res in entries {
-                    let entry = match entry_res {
-                        Ok(e) => e,
-                        Err(_) => continue,
-                    };
-                    let ft = match entry.file_type() {
-                        Ok(ft) => ft,
-                        Err(_) => continue,
-                    };
+                    let entry = entry_res?;
+                    let ft = entry.file_type()?;
                     if ft.is_symlink() {
                         continue;
                     }
@@ -2858,6 +2862,27 @@ pub async fn apply_local_path_archive(
 
 /// Bounded variant of [`apply_local_path_archive`] enforcing explicit decompressed byte and entry
 /// count ceilings (`H10`).
+// Preserve unrelated destination entries without linking staged files to live inodes.
+fn copy_archive_base(from: &Path, to: &Path) -> Result<()> {
+    std::fs::create_dir(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let path = to.join(entry.file_name());
+        let ty = entry.file_type()?;
+        if ty.is_dir() {
+            copy_archive_base(&entry.path(), &path)?;
+        } else if ty.is_file() {
+            std::fs::copy(entry.path(), path)?;
+        } else {
+            return Err(WorkerError::InvalidArgument(
+                "refusing symlink or special destination entry".into(),
+            ));
+        }
+    }
+    std::fs::set_permissions(to, std::fs::metadata(from)?.permissions())?;
+    Ok(())
+}
+
 pub async fn apply_local_path_archive_with_limits(
     target_path: &str,
     entry_kind: &str,
@@ -2884,6 +2909,39 @@ pub async fn apply_local_path_archive_with_limits(
             ));
         }
 
+        let target = dst;
+        if target.file_name().is_none() {
+            return Err(WorkerError::InvalidArgument(
+                "invalid archive target".into(),
+            ));
+        }
+        let parent = target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let stage = tempfile::Builder::new()
+            .prefix(".anvil-stage-")
+            .tempdir_in(parent)?;
+        let dst = stage.path().join("payload");
+        let existing = match std::fs::symlink_metadata(&target) {
+            Ok(meta) => {
+                if meta.is_symlink()
+                    || (kind == "file" && !meta.is_file())
+                    || (kind != "file" && !meta.is_dir())
+                {
+                    return Err(WorkerError::InvalidArgument(
+                        "refusing symlink or mismatched archive target".into(),
+                    ));
+                }
+                if meta.is_dir() {
+                    copy_archive_base(&target, &dst)?;
+                }
+                true
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
         // Bound the raw decompressed tar stream itself so padding/header gzip bombs cannot expand
         // unboundedly before entry extraction limits trigger.
         let max_decompressed_stream = max_extracted_bytes
@@ -2988,7 +3046,9 @@ pub async fn apply_local_path_archive_with_limits(
                 }
                 bytes_extracted = bytes_extracted.saturating_add(copied);
                 files_extracted += 1;
-                break;
+                if files_extracted > 1 {
+                    return Err(WorkerError::InvalidArgument("multiple file entries".into()));
+                }
             }
         } else {
             std::fs::create_dir_all(&dst).map_err(|e| {
@@ -3103,6 +3163,39 @@ pub async fn apply_local_path_archive_with_limits(
             }
         }
 
+        // Consume the trailer too, validating gzip CRC before exposing any bytes.
+        let mut stream = archive.into_inner();
+        std::io::copy(&mut stream, &mut std::io::sink())?;
+        if stream.limit() == 0 {
+            return Err(WorkerError::InvalidArgument(
+                "archive stream exceeds limit".into(),
+            ));
+        }
+        if existing {
+            #[cfg(target_os = "linux")]
+            {
+                use rustix::fs::{CWD, RenameFlags, renameat_with};
+                renameat_with(CWD, &dst, CWD, &target, RenameFlags::EXCHANGE)
+                    .map_err(std::io::Error::from)?;
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let backup = stage.path().join("previous");
+                std::fs::rename(&target, &backup)?;
+                if let Err(err) = std::fs::rename(&dst, &target) {
+                    if let Err(rollback) = std::fs::rename(&backup, &target) {
+                        return Err(WorkerError::Process(format!(
+                            "{err}; rollback failed: {rollback}; retained {:?}",
+                            stage.keep()
+                        )));
+                    }
+                    return Err(err.into());
+                }
+            }
+        } else {
+            std::fs::rename(&dst, &target)?;
+        }
+        let dst = target;
         let resolved_path = std::fs::canonicalize(&dst)
             .unwrap_or(dst)
             .to_string_lossy()
@@ -3838,6 +3931,106 @@ mod tests {
         let _ = std::fs::remove_dir_all(&src);
         let _ = std::fs::remove_dir_all(&dst);
         let _ = std::fs::remove_dir_all(&nongit_dst);
+    }
+
+    #[tokio::test]
+    async fn archive_late_failure_preserves_live_tree() {
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("src");
+        let dst = root.path().join("dst");
+        for dir in [&src, &dst] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        for name in ["a", "b"] {
+            std::fs::write(src.join(name), "new").unwrap();
+            std::fs::write(dst.join(name), "old").unwrap();
+        }
+        let mut arc = export_local_path_archive(src.to_str().unwrap(), false, 4096)
+            .await
+            .unwrap();
+        assert!(
+            apply_local_path_archive_with_limits(
+                dst.to_str().unwrap(),
+                "directory",
+                &arc.archive_bytes,
+                3,
+                4
+            )
+            .await
+            .is_err()
+        );
+        arc.archive_bytes.pop();
+        assert!(
+            apply_local_path_archive_with_limits(
+                dst.to_str().unwrap(),
+                "directory",
+                &arc.archive_bytes,
+                100,
+                4
+            )
+            .await
+            .is_err()
+        );
+        for name in ["a", "b"] {
+            assert_eq!(std::fs::read(dst.join(name)).unwrap(), b"old");
+        }
+    }
+
+    #[tokio::test]
+    async fn locked_index_and_backup_failure_preserve_target_and_cleanup_staging() {
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("src");
+        let dst = root.path().join("dst");
+        for dir in [&src, &dst] {
+            std::fs::create_dir(dir).unwrap();
+            git_ok(dir, &["init", "-b", "main"]).await.unwrap();
+            std::fs::write(dir.join("tracked"), dir.to_string_lossy().as_bytes()).unwrap();
+            git_commit_all(dir, "base").await;
+        }
+        let lock = dst.join(".git/index.lock");
+        std::fs::write(&lock, "").unwrap();
+        assert!(
+            inspect_local_repo_state(dst.to_str().unwrap())
+                .await
+                .is_err()
+        );
+        let sentinel = dst.join(".git/anvil-sync-in-progress");
+        std::fs::write(&sentinel, "HEAD").unwrap();
+        assert!(recover_interrupted_sync_sentinel(&dst).await.is_err());
+        assert!(sentinel.exists());
+        std::fs::remove_file(lock).unwrap();
+        let exp = export_local_repo_bundle(src.to_str().unwrap(), "source", &[], true)
+            .await
+            .unwrap();
+        std::fs::write(dst.join("mine"), "local").unwrap();
+        git_ok(&dst, &["update-ref", "refs/anvil/backup", "HEAD"])
+            .await
+            .unwrap();
+        let result = apply_local_repo_bundle_with_options(
+            dst.to_str().unwrap(),
+            exp.branch.as_deref(),
+            exp.head_commit.as_deref(),
+            exp.sync_ref.as_deref(),
+            exp.sync_commit.as_deref(),
+            exp.has_dirty_snapshot,
+            exp.empty_repo,
+            &exp.bundle_bytes,
+            ApplyRepoBundleOptions {
+                force_overwrite: true,
+                create_backup_ref: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(dst.join("mine")).unwrap(), b"local");
+        assert!(
+            git_ok(&dst, &["for-each-ref", "refs/anvil/incoming"])
+                .await
+                .unwrap()
+                .trim()
+                .is_empty()
+        );
     }
 
     #[tokio::test]

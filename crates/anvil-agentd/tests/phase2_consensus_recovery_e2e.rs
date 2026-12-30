@@ -2097,7 +2097,10 @@ async fn spec_card_failover(snapshot: bool, postgres: Option<&str>) {
     );
     leader.shutdown().await;
     drop(leader);
-    let vote = follower.leadership().begin_election(follower.head_cursor());
+    let vote = follower
+        .leadership()
+        .begin_election(follower.head_cursor())
+        .unwrap();
     follower
         .leadership()
         .complete_election(vote.term, 1, 0, vote.term)
@@ -2165,4 +2168,189 @@ async fn wi69_t21_postgres_spec_incremental_and_snapshot_failover() {
     for snapshot in [false, true] {
         spec_card_failover(snapshot, Some(&url)).await;
     }
+}
+
+#[tokio::test]
+async fn wi90_snapshot_and_restart_probe_http_errors_stop_before_next_endpoint() {
+    use anvil_runtime::{AnvilRuntime, AnvilRuntimeConfig};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = format!("http://{}", listener.local_addr().unwrap());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let log = requests.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            log.lock().unwrap().push(
+                String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .to_string(),
+            );
+            sock.write_all(
+                b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        }
+    });
+    let rt = AnvilRuntime::start(AnvilRuntimeConfig {
+        static_peers: vec![addr.clone()],
+        enable_live_llm: false,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let updater =
+        anvil_agentd::peer_update::PeerUpdateManager::new(rt.clone(), None, None, None, true);
+    let d = Duration::from_secs(1);
+    let mesh = anvil_agentd::PeerMeshManager::new(rt.clone(), updater, None, d, d, d, d);
+    assert!(mesh.replicate_once_from_leader(&addr).await.is_err());
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    assert!(requests.lock().unwrap()[0].contains("/snapshot"));
+    let mut snap = rt.export_snapshot().await.unwrap();
+    snap.seq = 1;
+    snap.term = 1;
+    snap.events.push(anvil_protocol::DaemonEventEnvelope {
+        cursor: anvil_protocol::EventCursor::new(1, 1),
+        origin_node: anvil_protocol::NodeId::new("leader"),
+        timestamp: Utc::now(),
+        topic: anvil_protocol::SubscriptionTopic::Cluster,
+        destination: None,
+        event: DaemonEvent::DeviceRevoked {
+            device_id: "revoked".into(),
+        },
+    });
+    rt.apply_snapshot(snap).await.unwrap();
+    assert!(mesh.replicate_once_from_leader(&addr).await.is_err());
+    assert!(requests.lock().unwrap()[1].contains("/events"));
+    assert_eq!(
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.contains("/snapshot"))
+            .count(),
+        1
+    );
+    assert_eq!(rt.head_cursor().seq, 1);
+    let leader = anvil_protocol::NodeId::new("leader");
+    rt.leadership().adopt_discovered_leader_from_vote(
+        &anvil_protocol::PeerVoteResponse {
+            term: 2,
+            vote_granted: false,
+            voter_id: leader.clone(),
+            voter_label: "leader".into(),
+            current_leader_id: Some(leader.clone()),
+            current_leader_addr: Some(addr.clone()),
+            voter_non_voting: false,
+        },
+        &addr,
+    );
+    rt.attach_peer_ops(Arc::new(mesh));
+    rt.flag_partition_divergence(1, 1, leader, 2, 0, "test".into())
+        .await
+        .unwrap();
+    assert!(
+        rt.reconcile_cluster(anvil_protocol::ReconciliationStrategy::AdoptLeader)
+            .await
+            .is_err()
+    );
+    assert!(rt.leadership().pending_reconciliation().is_some());
+    assert_eq!(
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.contains("/snapshot"))
+            .count(),
+        2
+    );
+    server.abort();
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn wi90_worker_terminal_replay_and_local_demotion() {
+    use futures_util::StreamExt;
+    let dir = temp_dir("wi90-relay");
+    let port = free_port();
+    let node = DaemonServer::start(cluster_cfg(
+        dir.clone(),
+        "relay",
+        port,
+        vec![],
+        "relay-test",
+    ))
+    .await
+    .unwrap();
+    let adapter = Arc::new(SimulatedBusyAdapter::new("local", HarnessKind::Codex));
+    node.runtime.workers().register(adapter.clone()).await;
+    let pid = ProjectId::new("wi90-relay");
+    let blackhole = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", blackhole.local_addr().unwrap());
+    node.mesh
+        .ensure_remote_peer_workers_registered("blocked", "remote", &url, &["codex".into()], None)
+        .await;
+    node.runtime
+        .registry()
+        .register_project(Project::new(pid.clone(), "active"))
+        .await
+        .unwrap();
+    node.runtime
+        .registry()
+        .upsert_lease(StackLease::new(
+            "active",
+            pid.clone(),
+            "remote",
+            WorkerId::new("blocked"),
+            HarnessKind::Codex,
+            1,
+            vec![],
+        ))
+        .await
+        .unwrap();
+    adapter.set_busy(pid.clone(), "tid");
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        node.runtime.suspend_conflicting_execution(),
+    )
+    .await
+    .unwrap();
+    assert!(adapter.busy_projects.lock().unwrap().is_empty());
+    for terminal in [
+        CanonicalThreadEvent::AgentSettled {
+            project_id: pid.clone(),
+            thread_id: "tid".into(),
+            aborted: true,
+            last_assistant_text: None,
+        },
+        CanonicalThreadEvent::Error {
+            project_id: pid.clone(),
+            thread_id: "tid".into(),
+            message: "failed".into(),
+        },
+    ] {
+        let mut local = node.runtime.workers().subscribe_local();
+        adapter.events_tx.send(terminal.clone()).unwrap();
+        local.recv().await.unwrap();
+        let mut req = format!("ws://127.0.0.1:{port}/v1/peer/worker/ws")
+            .into_client_request()
+            .unwrap();
+        req.headers_mut()
+            .insert(CLUSTER_TOKEN_HEADER, "relay-test".parse().unwrap());
+        let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        assert_eq!(json["event"], serde_json::to_value(terminal).unwrap());
+    }
+    node.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
 }

@@ -5451,6 +5451,28 @@ async fn aa008_safe_replica_recovery_validates_freshness_integrity_toolchains_pr
         "AA-008: summary must explain staleness: {}",
         stale_assess.summary
     );
+    // Forced recovery invalidates the prior primary's generation even when the target is stale.
+    let (promoted, _) = daemon_arch
+        .runtime
+        .promote_replica_for_recovery(&mj_proj.id, Some("node-arch-8"), true)
+        .await
+        .unwrap();
+    assert!(promoted.sync_generation > 99);
+    let persisted = daemon_arch
+        .runtime
+        .registry()
+        .get_project(&mj_proj.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        persisted
+            .properties
+            .replica_for_worker("node-arch-8")
+            .unwrap()
+            .sync_generation,
+        promoted.sync_generation
+    );
     // Restore original matching generation
     mj_proj.properties.workspace_replicas = orig_replicas;
     daemon_arch.runtime.registry().store().upsert_project(&mj_proj).await.unwrap();

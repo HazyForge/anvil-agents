@@ -3106,15 +3106,19 @@ impl AnvilRuntime {
         }
     }
 
-    fn apply_building_models_state(&self, models: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    fn apply_building_models_state(
+        &self,
+        models: BTreeMap<String, String>,
+    ) -> Result<BTreeMap<String, String>> {
+        self.daemon_store
+            .set_meta("building_models_json", &serde_json::to_string(&models)?)?;
         if let Some(ref bm) = self.ai_components.building_models {
             bm.replace_all(models.clone());
         }
         if let Ok(mut guard) = self.building_models_fallback.write() {
             *guard = models.clone();
         }
-        save_meta_string_map(&self.daemon_store, "building_models_json", &models);
-        models
+        Ok(models)
     }
 
     /// Fast summary of the currently active profile directly from live stores.
@@ -3698,6 +3702,16 @@ impl AnvilRuntime {
 
         let using_postgres = self.database_url.is_some();
 
+        for (device_id, scopes) in snapshot_device_scopes {
+            self.daemon_store
+                .update_device_scopes(&device_id, scopes.clone())?;
+            self.update_active_session_scopes(&device_id, &scopes);
+        }
+        for device_id in snapshot_revoked_device_ids {
+            self.daemon_store.revoke_device(&device_id)?;
+            let _ = self.disconnect_device_sessions(&device_id);
+        }
+
         // 1. Stage new SQLite/KB stores BEFORE stopping/deleting live stores so any hydration failure
         //    leaves the currently active runtime 100% untouched.
         //    When backed by PostgreSQL, stage Markdown KB files first and hydrate the pooled PG
@@ -4258,17 +4272,18 @@ impl AnvilRuntime {
                 .goal_director_config
                 .unwrap_or_default()
                 .clamped();
-            let _ = self.update_goal_director_config(next_gd_cfg);
+            self.daemon_store.set_meta("runtime:goal_director_config_json",&serde_json::to_string(&next_gd_cfg)?)?;
+            *self.goal_director_config.write().unwrap_or_else(|e|e.into_inner())=next_gd_cfg;
             if let Some(kb) = snapshot.model_expertise_kb {
-                self.persist_model_expertise_kb_local(&kb);
+                self.daemon_store.set_meta("model_expertise_kb_json",&serde_json::to_string(&kb)?)?;
             }
-            self.persist_quota_drains_local(&snapshot.quota_drains);
+            self.daemon_store.set_meta(META_QUOTA_DRAINS,&serde_json::to_string(&snapshot.quota_drains)?)?;
             let next_global_pause = snapshot.global_pause.unwrap_or_default();
             self.persist_global_pause_local(&next_global_pause)?;
 
             // 5. Restore building models, burst config, and build new ingress/pipeline stack BEFORE
             //    committing the swap to `self.core` so even a respawn error rolls back cleanly (`H1`).
-            let restored_models = self.apply_building_models_state(snapshot.building_models);
+            let restored_models = self.apply_building_models_state(snapshot.building_models)?;
             let (next_burst, next_chk) = match snapshot.burst_config {
                 Some(bc) => {
                     let candidate = BurstConfig {
@@ -4515,19 +4530,6 @@ impl AnvilRuntime {
             .clear();
         self.pending_builder_questions.lock().await.clear();
         self.set_state_epoch(target_epoch);
-        self.leadership.clear_pending_reconciliation();
-
-        for (device_id, scopes) in snapshot_device_scopes {
-            let _ = self
-                .daemon_store
-                .update_device_scopes(&device_id, scopes.clone());
-            self.update_active_session_scopes(&device_id, &scopes);
-        }
-        for device_id in snapshot_revoked_device_ids {
-            let _ = self.daemon_store.revoke_device(&device_id);
-            let _ = self.disconnect_device_sessions(&device_id);
-        }
-
         self.spawn_background_loops(
             burst_rx,
             floor_rx,
@@ -4562,6 +4564,7 @@ impl AnvilRuntime {
                 reason,
             });
         }
+        self.leadership.clear_pending_reconciliation()?;
         Ok(())
     }
 
@@ -4984,6 +4987,18 @@ impl AnvilRuntime {
             .map_err(|e| RuntimeError::InvalidArgument(e.to_string()))?;
         let _lifecycle = self.lifecycle_lock.lock().await;
 
+        self.update_burst_locked(burst_config, checkpoint_interval_secs)
+            .await
+    }
+
+    async fn update_burst_locked(
+        &self,
+        burst_config: BurstConfig,
+        checkpoint_interval_secs: Option<u64>,
+    ) -> Result<(BurstConfig, u64)> {
+        burst_config
+            .validate()
+            .map_err(|e| RuntimeError::InvalidArgument(e.to_string()))?;
         let (old_ingress, history, registry, workers, outbound_bus, prev_chk) = {
             let g = self.core.read().unwrap_or_else(|e| e.into_inner());
             (
@@ -5170,6 +5185,31 @@ impl AnvilRuntime {
         {
             tracing::warn!(error = %err, peer = clean_id, "failed persisting known peer endpoint");
         }
+    }
+
+    pub fn forget_peer_endpoint(&self, id: &str, addr: &str) -> Result<()> {
+        let prior = self
+            .daemon_store
+            .update_meta_json_tx::<HashMap<String, PersistedPeerEndpoint>, _, _>(
+                META_KNOWN_PEER_ENDPOINTS,
+                |map| {
+                    let prior = map.remove(id);
+                    Ok((prior.is_some(), prior))
+                },
+            )?;
+        self.daemon_store.update_meta_json_tx::<Vec<String>, _, _>(
+            "cluster:connected_peers",
+            |urls| {
+                let len = urls.len();
+                urls.retain(|url| {
+                    url.trim_end_matches('/') != addr.trim_end_matches('/')
+                        && !prior.as_ref().is_some_and(|p| {
+                            p.advertise_addr.trim_end_matches('/') == url.trim_end_matches('/')
+                        })
+                });
+                Ok((urls.len() != len, ()))
+            },
+        )
     }
 
     /// Read persisted known peer endpoints from `cluster_meta` (`C8`).
@@ -7383,16 +7423,6 @@ impl AnvilRuntime {
         if let Ok(raw) = serde_json::to_string(&active) {
             let _ = self.daemon_store.set_meta(META_QUOTA_DRAINS, &raw);
         }
-    }
-
-    fn upsert_quota_drain_local_only(&self, drain: &QuotaDrainCampaignDto) {
-        let mut list = self.list_quota_drains();
-        if let Some(slot) = list.iter_mut().find(|d| d.id == drain.id) {
-            *slot = drain.clone();
-        } else {
-            list.push(drain.clone());
-        }
-        self.persist_quota_drains_local(&list);
     }
 
     fn delete_quota_drain_local_only(&self, drain_id: &str) -> bool {
@@ -13056,14 +13086,14 @@ impl AnvilRuntime {
             last_synced_at: synced_at,
         };
 
-        let _ = reg
+        reg
             .record_workspace_sync_pair(
                 project_id,
                 Some(source_replica),
                 target_replica,
                 promote_primary,
             )
-            .await;
+            .await.map_err(|e| RuntimeError::Storage(e.to_string()))?;
 
         let _ = self.emit_event(DaemonEvent::WorkspaceReplicated {
             project_id: project_id.to_string(),
@@ -13100,7 +13130,7 @@ impl AnvilRuntime {
             let norm = addr_or_node.trim().trim_end_matches('/');
             let mut saved = load_meta_string_list(&self.daemon_store, "cluster:connected_peers");
             let before = saved.len();
-            saved.retain(|p| p.trim().trim_end_matches('/') != norm && !p.contains(norm));
+            saved.retain(|p| p.trim().trim_end_matches('/') != norm);
             if saved.len() != before {
                 let _ = save_meta_string_list(&self.daemon_store, "cluster:connected_peers", &saved);
             }
@@ -13548,6 +13578,15 @@ impl AnvilRuntime {
                 "aborted tracked Agent Hall and control-plane tasks during leadership step-down"
             );
         }
+        // First abort any live local adapter processes not captured by project rows.
+        for snap in self.workers().list_local_active_snapshots().await {
+            if snap.is_busy {
+                let _ = self
+                    .workers()
+                    .abort(&snap.project_id, &WorkerId::local(), snap.harness_kind)
+                    .await;
+            }
+        }
         self.deferred_startup_remote_owners.lock().await.clear();
         self.in_flight_goal_dispatches
             .lock()
@@ -13561,24 +13600,14 @@ impl AnvilRuntime {
                 if let Ok(active_leases) = self.registry().list_active_leases(&p.id).await {
                     for lease in active_leases {
                         let key = (p.id.clone(), lease.worker_id.clone(), lease.harness_kind);
-                        if aborted.insert(key) {
-                            let _ = self
-                                .workers()
-                                .abort(&p.id, &lease.worker_id, lease.harness_kind)
-                                .await;
-                        }
+                        aborted.insert(key);
                     }
                 }
                 if let Ok(threads) = self.registry().list_threads(&p.id).await {
                     for mut t in threads {
                         if t.status.is_active_turn() {
                             let key = (p.id.clone(), t.worker_id.clone(), t.harness_kind);
-                            if aborted.insert(key) {
-                                let _ = self
-                                    .workers()
-                                    .abort(&p.id, &t.worker_id, t.harness_kind)
-                                    .await;
-                            }
+                            aborted.insert(key);
                             // H15: Under shared PostgreSQL, a demoted node MUST NOT directly write
                             // `upsert_thread` to the shared database (the new Leader owns DB state).
                             if !shared_postgres && self.workers().is_local_worker(&t.worker_id).await {
@@ -13592,28 +13621,28 @@ impl AnvilRuntime {
                         }
                     }
                 }
-                let wid = p
-                    .properties
-                    .git_repo
-                    .as_acquired()
-                    .map(|b| b.worker_id.clone())
-                    .unwrap_or_else(WorkerId::local);
-                let key = (p.id.clone(), wid.clone(), p.properties.preferred_harness);
-                if aborted.insert(key) {
-                    let _ = self
-                        .workers()
-                        .abort(&p.id, &wid, p.properties.preferred_harness)
-                        .await;
-                }
             }
         }
-        // Also abort any live local adapter processes not captured by project rows.
-        for snap in self.workers().list_local_active_snapshots().await {
-            if snap.is_busy {
-                let _ = self
-                    .workers()
-                    .abort(&snap.project_id, &WorkerId::local(), snap.harness_kind)
-                    .await;
+        for (pid, wid, harness) in aborted {
+            if self.workers().is_local_worker(&wid).await {
+                if let Err(e) = self.workers().abort(&pid, &wid, harness).await {
+                    tracing::debug!(%e,"local builder already stopped");
+                }
+            } else {
+                let workers = self.workers();
+                tokio::spawn(async move {
+                    match tokio::time::timeout(
+                        Duration::from_secs(3),
+                        workers.abort(&pid, &wid, harness),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_)) => (),
+                        result => {
+                            tracing::warn!(?result, %pid, %wid, "remote demotion abort failed")
+                        }
+                    }
+                });
             }
         }
         self.emit_cluster_quorum_changed();
@@ -13634,11 +13663,11 @@ impl AnvilRuntime {
         leader_term: u64,
         leader_seq: u64,
         reason: String,
-    ) -> ReconciliationSummaryDto {
+    ) -> Result<ReconciliationSummaryDto> {
         let _flag_guard = self.divergence_flag_lock.lock().await;
 
         if let Some(existing) = self.leadership.pending_reconciliation() {
-            return existing;
+            return Ok(existing);
         }
 
         let backup_display_name = format!(
@@ -13663,17 +13692,17 @@ impl AnvilRuntime {
 
         if !self
             .leadership
-            .try_set_pending_reconciliation_if_follower(initial_summary.clone())
+            .try_set_pending_reconciliation_if_follower(initial_summary.clone())?
         {
-            return self
+            return Ok(self
                 .leadership
                 .pending_reconciliation()
-                .unwrap_or(initial_summary);
+                .unwrap_or(initial_summary));
         }
         self.emit_cluster_quorum_changed();
 
         if existing_backup_id.is_some() {
-            return initial_summary;
+            return Ok(initial_summary);
         }
 
         let (active_id, active_name) = self.profiles.active_profile_info();
@@ -13703,17 +13732,31 @@ impl AnvilRuntime {
                 local_seq,
                 &leader_id,
                 snap_id,
-            )
+            )?
         {
             self.emit_cluster_quorum_changed();
         }
 
-        self.leadership
+        Ok(self
+            .leadership
             .pending_reconciliation()
-            .unwrap_or(initial_summary)
+            .unwrap_or(initial_summary))
     }
 
     /// Explicitly reconcile diverged state after connectivity returns (`ANV-07`).
+    async fn adopt_leader_snapshot(&self) -> Result<()> {
+        if self.leadership.is_leader() {
+            self.leadership.clear_pending_reconciliation()?;
+        } else {
+            self.peer_ops()
+                .ok_or_else(|| RuntimeError::Internal("peer mesh unavailable".into()))?
+                .adopt_leader_snapshot()
+                .await
+                .map_err(RuntimeError::Storage)?;
+        }
+        Ok(())
+    }
+
     pub async fn reconcile_cluster(
         &self,
         strategy: ReconciliationStrategy,
@@ -13744,22 +13787,24 @@ impl AnvilRuntime {
                     )?;
                     Some(saved.id)
                 };
-                self.leadership.clear_pending_reconciliation();
+                self.adopt_leader_snapshot().await?;
                 self.emit_cluster_quorum_changed();
                 Ok(match backup_id {
                     Some(id) => format!(
-                        "Reconciliation approved (backup snapshot '{id}' preserved); adopting authoritative leader state"
+                        "Reconciliation complete (backup snapshot '{id}' preserved); adopted authoritative leader state"
                     ),
-                    None => "Reconciliation approved; adopting authoritative leader state".to_string(),
+                    None => {
+                        "Reconciliation complete; adopted authoritative leader state".to_string()
+                    }
                 })
             }
             ReconciliationStrategy::AdoptLeader => {
-                self.leadership.clear_pending_reconciliation();
+                self.adopt_leader_snapshot().await?;
                 self.emit_cluster_quorum_changed();
-                Ok("Reconciliation approved; adopting authoritative leader state".to_string())
+                Ok("Reconciliation complete; adopted authoritative leader state".to_string())
             }
             ReconciliationStrategy::Acknowledge => {
-                self.leadership.clear_pending_reconciliation();
+                self.leadership.clear_pending_reconciliation()?;
                 self.emit_cluster_quorum_changed();
                 Ok("Cluster reconciliation state cleared".to_string())
             }
@@ -15451,7 +15496,11 @@ impl AnvilRuntime {
                         Some(retag_cached_response(cached, req_id.clone()))
                     }
                 }
-                _ => None,
+                Ok(None) => None,
+                Err(e) => Some(DaemonWireFrame::err(
+                    req_id.clone(),
+                    WireError::new(WireErrorCode::Internal, e.to_string()),
+                )),
             }
         };
 
@@ -15602,19 +15651,26 @@ impl AnvilRuntime {
         if let Some((ref idem_storage_key, ref req_digest)) = scoped_idem
             && still_valid_for_idem
             && matches!(&response, DaemonWireFrame::Response { ok: true, .. })
-            && let Ok(response_json) =
-                DaemonStore::encode_idempotency_envelope(&response, req_digest)
         {
-            if self
-                .daemon_store
-                .put_idempotency_raw(idem_storage_key, &response_json)
-                .is_ok()
-            {
-                // H6: Replicate committed idempotency receipt to followers via peer-internal durable event.
-                let _ = self.emit_event(DaemonEvent::IdempotencyRecorded {
+            let persist = || -> Result<()> {
+                let response_json =
+                    DaemonStore::encode_idempotency_envelope(&response, req_digest)?;
+                self.daemon_store
+                    .put_idempotency_raw(idem_storage_key, &response_json)?;
+                self.emit_event(DaemonEvent::IdempotencyRecorded {
                     key: idem_storage_key.clone(),
                     response_json,
-                });
+                })?;
+                Ok(())
+            };
+            if let Err(e) = persist() {
+                return DaemonWireFrame::err(
+                    req_id.clone(),
+                    WireError::new(
+                        WireErrorCode::Internal,
+                        format!("operation executed but receipt persistence failed: {e}"),
+                    ),
+                );
             }
         }
 
@@ -21576,7 +21632,7 @@ impl AnvilRuntime {
                 "delivered_at": ts.to_rfc3339(),
             }));
         }
-        let listed_devices = self.daemon_store.list_devices().unwrap_or_default();
+        let listed_devices = self.daemon_store.list_devices()?;
         let mut revoked_device_ids = Vec::new();
         let mut device_scopes = BTreeMap::new();
         for d in listed_devices {
@@ -21675,6 +21731,11 @@ impl AnvilRuntime {
         force_full_replace: bool,
     ) -> Result<()> {
         let _lifecycle = self.lifecycle_lock.lock().await;
+        if self.leadership.pending_reconciliation().is_some() && !force_full_replace {
+            return Err(RuntimeError::Conflict(
+                "pending reconciliation requires explicit adoption".into(),
+            ));
+        }
         // C3: Fail closed inside `lifecycle_lock` if this node is currently Leader or if the
         // snapshot originated from an older election term, preventing in-flight follower pulls
         // from ever overwriting newly elected Leader commits.
@@ -21727,98 +21788,122 @@ impl AnvilRuntime {
         let mut parsed_msgs: Vec<StoredMessage> = snapshot
             .messages_json
             .into_iter()
-            .filter_map(|v| serde_json::from_value::<StoredMessage>(v).ok())
-            .collect();
+            .map(serde_json::from_value::<StoredMessage>)
+            .collect::<std::result::Result<_, _>>()?;
         parsed_msgs.sort_by_key(|m| m.seq);
-        let _ = self.history().bulk_restore(parsed_msgs).await;
+        self.history()
+            .bulk_restore(parsed_msgs)
+            .await
+            .map_err(|e| RuntimeError::Storage(e.to_string()))?;
         for raw_chat in snapshot.chat_stacks_json {
-            if let Ok(chat) = serde_json::from_value::<ChatStackSummary>(raw_chat) {
-                let title = if chat.title.trim().is_empty() {
-                    None
-                } else {
-                    Some(chat.title.as_str())
-                };
-                let _ = self
-                    .history()
-                    .register_chat_stack(&chat.destination, title)
-                    .await;
-            }
+            let chat = serde_json::from_value::<ChatStackSummary>(raw_chat)?;
+            let title = if chat.title.trim().is_empty() {
+                None
+            } else {
+                Some(chat.title.as_str())
+            };
+            self.history()
+                .register_chat_stack(&chat.destination, title)
+                .await
+                .map_err(|e| RuntimeError::Storage(e.to_string()))?;
         }
 
         for raw_proj in snapshot.projects_json {
-            if let Ok(proj) = serde_json::from_value::<Project>(raw_proj) {
-                let _ = self.registry().store().upsert_project(&proj).await;
-                let _ = self.registry().kb().ensure_project_kb(&proj).await;
-            }
+            let proj = serde_json::from_value::<Project>(raw_proj)?;
+            self.registry()
+                .store()
+                .upsert_project(&proj)
+                .await
+                .map_err(|e| RuntimeError::Storage(e.to_string()))?;
+            self.registry()
+                .kb()
+                .ensure_project_kb(&proj)
+                .await
+                .map_err(|e| RuntimeError::Storage(e.to_string()))?;
         }
         for raw_wi in snapshot.work_items_json {
-            if let Ok(wi) = serde_json::from_value::<WorkItem>(raw_wi) {
-                let _ = self.registry().store().upsert_work_item(&wi).await;
-            }
+            let wi = serde_json::from_value::<WorkItem>(raw_wi)?;
+            self.registry()
+                .store()
+                .upsert_work_item(&wi)
+                .await
+                .map_err(|e| RuntimeError::Storage(e.to_string()))?;
         }
         for raw_lease in snapshot.leases_json {
-            if let Ok(lease) = serde_json::from_value::<StackLease>(raw_lease) {
-                let _ = self.registry().store().upsert_lease_replicated(&lease).await;
-            }
+            let lease = serde_json::from_value::<StackLease>(raw_lease)?;
+            self.registry()
+                .store()
+                .upsert_lease_replicated(&lease)
+                .await
+                .map_err(|e| RuntimeError::Storage(e.to_string()))?;
         }
         for raw_thread in snapshot.threads_json {
-            if let Ok(thread) = serde_json::from_value::<TrackedThread>(raw_thread) {
-                let _ = self.registry().store().upsert_thread(&thread).await;
-            }
+            let thread = serde_json::from_value::<TrackedThread>(raw_thread)?;
+            self.registry()
+                .store()
+                .upsert_thread(&thread)
+                .await
+                .map_err(|e| RuntimeError::Storage(e.to_string()))?;
         }
         let harness_events: Vec<HarnessEventRecord> = snapshot
             .harness_events_json
             .into_iter()
-            .filter_map(|v| serde_json::from_value::<HarnessEventRecord>(v).ok())
-            .collect();
-        let _ = self
+            .map(serde_json::from_value::<HarnessEventRecord>).collect::<std::result::Result<_,_>>()?;
+        self
             .registry()
             .store()
             .upsert_harness_events_batch(&harness_events)
-            .await;
+            .await
+            .map_err(|e| RuntimeError::Storage(e.to_string()))?;
         for raw_profile in snapshot.agent_profiles_json {
-            if let Ok(profile) = serde_json::from_value::<AgentProfile>(raw_profile) {
-                let _ = self.registry().store().upsert_agent_profile(&profile).await;
-            }
+            let profile = serde_json::from_value::<AgentProfile>(raw_profile)?;
+            self.registry()
+                .store()
+                .upsert_agent_profile(&profile)
+                .await
+                .map_err(|e| RuntimeError::Storage(e.to_string()))?;
         }
         for raw_task in snapshot.schedules_json {
-            if let Ok(task) = serde_json::from_value::<ScheduledTask>(raw_task) {
-                let _ = self.registry().store().upsert_scheduled_task(&task).await;
-            }
+            let task = serde_json::from_value::<ScheduledTask>(raw_task)?;
+            self.registry()
+                .store()
+                .upsert_scheduled_task(&task)
+                .await
+                .map_err(|e| RuntimeError::Storage(e.to_string()))?;
         }
         for raw_ctx in snapshot.composable_contexts_json {
-            if let Ok(ctx) = serde_json::from_value::<ComposableContext>(raw_ctx) {
+            {
+                let ctx = serde_json::from_value::<ComposableContext>(raw_ctx)?;
                 let registry = self.registry();
-                if registry
+                registry
                     .store()
                     .upsert_composable_context(&ctx)
                     .await
-                    .is_ok()
+                    .map_err(|e| RuntimeError::Storage(e.to_string()))?;
                 {
                     registry.model_routing().observe(Some(&ctx));
                 }
             }
         }
         for (pid, wid) in snapshot.watermarks {
-            let _ = self
+            self
                 .registry()
                 .store()
                 .set_stack_drain_watermark(&ProjectId::new(pid), &wid)
-                .await;
+                .await
+                .map_err(|e| RuntimeError::Storage(e.to_string()))?;
         }
         for doc in snapshot.kb_docs {
             let pid = ProjectId::new(doc.project_id);
-            let _ = self
+            self
                 .registry()
                 .kb()
                 .write_doc(&pid, &doc.slug, &doc.title, &doc.content)
-                .await;
-        }
-        for env in self.daemon_store.insert_replicated_events_batch(&snapshot.events)? {
-            let _ = self.events_tx.send(env);
+                .await
+                .map_err(|e| RuntimeError::Storage(e.to_string()))?;
         }
         for pending in snapshot.pending_replies {
-            let _ = self.daemon_store.upsert_pending_reply(&pending);
+            self.daemon_store.upsert_pending_reply(&pending)?;
         }
         for raw_qp in snapshot.question_prompts_json {
             let row: StoredQuestionPromptRow = serde_json::from_value(raw_qp)?;
@@ -21828,68 +21913,55 @@ impl AnvilRuntime {
         let idem_rows: Vec<StoredIdempotencyRow> = snapshot
             .idempotency_keys_json
             .into_iter()
-            .filter_map(|v| serde_json::from_value::<StoredIdempotencyRow>(v).ok())
-            .collect();
-        let _ = self.daemon_store.restore_idempotency_keys(&idem_rows);
+            .map(serde_json::from_value::<StoredIdempotencyRow>)
+            .collect::<std::result::Result<_, _>>()?;
+        self.daemon_store.restore_idempotency_keys(&idem_rows)?;
         for raw_goal in snapshot.global_goals_json {
-            if let Ok(goal) = serde_json::from_value::<GlobalGoalDto>(raw_goal) {
-                let _ = self.daemon_store.upsert_global_goal(goal);
-            }
+            let goal = serde_json::from_value::<GlobalGoalDto>(raw_goal)?;
+            self.daemon_store.upsert_global_goal(goal)?;
         }
         for raw_dispatch in snapshot.goal_dispatches_json {
-            if let Ok(dispatch) = serde_json::from_value::<GoalDispatchDto>(raw_dispatch) {
-                let _ = self.daemon_store.upsert_goal_dispatch(&dispatch);
-            }
+            let dispatch = serde_json::from_value::<GoalDispatchDto>(raw_dispatch)?;
+            self.daemon_store.upsert_goal_dispatch(&dispatch)?;
         }
         for raw_cp in snapshot.execution_checkpoints_json {
-            if let Ok(cp) = serde_json::from_value::<anvil_protocol::ExecutionCheckpointDto>(raw_cp) {
-                let _ = self.daemon_store.upsert_execution_checkpoint(&cp);
-            }
+            let cp = serde_json::from_value::<anvil_protocol::ExecutionCheckpointDto>(raw_cp)?;
+            self.daemon_store.upsert_execution_checkpoint(&cp)?;
         }
         for raw_sp in snapshot.execution_spans_json {
-            if let Ok(sp) = serde_json::from_value::<anvil_protocol::ExecutionSpanDto>(raw_sp) {
-                let _ = self.daemon_store.upsert_execution_span(&sp);
-            }
+            let sp = serde_json::from_value::<anvil_protocol::ExecutionSpanDto>(raw_sp)?;
+            self.daemon_store.upsert_execution_span(&sp)?;
         }
         for raw_iv in snapshot.interventions_json {
-            if let Ok(iv) = serde_json::from_value::<anvil_protocol::InterventionRecordDto>(raw_iv) {
-                let _ = self.daemon_store.upsert_intervention(&iv);
-            }
+            let iv = serde_json::from_value::<anvil_protocol::InterventionRecordDto>(raw_iv)?;
+            self.daemon_store.upsert_intervention(&iv)?;
         }
         for raw_pd in snapshot.placement_decisions_json {
-            if let Ok(pd) = serde_json::from_value::<anvil_protocol::PlacementDecisionRecordDto>(raw_pd) {
-                let _ = self.daemon_store.insert_placement_decision(&pd);
-            }
+            let pd = serde_json::from_value::<anvil_protocol::PlacementDecisionRecordDto>(raw_pd)?;
+            self.daemon_store.insert_placement_decision(&pd)?;
         }
         for notif in snapshot.completion_notifications_json {
-            if let (Some(pid), Some(wid)) = (
-                notif.get("project_id").and_then(|v| v.as_str()),
-                notif.get("work_item_id").and_then(|v| v.as_str()),
-            ) {
-                let mid = notif.get("message_id").and_then(|v| v.as_str());
-                let ts = notif
-                    .get("delivered_at")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                    .map(|d| d.with_timezone(&Utc))
-                    .unwrap_or_else(Utc::now);
-                let _ = self
-                    .daemon_store
-                    .record_completion_notification(pid, wid, mid, ts);
+            #[derive(serde::Deserialize)]
+            struct Delivery {
+                project_id: String,
+                work_item_id: String,
+                message_id: Option<String>,
+                delivered_at: chrono::DateTime<Utc>,
             }
+            let row: Delivery = serde_json::from_value(notif)?;
+            self.daemon_store.record_completion_notification(
+                &row.project_id,
+                &row.work_item_id,
+                row.message_id.as_deref(),
+                row.delivered_at,
+            )?;
         }
         // ANV-28: Authoritatively reconcile open workspace sync conflicts on additive snapshot hydration
         // so conflicts resolved on the leader are removed from the follower too!
-        let effective_conflicts = if snapshot.workspace_sync_conflicts.is_empty() {
-            self.daemon_store
-                .rebuild_open_workspace_sync_conflicts_from_events()
-                .unwrap_or_default()
-        } else {
-            snapshot.workspace_sync_conflicts
-        };
-        let _ = self
+        let effective_conflicts = snapshot.workspace_sync_conflicts;
+        self
             .daemon_store
-            .replace_workspace_sync_conflicts(&effective_conflicts);
+            .replace_workspace_sync_conflicts(&effective_conflicts)?;
         if let Ok(mut map) = self.workspace_sync_conflicts.write() {
             map.clear();
             for conflict in effective_conflicts {
@@ -21897,34 +21969,76 @@ impl AnvilRuntime {
             }
         }
         if let Some(gd_cfg) = snapshot.goal_director_config {
+            self.daemon_store.set_meta(
+                "runtime:goal_director_config_json",
+                &serde_json::to_string(&gd_cfg)?,
+            )?;
             *self
                 .goal_director_config
                 .write()
                 .unwrap_or_else(|e| e.into_inner()) = gd_cfg.clamped();
         }
         if let Some(kb) = snapshot.model_expertise_kb {
-            self.persist_model_expertise_kb_local(&kb);
+            self.daemon_store
+                .set_meta("model_expertise_kb_json", &serde_json::to_string(&kb)?)?;
         }
-        self.persist_quota_drains_local(&snapshot.quota_drains);
+        self.daemon_store.set_meta(
+            META_QUOTA_DRAINS,
+            &serde_json::to_string(&snapshot.quota_drains)?,
+        )?;
         if let Some(gp) = snapshot.global_pause {
             self.persist_global_pause_local(&gp)?;
         }
         if !snapshot.building_models.is_empty() {
-            let restored = self.apply_building_models_state(snapshot.building_models);
-            let _ = self.emit_event(DaemonEvent::BuildingModelsUpdated { models: restored });
+            let restored = self.apply_building_models_state(snapshot.building_models)?;
+            self.emit_event(DaemonEvent::BuildingModelsUpdated { models: restored })?;
         }
 
         for (device_id, scopes) in snapshot.device_scopes {
-            let _ = self
+            self
                 .daemon_store
-                .update_device_scopes(&device_id, scopes.clone());
+                .update_device_scopes(&device_id, scopes.clone())?;
             self.update_active_session_scopes(&device_id, &scopes);
         }
         for device_id in snapshot.revoked_device_ids {
-            let _ = self.daemon_store.revoke_device(&device_id);
+            self.daemon_store.revoke_device(&device_id)?;
             let _ = self.disconnect_device_sessions(&device_id);
         }
 
+        for raw in snapshot.project_artifacts_json {
+            self.registry()
+                .store()
+                .upsert_artifact(&serde_json::from_value(raw)?)
+                .await
+                .map_err(|e| RuntimeError::Storage(e.to_string()))?;
+        }
+        self.daemon_store
+            .restore_extra_rows(&crate::event_log::ExtraDaemonRuntimeRows {
+                burst_traces: snapshot.burst_traces_json,
+                inbox_dismissals: snapshot.inbox_dismissals_json,
+                watcher_cooldowns: snapshot.watcher_cooldowns_json,
+                inbox_curation_decisions: snapshot.inbox_curation_decisions_json,
+            })?;
+        if let Some(bc) = snapshot.burst_config {
+            let cur = self.current_burst_snapshot();
+            if cur != bc {
+                self.update_burst_locked(
+                    BurstConfig {
+                        quiet_window: Duration::from_millis(bc.quiet_window_ms),
+                        max_window: Duration::from_millis(bc.max_window_ms),
+                        max_messages: bc.max_messages,
+                    },
+                    Some(bc.checkpoint_interval_secs),
+                )
+                .await?;
+            }
+        }
+        for env in self
+            .daemon_store
+            .insert_replicated_events_batch(&snapshot.events)?
+        {
+            let _ = self.events_tx.send(env);
+        }
         self.refresh_workspace_host_statuses().await;
         Ok(())
     }
@@ -21932,6 +22046,7 @@ impl AnvilRuntime {
     /// Apply one replicated `(term, seq)` event from the Leader onto a Follower peer's local stores.
     /// Returns `Ok(true)` if newly applied.
     pub async fn apply_replicated_event(&self, envelope: DaemonEventEnvelope) -> Result<bool> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
         // C3: Fail closed if this node holds leadership or is frozen pending divergence
         // reconciliation, or if a higher-seq event carries a lower term than our applied head.
         if self.leadership.is_leader() {
@@ -21952,8 +22067,11 @@ impl AnvilRuntime {
                 envelope.cursor.seq, envelope.cursor.term, local_head.term
             )));
         }
-        let inserted = self.daemon_store.insert_replicated_event(&envelope)?;
-        if !inserted {
+        if self
+            .daemon_store
+            .event_term_at_seq(envelope.cursor.seq)?
+            .is_some_and(|term| term >= envelope.cursor.term)
+        {
             return Ok(false);
         }
 
@@ -21967,7 +22085,13 @@ impl AnvilRuntime {
                 ..
             } => {
                 let mid = anvil_messages::MessageId::new(message_id.clone());
-                if self.history().get(&mid).await.ok().flatten().is_none() {
+                if self
+                    .history()
+                    .get(&mid)
+                    .await
+                    .map_err(|e| RuntimeError::Storage(e.to_string()))?
+                    .is_none()
+                {
                     let s = match sender.as_str() {
                         "assistant" => Sender::Assistant,
                         "system" => Sender::System,
@@ -21981,7 +22105,10 @@ impl AnvilRuntime {
                     if let Some(rc) = reply_context {
                         inbound = attach_reply_context_metadata(inbound, rc);
                     }
-                    let _ = self.history().append(inbound).await;
+                    self.history()
+                        .append(inbound)
+                        .await
+                        .map_err(|e| RuntimeError::Storage(e.to_string()))?;
                 }
             }
             DaemonEvent::OutboundDelivered {
@@ -21992,7 +22119,13 @@ impl AnvilRuntime {
                 ..
             } => {
                 let mid = anvil_messages::MessageId::new(message_id.clone());
-                if self.history().get(&mid).await.ok().flatten().is_none() {
+                if self
+                    .history()
+                    .get(&mid)
+                    .await
+                    .map_err(|e| RuntimeError::Storage(e.to_string()))?
+                    .is_none()
+                {
                     let mut inbound = InboundMessage::new(Sender::Assistant, content.clone())
                         .with_id(mid)
                         .with_timestamp(envelope.timestamp)
@@ -22010,18 +22143,21 @@ impl AnvilRuntime {
                                         entry.get("work_ids").and_then(|w| w.as_array())
                                 {
                                     for wid in wids.iter().filter_map(|w| w.as_str()) {
-                                        let _ = self.daemon_store.record_completion_notification(
+                                        self.daemon_store.record_completion_notification(
                                             pid,
                                             wid,
                                             Some(message_id.as_str()),
                                             envelope.timestamp,
-                                        );
+                                        )?;
                                     }
                                 }
                             }
                         }
                     }
-                    let _ = self.history().append(inbound).await;
+                    self.history()
+                        .append(inbound)
+                        .await
+                        .map_err(|e| RuntimeError::Storage(e.to_string()))?;
                 }
             }
             DaemonEvent::ProjectUpserted {
@@ -22044,8 +22180,7 @@ impl AnvilRuntime {
                     .store()
                     .get_project(&pid)
                     .await
-                    .ok()
-                    .flatten()
+                    .map_err(|e| RuntimeError::Storage(e.to_string()))?
                     .unwrap_or_else(|| Project::new(pid.clone(), name.clone()));
                 let prev_replicas = proj.properties.workspace_replicas.clone();
                 let prev_max_gen = prev_replicas
@@ -22060,12 +22195,9 @@ impl AnvilRuntime {
                 if *stack_revision >= proj.stack_revision {
                     proj.stack_revision = *stack_revision;
                 }
-                if let Some(raw_props) = properties_json
-                    && let Ok(mut incoming_props) =
-                        serde_json::from_value::<anvil_projects::ProjectProperties>(
+                if let Some(raw_props) = properties_json { let mut incoming_props = serde_json::from_value::<anvil_projects::ProjectProperties>(
                             raw_props.clone(),
-                        )
-                {
+                        )?;
                     let incoming_max_gen = incoming_props
                         .workspace_replicas
                         .iter()
@@ -22111,8 +22243,16 @@ impl AnvilRuntime {
                         proj = proj.with_workspace(binding);
                     }
                 }
-                let _ = self.registry().store().upsert_project(&proj).await;
-                let _ = self.registry().kb().ensure_project_kb(&proj).await;
+                self.registry()
+                    .store()
+                    .upsert_project(&proj)
+                    .await
+                    .map_err(|e| RuntimeError::Storage(e.to_string()))?;
+                self.registry()
+                    .kb()
+                    .ensure_project_kb(&proj)
+                    .await
+                    .map_err(|e| RuntimeError::Storage(e.to_string()))?;
             }
             DaemonEvent::WorkItemChanged {
                 project_id,
@@ -22129,10 +22269,16 @@ impl AnvilRuntime {
                 ..
             } => {
                 let pid = ProjectId::new(project_id.clone());
-                if self.registry().store().get_project(&pid).await.ok().flatten().is_some() {
-                    if let Some(raw_wi) = work_item_json
-                        && let Ok(mut full_wi) = serde_json::from_value::<WorkItem>(raw_wi.clone())
-                    {
+                if self
+                    .registry()
+                    .store()
+                    .get_project(&pid)
+                    .await
+                    .map_err(|e| RuntimeError::Storage(e.to_string()))?
+                    .is_some()
+                {
+                    if let Some(raw_wi) = work_item_json {
+                        let mut full_wi = serde_json::from_value::<WorkItem>(raw_wi.clone())?;
                         // Canonicalize leader-relative `"local"` machine assignments using the
                         // event's `origin_node` so followers never misattribute leader-local work
                         // to themselves (which causes persistent divergence at lag=0 in doctor).
@@ -22145,11 +22291,12 @@ impl AnvilRuntime {
                         }
                         // Cross-Node #2/#3/#6: Preserve monotonically accumulated evidence, modified files,
                         // and lifecycle entries if an out-of-order WorkItemChanged arrives with older metadata.
-                        if let Ok(Some(existing)) = self
+                        if let Some(existing) = self
                             .registry()
                             .store()
                             .get_work_item(&pid, &full_wi.id)
                             .await
+                            .map_err(|e| RuntimeError::Storage(e.to_string()))?
                         {
                             for ev in existing.verification_evidence {
                                 if !full_wi.verification_evidence.iter().any(|e| e.id == ev.id) {
@@ -22180,7 +22327,11 @@ impl AnvilRuntime {
                                 full_wi.assigned_thread_id = existing.assigned_thread_id;
                             }
                         }
-                        let _ = self.registry().store().upsert_work_item(&full_wi).await;
+                        self.registry()
+                            .store()
+                            .upsert_work_item(&full_wi)
+                            .await
+                            .map_err(|e| RuntimeError::Storage(e.to_string()))?;
                     } else {
                         let wid = WorkItemId::new(work_item_id.clone());
                         let parsed_status = match status.as_str() {
@@ -22195,8 +22346,7 @@ impl AnvilRuntime {
                             .store()
                             .get_work_item(&pid, &wid)
                             .await
-                            .ok()
-                            .flatten()
+                            .map_err(|e| RuntimeError::Storage(e.to_string()))?
                             .unwrap_or_else(|| WorkItem {
                                 id: wid,
                                 project_id: pid.clone(),
@@ -22272,14 +22422,27 @@ impl AnvilRuntime {
                             }
                         }
                         item.updated_at = envelope.timestamp;
-                        let _ = self.registry().store().upsert_work_item(&item).await;
+                        self.registry()
+                            .store()
+                            .upsert_work_item(&item)
+                            .await
+                            .map_err(|e| RuntimeError::Storage(e.to_string()))?;
                     }
-                    if let Ok(Some(mut proj)) = self.registry().store().get_project(&pid).await
+                    if let Some(mut proj) = self
+                        .registry()
+                        .store()
+                        .get_project(&pid)
+                        .await
+                        .map_err(|e| RuntimeError::Storage(e.to_string()))?
                         && *stack_revision > proj.stack_revision
                     {
                         proj.stack_revision = *stack_revision;
                         proj.updated_at = envelope.timestamp;
-                        let _ = self.registry().store().upsert_project(&proj).await;
+                        self.registry()
+                            .store()
+                            .upsert_project(&proj)
+                            .await
+                            .map_err(|e| RuntimeError::Storage(e.to_string()))?;
                     }
                 }
             }
@@ -22292,24 +22455,21 @@ impl AnvilRuntime {
                 // Cross-Node #3: Dedicated verification evidence replay preserving result_summary!
                 let pid = ProjectId::new(project_id.clone());
                 let wid = WorkItemId::new(work_item_id.clone());
-                if self.registry().store().get_project(&pid).await.ok().flatten().is_some() {
-                    let parsed_ev =
+                if self.registry().store().get_project(&pid).await.map_err(|e| RuntimeError::Storage(e.to_string()))?.is_some() {
+                    let parsed_ev = Some(
                         serde_json::from_value::<anvil_projects::WorkVerificationEvidence>(
                             evidence_json.clone(),
-                        )
-                        .ok();
+                        )?);
                     let existing_opt = self
                         .registry()
                         .store()
                         .get_work_item(&pid, &wid)
                         .await
-                        .ok()
-                        .flatten();
-                    let mut target_opt = existing_opt.or_else(|| {
-                        work_item_json
-                            .as_ref()
-                            .and_then(|v| serde_json::from_value::<WorkItem>(v.clone()).ok())
-                    });
+                        .map_err(|e| RuntimeError::Storage(e.to_string()))?;
+                    let mut target_opt = existing_opt.or(work_item_json
+                        .clone()
+                        .map(serde_json::from_value::<WorkItem>)
+                        .transpose()?);
                     if let Some(ref mut item) = target_opt {
                         let has_full_wi = work_item_json.is_some();
                         if let Some(ev) = parsed_ev
@@ -22329,9 +22489,8 @@ impl AnvilRuntime {
                                 item.push_lifecycle("evidence_recorded", actor, summary_line, None);
                             }
                         }
-                        if let Some(raw_wi) = work_item_json
-                            && let Ok(full_wi) = serde_json::from_value::<WorkItem>(raw_wi.clone())
-                        {
+                        if let Some(raw_wi) = work_item_json {
+                            let full_wi = serde_json::from_value::<WorkItem>(raw_wi.clone())?;
                             for ev in full_wi.verification_evidence {
                                 if !item.verification_evidence.iter().any(|e| e.id == ev.id) {
                                     item.verification_evidence.push(ev);
@@ -22353,7 +22512,11 @@ impl AnvilRuntime {
                             item.lifecycle_history.sort_by_key(|e| e.timestamp);
                         }
                         item.updated_at = item.updated_at.max(envelope.timestamp);
-                        let _ = self.registry().store().upsert_work_item(item).await;
+                        self.registry()
+                            .store()
+                            .upsert_work_item(item)
+                            .await
+                            .map_err(|e| RuntimeError::Storage(e.to_string()))?;
                     }
                 }
             }
@@ -22367,7 +22530,14 @@ impl AnvilRuntime {
                 // Cross-Node #6: Dedicated review-state & lifecycle replay!
                 let pid = ProjectId::new(project_id.clone());
                 let wid = WorkItemId::new(work_item_id.clone());
-                if self.registry().store().get_project(&pid).await.ok().flatten().is_some() {
+                if self
+                    .registry()
+                    .store()
+                    .get_project(&pid)
+                    .await
+                    .map_err(|e| RuntimeError::Storage(e.to_string()))?
+                    .is_some()
+                {
                     let parsed_rs = match review_status.trim().to_ascii_lowercase().as_str() {
                         "approved" => anvil_projects::WorkReviewStatus::Approved,
                         "reopened" => anvil_projects::WorkReviewStatus::Reopened,
@@ -22379,18 +22549,15 @@ impl AnvilRuntime {
                         .store()
                         .get_work_item(&pid, &wid)
                         .await
-                        .ok()
-                        .flatten();
-                    let mut target_opt = existing_opt.or_else(|| {
-                        work_item_json
-                            .as_ref()
-                            .and_then(|v| serde_json::from_value::<WorkItem>(v.clone()).ok())
-                    });
+                        .map_err(|e| RuntimeError::Storage(e.to_string()))?;
+                    let mut target_opt = existing_opt.or(work_item_json
+                        .clone()
+                        .map(serde_json::from_value::<WorkItem>)
+                        .transpose()?);
                     if let Some(ref mut item) = target_opt {
                         item.review_status = parsed_rs;
-                        if let Some(raw_wi) = work_item_json
-                            && let Ok(full_wi) = serde_json::from_value::<WorkItem>(raw_wi.clone())
-                        {
+                        if let Some(raw_wi) = work_item_json {
+                            let full_wi = serde_json::from_value::<WorkItem>(raw_wi.clone())?;
                             for entry in full_wi.lifecycle_history {
                                 let dup = item.lifecycle_history.iter().any(|e| {
                                     e.kind == entry.kind
@@ -22409,7 +22576,11 @@ impl AnvilRuntime {
                             item.push_lifecycle("reviewed", "operator", msg, None);
                         }
                         item.updated_at = item.updated_at.max(envelope.timestamp);
-                        let _ = self.registry().store().upsert_work_item(item).await;
+                        self.registry()
+                            .store()
+                            .upsert_work_item(item)
+                            .await
+                            .map_err(|e| RuntimeError::Storage(e.to_string()))?;
                     }
                 }
             }
@@ -22425,19 +22596,24 @@ impl AnvilRuntime {
                 // Cross-Node #2 & #7: Dedicated work assignment & modified-file tracking replay!
                 let pid = ProjectId::new(project_id.clone());
                 let wid = WorkItemId::new(work_item_id.clone());
-                if self.registry().store().get_project(&pid).await.ok().flatten().is_some() {
+                if self
+                    .registry()
+                    .store()
+                    .get_project(&pid)
+                    .await
+                    .map_err(|e| RuntimeError::Storage(e.to_string()))?
+                    .is_some()
+                {
                     let existing_opt = self
                         .registry()
                         .store()
                         .get_work_item(&pid, &wid)
                         .await
-                        .ok()
-                        .flatten();
-                    let mut target_opt = existing_opt.or_else(|| {
-                        work_item_json
-                            .as_ref()
-                            .and_then(|v| serde_json::from_value::<WorkItem>(v.clone()).ok())
-                    });
+                        .map_err(|e| RuntimeError::Storage(e.to_string()))?;
+                    let mut target_opt = existing_opt.or(work_item_json
+                        .clone()
+                        .map(serde_json::from_value::<WorkItem>)
+                        .transpose()?);
                     if let Some(ref mut item) = target_opt {
                         if let Some(m) = assigned_machine {
                             item.assigned_machine = Some(m.clone());
@@ -22451,9 +22627,8 @@ impl AnvilRuntime {
                             item.agent_name = a.clone();
                         }
                         item.merge_files_modified(files_modified.clone());
-                        if let Some(raw_wi) = work_item_json
-                            && let Ok(full_wi) = serde_json::from_value::<WorkItem>(raw_wi.clone())
-                        {
+                        if let Some(raw_wi) = work_item_json {
+                            let full_wi = serde_json::from_value::<WorkItem>(raw_wi.clone())?;
                             item.merge_files_modified(full_wi.files_modified);
                             for entry in full_wi.lifecycle_history {
                                 let dup = item.lifecycle_history.iter().any(|e| {
@@ -22468,7 +22643,11 @@ impl AnvilRuntime {
                             item.lifecycle_history.sort_by_key(|e| e.timestamp);
                         }
                         item.updated_at = item.updated_at.max(envelope.timestamp);
-                        let _ = self.registry().store().upsert_work_item(item).await;
+                        self.registry()
+                            .store()
+                            .upsert_work_item(item)
+                            .await
+                            .map_err(|e| RuntimeError::Storage(e.to_string()))?;
                     }
                 }
             }
@@ -22494,10 +22673,16 @@ impl AnvilRuntime {
                 // AA-002: Replicate execution lease creation, updates, cancellation, and settlement
                 // idempotently onto every follower node.
                 let pid = ProjectId::new(project_id.clone());
-                if self.registry().store().get_project(&pid).await.ok().flatten().is_some() {
-                    let lease = if let Some(raw) = lease_json
-                        && let Ok(parsed) = serde_json::from_value::<StackLease>(raw.clone())
-                    {
+                if self
+                    .registry()
+                    .store()
+                    .get_project(&pid)
+                    .await
+                    .map_err(|e| RuntimeError::Storage(e.to_string()))?
+                    .is_some()
+                {
+                    let lease = if let Some(raw) = lease_json {
+                        let parsed = serde_json::from_value::<StackLease>(raw.clone())?;
                         parsed
                     } else {
                         let existing_created = self
@@ -22505,12 +22690,10 @@ impl AnvilRuntime {
                             .store()
                             .list_leases(&pid, 0)
                             .await
-                            .ok()
-                            .and_then(|ls| {
-                                ls.into_iter()
+                            .map_err(|e| RuntimeError::Storage(e.to_string()))?
+                            .into_iter()
                                     .find(|l| l.lease_id == *lease_id)
-                                    .map(|l| (l.created_at, l.baseline_git_head))
-                            });
+                                    .map(|l| (l.created_at, l.baseline_git_head));
                         let (created_at, baseline_git_head) =
                             existing_created.unwrap_or((envelope.timestamp, None));
                         let parsed_state = match state.as_str() {
@@ -22554,7 +22737,11 @@ impl AnvilRuntime {
                             updated_at: envelope.timestamp,
                         }
                     };
-                    let _ = self.registry().store().upsert_lease_replicated(&lease).await;
+                    self.registry()
+                        .store()
+                        .upsert_lease_replicated(&lease)
+                        .await
+                        .map_err(|e| RuntimeError::Storage(e.to_string()))?;
                 }
             }
             DaemonEvent::BuilderThreadChanged {
@@ -22573,10 +22760,16 @@ impl AnvilRuntime {
             } => {
                 // AA-002 / AA-004 / ANV-33: Replicate builder thread activity & provider backoff status onto follower nodes.
                 let pid = ProjectId::new(project_id.clone());
-                if self.registry().store().get_project(&pid).await.ok().flatten().is_some() {
-                    let thread = if let Some(raw) = thread_json
-                        && let Ok(parsed) = serde_json::from_value::<TrackedThread>(raw.clone())
-                    {
+                if self
+                    .registry()
+                    .store()
+                    .get_project(&pid)
+                    .await
+                    .map_err(|e| RuntimeError::Storage(e.to_string()))?
+                    .is_some()
+                {
+                    let thread = if let Some(raw) = thread_json {
+                        let parsed = serde_json::from_value::<TrackedThread>(raw.clone())?;
                         parsed
                     } else {
                         let parsed_harness =
@@ -22592,14 +22785,11 @@ impl AnvilRuntime {
                             .registry()
                             .store()
                             .list_threads(&pid)
-                            .await
-                            .ok()
-                            .and_then(|list| {
-                                list.into_iter().find(|t| {
+                            .await.map_err(|e| RuntimeError::Storage(e.to_string()))?
+                            .into_iter().find(|t| {
                                     t.thread_id == *thread_id
                                         || (t.worker_id == wid && t.harness_kind == parsed_harness)
                                 })
-                            })
                             .unwrap_or_else(|| {
                                 TrackedThread::new_managed(
                                     thread_id.clone(),
@@ -22628,7 +22818,11 @@ impl AnvilRuntime {
                         t.updated_at = envelope.timestamp;
                         t
                     };
-                    let _ = self.registry().store().upsert_thread(&thread).await;
+                    self.registry()
+                        .store()
+                        .upsert_thread(&thread)
+                        .await
+                        .map_err(|e| RuntimeError::Storage(e.to_string()))?;
                 }
             }
             // insert_replicated_event applied both projections atomically with the cursor.
@@ -22653,7 +22847,7 @@ impl AnvilRuntime {
                 ..
             } => {
                 let pid = ProjectId::new(project_id.clone());
-                if let Ok(existing_opt) = self.registry().store().get_project(&pid).await {
+                { let existing_opt = self.registry().store().get_project(&pid).await.map_err(|e| RuntimeError::Storage(e.to_string()))?;
                     let mut proj = existing_opt
                         .unwrap_or_else(|| Project::new(pid.clone(), pid.as_str()));
                     let existing_src_gen = proj
@@ -22757,23 +22951,28 @@ impl AnvilRuntime {
                     }
                     proj.properties.upsert_replica(target_replica);
                     proj.updated_at = synced_at;
-                    let _ = self.registry().store().upsert_project(&proj).await;
+                    self.registry()
+                        .store()
+                        .upsert_project(&proj)
+                        .await
+                        .map_err(|e| RuntimeError::Storage(e.to_string()))?;
                 }
             }
             DaemonEvent::WorkspaceSyncConflictDetected { conflict } => {
-                let _ = self.daemon_store.upsert_workspace_sync_conflict(conflict);
+                self.daemon_store.upsert_workspace_sync_conflict(conflict)?;
                 if let Ok(mut map) = self.workspace_sync_conflicts.write() {
                     map.insert(conflict.conflict_id.clone(), conflict.clone());
                 }
             }
             DaemonEvent::WorkspaceSyncConflictResolved { conflict_id, .. } => {
-                let _ = self.daemon_store.delete_workspace_sync_conflict(conflict_id);
+                self.daemon_store
+                    .delete_workspace_sync_conflict(conflict_id)?;
                 if let Ok(mut map) = self.workspace_sync_conflicts.write() {
                     map.remove(conflict_id);
                 }
             }
             DaemonEvent::ExecutionCheckpointUpdated { checkpoint } => {
-                let _ = self.daemon_store.upsert_execution_checkpoint(checkpoint);
+                self.daemon_store.upsert_execution_checkpoint(checkpoint)?;
             }
             DaemonEvent::KbDocWritten {
                 project_id,
@@ -22782,20 +22981,21 @@ impl AnvilRuntime {
                 content,
             } => {
                 let pid = ProjectId::new(project_id.clone());
-                let _ = self
+                self
                     .registry()
                     .kb()
                     .write_doc(&pid, slug, title, content)
-                    .await;
+                    .await
+                    .map_err(|e| RuntimeError::Storage(e.to_string()))?;
             }
             DaemonEvent::BrowserHandoffUpdated { session } => {
                 self.browser.upsert_handoff(session.clone()).await;
             }
             DaemonEvent::GlobalGoalUpdated { goal } => {
-                let _ = self.daemon_store.upsert_global_goal(goal.clone());
+                self.daemon_store.upsert_global_goal(goal.clone())?;
             }
             DaemonEvent::GlobalGoalDeleted { goal_id } => {
-                let _ = self.daemon_store.delete_global_goal(goal_id);
+                self.daemon_store.delete_global_goal(goal_id)?;
             }
             DaemonEvent::GoalDirectorConfigUpdated { config } => {
                 let clamped = config.clone().clamped();
@@ -22803,31 +23003,42 @@ impl AnvilRuntime {
                     .goal_director_config
                     .write()
                     .unwrap_or_else(|e| e.into_inner()) = clamped.clone();
-                if let Ok(raw) = serde_json::to_string(&clamped) {
-                    let _ = self
+                { let raw = serde_json::to_string(&clamped)?;
+                    self
                         .daemon_store
-                        .set_meta("runtime:goal_director_config_json", &raw);
+                        .set_meta("runtime:goal_director_config_json", &raw)?;
                 }
             }
             DaemonEvent::GoalDispatchUpdated { dispatch } => {
-                let _ = self.daemon_store.upsert_goal_dispatch(dispatch);
+                self.daemon_store.upsert_goal_dispatch(dispatch)?;
             }
             DaemonEvent::QuotaDrainUpdated { drain } => {
-                self.upsert_quota_drain_local_only(drain);
+                self.daemon_store
+                    .update_meta_json_tx::<Vec<QuotaDrainCampaignDto>, _, _>(
+                        META_QUOTA_DRAINS,
+                        |list| {
+                            list.retain(|d| d.id != drain.id);
+                            list.push(drain.clone());
+                            Ok((true, ()))
+                        },
+                    )?;
             }
             DaemonEvent::QuotaDrainDeleted { drain_id } => {
-                let _ = self.delete_quota_drain_local_only(drain_id);
+                self.daemon_store
+                    .update_meta_json_tx::<Vec<QuotaDrainCampaignDto>, _, _>(
+                        META_QUOTA_DRAINS,
+                        |list| {
+                            list.retain(|d| d.id != *drain_id);
+                            Ok((true, ()))
+                        },
+                    )?;
             }
             DaemonEvent::BuildingModelsUpdated { models } => {
-                let _ = self.apply_building_models_state(models.clone());
+                self.apply_building_models_state(models.clone())?;
             }
             DaemonEvent::ModelExpertiseKbUpdated { kb } => {
-                self.persist_model_expertise_kb_local(kb);
-            }
-            DaemonEvent::GlobalPauseChanged { state } => {
-                // H7: `cluster_meta[META_GLOBAL_PAUSE_STATE]` was already committed atomically
-                // inside `insert_replicated_event`; update the in-memory cache + worker gate now.
-                self.set_global_pause_in_memory(state);
+                self.daemon_store
+                    .set_meta("model_expertise_kb_json", &serde_json::to_string(kb)?)?;
             }
             DaemonEvent::AgentProfileChanged {
                 project_id,
@@ -22839,15 +23050,19 @@ impl AnvilRuntime {
                 // Cross-Node #2: Replicate per-project/global AgentProfile mutations incrementally.
                 let pid = ProjectId::new(project_id.clone());
                 if action == "deleted" {
-                    let _ = self
+                    self
                         .registry()
                         .store()
                         .delete_agent_profile(&pid, profile_id)
-                        .await;
-                } else if let Some(raw) = profile_json
-                    && let Ok(profile) = serde_json::from_value::<AgentProfile>(raw.clone())
-                {
-                    let _ = self.registry().store().upsert_agent_profile(&profile).await;
+                        .await
+                        .map_err(|e| RuntimeError::Storage(e.to_string()))?;
+                } else if let Some(raw) = profile_json {
+                    let profile = serde_json::from_value::<AgentProfile>(raw.clone())?;
+                    self.registry()
+                        .store()
+                        .upsert_agent_profile(&profile)
+                        .await
+                        .map_err(|e| RuntimeError::Storage(e.to_string()))?;
                 }
             }
             DaemonEvent::ScheduledTaskChanged {
@@ -22857,11 +23072,18 @@ impl AnvilRuntime {
                 ..
             } => {
                 if action == "deleted" {
-                    let _ = self.registry().store().delete_scheduled_task(task_id).await;
-                } else if let Some(raw) = task_json
-                    && let Ok(parsed) = serde_json::from_value::<ScheduledTask>(raw.clone())
-                {
-                    let _ = self.registry().store().upsert_scheduled_task(&parsed).await;
+                    self.registry()
+                        .store()
+                        .delete_scheduled_task(task_id)
+                        .await
+                        .map_err(|e| RuntimeError::Storage(e.to_string()))?;
+                } else if let Some(raw) = task_json {
+                    let parsed = serde_json::from_value::<ScheduledTask>(raw.clone())?;
+                    self.registry()
+                        .store()
+                        .upsert_scheduled_task(&parsed)
+                        .await
+                        .map_err(|e| RuntimeError::Storage(e.to_string()))?;
                 }
             }
             DaemonEvent::ComposableContextChanged {
@@ -22872,45 +23094,49 @@ impl AnvilRuntime {
             } => {
                 if action == "deleted" {
                     let registry = self.registry();
-                    if registry
+                    registry
                         .store()
                         .delete_composable_context(context_id)
-                        .await
-                        .is_ok()
-                        && context_id == anvil_projects::model_routing::POLICY_ID
+                        .await.map_err(|e| RuntimeError::Storage(e.to_string()))?;
+if context_id == anvil_projects::model_routing::POLICY_ID
                     {
                         registry.model_routing().observe(None);
                     }
-                } else if let Some(raw) = context_json
-                    && let Ok(parsed) = serde_json::from_value::<ComposableContext>(raw.clone())
-                {
+                } else if let Some(raw) = context_json {
+                    let parsed = serde_json::from_value::<ComposableContext>(raw.clone())?;
                     let registry = self.registry();
-                    if registry
+                    registry
                         .store()
                         .upsert_composable_context(&parsed)
                         .await
-                        .is_ok()
+                        .map_err(|e| RuntimeError::Storage(e.to_string()))?;
                     {
                         registry.model_routing().observe(Some(&parsed));
                     }
                 }
             }
             DaemonEvent::IdempotencyRecorded { key, response_json } => {
-                let _ = self.daemon_store.put_idempotency_raw(key, response_json);
+                self.daemon_store.put_idempotency_raw(key, response_json)?;
             }
             DaemonEvent::DeviceRevoked { device_id } => {
-                let _ = self.daemon_store.revoke_device(device_id);
+                self.daemon_store.revoke_device(device_id)?;
                 let _ = self.disconnect_device_sessions(device_id);
             }
             DaemonEvent::DeviceScopesUpdated { device_id, scopes } => {
-                let _ = self
+                self
                     .daemon_store
-                    .update_device_scopes(device_id, scopes.clone());
+                    .update_device_scopes(device_id, scopes.clone())?;
                 self.update_active_session_scopes(device_id, scopes);
             }
             _ => {}
         }
 
+        if !self.daemon_store.insert_replicated_event(&envelope)? {
+            return Ok(false);
+        }
+        if let DaemonEvent::GlobalPauseChanged { state } = &envelope.event {
+            self.set_global_pause_in_memory(state);
+        }
         if !envelope.event.is_peer_internal() {
             let _ = self.events_tx.send(envelope);
         }
@@ -23834,14 +24060,14 @@ impl AnvilRuntime {
             let ev_tx = floor_events_tx.clone();
             tasks.push(tokio::spawn(async move {
                 let mut loop_guard = anvil_project_manager::AutoDispatchLoopGuard::default();
-                let mut specialist_turns = tokio::task::JoinSet::new();
+
                 loop {
                     let mut trigger = tokio::select! {
                         trigger = floor_rx.recv() => match trigger {
                             Some(trigger) => trigger,
                             None => break,
                         },
-                        _ = specialist_turns.join_next(), if !specialist_turns.is_empty() => continue,
+
                     };
                     let pid = trigger.project_id().clone();
                     let mut _sched_guard = match &trigger {
@@ -24071,10 +24297,10 @@ impl AnvilRuntime {
                         _ => None,
                     };
                     let pid_after = pid.clone();
-                    let durable = specialist_handoff.is_some();
                     let turn_term = rt.leadership.current_term();
                     let turn_epoch = rt.state_epoch();
                     let turn = async move {
+                        if !rt_after.leadership.is_writable_leader() || rt_after.leadership.current_term()!=turn_term || rt_after.state_epoch()!=turn_epoch { return; }
                         let mut _sched_guard = _sched_guard;
                         let _goal_dispatch_guard = _goal_dispatch_guard;
                         let _specialist_guard = specialist_guard;
@@ -24124,9 +24350,7 @@ impl AnvilRuntime {
                                 .await;
                         }
                     };
-                    if durable {
-                        specialist_turns.spawn(turn);
-                    } else {
+                    if rt.leadership.is_writable_leader() {
                         rt.spawn_tracked_control_plane_task(turn);
                     }
                 }
@@ -36996,6 +37220,99 @@ mod builder_error_tests {
     }
 
     #[tokio::test]
+    async fn wi90_recovery_stops_on_gate_database_failures() {
+        let dir = std::env::temp_dir().join(format!("wi90-{}", uuid::Uuid::new_v4()));
+        let rt = AnvilRuntime::start(AnvilRuntimeConfig {
+            data_dir: Some(dir.clone()),
+            enable_live_llm: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let pid = ProjectId::new("gates");
+        rt.registry()
+            .register_project(Project::new(pid.clone(), "gates"))
+            .await
+            .unwrap();
+        let db = rusqlite::Connection::open(dir.join("projects.db")).unwrap();
+        for table in ["project_leases", "work_items"] {
+            db.execute_batch(&format!("ALTER TABLE {table} RENAME TO unavailable"))
+                .unwrap();
+            assert!(rt.assess_replica_recovery(&pid).await.is_err(), "{table}");
+            db.execute_batch(&format!("ALTER TABLE unavailable RENAME TO {table}"))
+                .unwrap();
+        }
+        rt.shutdown().await;
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn wi90_additive_domains_and_projection_failure_keep_cursor_retryable() {
+        let dir = std::env::temp_dir().join(format!("wi90-{}", uuid::Uuid::new_v4()));
+        let rt = AnvilRuntime::start(AnvilRuntimeConfig {
+            data_dir: Some(dir.clone()),
+            static_peers: vec!["http://127.0.0.1:1".into()],
+            enable_live_llm: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let mut snap = rt.export_snapshot().await.unwrap();
+        let now = Utc::now();
+        snap.term = 3;
+        snap.seq = 1;
+        let mut env = DaemonEventEnvelope {
+            cursor: EventCursor::new(3, 1),
+            origin_node: NodeId::new("source"),
+            timestamp: now,
+            topic: anvil_protocol::SubscriptionTopic::Cluster,
+            destination: None,
+            event: DaemonEvent::DeviceRevoked {
+                device_id: "revoked".into(),
+            },
+        };
+        snap.events = vec![env.clone()];
+        snap.expected_event_count = Some(1);
+        snap.projects_json
+            .push(serde_json::to_value(Project::new("domain", "Domain")).unwrap());
+        snap.project_artifacts_json.push(json!({"id":"art-test","project_id":"domain","title":"test","mime_type":"text/plain","storage_rel_path":"domain/a","created_at":now,"updated_at":now}));
+        snap.burst_traces_json
+            .push(json!({"burst_id":"b","clauses_json":"[]","routes_json":"[]","updated_at":now}));
+        snap.inbox_dismissals_json
+            .push(json!({"entry_id":"dismiss","fingerprint":"fp","dismissed_at":now}));
+        snap.watcher_cooldowns_json.push(json!({"watcher_id":"watch","scope_key":"s","fingerprint":"fp","notified_at":now,"cooldown_until":now}));
+        snap.inbox_curation_decisions_json.push(json!({"entry_id":"curate","fingerprint":"fp","decision_kind":"keep","reason":"ok","curated_by":"test","created_at":now,"updated_at":now}));
+        snap.burst_config.as_mut().unwrap().max_messages = 17;
+        let db = rusqlite::Connection::open(dir.join("daemon.db")).unwrap();
+        db.execute_batch("CREATE TRIGGER fail_snapshot BEFORE INSERT ON watcher_cooldowns BEGIN SELECT RAISE(ABORT, 'snapshot fault'); END;").unwrap();
+        let err = rt.apply_snapshot(snap.clone()).await.unwrap_err();
+        assert!(err.to_string().contains("snapshot fault"), "{err}");
+        assert_eq!(rt.head_cursor().seq, 0);
+        db.execute_batch("DROP TRIGGER fail_snapshot;").unwrap();
+        rt.apply_snapshot(snap).await.unwrap();
+        let restored = rt.export_snapshot().await.unwrap();
+        assert_eq!(restored.seq, 1);
+        assert_eq!(restored.burst_config.unwrap().max_messages, 17);
+        for rows in [
+            restored.project_artifacts_json,
+            restored.burst_traces_json,
+            restored.inbox_dismissals_json,
+            restored.watcher_cooldowns_json,
+            restored.inbox_curation_decisions_json,
+        ] {
+            assert_eq!(rows.len(), 1);
+        }
+        env.cursor = EventCursor::new(3, 2);
+        db.execute_batch("DROP TABLE device_push_tokens;").unwrap();
+        assert!(rt.apply_replicated_event(env).await.is_err());
+        assert_eq!(rt.head_cursor().seq, 1);
+        rt.shutdown().await;
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn phase_b_h3_idempotency_digest_conflict_key_cap_ttl_and_reset_clear() {
         let rt = AnvilRuntime::start(AnvilRuntimeConfig {
             node_id: Some("node-h3".into()),
@@ -37112,6 +37429,15 @@ mod builder_error_tests {
         assert!(
             rt.store().get_idempotency("expired-8d-key").unwrap().is_none(),
             "H3: get_idempotency must enforce 7-day TTL"
+        );
+        rt.store()
+            .put_idempotency("expired-8d-key", &r2_same)
+            .unwrap();
+        assert!(
+            rt.store()
+                .get_idempotency("expired-8d-key")
+                .unwrap()
+                .is_some()
         );
 
         rt.shutdown().await;
@@ -37720,7 +38046,7 @@ mod builder_error_tests {
         // Transition via election (sets `elected_at` AFTER `post_boot_ts`) while holding the
         // takeover barrier first.
         let takeover_guard = rt.leadership().enter_takeover_reconciliation();
-        let vote_req = rt.leadership().begin_election(rt.head_cursor());
+        let vote_req = rt.leadership().begin_election(rt.head_cursor()).unwrap();
         let election_term = vote_req.term;
         let won = rt.leadership().complete_election_with_lease(
             election_term,
@@ -37839,7 +38165,7 @@ mod builder_error_tests {
                     rt.bump_state_epoch();
                 }
                 _ => {
-                    let term = rt.leadership.begin_election(rt.head_cursor()).term;
+                    let term = rt.leadership.begin_election(rt.head_cursor()).unwrap().term;
                     if change == "new_term" {
                         assert_eq!(
                             rt.leadership.complete_election(term, 1, 0, term),
@@ -38668,7 +38994,10 @@ mod builder_error_tests {
                 .election_timeout_elapsed(std::time::Duration::ZERO),
             "node with corrupt global pause metadata must refuse starting elections"
         );
-        let vote_req = corrupt_rt.leadership().begin_election(corrupt_rt.head_cursor());
+        let vote_req = corrupt_rt
+            .leadership()
+            .begin_election(corrupt_rt.head_cursor())
+            .unwrap();
         assert_eq!(
             corrupt_rt.leadership().complete_election(vote_req.term, 2, 1, vote_req.term),
             None,

@@ -587,18 +587,22 @@ impl LeadershipController {
     }
 
     /// Record pending split-brain / partition divergence requiring explicit operator reconciliation (`ANV-07`).
-    pub fn set_pending_reconciliation(&self, summary: ReconciliationSummaryDto) {
+    pub fn set_pending_reconciliation(
+        &self,
+        summary: ReconciliationSummaryDto,
+    ) -> crate::error::Result<()> {
+        let _io_guard = self
+            .election_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         {
             let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
             guard.cluster_health = ClusterHealthState::Reconciling;
             guard.degraded_reason = Some(summary.reason.clone());
             guard.pending_reconciliation = Some(summary.clone());
         }
-        let _io_guard = self
-            .election_io_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _ = self.store.save_pending_reconciliation(Some(&summary));
+
+        self.store.save_pending_reconciliation(Some(&summary))
     }
 
     /// Atomically record pending split-brain divergence ONLY if this node is still a non-leader
@@ -608,25 +612,26 @@ impl LeadershipController {
     pub fn try_set_pending_reconciliation_if_follower(
         &self,
         summary: ReconciliationSummaryDto,
-    ) -> bool {
+    ) -> crate::error::Result<bool> {
+        let _io_guard = self
+            .election_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         {
             let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
             if guard.role.is_leader()
                 || guard.term > summary.leader_term
                 || guard.pending_reconciliation.is_some()
             {
-                return false;
+                return Ok(false);
             }
             guard.cluster_health = ClusterHealthState::Reconciling;
             guard.degraded_reason = Some(summary.reason.clone());
             guard.pending_reconciliation = Some(summary.clone());
         }
-        let _io_guard = self
-            .election_io_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _ = self.store.save_pending_reconciliation(Some(&summary));
-        true
+
+        self.store.save_pending_reconciliation(Some(&summary))?;
+        Ok(true)
     }
 
     /// Attach a captured recovery backup snapshot ID to an already-armed pending reconciliation
@@ -637,7 +642,11 @@ impl LeadershipController {
         local_seq: u64,
         leader_id: &NodeId,
         snapshot_id: String,
-    ) -> bool {
+    ) -> crate::error::Result<bool> {
+        let _io_guard = self
+            .election_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let updated = {
             let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
             if let Some(ref mut pending) = guard.pending_reconciliation
@@ -653,14 +662,10 @@ impl LeadershipController {
             }
         };
         if let Some(pending) = updated {
-            let _io_guard = self
-                .election_io_lock
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let _ = self.store.save_pending_reconciliation(Some(&pending));
-            return true;
+            self.store.save_pending_reconciliation(Some(&pending))?;
+            return Ok(true);
         }
-        false
+        Ok(false)
     }
 
     pub fn pending_reconciliation(&self) -> Option<ReconciliationSummaryDto> {
@@ -671,7 +676,12 @@ impl LeadershipController {
             .clone()
     }
 
-    pub fn clear_pending_reconciliation(&self) {
+    pub fn clear_pending_reconciliation(&self) -> crate::error::Result<()> {
+        let _io_guard = self
+            .election_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.store.save_pending_reconciliation(None)?;
         {
             let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
             guard.pending_reconciliation = None;
@@ -684,11 +694,7 @@ impl LeadershipController {
                 guard.degraded_reason = None;
             }
         }
-        let _io_guard = self
-            .election_io_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _ = self.store.save_pending_reconciliation(None);
+        Ok(())
     }
 
     /// Record or clear an unresolved Global Pause metadata error (`wi-67` / H7).
@@ -1185,7 +1191,7 @@ impl LeadershipController {
     }
 
     /// Build a `PeerVoteRequest` for a new election term (`term + 1`), voting for self.
-    pub fn begin_election(&self, my_cursor: EventCursor) -> PeerVoteRequest {
+    pub fn begin_election(&self, my_cursor: EventCursor) -> crate::error::Result<PeerVoteRequest> {
         let _io_guard = self
             .election_io_lock
             .lock()
@@ -1199,18 +1205,18 @@ impl LeadershipController {
             guard.last_leader_contact = Instant::now();
             term
         };
-        let _ = self
+        self
             .store
-            .save_election_state(term, Some(&self.self_node.node_id));
+            .save_election_state(term, Some(&self.self_node.node_id))?;
 
-        PeerVoteRequest {
+        Ok(PeerVoteRequest {
             term,
             candidate_id: self.self_node.node_id.clone(),
             candidate_label: self.self_node.label.clone(),
             candidate_addr: self.self_advertise_addr.clone().unwrap_or_default(),
             last_cursor: my_cursor,
             priority: deterministic_priority(&self.self_node.node_id),
-        }
+        })
     }
 
     /// Evaluate votes collected during `election_term` and promote to `Leader` if allowed by policy.
@@ -1777,7 +1783,26 @@ impl LeadershipController {
                 },
             );
 
-            // Merge transitive peer list from leader.
+            // Accepted heartbeats carry the leader's complete membership, including offline peers.
+            let removed: std::collections::HashSet<_> = guard
+                .peers_by_id
+                .keys()
+                .filter(|id| {
+                    **id != req.leader_id && !req.known_peers.iter().any(|p| &p.node_id == *id)
+                })
+                .cloned()
+                .collect();
+            let stale: std::collections::HashSet<_> = guard
+                .peers_by_addr
+                .iter()
+                .filter(|(_, id)| removed.contains(*id))
+                .map(|(addr, _)| addr.clone())
+                .collect();
+            guard
+                .configured_peer_addrs
+                .retain(|a| !stale.contains(&normalize_addr(a)));
+            guard.peers_by_id.retain(|id, _| !removed.contains(id));
+            guard.peers_by_addr.retain(|_, id| !removed.contains(id));
             for p in req.known_peers {
                 if p.node_id == self.self_node.node_id || p.node_id == req.leader_id {
                     continue;
@@ -2292,6 +2317,13 @@ fn dedup_configured_peer_addrs_for_state(
     let mut deduped = Vec::with_capacity(guard.configured_peer_addrs.len());
     for raw in &guard.configured_peer_addrs {
         let norm = normalize_addr(raw);
+        let norm = guard
+            .peers_by_addr
+            .get(&norm)
+            .and_then(|id| guard.peers_by_id.get(id))
+            .map(|p| normalize_addr(&p.advertise_addr))
+            .filter(|s| !s.is_empty())
+            .unwrap_or(norm);
         if norm.is_empty() || self_norm.as_deref() == Some(norm.as_str()) {
             continue;
         }
@@ -2357,7 +2389,7 @@ mod tests {
         )
         .unwrap();
         // Simulate Leader winning term 1 with 1 voting peer (2 votes total: self + peer).
-        let vote_req = leader.begin_election(EventCursor::new(0, 0));
+        let vote_req = leader.begin_election(EventCursor::new(0, 0)).unwrap();
         let term = vote_req.term;
         assert_eq!(leader.total_voting_nodes(), 2);
         assert!(!leader.requires_quorum());
@@ -2610,7 +2642,9 @@ mod tests {
             reason: "durable divergence detected".into(),
             recovery_snapshot_id: None,
         };
-        follower.set_pending_reconciliation(summary.clone());
+        follower
+            .set_pending_reconciliation(summary.clone())
+            .unwrap();
         assert_eq!(follower.cluster_health(), ClusterHealthState::Reconciling);
         assert!(!follower.election_timeout_elapsed(Duration::ZERO));
         assert_eq!(follower.complete_election(4, 2, 1, 4), None);
@@ -2635,7 +2669,7 @@ mod tests {
         assert!(!restarted.election_timeout_elapsed(Duration::ZERO));
         assert_eq!(restarted.complete_election(5, 2, 1, 5), None);
 
-        restarted.clear_pending_reconciliation();
+        restarted.clear_pending_reconciliation().unwrap();
         assert!(restarted.pending_reconciliation().is_none());
         assert_eq!(restarted.cluster_health(), ClusterHealthState::Healthy);
         assert_eq!(store.load_pending_reconciliation().unwrap(), None);
@@ -2814,8 +2848,8 @@ mod tests {
             store_b,
         )
         .unwrap();
-        let ta = a.begin_election(EventCursor::new(1, 5)).term;
-        let tb = b.begin_election(EventCursor::new(1, 5)).term;
+        let ta = a.begin_election(EventCursor::new(1, 5)).unwrap().term;
+        let tb = b.begin_election(EventCursor::new(1, 5)).unwrap().term;
         assert_eq!(ta, tb);
         assert_eq!(a.complete_election(ta, 1, 0, ta), Some(ta));
         assert_eq!(b.complete_election(tb, 1, 0, tb), Some(tb));
@@ -2979,7 +3013,7 @@ mod tests {
             store,
         )
         .unwrap();
-        let term = leader.begin_election(EventCursor::new(0, 0)).term;
+        let term = leader.begin_election(EventCursor::new(0, 0)).unwrap().term;
         assert_eq!(
             leader.complete_election_with_lease(term, 2, 2, term, Duration::from_secs(5)),
             Some(term)
