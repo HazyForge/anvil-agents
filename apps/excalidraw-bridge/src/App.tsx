@@ -89,10 +89,13 @@ import { GlobalPauseBanner, GlobalPauseButton, useGlobalPause } from "./GlobalPa
 import { projectPauseControl } from "./globalPause";
 import { ProductSpecPanel } from "./ProductSpecPanel";
 import {
+  DOCK_SHEET_MAX_WIDTH,
   clampDockWidth,
   clampSplitFactoryWidth,
   defaultStudioLayoutPrefs,
+  inspectedFirst,
   loadStudioLayoutPrefs,
+  restoredMatFilterVerdict,
   saveStudioLayoutPrefs,
   type AutomationSubTab,
   type DetachedPanelId,
@@ -1878,6 +1881,18 @@ function reconcileChatLists(
   return allSame ? prev : merged;
 }
 
+function useMediaQuery(query: string): boolean {
+  const [matches, setMatches] = useState(() => window.matchMedia(query).matches);
+  useEffect(() => {
+    const media = window.matchMedia(query);
+    const update = () => setMatches(media.matches);
+    update();
+    media.addEventListener("change", update);
+    return () => media.removeEventListener("change", update);
+  }, [query]);
+  return matches;
+}
+
 export default function App() {
   const bridgeRef = useRef<WasmIsoBridge | null>(null);
   const viewportRef = useRef<IsoViewportHandle | null>(null);
@@ -1972,6 +1987,8 @@ export default function App() {
   );
   const hiddenProjectsRef = useRef<string[]>(initialLayoutPrefs.hiddenProjects);
   hiddenProjectsRef.current = hiddenProjects;
+  /** A restored mat filter not yet checked against the live projects; an empty floor is never restored. */
+  const restoredMatFilterRef = useRef(initialLayoutPrefs.hiddenProjects.length > 0);
   const [conveyorMotion, setConveyorMotion] = useState<ConveyorMotionMode>(
     initialLayoutPrefs.conveyorMotion
   );
@@ -1996,9 +2013,21 @@ export default function App() {
   } | null>(null);
   const [deleteWorktreeModal, setDeleteWorktreeModal] = useState<WorktreeHoverMeta | null>(null);
   const [snapStep, setSnapStep] = useState<number>(1);
-  const [studioOpen, setStudioOpen] = useState(
+  // Wide screens remember whether the dock is open. Narrow ones show it as a sheet over the Factory,
+  // which starts closed and never changes the remembered choice.
+  const [dockColumnOpen, setDockColumnOpen] = useState(
     showcaseMode ? true : initialLiveIso ? false : initialLayoutPrefs.dockOpen
   );
+  const [dockSheetOpen, setDockSheetOpen] = useState(false);
+  const dockIsSheet = useMediaQuery(`(max-width: ${DOCK_SHEET_MAX_WIDTH}px)`) && !showcaseMode;
+  const dockIsSheetRef = useRef(dockIsSheet);
+  dockIsSheetRef.current = dockIsSheet;
+  const studioOpen = dockIsSheet ? dockSheetOpen : dockColumnOpen;
+  const setStudioOpen = useCallback((next: React.SetStateAction<boolean>) => {
+    (dockIsSheetRef.current ? setDockSheetOpen : setDockColumnOpen)(next);
+  }, []);
+  const dockRef = useRef<HTMLElement | null>(null);
+  const dockToggleRef = useRef<HTMLButtonElement | null>(null);
   const [tab, setTab] = useState<StudioTab>(
     showcaseMode ? "chat" : (initialLayoutPrefs.dockTab as StudioTab)
   );
@@ -2689,6 +2718,8 @@ export default function App() {
   const [openThreadsFor, setOpenThreadsFor] = useState<string | null>(null);
   const [piSelectedProject, setPiSelectedProject] = useState<string | null>(null);
   const [revealBuilderProjectId, setRevealBuilderProjectId] = useState<string | null>(null);
+  /** Project pinned to the top of Builders by an explicit Inspect. */
+  const [inspectedProjectId, setInspectedProjectId] = useState<string | null>(null);
   const [piViewMode, setPiViewMode] = useState<"milestones" | "verbatim">("milestones");
   const [piProtocolSnapshot, setPiProtocolSnapshot] = useState<BuilderProtocolSnapshot>(() =>
     emptyBuilderProtocolSnapshot(null)
@@ -2720,7 +2751,7 @@ export default function App() {
       replaceHistoryForViewRef.current = loaded.activeView;
       setActiveView(loaded.activeView);
     }
-    setStudioOpen(loaded.dockOpen);
+    setDockColumnOpen(loaded.dockOpen);
     setDockWidth(loaded.dockWidth);
     setTab(loaded.dockTab as StudioTab);
     setFactorySplitMode(loaded.factorySplitMode);
@@ -2730,6 +2761,7 @@ export default function App() {
     setShowGrid(loaded.showGrid);
     setShowFsTree(loaded.showFsTree);
     setHiddenProjects(loaded.hiddenProjects);
+    restoredMatFilterRef.current = loaded.hiddenProjects.length > 0;
     const b = bridgeRef.current;
     if (b) {
       try {
@@ -2774,7 +2806,7 @@ export default function App() {
     const payload: StudioLayoutPrefs = {
       activeView,
       automationSubTab: automationSubTab as AutomationSubTab,
-      dockOpen: studioOpen,
+      dockOpen: dockColumnOpen,
       dockWidth,
       dockTab: dockTabSafe,
       factorySplitMode,
@@ -2798,7 +2830,7 @@ export default function App() {
     layoutUserScope,
     activeView,
     automationSubTab,
-    studioOpen,
+    dockColumnOpen,
     dockWidth,
     tab,
     factorySplitMode,
@@ -4227,6 +4259,7 @@ export default function App() {
     (projectId: string) => {
       const b = bridgeRef.current;
       if (!b) return;
+      restoredMatFilterRef.current = false;
       const nextScene = JSON.parse(b.toggle_project_hidden(projectId)) as RenderScene;
       setRenderScene(nextScene);
       const nextHidden = nextScene.hidden_projects ?? [];
@@ -4247,6 +4280,7 @@ export default function App() {
     (projectId: string, nodeId?: string) => {
       const b = bridgeRef.current;
       if (!b) return;
+      restoredMatFilterRef.current = false;
       const nextScene = JSON.parse(b.focus_only_project(projectId)) as RenderScene;
       setRenderScene(nextScene);
       setHiddenProjects(nextScene.hidden_projects ?? []);
@@ -4265,11 +4299,23 @@ export default function App() {
   const showAllProjects = useCallback(() => {
     const b = bridgeRef.current;
     if (!b) return;
+    restoredMatFilterRef.current = false;
     const nextScene = JSON.parse(b.show_all_projects()) as RenderScene;
     setRenderScene(nextScene);
     setHiddenProjects([]);
     showToast("Showing all project mats");
   }, [showToast]);
+
+  useEffect(() => {
+    if (!restoredMatFilterRef.current || !renderScene) return;
+    const verdict = restoredMatFilterVerdict(
+      renderScene.all_projects ?? [],
+      globalContext.projects.map(({ project }) => project.id)
+    );
+    if (verdict === "wait") return;
+    if (verdict === "reset") showAllProjects();
+    else restoredMatFilterRef.current = false;
+  }, [renderScene, globalContext.projects, showAllProjects]);
 
   const openFileVisualDiff = useCallback(
     async (projectId: string, path: string, worktreePath?: string, workerId?: string) => {
@@ -5643,7 +5689,7 @@ export default function App() {
           // ignore history errors in sandboxed iframes
         }
       } else {
-        setStudioOpen(true);
+        setDockColumnOpen(true);
         try {
           window.history.replaceState(null, "", "/");
         } catch {
@@ -5665,9 +5711,10 @@ export default function App() {
     void loadClusterDoctor();
   }, [loadClusterDoctor]);
 
-  /** Opens a project's Builders card in the Execution Dock. */
+  /** Opens the Execution Dock on a project's details, pinned above the other Builders. */
   const inspectProject = useCallback(
     (projectId: string) => {
+      setInspectedProjectId(projectId);
       setPiSelectedProject(projectId);
       setRevealBuilderProjectId(projectId);
       setActiveView("factory");
@@ -6279,6 +6326,43 @@ export default function App() {
   const detachedChatVisible = !showcaseMode && detachedPanels.chat.open;
   const buildersTabVisible =
     showSideDock && tab === "builder" && (!detachedPanels.builder.open || showcaseMode);
+  const buildersOnScreen = buildersTabVisible || (!showcaseMode && detachedPanels.builder.open);
+  const inspectedProject =
+    globalContext.projects.find(({ project }) => project.id === inspectedProjectId) ?? null;
+  const builderProjects = useMemo(
+    () => inspectedFirst(globalContext.projects, inspectedProjectId),
+    [globalContext.projects, inspectedProjectId]
+  );
+
+  // A newly selected building starts at the top, not where the last one was scrolled to.
+  useEffect(() => {
+    if (tab === "debugger") dockRef.current?.querySelector(".studio-body")?.scrollTo({ top: 0 });
+  }, [tab, debuggerBuildingId]);
+
+  // The sheet covers the Factory, so it only stays open while the operator is using it there.
+  const dockSheetVisible = dockIsSheet && showSideDock;
+  const closeDockSheet = useCallback(() => {
+    setDockSheetOpen(false);
+    dockToggleRef.current?.focus();
+  }, []);
+  useEffect(() => {
+    if (!dockIsSheet || activeView !== "factory") setDockSheetOpen(false);
+  }, [dockIsSheet, activeView]);
+  useEffect(() => {
+    if (!dockSheetVisible) return;
+    const dock = dockRef.current;
+    if (dock && !dock.contains(document.activeElement)) dock.focus({ preventScroll: true });
+    // Capture phase: a dialog above the sheet must still be mounted when this checks for one.
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.isComposing) return;
+      if (document.querySelector('[role="dialog"]:not(.studio-drawer), .admin-dropdown')) return;
+      e.preventDefault();
+      e.stopPropagation();
+      closeDockSheet();
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [dockSheetVisible, closeDockSheet]);
   const routesLookup = useMemo(() => {
     const byId = new Map<string, RouteDecisionViz>();
     const byBurstId = new Map<string, RouteDecisionViz>();
@@ -6317,15 +6401,17 @@ export default function App() {
     }
   }, [buildersTabVisible, activeRecording]);
 
-  // Command Palette "Inspect <Project>": bring that card into view once its list is on screen.
+  // "Inspect <Project>": bring its details into view, and focus them, once Builders is on screen.
   useEffect(() => {
     if (!revealBuilderProjectId) return;
     if (!buildersTabVisible && !detachedPanels.builder.open) return;
-    const card = document.querySelector(
-      `[data-builder-project="${CSS.escape(revealBuilderProjectId)}"]`
-    );
-    if (!card) return;
-    card.scrollIntoView({ block: "start" });
+    const id = CSS.escape(revealBuilderProjectId);
+    const target =
+      document.querySelector<HTMLElement>(`[data-project-inspector="${id}"]`) ??
+      document.querySelector<HTMLElement>(`[data-builder-project="${id}"]`);
+    if (!target) return;
+    target.scrollIntoView({ block: "start" });
+    target.focus({ preventScroll: true });
     setRevealBuilderProjectId(null);
   }, [revealBuilderProjectId, buildersTabVisible, detachedPanels.builder.open]);
 
@@ -7375,8 +7461,10 @@ export default function App() {
           )}
           {!showcaseMode && activeView === "factory" && (
             <button
+              ref={dockToggleRef}
               className={`pill-btn ${studioOpen ? "active" : ""}`}
               onClick={() => setStudioOpen((v) => !v)}
+              aria-expanded={studioOpen}
               title="Toggle resizable execution dock"
             >
               {studioOpen ? "Hide Dock" : "Dock"}
@@ -7540,6 +7628,7 @@ export default function App() {
               onFocusOnlyProject={focusOnlyProject}
               onShowAllProjects={showAllProjects}
               onInspectProject={showcaseMode || liveIsoMode ? undefined : inspectProject}
+              inspectedProjectId={buildersOnScreen ? inspectedProjectId : null}
             />
           )}
 
@@ -8606,10 +8695,17 @@ export default function App() {
           </main>
         )}
 
+        {dockSheetVisible && (
+          <div className="studio-drawer-scrim" aria-hidden="true" onClick={closeDockSheet} />
+        )}
         {showSideDock && (
           <aside
+            ref={dockRef}
             className="studio-drawer"
             style={showcaseMode ? undefined : { width: dockWidth }}
+            {...(dockSheetVisible
+              ? { role: "dialog", "aria-label": "Execution Dock", tabIndex: -1 }
+              : {})}
           >
             {!showcaseMode && (
               <div
@@ -8645,7 +8741,7 @@ export default function App() {
                   <button
                     type="button"
                     className="pill-btn"
-                    onClick={() => setStudioOpen(false)}
+                    onClick={() => (dockIsSheet ? closeDockSheet() : setStudioOpen(false))}
                     title="Collapse dock"
                     aria-label="Collapse execution dock"
                   >
@@ -10425,6 +10521,54 @@ export default function App() {
 
                   return (
                     <>
+                      {inspectedProject && (
+                        <section
+                          className="project-inspector"
+                          data-project-inspector={inspectedProject.project.id}
+                          aria-label={`Inspecting ${inspectedProject.project.name}`}
+                          tabIndex={-1}
+                        >
+                          <div className="project-inspector-head">
+                            <div>
+                              <span className="project-inspector-kicker">Inspecting project</span>
+                              <strong>{inspectedProject.project.name}</strong>
+                            </div>
+                            <button
+                              type="button"
+                              className="mini-btn"
+                              onClick={() => setInspectedProjectId(null)}
+                              aria-label={`Stop inspecting ${inspectedProject.project.name}`}
+                            >
+                              ✕ Clear
+                            </button>
+                          </div>
+                          {inspectedProject.project.summary && (
+                            <p>{truncatePreview(inspectedProject.project.summary, 180)}</p>
+                          )}
+                          <div className="project-inspector-work">
+                            {inspectedProject.stack.active ? (
+                              <button
+                                type="button"
+                                className="wb-clickable-row"
+                                onClick={() =>
+                                  openWorkItemView(
+                                    inspectedProject.project.id,
+                                    inspectedProject.stack.active!.id
+                                  )
+                                }
+                              >
+                                <strong>▶ {inspectedProject.stack.active.title}</strong>
+                                <span className="wb-meta-xs">
+                                  {inspectedProject.stack.active.id} · ACTIVE
+                                </span>
+                              </button>
+                            ) : (
+                              <span>No active work</span>
+                            )}
+                            <span>{inspectedProject.stack.queued.length} queued</span>
+                          </div>
+                        </section>
+                      )}
                       <div className="card">
                         <div className="card-title">
                           <span>Builder &amp; StackLease @ Step {timelineCursor}/{timelineEvents.length}</span>
@@ -10435,7 +10579,7 @@ export default function App() {
                             No projects yet. Create a project in Chat to inspect its `pi`, `codex`, or `claude` builder.
                           </div>
                         ) : (
-                          globalContext.projects.map(({ project, stack }) => {
+                          builderProjects.map(({ project, stack }) => {
                             const ts = timeStateByProject.get(project.id);
                             const liveProps = project.properties;
                             const gitState = ts?.gitState ?? liveProps?.git_repo?.state ?? "missing";
@@ -10998,7 +11142,7 @@ export default function App() {
                                   {globalContext.projects.length > 1 && (
                                     <button
                                       className={`mini-btn ${isSelected ? "green" : ""}`}
-                                      onClick={() => setPiSelectedProject(project.id)}
+                                      onClick={() => inspectProject(project.id)}
                                     >
                                       {isSelected ? "Inspecting" : "Inspect"}
                                     </button>
@@ -12733,13 +12877,14 @@ export default function App() {
             onFocus={() => focusFloatingPanel("builder")}
           >
             <div className="studio-body" style={{ height: "100%" }}>
-              {globalContext.projects.map(({ project }) => {
+              {builderProjects.map(({ project }) => {
                 const harness = project.properties?.preferred_harness ?? project.default_agent ?? "pi";
                 return (
                   <div
-                    className="wb-section-box"
+                    className={`wb-section-box ${project.id === inspectedProjectId ? "inspected" : ""}`}
                     key={`det-bld-${project.id}`}
                     data-builder-project={project.id}
+                    tabIndex={-1}
                   >
                     <div className="wb-iv-head">
                       <strong>

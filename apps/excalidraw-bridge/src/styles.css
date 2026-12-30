@@ -10449,19 +10449,157 @@ textarea:focus-visible,
     max-width: none;
   }
 
+}
+
+/* Execution Dock as a sheet over the Factory: keep in step with DOCK_SHEET_MAX_WIDTH. */
+.studio-drawer-scrim {
+  display: none;
+}
+
+@media (max-width: 768px) {
+  .workspace-row {
+    position: relative;
+  }
+
   .studio-drawer {
     position: absolute;
-    inset: 0;
+    inset: 44px 0 0;
     width: 100% !important;
+    height: auto;
     min-width: 0;
     max-width: 100%;
     border-left: none;
+    border-radius: 14px 14px 0 0;
+    box-shadow: 0 -8px 28px rgba(15, 23, 42, 0.2);
+    overflow: hidden;
+    outline: none;
     z-index: 30;
+  }
+
+  .studio-drawer-scrim {
+    display: block;
+    position: absolute;
+    inset: 0;
+    background: rgba(15, 23, 42, 0.32);
+    z-index: 29;
   }
 
   .studio-resize-handle {
     display: none;
   }
+}
+
+/* Project pinned to the top of Builders by Inspect */
+.project-inspector {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
+  scroll-margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid #0e7490;
+  border-radius: 10px;
+  background: #ecfeff;
+  color: #0f172a;
+  font-size: 12px;
+}
+
+.project-inspector:focus {
+  outline: 2px solid #0e7490;
+  outline-offset: 1px;
+}
+
+.project-inspector-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.project-inspector-head strong {
+  display: block;
+  font-size: 15px;
+  overflow-wrap: anywhere;
+}
+
+.project-inspector-kicker {
+  color: #155e75;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.project-inspector p {
+  margin: 0;
+  color: #334155;
+}
+
+.project-inspector-work {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  color: #334155;
+}
+
+.project-inspector-work .wb-clickable-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.wb-section-box.inspected {
+  border-color: #0e7490;
+  box-shadow: 0 0 0 1px #0e7490;
+}
+
+.project-mat-chip.inspected-mat {
+  border: 1px solid #0e7490;
+  background: #ecfeff;
+  box-shadow: 0 0 0 1px #0e7490;
+}
+
+/* Every mat hidden: the way back, on the empty floor itself */
+.empty-floor-callout {
+  position: absolute;
+  top: 42%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 16;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  width: max-content;
+  max-width: calc(100% - 24px);
+  padding: 16px 22px;
+  border: 1px solid #c084fc;
+  border-radius: 12px;
+  background: #ffffff;
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.16);
+  color: #334155;
+  font-size: 12px;
+  text-align: center;
+}
+
+.empty-floor-callout strong {
+  color: #0f172a;
+  font-size: 15px;
+}
+
+.empty-floor-callout button {
+  margin-top: 4px;
+  padding: 8px 16px;
+  border: none;
+  border-radius: 8px;
+  background: #7e22ce;
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.empty-floor-callout button:hover {
+  background: #6b21a8;
 }
 
 /* Bounded Dock Windowing Bars (Builders & Chat) */

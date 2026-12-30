@@ -347,6 +347,8 @@ interface IsoViewportProps {
   onShowAllProjects?: () => void;
   /** Opens a project in the Execution Dock; omitted where there is no dock (Live Iso, showcase). */
   onInspectProject?: (projectId: string) => void;
+  /** Project whose details are on screen, marked in the Mats bar. */
+  inspectedProjectId?: string | null;
 }
 
 const EyeIcon: React.FC<{ off: boolean }> = ({ off }) => (
@@ -444,6 +446,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
       onFocusOnlyProject,
       onShowAllProjects,
       onInspectProject,
+      inspectedProjectId = null,
     },
     ref
   ) {
@@ -3916,6 +3919,22 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
           </div>
         )}
 
+        {onShowAllProjects &&
+          Boolean(scene?.all_projects?.length) &&
+          scene!.all_projects!.every((p) => p.hidden) && (
+            <div
+              className="empty-floor-callout"
+              role="status"
+              onPointerDown={(e) => e.stopPropagation()}
+            >
+              <strong>All project mats are hidden</strong>
+              <span>Projects are still running and tracked live.</span>
+              <button type="button" onClick={() => onShowAllProjects()}>
+                Show all mats
+              </button>
+            </div>
+          )}
+
         {/* Subtle bottom-left zoom, gesture & project mat visibility bar */}
         <div
           className="viewport-footer-controls"
@@ -3987,7 +4006,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
                         return (
                           <div
                             key={proj.id}
-                            className={`project-mat-chip ${proj.hidden ? "hidden-mat" : "visible-mat"} ${isSolo ? "solo-mat" : ""}`}
+                            className={`project-mat-chip ${proj.hidden ? "hidden-mat" : "visible-mat"} ${isSolo ? "solo-mat" : ""} ${inspectedProjectId === proj.id ? "inspected-mat" : ""}`}
                           >
                             {onInspectProject ? (
                               <button
@@ -3995,6 +4014,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
                                 className="project-mat-chip-main"
                                 onClick={() => onInspectProject(proj.id)}
                                 aria-label={`Inspect ${proj.name}`}
+                                aria-pressed={inspectedProjectId === proj.id}
                                 title={`Inspect ${proj.name} in the Execution Dock`}
                               >
                                 {chipLabel}

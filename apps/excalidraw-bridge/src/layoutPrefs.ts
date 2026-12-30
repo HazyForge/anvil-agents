@@ -178,3 +178,34 @@ export function clampSplitFactoryWidth(px: number): number {
   const max = Math.min(920, Math.max(420, Math.floor(vw * 0.62)));
   return Math.max(300, Math.min(max, Math.round(px)));
 }
+
+/** At or below this width the Execution Dock is a sheet over the Factory instead of a side column. */
+export const DOCK_SHEET_MAX_WIDTH = 768;
+
+/** The engine renders at most this many project mats (`MAX_RENDERED_PROJECTS` in `anvil-iso`). */
+const MAX_FACTORY_MATS = 8;
+
+/**
+ * Whether a mat filter restored on page load should be dropped because it leaves the floor empty:
+ * - `"wait"` until the scene holds the projects the server reported,
+ * - `"reset"` when every mat is hidden,
+ * - `"keep"` when at least one mat is showing.
+ */
+export function restoredMatFilterVerdict(
+  mats: readonly { id: string; hidden: boolean }[],
+  projectIds: readonly string[]
+): "wait" | "reset" | "keep" {
+  if (mats.length === 0) return "wait";
+  const known = new Set(mats.map((mat) => mat.id));
+  if (mats.length < MAX_FACTORY_MATS && projectIds.some((id) => !known.has(id))) return "wait";
+  return mats.every((mat) => mat.hidden) ? "reset" : "keep";
+}
+
+/** Moves the inspected project to the front, leaving the other projects in order. */
+export function inspectedFirst<T extends { project: { id: string } }>(
+  projects: readonly T[],
+  inspectedId: string | null
+): T[] {
+  const isInspected = (entry: T) => entry.project.id === inspectedId;
+  return [...projects.filter(isInspected), ...projects.filter((entry) => !isInspected(entry))];
+}
