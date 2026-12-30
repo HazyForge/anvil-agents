@@ -24,7 +24,7 @@ use anvil_protocol::{
     ClusterReleaseManifest, ClusterUpdatePolicy, ClusterUpdatePolicyPatch,
     ClusterUpdateRollbackRequest, ClusterUpdateRollbackResponse, ClusterUpdateRolloutRequest,
     ClusterUpdateRolloutResponse, ClusterUpdateStatusDto, NodeBuildInfo, NodeId,
-    PeerUpdateApplyRequest, PeerUpdateApplyResponse, PeerUpdateNodeStatus,
+    PeerHeartbeatResponse, PeerUpdateApplyRequest, PeerUpdateApplyResponse, PeerUpdateNodeStatus,
     PeerUpdateRollbackRequest, PeerUpdateRollbackResponse, PeerUpdateStateKind,
     PeerUpdateSummaryDto, StagedReleaseDescriptor, is_loopback_http_url,
     url_matches_origin_and_path,
@@ -332,6 +332,7 @@ struct CachedFileHash {
 
 #[derive(Debug, Clone)]
 struct PeerRolloutAttempt {
+    pending_git_sha: Option<String>,
     target_sha256: String,
     attempted_at: DateTime<Utc>,
     last_result: String,
@@ -344,6 +345,37 @@ struct LeaderRolloutState {
     /// when `max_concurrent_peers > 1` or when forced rollouts run.
     active_rollout_peers: HashMap<NodeId, Instant>,
     attempts_by_peer: HashMap<NodeId, PeerRolloutAttempt>,
+}
+
+// Cross-target binaries without git metadata use the "staged" placeholder.
+// A persisted local outcome also only carries the artifact hash.
+fn matches_rollout_target(build: &NodeBuildInfo, sha: &str, git: Option<&str>) -> bool {
+    !sha.is_empty()
+        && sha.eq_ignore_ascii_case(&build.binary_sha256)
+        && git.is_none_or(|git| git == "staged" || git.eq_ignore_ascii_case(&build.git_sha))
+}
+
+impl LeaderRolloutState {
+    fn reconcile_attempt(&mut self, id: &NodeId, build: &NodeBuildInfo) {
+        // Attempts can outlive the in-flight timeout. Match the actual requested
+        // artifact even if the leader has since staged a different release.
+        if let Some(attempt) = self.attempts_by_peer.get(id)
+            && let Some(git) = &attempt.pending_git_sha
+            && matches_rollout_target(build, &attempt.target_sha256, Some(git))
+        {
+            self.attempts_by_peer.remove(id);
+            self.active_rollout_peers.remove(id);
+        }
+    }
+
+    fn reconcile_heartbeat(&mut self, ack: &mut PeerHeartbeatResponse) {
+        if let Some(build) = &ack.follower_build {
+            self.reconcile_attempt(&ack.follower_id, build);
+            if let Some(status) = &mut ack.update_status {
+                reconcile_verified_build(status, build);
+            }
+        }
+    }
 }
 
 /// Hard upper bound for `PeerUpdateApplyRequest::drain_timeout_secs` (`M11`) so malformed or
@@ -422,9 +454,43 @@ pub struct PeerUpdateManager {
     skip_version_probe: bool,
 }
 
+fn restore_update_status(
+    initial_status: &mut PeerUpdateNodeStatus,
+    outcome: Option<LastUpdateOutcome>,
+    build: &NodeBuildInfo,
+) {
+    if let Some(outcome) = outcome {
+        initial_status.state = outcome.state;
+        initial_status.target_sha256 = outcome.target_sha256;
+        if matches!(
+            outcome.state,
+            PeerUpdateStateKind::Failed | PeerUpdateStateKind::RolledBack
+        ) {
+            initial_status.last_error = Some(outcome.detail.clone());
+        }
+        initial_status.detail = Some(outcome.detail);
+        initial_status.updated_at = outcome.updated_at;
+    }
+
+    reconcile_verified_build(initial_status, build);
+}
+
 // A successful receipt belongs to one binary. Manual installs can supersede it
 // without replacing the on-disk history, including on peers running older daemons.
 fn reconcile_verified_build(status: &mut PeerUpdateNodeStatus, build: &NodeBuildInfo) {
+    // Persisted outcomes only carry the artifact hash. Never infer convergence
+    // from an absent target or overwrite a live rollback or terminal error.
+    if status.state.is_in_progress()
+        && let Some(sha) = &status.target_sha256
+        && matches_rollout_target(build, sha, status.target_git_sha.as_deref())
+    {
+        status.state = PeerUpdateStateKind::Idle;
+        status.target_sha256 = None;
+        status.target_git_sha = None;
+        status.detail = None;
+        status.last_error = None;
+        status.draining_for_update = false;
+    }
     if status.state != PeerUpdateStateKind::Succeeded {
         return;
     }
@@ -510,22 +576,11 @@ impl PeerUpdateManager {
             updated_at: Utc::now(),
         };
 
-        if let Some(ref dd) = data_dir
-            && let Some(outcome) = load_last_outcome(dd)
-        {
-            initial_status.state = outcome.state;
-            initial_status.target_sha256 = outcome.target_sha256;
-            if matches!(
-                outcome.state,
-                PeerUpdateStateKind::Failed | PeerUpdateStateKind::RolledBack
-            ) {
-                initial_status.last_error = Some(outcome.detail.clone());
-            }
-            initial_status.detail = Some(outcome.detail);
-            initial_status.updated_at = outcome.updated_at;
-        }
-
-        reconcile_verified_build(&mut initial_status, &self_build);
+        restore_update_status(
+            &mut initial_status,
+            data_dir.as_deref().and_then(load_last_outcome),
+            &self_build,
+        );
         runtime.leadership().set_self_build(self_build.clone());
         runtime
             .leadership()
@@ -900,6 +955,13 @@ impl PeerUpdateManager {
         Ok(sha)
     }
 
+    pub(crate) fn reconcile_heartbeat(&self, ack: &mut PeerHeartbeatResponse) {
+        self.leader_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reconcile_heartbeat(ack);
+    }
+
     /// Build the full fleet update status snapshot (`GET /v1/cluster/update/status`).
     pub async fn cluster_update_status(&self) -> ClusterUpdateStatusDto {
         let cluster = self.runtime.cluster_status().await;
@@ -909,7 +971,13 @@ impl PeerUpdateManager {
             .map(|(d, _)| (d.target_triple.clone(), d.clone()))
             .collect();
         let (policy, active_rollout_peer_id, attempts_snapshot) = {
-            let guard = self.leader_state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.leader_state.lock().unwrap_or_else(|e| e.into_inner());
+            // Announcements can precede the first heartbeat after a restart.
+            for peer in &cluster.peers {
+                if peer.online && let Some(build) = &peer.build {
+                    guard.reconcile_attempt(&peer.node_id, build);
+                }
+            }
             (
                 guard.policy.clone(),
                 guard
@@ -1119,6 +1187,7 @@ impl PeerUpdateManager {
                         let cooldown = Instant::now()
                             + Duration::from_secs(policy.cooldown_after_failure_secs);
                         if let Some(att) = guard.attempts_by_peer.get_mut(&active_id) {
+                            att.pending_git_sha = None;
                             att.last_result = format!(
                                 "{}: {}",
                                 st.state.as_str(),
@@ -1359,6 +1428,7 @@ impl PeerUpdateManager {
                             guard.attempts_by_peer.insert(
                                 peer.node_id.clone(),
                                 PeerRolloutAttempt {
+                                    pending_git_sha: Some(staged.git_sha.clone()),
                                     target_sha256: staged.binary_sha256.clone(),
                                     attempted_at: Utc::now(),
                                     last_result: format!("scheduled: {}", parsed.detail),
@@ -1392,6 +1462,8 @@ impl PeerUpdateManager {
                                 .insert(
                                     peer.node_id.clone(),
                                     PeerRolloutAttempt {
+                                        pending_git_sha: (parsed.status == "busy")
+                                            .then(|| staged.git_sha.clone()),
                                         target_sha256: staged.binary_sha256.clone(),
                                         attempted_at: Utc::now(),
                                         last_result: format!("{}: {}", parsed.status, parsed.detail),
@@ -1414,6 +1486,7 @@ impl PeerUpdateManager {
                         .insert(
                             peer.node_id.clone(),
                             PeerRolloutAttempt {
+                                pending_git_sha: None,
                                 target_sha256: staged.binary_sha256.clone(),
                                 attempted_at: Utc::now(),
                                 last_result: msg.to_string(),
@@ -1437,6 +1510,7 @@ impl PeerUpdateManager {
                         .insert(
                             peer.node_id.clone(),
                             PeerRolloutAttempt {
+                                pending_git_sha: None,
                                 target_sha256: staged.binary_sha256.clone(),
                                 attempted_at: Utc::now(),
                                 last_result: msg.clone(),
@@ -1457,6 +1531,7 @@ impl PeerUpdateManager {
                         .insert(
                             peer.node_id.clone(),
                             PeerRolloutAttempt {
+                                pending_git_sha: None,
                                 target_sha256: staged.binary_sha256.clone(),
                                 attempted_at: Utc::now(),
                                 last_result: msg.clone(),
@@ -1559,6 +1634,7 @@ impl PeerUpdateManager {
             guard.attempts_by_peer.insert(
                 peer.node_id.clone(),
                 PeerRolloutAttempt {
+                    pending_git_sha: None,
                     target_sha256: cur_sha,
                     attempted_at: Utc::now(),
                     last_result: format!("rollback requested: {}", parsed.detail),
@@ -1749,6 +1825,9 @@ impl PeerUpdateManager {
         let mut st = self.local_status();
         st.state = PeerUpdateStateKind::Draining;
         st.last_error = None;
+        // A rollback must not inherit the completed forward update's target.
+        st.target_sha256 = st.rollback_sha256.clone();
+        st.target_git_sha = None;
         st.detail = Some("draining active builders before rollback to .prev".to_string());
         self.set_local_status(st.clone());
 
@@ -2818,6 +2897,92 @@ fn load_last_outcome(data_dir: &Path) -> Option<LastUpdateOutcome> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_and_sandbox_heartbeats_retire_scheduled_rollouts_on_convergence() {
+        let mut build = current_node_build_info();
+        build.git_sha = "c406db6ac99e".into();
+        build.binary_sha256 = "4b18bf3f".repeat(8);
+        for sandbox in [false, true] {
+            let id = NodeId::new("non-voting-peer");
+            let attempt = PeerRolloutAttempt {
+                pending_git_sha: Some(build.git_sha.clone()),
+                target_sha256: build.binary_sha256.clone(),
+                attempted_at: Utc::now(),
+                last_result: "scheduled: download, verify, drain, and atomic swap scheduled".into(),
+                cooldown_until: None,
+            };
+            let mut leader = LeaderRolloutState {
+                policy: Default::default(),
+                attempts_by_peer: HashMap::from([(id.clone(), attempt)]),
+                active_rollout_peers: HashMap::from([(id.clone(), Instant::now())]),
+            };
+            let mut ack = PeerHeartbeatResponse {
+                term: 1,
+                accepted: true,
+                follower_id: id.clone(),
+                follower_label: "worker".into(),
+                last_applied_cursor: Default::default(),
+                follower_harnesses: vec![],
+                mesh_provider: None,
+                follower_platform: anvil_protocol::NodePlatform {
+                    sandbox,
+                    worker_only: !sandbox,
+                    ..Default::default()
+                },
+                follower_build: Some(build.clone()),
+                update_status: Some(PeerUpdateNodeStatus {
+                    state: PeerUpdateStateKind::Restarting,
+                    target_sha256: Some(build.binary_sha256.clone()),
+                    target_git_sha: Some(build.git_sha.clone()),
+                    detail: Some("restarting".into()),
+                    ..Default::default()
+                }),
+            };
+            ack.follower_build.as_mut().unwrap().binary_sha256.clear();
+            leader.reconcile_heartbeat(&mut ack);
+            assert!(leader.active_rollout_peers.contains_key(&id));
+            ack.follower_build = Some(build.clone());
+            ack.follower_build.as_mut().unwrap().git_sha = "other".into();
+            leader.reconcile_heartbeat(&mut ack);
+            assert!(leader.attempts_by_peer.contains_key(&id));
+            assert!(ack.update_status.as_ref().unwrap().state.is_in_progress());
+            // A timed-out attempt still needs cleanup on late convergence.
+            if sandbox {
+                leader.active_rollout_peers.clear();
+                ack.update_status = None;
+            }
+            ack.follower_build = Some(build.clone());
+            leader.reconcile_heartbeat(&mut ack);
+            assert!(leader.active_rollout_peers.is_empty());
+            assert!(leader.attempts_by_peer.is_empty());
+            if let Some(status) = ack.update_status {
+                assert_eq!(status.state, PeerUpdateStateKind::Idle);
+                assert!(status.detail.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn startup_clears_persisted_progress_for_the_running_binary() {
+        let dir = std::env::temp_dir().join(format!("anvil-reload-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("updates")).unwrap();
+        let mut build = current_node_build_info();
+        build.binary_sha256 = "4b18bf3f".repeat(8);
+        let outcome = LastUpdateOutcome {
+            state: PeerUpdateStateKind::Draining,
+            target_sha256: Some(build.binary_sha256.clone()),
+            detail: "draining".into(),
+            updated_at: Utc::now(),
+        };
+        save_last_outcome(&dir, &outcome).unwrap();
+        let loaded = load_last_outcome(&dir).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        let mut status = PeerUpdateNodeStatus::default();
+        restore_update_status(&mut status, Some(loaded), &build);
+        assert_eq!(status.state, PeerUpdateStateKind::Idle);
+        assert!(status.detail.is_none() && status.target_sha256.is_none());
+    }
 
     #[test]
     fn successful_receipts_only_describe_the_verified_build() {

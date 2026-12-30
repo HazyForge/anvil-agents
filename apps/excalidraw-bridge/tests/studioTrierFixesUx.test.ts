@@ -46,6 +46,15 @@ test("quota pills are green only for pools reporting healthy quota", () => {
   assert.equal(quotaPillClass("stale", null), "wb-pill-muted");
 });
 
+test("a converged peer hides scheduling acknowledgements even without a build ID", () => {
+  const scheduled = "scheduled: download, verify, drain, and atomic swap scheduled";
+  const peer = { online: true, up_to_date: true, last_result: scheduled };
+  assert.equal(peerUpdateDetail(peer), null);
+  assert.equal(peerUpdateDetail({ ...peer, update_status: { detail: scheduled } }), null);
+  assert.equal(peerUpdateDetail({ ...peer, up_to_date: false }), scheduled);
+  assert.equal(peerUpdateDetail({ ...peer, update_status: { last_error: "failed" } }), "failed");
+});
+
 test("an up-to-date peer drops rollout notes about another build", () => {
   const peer = {
     online: true,

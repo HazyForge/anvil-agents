@@ -7162,6 +7162,28 @@ async fn leader_pushed_drain_safe_peer_auto_update_rollout_and_rollback() {
     assert_eq!(hash_file_sha256(&peer_bin).unwrap().0, v2_sha);
     assert_eq!(hash_file_sha256(&peer_prev).unwrap().0, v1_sha);
 
+    // Exec is disabled in this fixture. Advertise the swapped build as a
+    // restarted peer would, then verify the forwarded fleet summary.
+    daemon_peer
+        .runtime
+        .leadership()
+        .set_self_build(daemon_leader.mesh.updater().self_build());
+    let mut converged = false;
+    for _ in 0..60 {
+        if let Ok(status) = peer_client.cluster_update_status().await
+            && let Some(peer) = status.peers.iter().find(|p| p.label == "arch-peer")
+            && peer.up_to_date
+            && peer.current_build.as_ref().is_some_and(|b| b.binary_sha256 == v2_sha)
+        {
+            assert!(status.active_rollout_peer_id.is_none());
+            assert!(peer.last_result.is_none(), "{:?}", peer.last_result);
+            converged = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(converged, "the leader should observe the swapped build");
+
     // 6. Remote rollback restores peer_bin cleanly back to v1!
     let rb = peer_client
         .rollback_peer_update(ClusterUpdateRollbackRequest {

@@ -430,6 +430,8 @@ export function peerUpdateDetail(peer: PeerUpdateDetailInput): string | null {
   };
   const isLeftover = (text: string, target?: string | null) => {
     if (!peer.up_to_date) return false;
+    // Older leaders can retain the scheduling acknowledgement without a build ID.
+    if (/^\s*scheduled\s*:/i.test(text)) return true;
     const named = text.match(/@([0-9a-f]{7,40})\b/i)?.[1];
     return isOtherBuild(named ?? target);
   };

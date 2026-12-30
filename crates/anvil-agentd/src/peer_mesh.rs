@@ -347,8 +347,9 @@ impl PeerMeshManager {
                             continue;
                         };
                         if mgr.runtime.leadership().is_leader()
-                            && let Ok(ack) = mgr.send_single_heartbeat(&ep.advertise_addr).await
+                            && let Ok(mut ack) = mgr.send_single_heartbeat(&ep.advertise_addr).await
                         {
+                            mgr.updater.reconcile_heartbeat(&mut ack);
                             let peer_id_str = ack.follower_id.to_string();
                             mgr.remember_reachable_peer_addr(&peer_id_str, &ep.advertise_addr)
                                 .await;
@@ -1088,7 +1089,8 @@ impl PeerMeshManager {
                 continue;
             };
             match res {
-                Some(ack) => {
+                Some(mut ack) => {
+                    self.updater.reconcile_heartbeat(&mut ack);
                     self.missed_heartbeats.lock().await.remove(&addr);
                     if ack.accepted
                         && ack.term == current_term
@@ -2165,7 +2167,8 @@ impl PeerOpsPort for PeerMeshManager {
 
         if self.runtime.leadership().is_leader() && probe.is_anvil_daemon {
             match self.send_single_heartbeat(&normalized).await {
-                Ok(ack) => {
+                Ok(mut ack) => {
+                    self.updater.reconcile_heartbeat(&mut ack);
                     heartbeat_ok = true;
                     let pid_str = ack.follower_id.to_string();
                     self.remember_reachable_peer_addr(&pid_str, &normalized)
