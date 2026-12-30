@@ -1009,7 +1009,7 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
                   </div>
                 </div>
                 {d.resolution_note && (
-                  <div style={{ fontSize: 10, color: "#64748b", marginTop: 2 }}>
+                  <div className="goal-resolution-note" style={{ fontSize: 10, marginTop: 2 }}>
                     {d.resolution_note}
                   </div>
                 )}
@@ -2439,26 +2439,24 @@ export const GoalsPanel: React.FC<GoalsPanelProps> = ({
           <div style={{ marginTop: 6, display: "flex", flexDirection: "column", gap: 5, fontSize: 11 }}>
             <PagedRows items={recentDispatches} pageSize={10} noun="dispatches">
               {(d) => (
-              <div
-                key={d.id}
-                style={{
-                  borderBottom: "1px solid #f1f5f9",
-                  paddingBottom: 4,
-                }}
-              >
+              <div key={d.id} className={`goal-dispatch-row status-${d.status}`}>
                 <div>
-                  <strong>[{d.status}]</strong>{" "}
+                  <strong className={`goal-dispatch-status status-${d.status}`}>
+                    [{d.status}]
+                  </strong>{" "}
                   {d.dispatch_mode && d.dispatch_mode !== "pm_review_brief" && (
-                    <span className="badge" style={{ fontSize: 9.5, marginRight: 4 }}>
-                      {d.dispatch_mode === "qa_pass"
-                        ? `QA:${d.target_agent_profile_id ?? "human-trier"}`
-                        : `Spec:${d.target_agent_profile_id ?? "agent"}`}
-                    </span>
+                    <>
+                      <span className="badge goal-dispatch-mode">
+                        {d.dispatch_mode === "qa_pass"
+                          ? `QA:${d.target_agent_profile_id ?? "human-trier"}`
+                          : `Spec:${d.target_agent_profile_id ?? "agent"}`}
+                      </span>{" "}
+                    </>
                   )}
                   {d.title} → <code>{d.project_id}</code> ({d.required_harness})
                 </div>
                 {d.resolution_note && (
-                  <div style={{ color: "#64748b", fontSize: 10.5 }}>
+                  <div className="goal-resolution-note">
                     {sanitizePromptCachePercentages(d.resolution_note)}
                   </div>
                 )}

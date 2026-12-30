@@ -8810,6 +8810,29 @@ label.field-label {
   line-height: 1.25;
 }
 
+/* The pressure badge drops below the title when the card is too narrow for both. */
+.wb-machine-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px 8px;
+}
+
+.wb-machine-title {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.wb-machine-name {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+}
+
 .wb-availability-line {
   margin: 8px 0;
   font-size: 12px;
@@ -9154,9 +9177,43 @@ label.field-label {
   color: #15803d;
 }
 
-.wb-pill-danger {
+.wb-pill-danger,
+.wb-pill-muted.status-failed {
   background: #fee2e2;
   color: #b91c1c;
+}
+
+.wb-pill-muted.status-failed {
+  box-shadow: inset 0 0 0 1px #fca5a5;
+}
+
+.goal-dispatch-row {
+  border-bottom: 1px solid #f1f5f9;
+  padding-bottom: 4px;
+}
+
+.goal-dispatch-row.status-failed {
+  border-left: 3px solid #dc2626;
+  padding-left: 7px;
+}
+
+.goal-dispatch-status.status-failed {
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: #fee2e2;
+  color: #b91c1c;
+}
+
+.badge.goal-dispatch-mode {
+  font-size: 9.5px;
+  margin-right: 4px;
+}
+
+.goal-resolution-note {
+  color: #64748b;
+  font-size: 10.5px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .wb-meta-xs {
@@ -9197,6 +9254,17 @@ label.field-label {
 
 .wb-empty-hero h3 {
   margin: 0 0 6px;
+}
+
+.wb-detail-pending {
+  padding: 4px 0;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.wb-detail-pending h3 {
+  margin: 10px 0 6px;
+  font-size: 18px;
 }
 
 .wb-mini-row {
@@ -10683,9 +10751,9 @@ textarea:focus-visible,
 
 .agent-hall-run-bar select.agent-hall-model-select {
   width: auto;
-  flex: 0 1 280px;
-  min-width: 210px;
-  max-width: 340px;
+  /* Wide enough for "Profile default (harness/model-with-effort)" without clipping. */
+  flex: 0 0 350px;
+  max-width: 100%;
 }
 
 .agent-hall-run-bar input.agent-hall-custom-model {

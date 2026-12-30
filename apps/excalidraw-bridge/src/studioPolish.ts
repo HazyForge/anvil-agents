@@ -389,3 +389,111 @@ export function deckUnitModel(
   if (unit.role_id !== "human_trier" || !native) return null;
   return humanTrierEngine(entities)?.effective_model ?? null;
 }
+
+/**
+ * Pill color for one provider quota: green only for a pool that is reporting healthy quota.
+ * `remainingPercent` is null when no metered window is available.
+ */
+export function quotaPillClass(status: string, remainingPercent: number | null): string {
+  if (status === "error") return "wb-pill-danger";
+  if (status === "unconfigured") return "wb-pill-muted";
+  if (remainingPercent !== null) {
+    if (remainingPercent < 15) return "wb-pill-danger";
+    return remainingPercent < 35 ? "wb-pill-warn" : "wb-pill-ok";
+  }
+  return status === "ok" ? "wb-pill-ok" : "wb-pill-muted";
+}
+
+interface PeerUpdateDetailInput {
+  online: boolean;
+  up_to_date: boolean;
+  current_build?: { git_sha: string } | null;
+  update_status?: {
+    target_git_sha?: string | null;
+    detail?: string | null;
+    last_error?: string | null;
+  } | null;
+  last_result?: string | null;
+}
+
+/**
+ * The rollout note under a peer. Once a peer is up to date, notes about a different build are
+ * leftovers from an earlier rollout and are dropped.
+ */
+export function peerUpdateDetail(peer: PeerUpdateDetailInput): string | null {
+  const st = peer.update_status;
+  const running = peer.current_build?.git_sha.toLowerCase();
+  const isOtherBuild = (sha?: string | null) => {
+    if (!sha || !running) return false;
+    const other = sha.toLowerCase();
+    return !running.startsWith(other) && !other.startsWith(running);
+  };
+  const isLeftover = (text: string, target?: string | null) => {
+    if (!peer.up_to_date) return false;
+    const named = text.match(/@([0-9a-f]{7,40})\b/i)?.[1];
+    return isOtherBuild(named ?? target);
+  };
+  const notes: Array<[string | null | undefined, string | null | undefined]> = [
+    [st?.last_error, st?.target_git_sha],
+    [st?.detail, st?.target_git_sha],
+    [peer.last_result, null],
+  ];
+  for (const [text, target] of notes) {
+    if (text && !isLeftover(text, target)) return text;
+  }
+  return null;
+}
+
+/**
+ * Left edge for a floating canvas chip so it is never cut by the pane's sides. Returns null when
+ * the chip should not be drawn: its building is outside the pane and only a sliver would show.
+ */
+export function containChipLeft(
+  left: number,
+  width: number,
+  anchorX: number,
+  paneWidth: number,
+  margin = 6
+): number | null {
+  if (paneWidth <= 0) return left;
+  const right = left + width;
+  if (left >= margin && right <= paneWidth - margin) return left;
+  if (right <= 0 || left >= paneWidth) return left;
+  if (anchorX < 0 || anchorX > paneWidth) return null;
+  return Math.max(margin, Math.min(left, paneWidth - margin - width));
+}
+
+interface DeckTelemetryEntity {
+  live_status: string;
+  recent_runs: number;
+  recent_errors: number;
+  last_active_at?: string | null;
+}
+
+interface DeckTelemetrySnapshot {
+  active_span?: { started_at: string } | null;
+  recent_spans: ReadonlyArray<{ status: string }>;
+}
+
+/**
+ * Run, error, and status figures for a Forge Deck unit. Loaded spans win over the directory row, so
+ * every counter on screen agrees with the span list beneath it.
+ */
+export function deckUnitStats(
+  unit: DeckTelemetryEntity,
+  snapshot: DeckTelemetrySnapshot | null
+): { runs: number; errors: number; status: string; lastActiveAt: string | null } {
+  const active = snapshot?.active_span ?? null;
+  const lastActiveAt = unit.last_active_at ?? null;
+  return {
+    runs: snapshot ? snapshot.recent_spans.length : unit.recent_runs,
+    errors: snapshot
+      ? snapshot.recent_spans.filter((s) => /^(failed|error)$/i.test(s.status)).length
+      : unit.recent_errors,
+    status: active && unit.live_status !== "disabled" ? "running" : unit.live_status,
+    lastActiveAt:
+      active && (!lastActiveAt || Date.parse(active.started_at) > Date.parse(lastActiveAt))
+        ? active.started_at
+        : lastActiveAt,
+  };
+}

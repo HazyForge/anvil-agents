@@ -88,6 +88,7 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
     initialSelection ?? null
   );
   const [detail, setDetail] = useState<WorkItemDetailDto | null>(null);
+  const [detailError, setDetailError] = useState<string | null>(null);
   const [filterProject, setFilterProject] = useState<string>("all");
   const [filterStatus, setFilterStatus] = useState<string>("all");
   const [search, setSearch] = useState("");
@@ -95,6 +96,10 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
   const [listPage, setListPage] = useState(1);
   const masterListRef = useRef<HTMLDivElement | null>(null);
   const [loading, setLoading] = useState(false);
+  const [listState, setListState] = useState<"loading" | "ready" | "error">("loading");
+  // The parent passes a new callback every render; reading it from a ref keeps the loaders stable.
+  const onNotifyRef = useRef(onNotify);
+  onNotifyRef.current = onNotify;
 
   // Evidence form (ANV-23 / ANV-31 canonical backend kinds)
   const [evOpen, setEvOpen] = useState(false);
@@ -178,47 +183,61 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
       const nextCheckpoints = Array.isArray(cpRes?.checkpoints) ? cpRes.checkpoints : [];
       setItems(nextItems);
       setCheckpoints(nextCheckpoints);
-      if (!selected && nextItems.length > 0) {
-        setSelected({
-          projectId: nextItems[0].project_id,
-          workItemId: nextItems[0].work_item_id,
-        });
+      setListState("ready");
+      if (nextItems.length > 0) {
+        const first = nextItems[0];
+        setSelected(
+          (cur) => cur ?? { projectId: first.project_id, workItemId: first.work_item_id }
+        );
       }
     } catch (err) {
-      onNotify(
+      setListState((cur) => (cur === "ready" ? cur : "error"));
+      onNotifyRef.current(
         `Failed to load work items: ${err instanceof Error ? err.message : String(err)}`,
         true
       );
     } finally {
       setLoading(false);
     }
-  }, [onNotify, selected]);
+  }, []);
 
-  const detailReqSeqRef = useRef(0);
   const detailKeyRef = useRef<string | null>(null);
+  const detailJobRef = useRef<{ key: string; again: boolean } | null>(null);
 
   const loadDetail = useCallback(
     async (sel: { projectId: string; workItemId: string }) => {
-      const reqSeq = ++detailReqSeqRef.current;
       const key = `${sel.projectId}:${sel.workItemId}`;
-      const switched = detailKeyRef.current !== key;
-      detailKeyRef.current = key;
-      if (switched) {
+      // Live events ask for refreshes faster than a slow detail request can answer. Finish the one
+      // in flight and then fetch once more, instead of discarding every response as outdated.
+      if (detailJobRef.current?.key === key) {
+        detailJobRef.current.again = true;
+        return;
+      }
+      const job = { key, again: false };
+      detailJobRef.current = job;
+      setDetailError(null);
+      if (detailKeyRef.current !== key) {
+        detailKeyRef.current = key;
         setDetail(null);
       }
-      try {
-        const res = await bridgeApi.getWorkItemDetail(sel.projectId, sel.workItemId);
-        if (reqSeq !== detailReqSeqRef.current) return;
-        setDetail(res.detail);
-      } catch (err) {
-        if (reqSeq !== detailReqSeqRef.current) return;
-        onNotify(
-          `Failed to load work item detail: ${err instanceof Error ? err.message : String(err)}`,
-          true
-        );
-      }
+      do {
+        job.again = false;
+        try {
+          const res = await bridgeApi.getWorkItemDetail(sel.projectId, sel.workItemId);
+          if (detailJobRef.current !== job) return;
+          if (!res.detail) throw new Error("the server returned no detail");
+          setDetail(res.detail);
+          setDetailError(null);
+        } catch (err) {
+          if (detailJobRef.current !== job) return;
+          const message = err instanceof Error ? err.message : String(err);
+          setDetailError(message);
+          onNotifyRef.current(`Failed to load work item detail: ${message}`, true);
+        }
+      } while (job.again);
+      detailJobRef.current = null;
     },
-    [onNotify]
+    []
   );
 
   useEffect(() => {
@@ -229,9 +248,19 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
     if (selected) {
       void loadDetail(selected);
     } else {
+      detailJobRef.current = null;
+      detailKeyRef.current = null;
       setDetail(null);
+      setDetailError(null);
     }
   }, [selected, loadDetail, workbenchEpoch]);
+
+  useEffect(
+    () => () => {
+      detailJobRef.current = null;
+    },
+    []
+  );
 
   const projectOptions = useMemo(() => {
     const map = new Map<string, string>();
@@ -257,6 +286,15 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
       })
     );
   }, [items, filterProject, filterStatus, deferredSearch]);
+
+  const filtersActive =
+    filterProject !== "all" || filterStatus !== "all" || deferredSearch.trim() !== "";
+  const selectedRow = selected
+    ? items.find(
+        (row) =>
+          row.project_id === selected.projectId && row.work_item_id === selected.workItemId
+      )
+    : undefined;
 
   useEffect(() => {
     setListPage(1);
@@ -530,8 +568,12 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
           </p>
         </div>
         <div className="wb-header-stats">
-          <span className="wb-pill-muted">{items.length} work items</span>
-          <span className="wb-pill-blue">{checkpoints.length} checkpoints</span>
+          <span className="wb-pill-muted">
+            {listState === "ready" ? items.length : "—"} work items
+          </span>
+          <span className="wb-pill-blue">
+            {listState === "ready" ? checkpoints.length : "—"} checkpoints
+          </span>
           <button
             type="button"
             className="btn-secondary-sm"
@@ -550,6 +592,7 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
             <input
               type="text"
               className="wb-input"
+              aria-label="Search work items"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Search title, ID, or anvil:// URI…"
@@ -598,6 +641,7 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
                   data-work-key={`${row.project_id}:${row.work_item_id}`}
                   type="button"
                   className={`wb-master-row ${isSel ? "selected" : ""}`}
+                  aria-current={isSel ? "true" : undefined}
                   onClick={() =>
                     setSelected({
                       projectId: row.project_id,
@@ -639,7 +683,11 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
             })}
             {filteredItems.length === 0 && (
               <div className="wb-empty-xs" style={{ padding: 16 }}>
-                No work items match the filter.
+                {listState === "loading"
+                  ? "Loading work items…"
+                  : listState === "error"
+                    ? "Couldn't load the work item list."
+                    : "No work items match the filter."}
               </div>
             )}
           </div>
@@ -675,27 +723,64 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
 
         {/* Right Detail */}
         <section className="wb-detail-pane">
-          {filteredItems.length === 0 ? (
+          {filtersActive && listState === "ready" && filteredItems.length === 0 ? (
             <div className="wb-empty-hero" data-testid="work-detail-empty-filter">
-              <h3>{items.length === 0 ? "No work items yet" : "No matching work items"}</h3>
+              <h3>No matching work items</h3>
               <p className="wb-muted">
-                {items.length === 0
-                  ? "Work items queued across projects will appear here with their evidence, diffs, and checkpoints."
-                  : "No work items match the current search or filter criteria."}
+                No work items match the current search or filter criteria.
               </p>
-              {items.length > 0 && (
-                <button
-                  type="button"
-                  className="btn-secondary-sm"
-                  onClick={() => {
-                    setSearch("");
-                    setFilterProject("all");
-                    setFilterStatus("all");
-                  }}
-                >
-                  Clear filters
-                </button>
+              <button
+                type="button"
+                className="btn-secondary-sm"
+                onClick={() => {
+                  setSearch("");
+                  setFilterProject("all");
+                  setFilterStatus("all");
+                }}
+              >
+                Clear filters
+              </button>
+            </div>
+          ) : selected && !detail ? (
+            <div
+              className="wb-detail-pending"
+              data-testid={detailError ? "work-detail-error" : "work-detail-loading"}
+              role={detailError ? "alert" : "status"}
+            >
+              <code className="wb-uri-pill">
+                {selected.projectId} / {selected.workItemId}
+              </code>
+              {selectedRow && <h3>{selectedRow.title}</h3>}
+              {detailError ? (
+                <>
+                  <p>Couldn't load this work item: {detailError}</p>
+                  <button
+                    type="button"
+                    className="btn-secondary-sm"
+                    onClick={() => void loadDetail(selected)}
+                  >
+                    Try again
+                  </button>
+                </>
+              ) : (
+                <p className="wb-muted">Loading work item…</p>
               )}
+            </div>
+          ) : !detail && listState !== "ready" ? (
+            <div className="wb-detail-pending" role="status">
+              <p className="wb-muted">
+                {listState === "loading"
+                  ? "Loading work items…"
+                  : "Couldn't load work items. Use Refresh to try again."}
+              </p>
+            </div>
+          ) : !detail && items.length === 0 ? (
+            <div className="wb-empty-hero">
+              <h3>No work items yet</h3>
+              <p className="wb-muted">
+                Work items queued across projects will appear here with their evidence, diffs, and
+                checkpoints.
+              </p>
             </div>
           ) : !detail ? (
             <div className="wb-empty-hero">
@@ -1473,6 +1558,7 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
                             <input
                               type="text"
                               className="wb-input"
+                              aria-label="Model override (optional)"
                               value={draft.model}
                               onChange={(e) => setResumeDraft(cp, { model: e.target.value })}
                               placeholder="Model override (optional)"
@@ -1480,6 +1566,7 @@ export const WorkItemsView: React.FC<WorkItemsViewProps> = ({
                             <input
                               type="text"
                               className="wb-input"
+                              aria-label="Extra recovery instructions (optional)"
                               value={draft.note}
                               onChange={(e) => setResumeDraft(cp, { note: e.target.value })}
                               placeholder="Extra recovery instructions (optional)"

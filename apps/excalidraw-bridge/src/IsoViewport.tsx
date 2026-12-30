@@ -46,6 +46,7 @@ import {
   loadCourierAtlas,
 } from "./courierRenderer";
 import { drawRoadsideBanner } from "./roadsideBanner";
+import { containChipLeft } from "./studioPolish";
 
 const CELL_X_DX = 10.4;
 const CELL_X_DY = 6.0;
@@ -2036,11 +2037,17 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
             const pillW = titleW + metricW + padX * 2;
             // Outbound Chat Bus exits its south `OUT` dock down-left onto `belt_outbound_to_history`;
             // anchor its floor caption slightly east of the corner so it sits cleanly clear of the green belt.
-            const left = isExplicitAt
-              ? bottomCorner.x + 2 * cam.zoom
-              : isOutboundBus
-                ? bottomCorner.x - 8 * cam.zoom
-                : bottomCorner.x - pillW * 0.5;
+            const left = containChipLeft(
+              isExplicitAt
+                ? bottomCorner.x + 2 * cam.zoom
+                : isOutboundBus
+                  ? bottomCorner.x - 8 * cam.zoom
+                  : bottomCorner.x - pillW * 0.5,
+              pillW,
+              bottomCorner.x,
+              W
+            );
+            if (left === null) continue;
             let top = baseCy - pillH * 0.5;
             for (let attempt = 0; attempt < 4; attempt++) {
               const cand: ScreenRect = { left, top, right: left + pillW, bottom: top + pillH };
@@ -2178,10 +2185,19 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
           );
           const p3 = toScreen(cable.to.x + ox, cable.to.y + oy, cable.to.z + zLift);
           const isHovered = hoveredIdRef.current === cable.id;
-          const pillPoly = drawExternalCable(ectx, [p0, p1, p2, p3], cable, now, cam.zoom, isHovered);
+          const pillPoly = drawExternalCable(
+            ectx,
+            [p0, p1, p2, p3],
+            cable,
+            now,
+            cam.zoom,
+            isHovered,
+            W
+          );
           if (dimmedByTrace) {
             ectx.restore();
           }
+          if (!pillPoly) return;
           outHits.push({
             id: cable.id,
             nodeId: cable.node_id,
@@ -2217,7 +2233,8 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
             );
           },
           hoveredIdRef.current,
-          cam.zoom
+          cam.zoom,
+          W
         );
 
         const renderOneModelTag = (
@@ -2225,7 +2242,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
           mt: Extract<RenderPrimitive, { kind: "model_tag" }>,
           outHits: HitRegion[]
         ) => {
-          if (overviewMapMode && !modelTagLayouts.has(mt.id)) return;
+          if (!modelTagLayouts.has(mt.id)) return;
           const dimmedByTrace = activeTrace !== null && !isTraceNodeHighlighted(mt.node_id);
           if (dimmedByTrace) {
             mctx.save();
@@ -5518,7 +5535,8 @@ function computeModelTagLayouts(
   tags: Extract<RenderPrimitive, { kind: "model_tag" }>[],
   getAnchor: (tag: Extract<RenderPrimitive, { kind: "model_tag" }>) => Pt,
   hoveredId: string | null,
-  zoom: number
+  zoom: number,
+  paneWidth: number
 ): Map<string, ModelTagLayout> {
   const layouts = new Map<string, ModelTagLayout>();
   if (tags.length === 0) return layouts;
@@ -5554,7 +5572,13 @@ function computeModelTagLayouts(
   const maxLift = compact ? 54 : 68;
 
   for (const item of items) {
-    const idealLeft = item.anchor.x - item.pw * 0.5;
+    const idealLeft = containChipLeft(
+      item.anchor.x - item.pw * 0.5,
+      item.pw,
+      item.anchor.x,
+      paneWidth
+    );
+    if (idealLeft === null) continue;
     const idealTop = item.anchor.y - stemH - ph;
     let left = idealLeft;
     let top = idealTop;
@@ -5581,6 +5605,7 @@ function computeModelTagLayouts(
       top = idealTop;
       for (const offset of [1, -1, 2, -2]) {
         const candLeft = idealLeft + offset * (item.pw * 0.55 + 10);
+        if (containChipLeft(candLeft, item.pw, item.anchor.x, paneWidth) !== candLeft) continue;
         const cand: ScreenRect = {
           left: candLeft,
           top,
@@ -6273,8 +6298,9 @@ function drawExternalCable(
   cable: Extract<RenderPrimitive, { kind: "external_cable" }>,
   now: number,
   zoom: number,
-  isHovered: boolean
-): Pt[] {
+  isHovered: boolean,
+  paneWidth: number
+): Pt[] | null {
   const [p0, p1, , p3] = pts;
   const isInbound = cable.flow === "inbound";
   const isOutbound = cable.flow === "outbound";
@@ -6390,7 +6416,11 @@ function drawExternalCable(
   const padX = 8;
   const pw = dotSpace + labelW + detailW + dirW + padX * 2;
   const ph = fs + 8;
-  const left = anchor.x - pw * 0.5;
+  const left = containChipLeft(anchor.x - pw * 0.5, pw, anchor.x, paneWidth);
+  if (left === null) {
+    ctx.restore();
+    return null;
+  }
   const top = anchor.y - ph * 0.5;
 
   ctx.shadowColor = highlight ? hexToRgba(cable.color, 0.22) : "rgba(15, 23, 42, 0.08)";

@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import { bridgeApi } from "./client";
 import { InlineCodeText } from "./InlineCodeText";
 import { isShortBurstQuotaWindow, pickCompactQuotaWindow } from "./QuotasResourcesModal";
-import { describeMachinePressure } from "./studioPolish";
+import { describeMachinePressure, peerUpdateDetail, quotaPillClass } from "./studioPolish";
 import type {
   ClusterCapacityReportDto,
   ClusterUpdateStatusDto,
@@ -147,6 +147,9 @@ export const ClusterCapacityView: React.FC<ClusterCapacityViewProps> = ({
   );
   const quotas = report?.provider_quotas ?? [];
   const placements = report?.recent_placements ?? [];
+  // Zero machines is only a fact once a sample has arrived.
+  const sampled = report != null && (machines.length > 0 || !loading);
+  const countOf = (n: number) => (sampled ? n : "—");
 
   return (
     <div className="wb-fullscreen-view">
@@ -160,7 +163,9 @@ export const ClusterCapacityView: React.FC<ClusterCapacityViewProps> = ({
         </div>
         <div className="wb-header-stats">
           <span className="wb-pill-muted">
-            {machines.filter((m) => m.online).length}/{machines.length} machines online
+            {sampled
+              ? `${machines.filter((m) => m.online).length}/${machines.length} machines online`
+              : "— machines online"}
           </span>
           <button
             type="button"
@@ -289,6 +294,7 @@ export const ClusterCapacityView: React.FC<ClusterCapacityViewProps> = ({
                         : p.up_to_date
                           ? "#15803d"
                           : "#0284c7";
+                  const detail = peerUpdateDetail(p);
                   return (
                     <div
                       key={p.node_id}
@@ -330,9 +336,9 @@ export const ClusterCapacityView: React.FC<ClusterCapacityViewProps> = ({
                             </span>
                           )}
                         </div>
-                        {(st?.detail || st?.last_error || p.last_result) && (
+                        {detail && (
                           <div className="wb-muted" style={{ fontSize: 11.5, marginTop: 3 }}>
-                            {st?.last_error || st?.detail || p.last_result}
+                            {detail}
                           </div>
                         )}
                       </div>
@@ -423,9 +429,11 @@ export const ClusterCapacityView: React.FC<ClusterCapacityViewProps> = ({
 
         {/* Machines Grid */}
         <section className="wb-section-block">
-          <h3 className="wb-block-heading">Machines ({machines.length})</h3>
+          <h3 className="wb-block-heading">Machines ({countOf(machines.length)})</h3>
           {machines.length === 0 ? (
-            <div className="wb-empty-card">No cluster machines reported yet.</div>
+            <div className="wb-empty-card" role="status">
+              {sampled ? "No cluster machines reported yet." : "Waiting for the first machine sample…"}
+            </div>
           ) : (
             <div className="wb-machine-grid">
               {machines.map((m) => {
@@ -440,10 +448,12 @@ export const ClusterCapacityView: React.FC<ClusterCapacityViewProps> = ({
                     className={`wb-machine-card ${m.online ? "" : "offline"}`}
                     style={{ borderTopColor: color }}
                   >
-                    <div className="wb-iv-head">
-                      <div>
+                    <div className="wb-machine-head">
+                      <div className="wb-machine-title">
                         <h4>
-                          {m.node_label}
+                          <span className="wb-machine-name" title={m.node_label}>
+                            {m.node_label}
+                          </span>
                           {m.role.toLowerCase() === "sandbox" && (
                             <span
                               title="Isolated Sandbox Node — explicit targeting only (excluded from automatic placement & cluster voting)"
@@ -663,23 +673,22 @@ export const ClusterCapacityView: React.FC<ClusterCapacityViewProps> = ({
                             return (
                               <span
                                 key={`${m.node_id}:${q.provider}`}
-                                className={
-                                  picked && lowest < 15
-                                    ? "wb-pill-danger"
-                                    : picked && lowest < 35
-                                      ? "wb-pill-warn"
-                                      : "wb-pill-ok"
-                                }
-                                title={q.windows
-                                  .map((w) =>
+                                className={quotaPillClass(q.status, picked ? lowest : null)}
+                                title={[
+                                  q.error,
+                                  ...q.windows.map((w) =>
                                     w.metered === false
                                       ? `${w.label}: Active pool`
                                       : `${w.label}: ${Math.round(w.remaining_percent)}% left`
-                                  )
+                                  ),
+                                ]
+                                  .filter(Boolean)
                                   .join(" · ")}
                               >
                                 {q.display_name}:{" "}
-                                {picked
+                                {q.status === "error" || q.status === "unconfigured"
+                                  ? q.status
+                                  : picked
                                   ? `${Math.round(lowest)}% left${picked.isLowBurst ? " (5h low)" : ""}`
                                   : unmeteredOnly
                                     ? "Active pool"
@@ -714,17 +723,19 @@ export const ClusterCapacityView: React.FC<ClusterCapacityViewProps> = ({
 
         {/* Provider Quotas */}
         <section className="wb-section-block">
-          <h3 className="wb-block-heading">Remaining Provider Quotas ({quotas.length})</h3>
+          <h3 className="wb-block-heading">Remaining Provider Quotas ({countOf(quotas.length)})</h3>
           {quotas.length === 0 ? (
-            <div className="wb-empty-xs">No provider quota snapshots available.</div>
+            <div className="wb-empty-xs">
+              {sampled ? "No provider quota snapshots available." : "Loading provider quotas…"}
+            </div>
           ) : (
             <div className="wb-quota-grid">
               {quotas.map((q) => (
                 <div key={`${q.provider}:${q.source_node}`} className="wb-section-box">
                   <div className="wb-iv-head">
                     <strong>{q.display_name}</strong>
-                    <span className="wb-pill-muted">
-                      {q.plan || q.status} · {q.source_node}
+                    <span className={q.status === "error" ? "wb-pill-danger" : "wb-pill-muted"}>
+                      {q.status === "error" ? "error" : q.plan || q.status} · {q.source_node}
                     </span>
                   </div>
                   <div className="wb-meta-xs">
@@ -782,12 +793,13 @@ export const ClusterCapacityView: React.FC<ClusterCapacityViewProps> = ({
         {/* Placement Decisions Audit */}
         <section className="wb-section-block">
           <h3 className="wb-block-heading">
-            Why Tasks Were Placed Where ({placements.length})
+            Why Tasks Were Placed Where ({countOf(placements.length)})
           </h3>
           {placements.length === 0 ? (
             <div className="wb-empty-card">
-              No placement decisions recorded yet. Dispatch a task or send a chat message to
-              see candidate scoring across Ubuntu, Arch, and Mac nodes.
+              {sampled
+                ? "No placement decisions recorded yet. Dispatch a task or send a chat message to see candidate scoring across Ubuntu, Arch, and Mac nodes."
+                : "Loading placement decisions…"}
             </div>
           ) : (
             <div className="wb-list-compact">

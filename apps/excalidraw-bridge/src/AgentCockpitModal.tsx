@@ -1,10 +1,11 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { bridgeApi } from "./client";
 import { InlineCodeText } from "./InlineCodeText";
 import {
   deckEntityOriginBadge,
   deckSearchAliases,
   deckUnitModel,
+  deckUnitStats,
   formatCompactTokens,
   humanTrierEngine,
   matchesDeckRosterFilter,
@@ -40,6 +41,9 @@ export interface AgentCockpitModalProps {
   onClose: () => void;
   onDirectoryChanged?: () => void;
 }
+
+/** How often live status and counters are re-read while the deck is open. */
+const DECK_LIVE_REFRESH_MS = 6_000;
 
 export type CockpitTab = "loadout" | "context" | "prompts" | "comms" | "telemetry";
 
@@ -229,8 +233,13 @@ export const AgentCockpitModal: React.FC<AgentCockpitModalProps> = ({
   const [contextFilter, setContextFilter] = useState<ContextBucketFilter>("all");
   const [expandedContextId, setExpandedContextId] = useState<string | null>(null);
 
-  const [debugSnapshot, setDebugSnapshot] = useState<BuildingDebugSnapshotDto | null>(null);
-  const [loadingTelemetry, setLoadingTelemetry] = useState(false);
+  const [telemetry, setTelemetry] = useState<{
+    entityId: string;
+    snapshot: BuildingDebugSnapshotDto | null;
+    error: string | null;
+  } | null>(null);
+  const [liveTick, setLiveTick] = useState(0);
+  const directorySeqRef = useRef(0);
   const [expandedSpanId, setExpandedSpanId] = useState<string | null>(null);
 
   // Loadout quick-actions
@@ -302,6 +311,11 @@ export const AgentCockpitModal: React.FC<AgentCockpitModalProps> = ({
     [directory, selectedEntityId]
   );
 
+  // Telemetry belongs to one unit; never show it under another while the next one loads.
+  const unitTelemetry = telemetry?.entityId === selectedEntityId ? telemetry : null;
+  const debugSnapshot = unitTelemetry?.snapshot ?? null;
+  const selectedStats = selectedEntity ? deckUnitStats(selectedEntity, debugSnapshot) : null;
+
   const selectedEntityModel = selectedEntity
     ? deckUnitModel(selectedEntity, directory?.entities ?? [])
     : null;
@@ -323,6 +337,7 @@ export const AgentCockpitModal: React.FC<AgentCockpitModalProps> = ({
 
   const refreshCore = useCallback(
     async (preferEntityId?: string | null) => {
+      const seq = ++directorySeqRef.current;
       setLoadingDir(true);
       try {
         const [dirRes, promptsRes, catRes] = await Promise.all([
@@ -330,7 +345,7 @@ export const AgentCockpitModal: React.FC<AgentCockpitModalProps> = ({
           bridgeApi.listSystemPrompts(),
           bridgeApi.getCatalog().catch(() => null),
         ]);
-        if (dirRes?.directory) {
+        if (dirRes?.directory && seq === directorySeqRef.current) {
           setDirectory(dirRes.directory);
           setSelectedEntityId((cur) => {
             const target = preferEntityId ?? cur ?? initialEntityId;
@@ -376,7 +391,27 @@ export const AgentCockpitModal: React.FC<AgentCockpitModalProps> = ({
     return () => window.removeEventListener("keydown", onKey);
   }, [open, onClose]);
 
-  // Sync entity-specific state whenever selectedEntity changes
+  // Runs start and finish while the deck is open, so status and counters are re-read quietly.
+  useEffect(() => {
+    if (!open || forgeMode) return;
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      setLiveTick((n) => n + 1);
+      const seq = directorySeqRef.current;
+      bridgeApi
+        .getAgentDirectory()
+        .then((res) => {
+          if (res?.directory && seq === directorySeqRef.current) setDirectory(res.directory);
+        })
+        .catch(() => {
+          // Keep the last directory; the next tick tries again.
+        });
+    }, DECK_LIVE_REFRESH_MS);
+    return () => window.clearInterval(timer);
+  }, [open, forgeMode]);
+
+  // Reset drafts when the unit or its saved settings change, not on every live refresh.
+  const selectedPromptKey = selectedEntity?.prompt_ids.join("|") ?? "";
   useEffect(() => {
     if (!selectedEntity) return;
     setDraftModel(selectedEntity.effective_model ?? "");
@@ -384,11 +419,15 @@ export const AgentCockpitModal: React.FC<AgentCockpitModalProps> = ({
     setSelectedPromptId((cur) =>
       selectedEntity.prompt_ids.includes(cur) ? cur : firstPrompt
     );
+  }, [selectedEntity?.entity_id, selectedEntity?.effective_model, selectedPromptKey]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (!selectedEntity) return;
     setEffDirective(
       `Audit \`${selectedEntity.entity_id}\` (${selectedEntity.display_name}): recent_runs=${selectedEntity.recent_runs}, recent_errors=${selectedEntity.recent_errors}, cache_hit=${selectedEntity.avg_cache_hit_pct}%. Identify any context bloat, prompt misalignment, or code-level efficiency fix.`
     );
     setEffResult(null);
-  }, [selectedEntity]);
+  }, [selectedEntity?.entity_id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Load Context Composition when Context or Loadout tab is active
   useEffect(() => {
@@ -414,28 +453,47 @@ export const AgentCockpitModal: React.FC<AgentCockpitModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [open, forgeMode, selectedEntity, activeTab]);
+  }, [
+    open,
+    forgeMode,
+    selectedEntity?.entity_id,
+    selectedEntity?.project_id,
+    selectedEntity?.backing_project_id,
+    selectedEntity?.role_id,
+    selectedEntity?.harness,
+    activeTab,
+  ]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Load Telemetry Spans when Telemetry tab is active
+  // Load Telemetry Spans while the Telemetry tab is active, and again on every live refresh.
+  const telemetryActive = open && !forgeMode && activeTab === "telemetry";
+  const telemetryEntityId = selectedEntity?.entity_id;
+  const telemetryBuildingId = selectedEntity?.building_id;
   useEffect(() => {
-    if (!open || forgeMode || !selectedEntity || activeTab !== "telemetry") return;
+    // Off this tab nothing keeps the spans current, so counters return to the directory's figures.
+    if (!telemetryActive) setTelemetry(null);
+  }, [telemetryActive]);
+  useEffect(() => {
+    if (!telemetryActive || !telemetryEntityId || !telemetryBuildingId) return;
     let cancelled = false;
-    setLoadingTelemetry(true);
     bridgeApi
-      .inspectBuildingExecution(selectedEntity.building_id, 25)
+      .inspectBuildingExecution(telemetryBuildingId, 25)
       .then((res) => {
-        if (!cancelled) setDebugSnapshot(res?.snapshot ?? null);
+        if (cancelled) return;
+        setTelemetry({ entityId: telemetryEntityId, snapshot: res?.snapshot ?? null, error: null });
       })
-      .catch(() => {
-        if (!cancelled) setDebugSnapshot(null);
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingTelemetry(false);
+      .catch((err) => {
+        if (cancelled) return;
+        const error = err instanceof Error ? err.message : String(err);
+        setTelemetry((prev) => ({
+          entityId: telemetryEntityId,
+          snapshot: prev?.entityId === telemetryEntityId ? prev.snapshot : null,
+          error,
+        }));
       });
     return () => {
       cancelled = true;
     };
-  }, [open, forgeMode, selectedEntity, activeTab]);
+  }, [telemetryActive, telemetryEntityId, telemetryBuildingId, liveTick]);
 
   // Load Inter-Agent Comms when Comms tab is active
   const loadComms = useCallback(async () => {
@@ -452,12 +510,12 @@ export const AgentCockpitModal: React.FC<AgentCockpitModalProps> = ({
     } finally {
       setLoadingComms(false);
     }
-  }, [selectedEntity, commsAllFleet]);
+  }, [selectedEntity?.entity_id, commsAllFleet]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (!open || forgeMode || !selectedEntity || activeTab !== "comms") return;
     void loadComms();
-  }, [open, forgeMode, selectedEntity, activeTab, loadComms]);
+  }, [open, forgeMode, selectedEntity?.entity_id, activeTab, loadComms]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Sync Prompt Workbench editor & history when selectedPromptId or catalog updates
   const selectedPromptEntry = useMemo(
@@ -1071,6 +1129,10 @@ export const AgentCockpitModal: React.FC<AgentCockpitModalProps> = ({
                 filteredEntities.map((unit) => {
                   const isSelected = !forgeMode && unit.entity_id === selectedEntityId;
                   const originBadge = deckEntityOriginBadge(unit);
+                  const stats = deckUnitStats(
+                    unit,
+                    unit.entity_id === selectedEntityId ? debugSnapshot : null
+                  );
                   return (
                     <button
                       key={unit.entity_id}
@@ -1093,7 +1155,12 @@ export const AgentCockpitModal: React.FC<AgentCockpitModalProps> = ({
                       <div className="fd-unit-meta">
                         <div className="fd-unit-name-row">
                           <span className="fd-unit-name">{unit.display_name}</span>
-                          <span className={`fd-status-dot fd-status-${unit.live_status}`} />
+                          <span
+                            className={`fd-status-dot fd-status-${stats.status}`}
+                            role="img"
+                            aria-label={`Status: ${stats.status}`}
+                            title={stats.status}
+                          />
                         </div>
                         <div className="fd-unit-sub-row">
                           <span className="fd-unit-model">
@@ -1119,9 +1186,9 @@ export const AgentCockpitModal: React.FC<AgentCockpitModalProps> = ({
                             {unit.prompt_pinned_by_operator && (
                               <span className="fd-chip fd-chip-amber">PIN</span>
                             )}
-                            {unit.recent_errors > 0 && (
+                            {stats.errors > 0 && (
                               <span className="fd-chip fd-chip-red">
-                                {unit.recent_errors} ERR
+                                {stats.errors} ERR
                               </span>
                             )}
                           </span>
@@ -1433,7 +1500,7 @@ export const AgentCockpitModal: React.FC<AgentCockpitModalProps> = ({
                         }`,
                       ],
                       ["comms", "COMMS ROUTER"],
-                      ["telemetry", `TELEMETRY (${selectedEntity.recent_runs})`],
+                      ["telemetry", `TELEMETRY (${selectedStats?.runs ?? 0})`],
                     ] as Array<[CockpitTab, string]>
                   ).map(([id, label]) => (
                     <button
@@ -1494,24 +1561,24 @@ export const AgentCockpitModal: React.FC<AgentCockpitModalProps> = ({
                         <div className="fd-stat-plate">
                           <span className="fd-stat-label">RECENT RUNS / ERRORS</span>
                           <span className="fd-stat-val fd-mono">
-                            {selectedEntity.recent_runs}
+                            {selectedStats?.runs ?? 0}
                             <span
                               className={
-                                selectedEntity.recent_errors > 0 ? "fd-text-red" : "fd-text-muted"
+                                (selectedStats?.errors ?? 0) > 0 ? "fd-text-red" : "fd-text-muted"
                               }
                             >
                               {" "}
-                              / {selectedEntity.recent_errors}
+                              / {selectedStats?.errors ?? 0}
                             </span>
                           </span>
                           <span className="fd-stat-sub">
-                            Last active: {formatShortTime(selectedEntity.last_active_at)}
+                            Last active: {formatShortTime(selectedStats?.lastActiveAt)}
                           </span>
                         </div>
                         <div className="fd-stat-plate">
                           <span className="fd-stat-label">STATUS / HARNESS</span>
                           <span className="fd-stat-val fd-mono">
-                            {selectedEntity.live_status.toUpperCase()}
+                            {(selectedStats?.status ?? selectedEntity.live_status).toUpperCase()}
                           </span>
                           <span className="fd-stat-sub">
                             {selectedEntity.harness ?? "harness-core"}
@@ -2604,13 +2671,34 @@ export const AgentCockpitModal: React.FC<AgentCockpitModalProps> = ({
                         )}
                       </div>
 
+                      {debugSnapshot?.active_span && (
+                        <div className="fd-plate" data-testid="deck-active-span">
+                          <div className="fd-plate-kicker">RUNNING NOW</div>
+                          <div className="fd-ctx-title-wrap">
+                            <span className="fd-chip fd-chip-amber">running</span>
+                            <span className="fd-mono">{debugSnapshot.active_span.model || "—"}</span>
+                            <span className="fd-text-muted fd-mono">
+                              started {formatShortTime(debugSnapshot.active_span.started_at)}
+                              {debugSnapshot.active_span.harness
+                                ? ` · ${debugSnapshot.active_span.harness}`
+                                : ""}
+                            </span>
+                          </div>
+                        </div>
+                      )}
+
                       <div className="fd-plate">
                         <div className="fd-plate-kicker">
-                          RECENT EXECUTION SPANS ({debugSnapshot?.recent_spans.length ?? 0})
+                          RECENT EXECUTION SPANS ({selectedStats?.runs ?? 0})
                         </div>
-                        {loadingTelemetry ? (
+                        {unitTelemetry?.error && (
+                          <div className="fd-span-err fd-mono" role="alert">
+                            {`Couldn't ${debugSnapshot ? "refresh" : "load"} execution telemetry: ${unitTelemetry.error}`}
+                          </div>
+                        )}
+                        {!unitTelemetry ? (
                           <div className="fd-empty-note">LOADING EXECUTION TELEMETRY…</div>
-                        ) : !debugSnapshot || debugSnapshot.recent_spans.length === 0 ? (
+                        ) : unitTelemetry.error && !debugSnapshot ? null : !debugSnapshot || debugSnapshot.recent_spans.length === 0 ? (
                           <div className="fd-empty-note">
                             NO RECENT SPANS RECORDED FOR `{selectedEntity.building_id}`.
                           </div>

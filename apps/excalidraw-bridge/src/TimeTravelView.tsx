@@ -14,7 +14,10 @@ interface TimeTravelViewProps {
   recordingName?: string | null;
   resolvedDaemonSeq?: number | null;
   savedSnapshots?: RuntimeSnapshotDto[];
+  /** Whether the cursor follows new events, is still playing toward the latest one, or is paused. */
+  followState: "following" | "behind" | "paused";
   onSeekCursor: (cursor: number) => void;
+  onJumpToLive: () => void;
   onRefreshProfiles?: () => void;
   onNotify: (msg: string, isError?: boolean) => void;
   recordingsNode?: React.ReactNode;
@@ -42,7 +45,9 @@ export const TimeTravelView: React.FC<TimeTravelViewProps> = ({
   recordingName = null,
   resolvedDaemonSeq = null,
   savedSnapshots = [],
+  followState,
   onSeekCursor,
+  onJumpToLive,
   onRefreshProfiles,
   onNotify,
   recordingsNode,
@@ -114,6 +119,18 @@ export const TimeTravelView: React.FC<TimeTravelViewProps> = ({
           <span className="wb-pill-blue">
             {hydrating ? "Hydrating live timeline…" : `Event ${cursor} / ${totalEvents}`}
           </span>
+          {!hydrating && !isRecordingReplay && (
+            <span
+              className={followState === "following" ? "wb-pill-ok" : "wb-pill-warn"}
+              data-testid="time-travel-follow"
+            >
+              {followState === "following"
+                ? "Following live"
+                : followState === "behind"
+                  ? "Catching up"
+                  : "Paused"}
+            </span>
+          )}
           {onDetach && !isDetached && (
             <button type="button" className="btn-ghost-xs" onClick={onDetach}>
               ⧉ Detach
@@ -151,8 +168,13 @@ export const TimeTravelView: React.FC<TimeTravelViewProps> = ({
         <button
           type="button"
           className="btn-secondary-sm"
-          onClick={() => onSeekCursor(totalEvents)}
-          disabled={cursor >= totalEvents}
+          onClick={onJumpToLive}
+          disabled={isRecordingReplay ? cursor >= totalEvents : followState === "following"}
+          title={
+            followState === "following"
+              ? "Already following new events as they arrive"
+              : "Go to the latest event and follow new ones as they arrive"
+          }
         >
           Jump to Live
         </button>

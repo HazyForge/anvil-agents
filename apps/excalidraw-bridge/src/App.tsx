@@ -42,11 +42,14 @@ import { MessageTracePanel } from "./MessageTracePanel";
 import {
   type BuilderProtocolSnapshot,
   createBuilderProtocolGate,
+  describeWorkspaceEvidence,
   emptyBuilderProtocolSnapshot,
+  hasGitEvidence,
   invalidateBuilderProtocolRequests,
   runBuilderProtocolRefresh,
   selectScopedBuilderProtocol,
   syncBuilderProtocolProject,
+  type WorkspaceEvidenceStatus,
 } from "./builderProtocolState";
 import {
   BUILDER_MILESTONE_PAGE_STEP,
@@ -2690,7 +2693,8 @@ export default function App() {
   const [piProtocolSnapshot, setPiProtocolSnapshot] = useState<BuilderProtocolSnapshot>(() =>
     emptyBuilderProtocolSnapshot(null)
   );
-  const [piLoadingProtocol, setPiLoadingProtocol] = useState(false);
+  const [piEvidenceStatus, setPiEvidenceStatus] = useState<WorkspaceEvidenceStatus | null>(null);
+  const [piRefreshingFor, setPiRefreshingFor] = useState<string | null>(null);
   const [expandedVerbatimSeqs, setExpandedVerbatimSeqs] = useState<Record<string, boolean>>({});
   const [registeredHarnesses, setRegisteredHarnesses] = useState<HarnessCapabilitiesSnapshot[]>([]);
   const [daemonAttached, setDaemonAttached] = useState(false);
@@ -3065,6 +3069,14 @@ export default function App() {
   const piHarnessEvents = scopedPiProtocol.events;
   const piEvidence = scopedPiProtocol.evidence;
   const piLeaseData = scopedPiProtocol.leaseData;
+  const piEvidenceNotice = describeWorkspaceEvidence({
+    evidence: piEvidence,
+    status: piEvidenceStatus?.projectId === activePiProjectId ? piEvidenceStatus : null,
+    connected: connectedToRustServer,
+    bound:
+      globalContext.projects.find((p) => p.project.id === activePiProjectId)?.project.properties
+        ?.git_repo?.state === "acquired",
+  });
 
   const piProtocolGateRef = useRef(createBuilderProtocolGate(null));
   const lastBuilderRefreshNonceRef = useRef(builderRefreshNonce);
@@ -3077,10 +3089,24 @@ export default function App() {
         connected: connectedToRustServer,
         fetcher: bridgeApi,
         setSnapshot: setPiProtocolSnapshot,
-        setLoading: setPiLoadingProtocol,
+        setEvidenceStatus: setPiEvidenceStatus,
       });
     },
     [connectedToRustServer]
+  );
+
+  // Background refreshes overlap while builders stream, so only an operator's own click is shown
+  // on the button; otherwise it would stay disabled for as long as a builder is busy.
+  const handleRefreshEvidence = useCallback(
+    async (projectId: string) => {
+      setPiRefreshingFor(projectId);
+      try {
+        await refreshPiProtocol(projectId);
+      } finally {
+        setPiRefreshingFor((cur) => (cur === projectId ? null : cur));
+      }
+    },
+    [refreshPiProtocol]
   );
 
   // Immediately invalidate in-flight requests and clear stale snapshot whenever
@@ -3093,12 +3119,14 @@ export default function App() {
         pendingBuilderHttpTimerRef.current = null;
       }
       setPiProtocolSnapshot(emptyBuilderProtocolSnapshot(activePiProjectId));
-      setPiLoadingProtocol(false);
+      setPiEvidenceStatus(null);
+      setPiRefreshingFor(null);
     }
     if (!connectedToRustServer) {
       invalidateBuilderProtocolRequests(piProtocolGateRef.current);
       setPiProtocolSnapshot(emptyBuilderProtocolSnapshot(activePiProjectId));
-      setPiLoadingProtocol(false);
+      setPiEvidenceStatus(null);
+      setPiRefreshingFor(null);
     }
   }, [activePiProjectId, connectedToRustServer]);
 
@@ -3799,13 +3827,17 @@ export default function App() {
     }
   }, [playbackSpeed, renderAtCursor]);
 
+  // Re-attaches live following: a slower playback speed would fall behind the next burst again.
   const jumpToLive = useCallback(() => {
+    pendingScrubTargetRef.current = null;
     renderAtCursor(timelineRef.current, timelineRef.current.length);
     lastStepAtRef.current = Date.now();
-    if (playbackSpeed !== "step") {
-      setIsPlaying(true);
-    }
-  }, [playbackSpeed, renderAtCursor]);
+    if (activeRecordingRef.current) return;
+    setPlaybackSpeed("live");
+    setIsPlaying(true);
+  }, [renderAtCursor]);
+  const followState =
+    !isPlaying || playbackSpeed === "step" ? "paused" : atLiveEnd ? "following" : "behind";
 
   // Global Cmd/Ctrl+K shortcut for Studio Command Palette
   useEffect(() => {
@@ -7911,8 +7943,8 @@ export default function App() {
                 <button
                   className={`timeline-live-btn ${bufferedAhead > 0 ? "behind" : "caught-up"}`}
                   onClick={jumpToLive}
-                  disabled={bufferedAhead === 0}
-                  title="Jump straight to the latest live event"
+                  disabled={activeRecording ? bufferedAhead === 0 : followState === "following"}
+                  title="Jump to the latest event and follow new ones as they arrive"
                 >
                   {bufferedAhead > 0 ? `Live (+${bufferedAhead})` : "● Live"}
                 </button>
@@ -8318,7 +8350,9 @@ export default function App() {
                 isRecordingReplay={Boolean(activeRecording)}
                 recordingName={activeRecording?.name ?? null}
                 savedSnapshots={profilesCatalog?.snapshots ?? []}
+                followState={followState}
                 onSeekCursor={scrubTo}
+                onJumpToLive={jumpToLive}
                 onRefreshProfiles={() => {
                   void bridgeApi
                     .listProfiles()
@@ -11072,17 +11106,27 @@ export default function App() {
                             <span>Workspace Evidence ({activePiProjectId})</span>
                             <button
                               className="mini-btn"
-                              disabled={!connectedToRustServer || piLoadingProtocol}
-                              onClick={() => void refreshPiProtocol(activePiProjectId)}
+                              aria-label="Refresh workspace evidence"
+                              disabled={!connectedToRustServer || piRefreshingFor === activePiProjectId}
+                              onClick={() => void handleRefreshEvidence(activePiProjectId)}
                             >
-                              {piLoadingProtocol ? "…" : "Refresh"}
+                              {piRefreshingFor === activePiProjectId ? "Refreshing…" : "Refresh"}
                             </button>
                           </div>
-                          {!piEvidence ? (
-                            <div style={{ fontSize: 11, color: "#64748b" }}>
-                              Workspace unbound or no git evidence yet.
+                          {piEvidenceNotice && (
+                            <div
+                              data-testid="workspace-evidence-notice"
+                              role="status"
+                              style={{
+                                fontSize: 11,
+                                color: piEvidenceNotice.isError ? "#b91c1c" : "#64748b",
+                                overflowWrap: "anywhere",
+                              }}
+                            >
+                              {piEvidenceNotice.text}
                             </div>
-                          ) : (
+                          )}
+                          {piEvidence && hasGitEvidence(piEvidence) && (
                             <div style={{ fontSize: 11, display: "flex", flexDirection: "column", gap: 5 }}>
                               <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
                                 <span className="badge">
@@ -12797,7 +12841,9 @@ export default function App() {
               isRecordingReplay={Boolean(activeRecording)}
               recordingName={activeRecording?.name ?? null}
               savedSnapshots={profilesCatalog?.snapshots ?? []}
+              followState={followState}
               onSeekCursor={scrubTo}
+              onJumpToLive={jumpToLive}
               onRefreshProfiles={() => {
                 void bridgeApi
                   .listProfiles()

@@ -719,6 +719,11 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
 
           <select
             aria-label="Run model override"
+            title={
+              selectedPreset === "profile_default" && defaultModel
+                ? `Uses the profile default model: ${defaultModel}`
+                : undefined
+            }
             className="agent-hall-model-select"
             value={selectedPreset}
             onChange={(e) =>
@@ -727,7 +732,9 @@ export const AgentHallPanel: React.FC<AgentHallPanelProps> = ({
           >
             {MODEL_PRESETS.map((m) => (
               <option key={m.id} value={m.id}>
-                {m.id === "profile_default" && defaultModel ? `${m.label} (${defaultModel})` : m.label}
+                {m.id === "profile_default" && defaultModel
+                  ? `Profile default (${defaultModel})`
+                  : m.label}
               </option>
             ))}
             <option value="custom">Custom / Local Ollama model…</option>
