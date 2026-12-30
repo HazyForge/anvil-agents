@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, RwLock, broadcast};
 use tracing::{debug, warn};
 use uuid::Uuid;
@@ -24,7 +24,9 @@ use crate::error::{Result, WorkerError};
 use crate::pi_local::PiLocalAdapter;
 use crate::pi_sessions::truncate_line;
 use crate::ports::WorkerHarnessAdapter;
-use crate::runtime::{HarnessCapabilities, ManagedRuntimeState};
+use crate::runtime::{
+    HarnessCapabilities, MAX_JSONL_LINE_BYTES, ManagedRuntimeState, read_line_bounded,
+};
 use crate::skills::BuilderLaunchScope;
 use crate::types::{
     BuilderQuestionAnswer, BuilderQuestionItem, BuilderUserInputResolution, CanonicalThreadEvent,
@@ -48,6 +50,8 @@ const MAX_RECENT_SUB_EVENTS: usize = 120;
 const DEFAULT_WAIT_TIMEOUT_SECS: u64 = 120;
 const MAX_WAIT_TIMEOUT_SECS: u64 = 300;
 const MIN_WAIT_TIMEOUT_SECS: u64 = 1;
+const DRIVER_BRIDGE_IO_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_DRIVER_BRIDGE_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Extract active model-driving playbook IDs embedded by the Project Manager inside `stack-contract.md`.
 pub fn extract_active_playbooks_from_contract(contract_markdown: &str) -> Vec<String> {
@@ -289,12 +293,21 @@ pub async fn send_driver_bridge_request(
 ) -> Result<DriverBridgeResponse> {
     use tokio::net::UnixStream;
 
-    let stream = UnixStream::connect(socket_path).await.map_err(|e| {
-        WorkerError::Process(format!(
-            "failed to connect to anvil-drive socket `{}`: {e}",
-            socket_path.display()
-        ))
-    })?;
+    let stream = tokio::time::timeout(DRIVER_BRIDGE_IO_TIMEOUT, UnixStream::connect(socket_path))
+        .await
+        .map_err(|_| {
+            WorkerError::Process(format!(
+                "timed out connecting to anvil-drive socket `{}` after {}s",
+                socket_path.display(),
+                DRIVER_BRIDGE_IO_TIMEOUT.as_secs()
+            ))
+        })?
+        .map_err(|e| {
+            WorkerError::Process(format!(
+                "failed to connect to anvil-drive socket `{}`: {e}",
+                socket_path.display()
+            ))
+        })?;
     let (reader_half, mut writer_half) = stream.into_split();
     let envelope = DriverBridgeEnvelope {
         token: token.to_string(),
@@ -302,27 +315,53 @@ pub async fn send_driver_bridge_request(
     };
     let mut payload = serde_json::to_string(&envelope)?;
     payload.push('\n');
-    writer_half
-        .write_all(payload.as_bytes())
-        .await
-        .map_err(|e| WorkerError::Process(format!("anvil-drive write failed: {e}")))?;
-    writer_half
-        .flush()
-        .await
-        .map_err(|e| WorkerError::Process(format!("anvil-drive flush failed: {e}")))?;
-    let _ = writer_half.shutdown().await;
+    tokio::time::timeout(DRIVER_BRIDGE_IO_TIMEOUT, async {
+        writer_half
+            .write_all(payload.as_bytes())
+            .await
+            .map_err(|e| WorkerError::Process(format!("anvil-drive write failed: {e}")))?;
+        writer_half
+            .flush()
+            .await
+            .map_err(|e| WorkerError::Process(format!("anvil-drive flush failed: {e}")))?;
+        let _ = writer_half.shutdown().await;
+        Ok::<(), WorkerError>(())
+    })
+    .await
+    .map_err(|_| {
+        WorkerError::Process(format!(
+            "anvil-drive request write timed out after {}s",
+            DRIVER_BRIDGE_IO_TIMEOUT.as_secs()
+        ))
+    })??;
 
     let mut reader = BufReader::new(reader_half);
-    let mut line = String::new();
-    let n = reader
-        .read_line(&mut line)
-        .await
-        .map_err(|e| WorkerError::Process(format!("anvil-drive read failed: {e}")))?;
+    let mut buf = Vec::with_capacity(4096);
+    let read_timeout = Duration::from_secs(MAX_WAIT_TIMEOUT_SECS + 30);
+    let n = tokio::time::timeout(
+        read_timeout,
+        read_line_bounded(&mut reader, &mut buf, MAX_DRIVER_BRIDGE_RESPONSE_BYTES),
+    )
+    .await
+    .map_err(|_| {
+        WorkerError::Process(format!(
+            "anvil-drive response timed out after {}s",
+            read_timeout.as_secs()
+        ))
+    })?
+    .map_err(|e| WorkerError::Process(format!("anvil-drive read failed: {e}")))?;
     if n == 0 {
         return Err(WorkerError::Process(
             "anvil-drive bridge closed connection without response".into(),
         ));
     }
+    if n > MAX_DRIVER_BRIDGE_RESPONSE_BYTES {
+        return Err(WorkerError::Process(format!(
+            "anvil-drive response exceeded {} byte limit ({n} bytes)",
+            MAX_DRIVER_BRIDGE_RESPONSE_BYTES
+        )));
+    }
+    let line = String::from_utf8_lossy(&buf);
     serde_json::from_str::<DriverBridgeResponse>(line.trim()).map_err(WorkerError::Json)
 }
 
@@ -373,9 +412,21 @@ impl ManagedMasterPair {
             errs.push(format!("master shutdown failed: {e}"));
         }
         // The forwarder gives already-buffered master events priority over this barrier.
+        // Bound the barrier wait so shutdown can never hang if the forwarder already exited.
         let (ack, drained) = tokio::sync::oneshot::channel();
-        if self.master_flush.send(ack).await.is_err() || drained.await.is_err() {
-            errs.push("master event forwarder stopped before shutdown drained".into());
+        let flush_res = tokio::time::timeout(Duration::from_secs(2), async {
+            self.master_flush.send(ack).await.map_err(|_| ())?;
+            drained.await.map_err(|_| ())
+        })
+        .await;
+        match flush_res {
+            Ok(Ok(())) => {}
+            Ok(Err(())) => {
+                errs.push("master event forwarder stopped before shutdown drained".into());
+            }
+            Err(_) => {
+                errs.push("master event forwarder flush timed out during shutdown".into());
+            }
         }
         self.master_ev_task.abort();
         let _ = tokio::fs::remove_file(&self.bridge_socket_path).await;
@@ -1470,40 +1521,72 @@ async fn spawn_driver_bridge_listener(
     }
 
     let handle = tokio::spawn(async move {
+        // Track every active connection handler in a JoinSet so aborting `bridge_task` on
+        // pair shutdown or Drop automatically aborts all in-flight `anvil-drive` handlers.
+        let mut conns = tokio::task::JoinSet::new();
         loop {
-            match listener.accept().await {
-                Ok((stream, _)) => {
-                    let ctx_c = ctx.clone();
-                    tokio::spawn(async move {
-                        let (r, mut w) = stream.into_split();
-                        let mut reader = BufReader::new(r);
-                        let mut line = String::new();
-                        let resp = match reader.read_line(&mut line).await {
-                            Ok(0) => return,
-                            Ok(_) => match serde_json::from_str::<DriverBridgeEnvelope>(line.trim())
-                            {
-                                Ok(env) if env.token == ctx_c.token => {
-                                    ctx_c.handle_request(env.request).await
+            tokio::select! {
+                biased;
+                _ = conns.join_next(), if !conns.is_empty() => {}
+                accepted = listener.accept() => {
+                    match accepted {
+                        Ok((stream, _)) => {
+                            let ctx_c = ctx.clone();
+                            conns.spawn(async move {
+                                let (r, mut w) = stream.into_split();
+                                let mut reader = BufReader::new(r);
+                                let mut buf = Vec::with_capacity(4096);
+                                let resp = match tokio::time::timeout(
+                                    DRIVER_BRIDGE_IO_TIMEOUT,
+                                    read_line_bounded(&mut reader, &mut buf, MAX_JSONL_LINE_BYTES),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(0)) => return,
+                                    Ok(Ok(n)) if n > MAX_JSONL_LINE_BYTES => {
+                                        DriverBridgeResponse::err(format!(
+                                            "anvil-drive request exceeded {} byte limit ({n} bytes)",
+                                            MAX_JSONL_LINE_BYTES
+                                        ))
+                                    }
+                                    Ok(Ok(_)) => {
+                                        let line = String::from_utf8_lossy(&buf);
+                                        match serde_json::from_str::<DriverBridgeEnvelope>(line.trim()) {
+                                            Ok(env) if env.token == ctx_c.token => {
+                                                ctx_c.handle_request(env.request).await
+                                            }
+                                            Ok(_) => DriverBridgeResponse::err(
+                                                "unauthorized anvil-drive session token",
+                                            ),
+                                            Err(e) => DriverBridgeResponse::err(format!(
+                                                "invalid anvil-drive request JSON: {e}"
+                                            )),
+                                        }
+                                    }
+                                    Ok(Err(e)) => {
+                                        DriverBridgeResponse::err(format!("socket read error: {e}"))
+                                    }
+                                    Err(_) => DriverBridgeResponse::err(format!(
+                                        "anvil-drive request read timed out after {}s",
+                                        DRIVER_BRIDGE_IO_TIMEOUT.as_secs()
+                                    )),
+                                };
+                                if let Ok(mut encoded) = serde_json::to_string(&resp) {
+                                    encoded.push('\n');
+                                    let _ = tokio::time::timeout(DRIVER_BRIDGE_IO_TIMEOUT, async {
+                                        let _ = w.write_all(encoded.as_bytes()).await;
+                                        let _ = w.flush().await;
+                                        let _ = w.shutdown().await;
+                                    })
+                                    .await;
                                 }
-                                Ok(_) => DriverBridgeResponse::err(
-                                    "unauthorized anvil-drive session token",
-                                ),
-                                Err(e) => DriverBridgeResponse::err(format!(
-                                    "invalid anvil-drive request JSON: {e}"
-                                )),
-                            },
-                            Err(e) => DriverBridgeResponse::err(format!("socket read error: {e}")),
-                        };
-                        if let Ok(mut encoded) = serde_json::to_string(&resp) {
-                            encoded.push('\n');
-                            let _ = w.write_all(encoded.as_bytes()).await;
-                            let _ = w.flush().await;
+                            });
                         }
-                    });
-                }
-                Err(e) => {
-                    warn!("anvil-drive listener error: {e}");
-                    break;
+                        Err(e) => {
+                            warn!("anvil-drive listener error: {e}");
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -2696,6 +2779,13 @@ impl WorkerHarnessAdapter for MasterHarnessAdapter {
         let _ = pair.subordinate_adapter.clear_queue(project_id).await;
         let _ = pair.master_adapter.clear_queue(project_id).await;
         Ok(())
+    }
+
+    async fn managed_thread_alive(&self, project_id: &ProjectId) -> Result<bool> {
+        let Some(pair) = self.pairs.read().await.get(project_id).cloned() else {
+            return Ok(false);
+        };
+        pair.master_adapter.managed_thread_alive(project_id).await
     }
 
     async fn thread_snapshot(&self, project_id: &ProjectId) -> Result<Option<ThreadSnapshot>> {

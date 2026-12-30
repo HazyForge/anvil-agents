@@ -14,10 +14,10 @@ pub const DEFAULT_PI_MODEL: &str = DEFAULT_BUILDER_MODEL;
 use async_trait::async_trait;
 use chrono::Utc;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::io::BufReader;
+use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, RwLock, broadcast, oneshot};
-use tracing::{debug, warn};
+use tracing::warn;
 
 use crate::error::{Result, WorkerError};
 use crate::pi_sessions::{
@@ -25,7 +25,11 @@ use crate::pi_sessions::{
 };
 use crate::ports::WorkerHarnessAdapter;
 use crate::runtime::{
-    HarnessCapabilities, ManagedRuntimeState, run_ephemeral_streaming_process,
+    AbortOnDrop, DEFAULT_PERSISTENT_STDIN_WRITE_TIMEOUT, HarnessCapabilities,
+    MAX_JSONL_LINE_BYTES, ManagedRuntimeState, PersistentStderrHandle, PersistentStdinWriter,
+    collect_persistent_eof_diagnostics, combine_diagnostic_signal_text, read_line_bounded,
+    reap_idle_eof_child, reap_managed_process_group, run_ephemeral_streaming_process,
+    spawn_persistent_stderr_reader,
 };
 use crate::skills::{
     BuilderLaunchScope, apply_launch_scope_extra_env, resolve_skill_sources,
@@ -74,15 +78,16 @@ struct PendingPiUiRequest {
 }
 
 struct ManagedPiProcess {
-    child: Mutex<Child>,
+    child: Arc<Mutex<Child>>,
     pgid: Option<u32>,
-    stdin: Mutex<ChildStdin>,
+    pgid_guard: Arc<std::sync::Mutex<anvil_cli_runtime::ProcessGroupKillGuard>>,
+    stdin: PersistentStdinWriter,
     pending_rpc: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
     pending_user_input: Arc<Mutex<HashMap<String, PendingPiUiRequest>>>,
     state: Arc<RwLock<ManagedRuntimeState>>,
     launch_scope: BuilderLaunchScope,
     reader_task: tokio::task::JoinHandle<()>,
-    stderr_task: Option<tokio::task::JoinHandle<()>>,
+    stderr_task: Option<AbortOnDrop<()>>,
     req_seq: AtomicU64,
 }
 
@@ -103,18 +108,9 @@ impl ManagedPiProcess {
             self.pending_rpc.lock().await.insert(req_id.clone(), tx);
         }
 
-        let mut payload = serde_json::to_string(&cmd)?;
-        payload.push('\n');
-        {
-            let mut stdin = self.stdin.lock().await;
-            if let Err(e) = stdin.write_all(payload.as_bytes()).await {
-                self.pending_rpc.lock().await.remove(&req_id);
-                return Err(WorkerError::Process(format!("write stdin failed: {e}")));
-            }
-            if let Err(e) = stdin.flush().await {
-                self.pending_rpc.lock().await.remove(&req_id);
-                return Err(WorkerError::Process(format!("flush stdin failed: {e}")));
-            }
+        if let Err(err) = self.stdin.write_json_line(&cmd).await {
+            self.pending_rpc.lock().await.remove(&req_id);
+            return Err(err);
         }
 
         let resp = match tokio::time::timeout(Duration::from_secs(20), rx).await {
@@ -149,7 +145,9 @@ impl ManagedPiProcess {
 
     async fn is_alive(&self) -> bool {
         let mut child = self.child.lock().await;
-        !self.reader_task.is_finished() && matches!(child.try_wait(), Ok(None))
+        !self.reader_task.is_finished()
+            && !self.stdin.is_closed()
+            && matches!(child.try_wait(), Ok(None))
     }
 
     async fn shutdown(&self) -> Result<()> {
@@ -157,14 +155,14 @@ impl ManagedPiProcess {
         if let Some(t) = &self.stderr_task {
             t.abort();
         }
-        let mut child = self.child.lock().await;
-        anvil_cli_runtime::kill_and_confirm_process_group(
-            &mut child,
+        self.stdin.abort();
+        reap_managed_process_group(
+            &self.child,
+            &self.pgid_guard,
             self.pgid,
             Duration::from_secs(5),
         )
         .await
-        .map_err(WorkerError::Process)
     }
 }
 
@@ -174,9 +172,11 @@ impl Drop for ManagedPiProcess {
         if let Some(t) = &self.stderr_task {
             t.abort();
         }
-        if let Some(pid) = self.pgid {
-            anvil_cli_runtime::kill_process_group(pid);
-        }
+        self.stdin.abort();
+        self.pgid_guard
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .kill_now();
     }
 }
 
@@ -195,6 +195,7 @@ pub struct PiLocalAdapter {
     processes: RwLock<HashMap<ProjectId, Arc<ManagedPiProcess>>>,
     launch_scopes: RwLock<HashMap<ProjectId, BuilderLaunchScope>>,
     ephemeral_min_timeout_secs: u64,
+    stdin_write_timeout: Duration,
 }
 
 impl PiLocalAdapter {
@@ -211,6 +212,7 @@ impl PiLocalAdapter {
             processes: RwLock::new(HashMap::new()),
             launch_scopes: RwLock::new(HashMap::new()),
             ephemeral_min_timeout_secs: 30,
+            stdin_write_timeout: DEFAULT_PERSISTENT_STDIN_WRITE_TIMEOUT,
         }
     }
 
@@ -221,6 +223,11 @@ impl PiLocalAdapter {
 
     pub fn with_ephemeral_min_timeout_secs(mut self, min_secs: u64) -> Self {
         self.ephemeral_min_timeout_secs = min_secs.clamp(1, 900);
+        self
+    }
+
+    pub fn with_stdin_write_timeout(mut self, timeout: Duration) -> Self {
+        self.stdin_write_timeout = timeout.max(Duration::from_millis(50));
         self
     }
 
@@ -393,10 +400,11 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
         .await?;
 
         if let Some(err) = acc.assistant_err {
+            let signal = combine_diagnostic_signal_text(&[&err, &summary.stderr]);
             let _ = anvil_cli_runtime::record_builder_quota_signal(
                 "pi",
                 Some(&desired_model),
-                &err,
+                &signal,
                 Some(1),
                 Some(1),
             );
@@ -419,21 +427,25 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
         if !acc.saw_agent_end
             || summary.exit_status.is_some_and(|s| !s.success())
             || !summary.stderr.trim().is_empty()
+            || summary.stdin_write_err.is_some()
+            || summary.stdout_read_err.is_some()
         {
             let detail =
                 summary.failure_detail(acc.last_any_assistant.as_deref(), "an agent_end event");
-            let signal_text = if !summary.stderr.trim().is_empty() {
-                summary.stderr.as_str()
-            } else {
-                detail.as_str()
-            };
-            let _ = anvil_cli_runtime::record_builder_quota_signal(
-                "pi",
-                Some(&desired_model),
-                signal_text,
-                Some(1),
-                Some(1),
-            );
+            let signal_text = combine_diagnostic_signal_text(&[
+                &summary.stderr,
+                &summary.diag_stdout_excerpt,
+                &detail,
+            ]);
+            if !signal_text.is_empty() {
+                let _ = anvil_cli_runtime::record_builder_quota_signal(
+                    "pi",
+                    Some(&desired_model),
+                    &signal_text,
+                    Some(1),
+                    Some(1),
+                );
+            }
             return Err(WorkerError::Process(format!(
                 "read-only side consultation failed: {detail}"
             )));
@@ -533,10 +545,11 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
         .await?;
 
         if let Some(err) = acc.assistant_err {
+            let signal = combine_diagnostic_signal_text(&[&err, &summary.stderr]);
             let _ = anvil_cli_runtime::record_builder_quota_signal(
                 "pi",
                 Some(&normalized_model),
-                &err,
+                &signal,
                 Some(1),
                 Some(1),
             );
@@ -559,19 +572,22 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
             );
             if !summary.stderr.trim().is_empty()
                 || summary.exit_status.is_some_and(|s| !s.success())
+                || !summary.diag_stdout_excerpt.trim().is_empty()
             {
-                let signal_text = if !summary.stderr.trim().is_empty() {
-                    summary.stderr.as_str()
-                } else {
-                    detail.as_str()
-                };
-                let _ = anvil_cli_runtime::record_builder_quota_signal(
-                    "pi",
-                    Some(&normalized_model),
-                    signal_text,
-                    Some(1),
-                    Some(1),
-                );
+                let signal_text = combine_diagnostic_signal_text(&[
+                    &summary.stderr,
+                    &summary.diag_stdout_excerpt,
+                    &detail,
+                ]);
+                if !signal_text.is_empty() {
+                    let _ = anvil_cli_runtime::record_builder_quota_signal(
+                        "pi",
+                        Some(&normalized_model),
+                        &signal_text,
+                        Some(1),
+                        Some(1),
+                    );
+                }
             }
             return Err(WorkerError::Process(format!(
                 "pi ephemeral specialist incomplete: {detail}"
@@ -784,6 +800,10 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
                 ws_path.display()
             ))
         })?;
+        let pgid = child.id();
+        let pgid_guard = Arc::new(std::sync::Mutex::new(
+            anvil_cli_runtime::ProcessGroupKillGuard::new(pgid),
+        ));
 
         let stdin = child
             .stdin
@@ -795,6 +815,13 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
             .ok_or_else(|| WorkerError::Process("pi rpc stdout unavailable".into()))?;
         let stderr = child.stderr.take();
 
+        let stdin_writer = PersistentStdinWriter::spawn(
+            "pi",
+            stdin,
+            Arc::clone(&pgid_guard),
+            self.stdin_write_timeout,
+        );
+        let child_arc = Arc::new(Mutex::new(child));
         let pending_rpc: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let pending_user_input: Arc<Mutex<HashMap<String, PendingPiUiRequest>>> =
@@ -831,10 +858,28 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
         initial_state.effective_permissions = Some(effective_permissions);
         let state = Arc::new(RwLock::new(initial_state));
 
+        let (stderr_task, stderr_handle) = match stderr {
+            Some(err_pipe) => {
+                let (task, handle) = spawn_persistent_stderr_reader(
+                    err_pipe,
+                    "pi",
+                    project_id.clone(),
+                    Arc::clone(&state),
+                    self.events_tx.clone(),
+                    false,
+                );
+                (Some(task), Some(handle))
+            }
+            None => (None, None),
+        };
+
         let reader_task = spawn_pi_stdout_reader(
             project_id.clone(),
             self.worker_id.clone(),
+            Arc::clone(&child_arc),
+            Arc::clone(&pgid_guard),
             stdout,
+            stderr_handle,
             Arc::clone(&pending_rpc),
             Arc::clone(&pending_user_input),
             Arc::clone(&state),
@@ -842,54 +887,11 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
             self.raw_events_tx.clone(),
         );
 
-        let stderr_task = stderr.map(|err_pipe| {
-            let pid_str = project_id.to_string();
-            let err_pid = project_id.clone();
-            let err_state = Arc::clone(&state);
-            let err_events_tx = self.events_tx.clone();
-            tokio::spawn(async move {
-                let mut reader = BufReader::new(err_pipe);
-                let mut buf = Vec::new();
-                while let Ok(n) = reader.read_until(b'\n', &mut buf).await {
-                    if n == 0 {
-                        break;
-                    }
-                    let line = String::from_utf8_lossy(&buf);
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty() {
-                        debug!(project = %pid_str, "pi stderr: {trimmed}");
-                        let cur_model = err_state.read().await.model.clone();
-                        if let Some(backoff) =
-                            crate::runtime::parse_and_latch_provider_backoff_stderr_line(
-                                "pi",
-                                Some(&cur_model),
-                                trimmed,
-                                Utc::now(),
-                            )
-                        {
-                            let tid = {
-                                let mut st = err_state.write().await;
-                                st.provider_backoff = Some(backoff.clone());
-                                st.push_note(format!("provider backoff: {}", backoff.reason));
-                                st.thread_id.clone()
-                            };
-                            let _ = err_events_tx.send(CanonicalThreadEvent::ProviderBackoff {
-                                project_id: err_pid.clone(),
-                                thread_id: tid,
-                                backoff,
-                            });
-                        }
-                    }
-                    buf.clear();
-                }
-            })
-        });
-
-        let pgid = child.id();
         let proc_handle = Arc::new(ManagedPiProcess {
-            child: Mutex::new(child),
+            child: child_arc,
             pgid,
-            stdin: Mutex::new(stdin),
+            pgid_guard,
+            stdin: stdin_writer,
             pending_rpc,
             pending_user_input,
             state: Arc::clone(&state),
@@ -1102,19 +1104,7 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
 
         let cancelled = matches!(resolution, BuilderUserInputResolution::Cancelled { .. });
         let reply = build_pi_extension_ui_response(&pending, &resolution);
-        let mut payload = serde_json::to_string(&reply)?;
-        payload.push('\n');
-        {
-            let mut stdin = proc_handle.stdin.lock().await;
-            stdin
-                .write_all(payload.as_bytes())
-                .await
-                .map_err(|e| WorkerError::Process(format!("pi write extension_ui_response failed: {e}")))?;
-            stdin
-                .flush()
-                .await
-                .map_err(|e| WorkerError::Process(format!("pi flush extension_ui_response failed: {e}")))?;
-        }
+        proc_handle.stdin.write_json_line(&reply).await?;
 
         let thread_id = {
             let mut st = proc_handle.state.write().await;
@@ -1850,7 +1840,10 @@ fn build_pi_extension_ui_response(
 fn spawn_pi_stdout_reader(
     project_id: ProjectId,
     worker_id: WorkerId,
+    child: Arc<Mutex<Child>>,
+    pgid_guard: Arc<std::sync::Mutex<anvil_cli_runtime::ProcessGroupKillGuard>>,
     stdout: tokio::process::ChildStdout,
+    stderr: Option<PersistentStderrHandle>,
     pending_rpc: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
     pending_user_input: Arc<Mutex<HashMap<String, PendingPiUiRequest>>>,
     state: Arc<RwLock<ManagedRuntimeState>>,
@@ -1859,21 +1852,63 @@ fn spawn_pi_stdout_reader(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut reader = BufReader::new(stdout);
-        let mut buf = Vec::new();
+        let mut buf = Vec::with_capacity(4096);
+        let mut stdout_read_err: Option<String> = None;
+        let mut eof_after_line = false;
         // Split strictly on LF (`\n`), stripping optional `\r` (never splitting on U+2028/U+2029).
-        while let Ok(n) = reader.read_until(b'\n', &mut buf).await {
-            if n == 0 {
+        loop {
+            if eof_after_line {
                 break;
             }
+            let total_read = match read_line_bounded(&mut reader, &mut buf, MAX_JSONL_LINE_BYTES)
+                .await
+            {
+                Ok(0) => {
+                    if buf.is_empty() {
+                        break;
+                    }
+                    eof_after_line = true;
+                    buf.len()
+                }
+                Ok(n) => n,
+                Err(e) => {
+                    stdout_read_err = Some(e.to_string());
+                    if buf.is_empty() {
+                        break;
+                    }
+                    eof_after_line = true;
+                    buf.len()
+                }
+            };
+            let truncated = total_read > MAX_JSONL_LINE_BYTES;
             while matches!(buf.last(), Some(b'\n' | b'\r')) {
                 buf.pop();
             }
             if buf.is_empty() {
+                if stdout_read_err.is_some() {
+                    break;
+                }
+                continue;
+            }
+            if truncated {
+                warn!(
+                    project = %project_id,
+                    bytes = total_read,
+                    cap = MAX_JSONL_LINE_BYTES,
+                    "pi stdout line exceeded bounded JSONL cap; skipping oversized line"
+                );
+                buf.clear();
+                if stdout_read_err.is_some() {
+                    break;
+                }
                 continue;
             }
             let raw_json = String::from_utf8_lossy(&buf).into_owned();
             let Ok(val) = serde_json::from_slice::<Value>(&buf) else {
                 buf.clear();
+                if stdout_read_err.is_some() {
+                    break;
+                }
                 continue;
             };
             buf.clear();
@@ -2027,13 +2062,20 @@ fn spawn_pi_stdout_reader(
                         });
                     }
                     CanonicalThreadEvent::Error { message, .. } => {
-                        let _ = anvil_cli_runtime::record_builder_quota_signal(
-                            "pi",
-                            Some(&st.model),
-                            message,
-                            None,
-                            None,
-                        );
+                        let stderr_snap = stderr
+                            .as_ref()
+                            .map(PersistentStderrHandle::snapshot_lossy)
+                            .unwrap_or_default();
+                        let signal = combine_diagnostic_signal_text(&[message, &stderr_snap]);
+                        if !signal.is_empty() {
+                            let _ = anvil_cli_runtime::record_builder_quota_signal(
+                                "pi",
+                                Some(&st.model),
+                                &signal,
+                                Some(1),
+                                Some(1),
+                            );
+                        }
                         st.is_busy = false;
                         st.provider_backoff = None;
                         st.active_tool = None;
@@ -2044,24 +2086,39 @@ fn spawn_pi_stdout_reader(
             }
 
             let _ = events_tx.send(canonical);
+            if stdout_read_err.is_some() {
+                break;
+            }
         }
 
-        // Process exited: mark not busy, clear dangling RPC waiters, and report crash if mid-turn.
-        let (was_busy, tid) = {
+        // Process exited: mark not busy, clear dangling RPC/UI waiters, and report crash if mid-turn.
+        let (was_busy, tid, model) = {
             let mut st = state.write().await;
             let b = st.is_busy;
             st.is_busy = false;
             st.provider_backoff = None;
             st.active_tool = None;
-            (b, st.thread_id.clone())
+            (b, st.thread_id.clone(), st.model.clone())
         };
         pending_rpc.lock().await.clear();
+        pending_user_input.lock().await.clear();
         if was_busy {
+            let message = collect_persistent_eof_diagnostics(
+                "pi",
+                &model,
+                &child,
+                &pgid_guard,
+                stderr.as_ref(),
+                stdout_read_err.as_deref(),
+            )
+            .await;
             let _ = events_tx.send(CanonicalThreadEvent::Error {
                 project_id,
                 thread_id: tid,
-                message: "pi builder subprocess terminated unexpectedly mid-turn".to_string(),
+                message,
             });
+        } else {
+            reap_idle_eof_child(&child, &pgid_guard).await;
         }
     })
 }

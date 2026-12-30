@@ -12,10 +12,10 @@ use anvil_projects::{
 use async_trait::async_trait;
 use chrono::Utc;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::io::BufReader;
+use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, RwLock, broadcast, oneshot};
-use tracing::{debug, warn};
+use tracing::warn;
 
 use crate::codex_sessions::{default_codex_sessions_root, discover_codex_external_sessions};
 use crate::error::{Result, WorkerError};
@@ -26,7 +26,11 @@ use crate::registry::{
     persist_deferred_follow_up_recovery,
 };
 use crate::runtime::{
-    HarnessCapabilities, ManagedRuntimeState, run_ephemeral_streaming_process,
+    AbortOnDrop, DEFAULT_PERSISTENT_STDIN_WRITE_TIMEOUT, HarnessCapabilities,
+    MAX_JSONL_LINE_BYTES, ManagedRuntimeState, PersistentStderrHandle, PersistentStdinWriter,
+    TrackedTasks, collect_persistent_eof_diagnostics, combine_diagnostic_signal_text,
+    read_line_bounded, reap_idle_eof_child, reap_managed_process_group,
+    run_ephemeral_streaming_process, spawn_persistent_stderr_reader,
 };
 use crate::skills::{
     BuilderLaunchScope, apply_launch_scope_extra_env, stage_codex_ephemeral_run_home,
@@ -60,17 +64,19 @@ struct PendingCodexInput {
 }
 
 struct ManagedCodexProcess {
-    child: Mutex<Child>,
+    child: Arc<Mutex<Child>>,
     pgid: Option<u32>,
-    stdin: Arc<Mutex<ChildStdin>>,
+    pgid_guard: Arc<std::sync::Mutex<anvil_cli_runtime::ProcessGroupKillGuard>>,
+    stdin: PersistentStdinWriter,
     pending_rpc: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
     pending_user_input: Arc<Mutex<HashMap<String, PendingCodexInput>>>,
     state: Arc<RwLock<ManagedRuntimeState>>,
     base_model: String,
     desired_effort: Option<String>,
     launch_scope: BuilderLaunchScope,
+    bg_tasks: TrackedTasks,
     reader_task: tokio::task::JoinHandle<()>,
-    stderr_task: Option<tokio::task::JoinHandle<()>>,
+    stderr_task: Option<AbortOnDrop<()>>,
     req_seq: Arc<AtomicU64>,
 }
 
@@ -96,23 +102,14 @@ impl ManagedCodexProcess {
         {
             obj.insert("params".to_string(), p);
         }
-        let mut payload = serde_json::to_string(&msg)?;
-        payload.push('\n');
-        let mut stdin = self.stdin.lock().await;
-        stdin
-            .write_all(payload.as_bytes())
-            .await
-            .map_err(|e| WorkerError::Process(format!("codex write notification failed: {e}")))?;
-        stdin
-            .flush()
-            .await
-            .map_err(|e| WorkerError::Process(format!("codex flush notification failed: {e}")))?;
-        Ok(())
+        self.stdin.write_json_line(&msg).await
     }
 
     async fn is_alive(&self) -> bool {
         let mut child = self.child.lock().await;
-        !self.reader_task.is_finished() && matches!(child.try_wait(), Ok(None))
+        !self.reader_task.is_finished()
+            && !self.stdin.is_closed()
+            && matches!(child.try_wait(), Ok(None))
     }
 
     async fn shutdown(&self) -> Result<()> {
@@ -120,14 +117,15 @@ impl ManagedCodexProcess {
         if let Some(t) = &self.stderr_task {
             t.abort();
         }
-        let mut child = self.child.lock().await;
-        anvil_cli_runtime::kill_and_confirm_process_group(
-            &mut child,
+        self.stdin.abort();
+        self.bg_tasks.abort_all();
+        reap_managed_process_group(
+            &self.child,
+            &self.pgid_guard,
             self.pgid,
             Duration::from_secs(5),
         )
         .await
-        .map_err(WorkerError::Process)
     }
 }
 
@@ -137,14 +135,17 @@ impl Drop for ManagedCodexProcess {
         if let Some(t) = &self.stderr_task {
             t.abort();
         }
-        if let Some(pid) = self.pgid {
-            anvil_cli_runtime::kill_process_group(pid);
-        }
+        self.stdin.abort();
+        self.bg_tasks.abort_all();
+        self.pgid_guard
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .kill_now();
     }
 }
 
 async fn send_codex_jsonrpc(
-    stdin_lock: &Arc<Mutex<ChildStdin>>,
+    stdin: &PersistentStdinWriter,
     pending_rpc: &Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
     req_seq: &Arc<AtomicU64>,
     method: &str,
@@ -163,18 +164,9 @@ async fn send_codex_jsonrpc(
         pending_rpc.lock().await.insert(req_id, tx);
     }
 
-    let mut payload = serde_json::to_string(&msg)?;
-    payload.push('\n');
-    {
-        let mut stdin = stdin_lock.lock().await;
-        if let Err(e) = stdin.write_all(payload.as_bytes()).await {
-            pending_rpc.lock().await.remove(&req_id);
-            return Err(WorkerError::Process(format!("codex write stdin failed: {e}")));
-        }
-        if let Err(e) = stdin.flush().await {
-            pending_rpc.lock().await.remove(&req_id);
-            return Err(WorkerError::Process(format!("codex flush stdin failed: {e}")));
-        }
+    if let Err(err) = stdin.write_json_line(&msg).await {
+        pending_rpc.lock().await.remove(&req_id);
+        return Err(err);
     }
 
     let resp = match tokio::time::timeout(Duration::from_secs(25), rx).await {
@@ -229,6 +221,7 @@ pub struct CodexLocalAdapter {
     launch_scopes: RwLock<HashMap<ProjectId, BuilderLaunchScope>>,
     admission: Arc<std::sync::RwLock<Option<WorkloadAdmissionHandle>>>,
     ephemeral_min_timeout_secs: u64,
+    stdin_write_timeout: Duration,
 }
 
 impl CodexLocalAdapter {
@@ -260,6 +253,7 @@ impl CodexLocalAdapter {
             launch_scopes: RwLock::new(HashMap::new()),
             admission: Arc::new(std::sync::RwLock::new(None)),
             ephemeral_min_timeout_secs: 30,
+            stdin_write_timeout: DEFAULT_PERSISTENT_STDIN_WRITE_TIMEOUT,
         }
     }
 
@@ -285,6 +279,11 @@ impl CodexLocalAdapter {
 
     pub fn with_ephemeral_min_timeout_secs(mut self, min_secs: u64) -> Self {
         self.ephemeral_min_timeout_secs = min_secs.clamp(1, 900);
+        self
+    }
+
+    pub fn with_stdin_write_timeout(mut self, timeout: Duration) -> Self {
+        self.stdin_write_timeout = timeout.max(Duration::from_millis(50));
         self
     }
 
@@ -353,17 +352,18 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
                 .iter()
                 .map(|(k, v)| (k.clone(), Arc::clone(v)))
                 .collect();
-            let mut idle_ids = Vec::new();
+            let mut idle_procs = Vec::new();
             for (pid, proc_handle) in candidates {
                 if !proc_handle.state.read().await.is_busy {
-                    idle_ids.push(pid);
+                    idle_procs.push((pid, proc_handle));
                 }
             }
-            if !idle_ids.is_empty() {
-                let mut map = self.processes.write().await;
-                for pid in idle_ids {
-                    if let Some(proc_handle) = map.get(&pid).cloned()
-                        && proc_handle.shutdown().await.is_ok()
+            for (pid, proc_handle) in idle_procs {
+                if proc_handle.shutdown().await.is_ok() {
+                    let mut map = self.processes.write().await;
+                    if map
+                        .get(&pid)
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &proc_handle))
                     {
                         map.remove(&pid);
                     }
@@ -541,10 +541,11 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
         .await?;
 
         if let Some(err_msg) = acc.turn_error {
+            let signal = combine_diagnostic_signal_text(&[&err_msg, &summary.stderr]);
             let _ = anvil_cli_runtime::record_builder_quota_signal(
                 "codex",
-                None,
-                &err_msg,
+                Some(&codex_base_model),
+                &signal,
                 Some(1),
                 Some(1),
             );
@@ -567,23 +568,27 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
         if !acc.saw_turn_completed
             || summary.exit_status.is_some_and(|s| !s.success())
             || !summary.stderr.trim().is_empty()
+            || summary.stdin_write_err.is_some()
+            || summary.stdout_read_err.is_some()
         {
             let detail = summary.failure_detail(
                 acc.last_any_agent_message.as_deref(),
                 "a turn.completed event",
             );
-            let signal_text = if !summary.stderr.trim().is_empty() {
-                summary.stderr.as_str()
-            } else {
-                detail.as_str()
-            };
-            let _ = anvil_cli_runtime::record_builder_quota_signal(
-                "codex",
-                None,
-                signal_text,
-                Some(1),
-                Some(1),
-            );
+            let signal_text = combine_diagnostic_signal_text(&[
+                &summary.stderr,
+                &summary.diag_stdout_excerpt,
+                &detail,
+            ]);
+            if !signal_text.is_empty() {
+                let _ = anvil_cli_runtime::record_builder_quota_signal(
+                    "codex",
+                    Some(&codex_base_model),
+                    &signal_text,
+                    Some(1),
+                    Some(1),
+                );
+            }
             return Err(WorkerError::Process(format!(
                 "codex side consultation failed: {detail}"
             )));
@@ -674,10 +679,11 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
             None => codex_base_model,
         };
         if let Some(err_msg) = acc.turn_error {
+            let signal = combine_diagnostic_signal_text(&[&err_msg, &summary.stderr]);
             let _ = anvil_cli_runtime::record_builder_quota_signal(
                 "codex",
                 Some(&resolved_model),
-                &err_msg,
+                &signal,
                 Some(1),
                 Some(1),
             );
@@ -700,19 +706,22 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
             );
             if !summary.stderr.trim().is_empty()
                 || summary.exit_status.is_some_and(|s| !s.success())
+                || !summary.diag_stdout_excerpt.trim().is_empty()
             {
-                let signal_text = if !summary.stderr.trim().is_empty() {
-                    summary.stderr.as_str()
-                } else {
-                    detail.as_str()
-                };
-                let _ = anvil_cli_runtime::record_builder_quota_signal(
-                    "codex",
-                    Some(&resolved_model),
-                    signal_text,
-                    Some(1),
-                    Some(1),
-                );
+                let signal_text = combine_diagnostic_signal_text(&[
+                    &summary.stderr,
+                    &summary.diag_stdout_excerpt,
+                    &detail,
+                ]);
+                if !signal_text.is_empty() {
+                    let _ = anvil_cli_runtime::record_builder_quota_signal(
+                        "codex",
+                        Some(&resolved_model),
+                        &signal_text,
+                        Some(1),
+                        Some(1),
+                    );
+                }
             }
             return Err(WorkerError::Process(format!(
                 "codex ephemeral specialist incomplete: {detail}"
@@ -868,6 +877,10 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
                 ws_path.display()
             ))
         })?;
+        let pgid = child.id();
+        let pgid_guard = Arc::new(std::sync::Mutex::new(
+            anvil_cli_runtime::ProcessGroupKillGuard::new(pgid),
+        ));
 
         let stdin = child
             .stdin
@@ -879,12 +892,19 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
             .ok_or_else(|| WorkerError::Process("codex app-server stdout unavailable".into()))?;
         let stderr = child.stderr.take();
 
-        let stdin_arc = Arc::new(Mutex::new(stdin));
+        let stdin_writer = PersistentStdinWriter::spawn(
+            "codex",
+            stdin,
+            Arc::clone(&pgid_guard),
+            self.stdin_write_timeout,
+        );
         let pending_rpc: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let pending_user_input: Arc<Mutex<HashMap<String, PendingCodexInput>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let req_seq = Arc::new(AtomicU64::new(0));
+        let bg_tasks = TrackedTasks::new();
+        let child_arc = Arc::new(Mutex::new(child));
         let initial_contract = self.read_contract_if_present(project_id).await;
 
         let effective_permissions = codex_effective_permissions(&self.worker_id, &desired_scope);
@@ -899,16 +919,35 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
         initial_state.effective_permissions = Some(effective_permissions.clone());
         let state = Arc::new(RwLock::new(initial_state));
 
+        let (stderr_task, stderr_handle) = match stderr {
+            Some(err_pipe) => {
+                let (task, handle) = spawn_persistent_stderr_reader(
+                    err_pipe,
+                    "codex",
+                    project_id.clone(),
+                    Arc::clone(&state),
+                    self.events_tx.clone(),
+                    true,
+                );
+                (Some(task), Some(handle))
+            }
+            None => (None, None),
+        };
+
         let reader_task = spawn_codex_stdout_reader(CodexReaderCtx {
             project_id: project_id.clone(),
             worker_id: self.worker_id.clone(),
+            child: Arc::clone(&child_arc),
+            pgid_guard: Arc::clone(&pgid_guard),
             contract_path: self.project_contract_path(project_id),
             recovery_path: self.deferred_follow_up_recovery_path(project_id),
             admission: Arc::clone(&self.admission),
-            stdin: Arc::clone(&stdin_arc),
+            stdin: stdin_writer.clone(),
+            stderr: stderr_handle,
             pending_rpc: Arc::clone(&pending_rpc),
             pending_user_input: Arc::clone(&pending_user_input),
             req_seq: Arc::clone(&req_seq),
+            bg_tasks: bg_tasks.clone(),
             state: Arc::clone(&state),
             base_model: codex_base_model.clone(),
             desired_effort: codex_effort.clone(),
@@ -917,69 +956,18 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
             raw_events_tx: self.raw_events_tx.clone(),
         }, stdout);
 
-        let stderr_task = stderr.map(|err_pipe| {
-            let pid = project_id.clone();
-            let pid_str = project_id.to_string();
-            let state_c = Arc::clone(&state);
-            let events_tx_c = self.events_tx.clone();
-            tokio::spawn(async move {
-                let mut reader = BufReader::new(err_pipe);
-                let mut buf = Vec::new();
-                while let Ok(n) = reader.read_until(b'\n', &mut buf).await {
-                    if n == 0 {
-                        break;
-                    }
-                    let line = String::from_utf8_lossy(&buf);
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty() {
-                        debug!(project = %pid_str, "codex stderr: {trimmed}");
-                        if let Some(backoff) =
-                            crate::runtime::parse_and_latch_provider_backoff_stderr_line(
-                                "codex",
-                                None,
-                                trimmed,
-                                Utc::now(),
-                            )
-                        {
-                            let tid = {
-                                let mut st = state_c.write().await;
-                                st.is_busy = true;
-                                st.provider_backoff = Some(backoff.clone());
-                                st.updated_at = Utc::now();
-                                let attempt_tag = match (backoff.attempt, backoff.max_attempts) {
-                                    (Some(a), Some(m)) => format!(" ({a}/{m})"),
-                                    (Some(a), None) => format!(" (attempt {a})"),
-                                    _ => String::new(),
-                                };
-                                st.push_note(format!(
-                                    "provider backoff{attempt_tag}: {}",
-                                    backoff.reason
-                                ));
-                                st.thread_id.clone()
-                            };
-                            let _ = events_tx_c.send(CanonicalThreadEvent::ProviderBackoff {
-                                project_id: pid.clone(),
-                                thread_id: tid,
-                                backoff,
-                            });
-                        }
-                    }
-                    buf.clear();
-                }
-            })
-        });
-
-        let pgid = child.id();
         let proc_handle = Arc::new(ManagedCodexProcess {
-            child: Mutex::new(child),
+            child: child_arc,
             pgid,
-            stdin: stdin_arc,
+            pgid_guard,
+            stdin: stdin_writer,
             pending_rpc,
             pending_user_input,
             state: Arc::clone(&state),
             base_model: codex_base_model.clone(),
             desired_effort: codex_effort.clone(),
             launch_scope: desired_scope.clone(),
+            bg_tasks,
             reader_task,
             stderr_task,
             req_seq,
@@ -1367,19 +1355,7 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
 
         let cancelled = matches!(resolution, BuilderUserInputResolution::Cancelled { .. });
         let reply = build_codex_user_input_reply(&pending, &resolution);
-        let mut payload = serde_json::to_string(&reply)?;
-        payload.push('\n');
-        {
-            let mut stdin = proc_handle.stdin.lock().await;
-            stdin
-                .write_all(payload.as_bytes())
-                .await
-                .map_err(|e| WorkerError::Process(format!("codex write user input reply failed: {e}")))?;
-            stdin
-                .flush()
-                .await
-                .map_err(|e| WorkerError::Process(format!("codex flush user input reply failed: {e}")))?;
-        }
+        proc_handle.stdin.write_json_line(&reply).await?;
 
         let thread_id = {
             let mut st = proc_handle.state.write().await;
@@ -2257,13 +2233,17 @@ fn codex_effective_permissions(
 struct CodexReaderCtx {
     project_id: ProjectId,
     worker_id: WorkerId,
+    child: Arc<Mutex<Child>>,
+    pgid_guard: Arc<std::sync::Mutex<anvil_cli_runtime::ProcessGroupKillGuard>>,
     contract_path: PathBuf,
     recovery_path: PathBuf,
     admission: Arc<std::sync::RwLock<Option<WorkloadAdmissionHandle>>>,
-    stdin: Arc<Mutex<ChildStdin>>,
+    stdin: PersistentStdinWriter,
+    stderr: Option<PersistentStderrHandle>,
     pending_rpc: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
     pending_user_input: Arc<Mutex<HashMap<String, PendingCodexInput>>>,
     req_seq: Arc<AtomicU64>,
+    bg_tasks: TrackedTasks,
     state: Arc<RwLock<ManagedRuntimeState>>,
     base_model: String,
     desired_effort: Option<String>,
@@ -2584,20 +2564,62 @@ fn spawn_codex_stdout_reader(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut reader = BufReader::new(stdout);
-        let mut buf = Vec::new();
-        while let Ok(n) = reader.read_until(b'\n', &mut buf).await {
-            if n == 0 {
+        let mut buf = Vec::with_capacity(4096);
+        let mut stdout_read_err: Option<String> = None;
+        let mut eof_after_line = false;
+        loop {
+            if eof_after_line {
                 break;
             }
+            let total_read = match read_line_bounded(&mut reader, &mut buf, MAX_JSONL_LINE_BYTES)
+                .await
+            {
+                Ok(0) => {
+                    if buf.is_empty() {
+                        break;
+                    }
+                    eof_after_line = true;
+                    buf.len()
+                }
+                Ok(n) => n,
+                Err(e) => {
+                    stdout_read_err = Some(e.to_string());
+                    if buf.is_empty() {
+                        break;
+                    }
+                    eof_after_line = true;
+                    buf.len()
+                }
+            };
+            let truncated = total_read > MAX_JSONL_LINE_BYTES;
             while matches!(buf.last(), Some(b'\n' | b'\r')) {
                 buf.pop();
             }
             if buf.is_empty() {
+                if stdout_read_err.is_some() {
+                    break;
+                }
+                continue;
+            }
+            if truncated {
+                warn!(
+                    project = %ctx.project_id,
+                    bytes = total_read,
+                    cap = MAX_JSONL_LINE_BYTES,
+                    "codex stdout line exceeded bounded JSONL cap; skipping oversized line"
+                );
+                buf.clear();
+                if stdout_read_err.is_some() {
+                    break;
+                }
                 continue;
             }
             let raw_json = String::from_utf8_lossy(&buf).into_owned();
             let Ok(val) = serde_json::from_slice::<Value>(&buf) else {
                 buf.clear();
+                if stdout_read_err.is_some() {
+                    break;
+                }
                 continue;
             };
             buf.clear();
@@ -2684,11 +2706,15 @@ fn spawn_codex_stdout_reader(
                         "error": { "code": -32601, "message": format!("method {method} unsupported by headless anvil adapter") }
                     })
                 };
-                if let Ok(mut payload) = serde_json::to_string(&reply) {
-                    payload.push('\n');
-                    let mut stdin = ctx.stdin.lock().await;
-                    let _ = stdin.write_all(payload.as_bytes()).await;
-                    let _ = stdin.flush().await;
+                if let Err(err) = ctx.stdin.try_enqueue_json_line(&reply) {
+                    warn!(
+                        project = %ctx.project_id,
+                        method,
+                        "failed to enqueue codex server-request reply: {err}"
+                    );
+                }
+                if stdout_read_err.is_some() {
+                    break;
                 }
                 continue;
             }
@@ -2708,14 +2734,14 @@ fn spawn_codex_stdout_reader(
                     (st.thread_id.clone(), prev)
                 };
                 let contract_path_c = ctx.contract_path.clone();
-                let stdin_c = Arc::clone(&ctx.stdin);
+                let stdin_c = ctx.stdin.clone();
                 let pending_c = Arc::clone(&ctx.pending_rpc);
                 let req_seq_c = Arc::clone(&ctx.req_seq);
                 let state_c = Arc::clone(&ctx.state);
                 let raw_events_tx_c = ctx.raw_events_tx.clone();
                 let pid_c = ctx.project_id.clone();
                 let wid_c = ctx.worker_id.clone();
-                tokio::spawn(async move {
+                ctx.bg_tasks.spawn(async move {
                     let latest = tokio::fs::read_to_string(&contract_path_c)
                         .await
                         .ok()
@@ -2820,6 +2846,8 @@ fn spawn_codex_stdout_reader(
                 String,
                 Option<crate::registry::AdmittedWorkloadGuard>,
             )> = None;
+            let mut deferred_record_to_persist: Option<DeferredFollowUpRecoveryRecord> = None;
+            let mut error_signal_to_classify: Option<(String, String)> = None;
             let mut cleared_backoff = false;
             {
                 let mut st = ctx.state.write().await;
@@ -2934,40 +2962,16 @@ fn spawn_codex_stdout_reader(
                                     st.push_note(format!(
                                         "deferred {rem} queued follow_up(s) due to admission gate: {err}"
                                     ));
-                                    let record = DeferredFollowUpRecoveryRecord {
-                                        project_id: ctx.project_id.to_string(),
-                                        thread_id: st.thread_id.clone(),
-                                        worker_id: ctx.worker_id.to_string(),
-                                        harness_kind: HarnessKind::Codex.as_str().to_string(),
-                                        reason: err.to_string(),
-                                        queued_messages,
-                                        deferred_at: Utc::now(),
-                                    };
-                                    let persist_err = persist_deferred_follow_up_recovery(
-                                        &ctx.recovery_path,
-                                        &record,
-                                    )
-                                    .err()
-                                    .map(|e| e.to_string());
-                                    let _ = ctx.raw_events_tx.send(RawHarnessEmit {
-                                        project_id: ctx.project_id.clone(),
-                                        thread_id: st.thread_id.clone(),
-                                        worker_id: ctx.worker_id.clone(),
-                                        harness_kind: HarnessKind::Codex,
-                                        event_type: "anvil_follow_up_deferred_drain".to_string(),
-                                        summary: format!(
-                                            "deferred {} queued follow_up(s) during admission drain/pause",
-                                            record.queued_messages.len()
-                                        ),
-                                        raw_json: json!({
-                                            "type": "anvil_follow_up_deferred_drain",
-                                            "harness": "codex",
-                                            "recovery_path": ctx.recovery_path.display().to_string(),
-                                            "persist_error": persist_err,
-                                            "record": record,
-                                        })
-                                        .to_string(),
-                                    });
+                                    deferred_record_to_persist =
+                                        Some(DeferredFollowUpRecoveryRecord {
+                                            project_id: ctx.project_id.to_string(),
+                                            thread_id: st.thread_id.clone(),
+                                            worker_id: ctx.worker_id.to_string(),
+                                            harness_kind: HarnessKind::Codex.as_str().to_string(),
+                                            reason: err.to_string(),
+                                            queued_messages,
+                                            deferred_at: Utc::now(),
+                                        });
                                 }
                             }
                         } else {
@@ -2990,9 +2994,52 @@ fn spawn_codex_stdout_reader(
                         st.active_turn_id = None;
                         st.active_tool = None;
                         st.push_note(format!("codex error: {message}"));
+                        error_signal_to_classify = Some((st.model.clone(), message.clone()));
                     }
                     _ => {}
                 }
+            }
+            if let Some((cur_model, err_msg)) = error_signal_to_classify {
+                let stderr_snap = ctx
+                    .stderr
+                    .as_ref()
+                    .map(PersistentStderrHandle::snapshot_lossy)
+                    .unwrap_or_default();
+                let signal = combine_diagnostic_signal_text(&[&err_msg, &stderr_snap]);
+                if !signal.is_empty() {
+                    let _ = anvil_cli_runtime::record_builder_quota_signal(
+                        "codex",
+                        Some(&cur_model),
+                        &signal,
+                        Some(1),
+                        Some(1),
+                    );
+                }
+            }
+            if let Some(record) = deferred_record_to_persist {
+                let persist_err =
+                    persist_deferred_follow_up_recovery(&ctx.recovery_path, &record)
+                        .err()
+                        .map(|e| e.to_string());
+                let _ = ctx.raw_events_tx.send(RawHarnessEmit {
+                    project_id: ctx.project_id.clone(),
+                    thread_id: record.thread_id.clone(),
+                    worker_id: ctx.worker_id.clone(),
+                    harness_kind: HarnessKind::Codex,
+                    event_type: "anvil_follow_up_deferred_drain".to_string(),
+                    summary: format!(
+                        "deferred {} queued follow_up(s) during admission drain/pause",
+                        record.queued_messages.len()
+                    ),
+                    raw_json: json!({
+                        "type": "anvil_follow_up_deferred_drain",
+                        "harness": "codex",
+                        "recovery_path": ctx.recovery_path.display().to_string(),
+                        "persist_error": persist_err,
+                        "record": record,
+                    })
+                    .to_string(),
+                });
             }
             if cleared_backoff {
                 let _ = ctx.events_tx.send(CanonicalThreadEvent::ProviderBackoffCleared {
@@ -3002,7 +3049,7 @@ fn spawn_codex_stdout_reader(
             }
 
             if let Some((tid, next_msg, admitted_guard)) = follow_up_to_start {
-                let stdin_c = Arc::clone(&ctx.stdin);
+                let stdin_c = ctx.stdin.clone();
                 let pending_c = Arc::clone(&ctx.pending_rpc);
                 let req_seq_c = Arc::clone(&ctx.req_seq);
                 let state_c = Arc::clone(&ctx.state);
@@ -3010,7 +3057,7 @@ fn spawn_codex_stdout_reader(
                 let pid_c = ctx.project_id.clone();
                 let base_model_c = ctx.base_model.clone();
                 let desired_effort_c = ctx.desired_effort.clone();
-                tokio::spawn(async move {
+                ctx.bg_tasks.spawn(async move {
                     let _admitted_guard = admitted_guard;
                     let mut turn_params = json!({
                         "threadId": tid,
@@ -3052,28 +3099,46 @@ fn spawn_codex_stdout_reader(
                     }
                 });
                 // Suppress intermediate AgentSettled while adapter drains queued follow-up.
+                if stdout_read_err.is_some() {
+                    break;
+                }
                 continue;
             }
 
             let _ = ctx.events_tx.send(canonical);
+            if stdout_read_err.is_some() {
+                break;
+            }
         }
 
-        let (was_busy, tid) = {
+        let (was_busy, tid, model) = {
             let mut st = ctx.state.write().await;
             let b = st.is_busy;
             st.is_busy = false;
             st.active_turn_id = None;
             st.provider_backoff = None;
             st.active_tool = None;
-            (b, st.thread_id.clone())
+            (b, st.thread_id.clone(), st.model.clone())
         };
         ctx.pending_rpc.lock().await.clear();
+        ctx.pending_user_input.lock().await.clear();
         if was_busy {
+            let message = collect_persistent_eof_diagnostics(
+                "codex",
+                &model,
+                &ctx.child,
+                &ctx.pgid_guard,
+                ctx.stderr.as_ref(),
+                stdout_read_err.as_deref(),
+            )
+            .await;
             let _ = ctx.events_tx.send(CanonicalThreadEvent::Error {
                 project_id: ctx.project_id,
                 thread_id: tid,
-                message: "codex builder subprocess terminated unexpectedly mid-turn".to_string(),
+                message,
             });
+        } else {
+            reap_idle_eof_child(&ctx.child, &ctx.pgid_guard).await;
         }
     })
 }

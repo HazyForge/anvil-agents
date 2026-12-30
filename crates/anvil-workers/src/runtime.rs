@@ -7,15 +7,24 @@ use serde::{Deserialize, Serialize};
 use crate::pi_sessions::truncate_line;
 use crate::types::ThreadSnapshot;
 
-/// Default maximum bytes buffered for a single JSONL stdout/stderr line before overflow bytes are
+/// Default maximum bytes buffered for a single JSONL stdout line before overflow bytes are
 /// drained through the next `\n`, preventing OOM from huge single-line payloads while preserving
 /// subsequent valid JSONL lines.
 pub(crate) const MAX_JSONL_LINE_BYTES: usize = 1024 * 1024;
 
+/// Maximum bytes buffered for a single persistent stderr line before overflow bytes are drained
+/// through the next `\n`.
+pub(crate) const MAX_STDERR_LINE_BYTES: usize = 256 * 1024;
+
+/// Default timeout for a single persistent subprocess stdin write + flush. Prevents AB-BA pipe
+/// deadlocks or wedged children from stalling turn dispatch, RPCs, or shutdown indefinitely.
+pub(crate) const DEFAULT_PERSISTENT_STDIN_WRITE_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(10);
+
 /// Bounded head + tail byte accumulator so noisy streams preserve both startup context and final
 /// trailing errors without unbounded memory growth.
 #[derive(Debug)]
-struct HeadTailBuffer {
+pub(crate) struct HeadTailBuffer {
     head_cap: usize,
     tail_cap: usize,
     head: Vec<u8>,
@@ -24,7 +33,7 @@ struct HeadTailBuffer {
 }
 
 impl HeadTailBuffer {
-    fn new(head_cap: usize, tail_cap: usize) -> Self {
+    pub(crate) fn new(head_cap: usize, tail_cap: usize) -> Self {
         Self {
             head_cap,
             tail_cap,
@@ -34,7 +43,7 @@ impl HeadTailBuffer {
         }
     }
 
-    fn push_bytes(&mut self, chunk: &[u8]) {
+    pub(crate) fn push_bytes(&mut self, chunk: &[u8]) {
         let take = self
             .head_cap
             .saturating_sub(self.head.len())
@@ -64,7 +73,7 @@ impl HeadTailBuffer {
         }
     }
 
-    fn render_lossy(&self, omission_marker: &str) -> String {
+    pub(crate) fn render_lossy(&self, omission_marker: &str) -> String {
         let mut combined = Vec::with_capacity(
             self.head.len()
                 + self.tail.len()
@@ -83,6 +92,47 @@ impl HeadTailBuffer {
         combined.extend_from_slice(b);
         String::from_utf8_lossy(&combined).into_owned()
     }
+}
+
+/// Format an [`std::process::ExitStatus`] with explicit Unix signal names when killed by signal.
+pub(crate) fn format_exit_status(status: std::process::ExitStatus) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            let name = match sig {
+                1 => Some("SIGHUP"),
+                2 => Some("SIGINT"),
+                3 => Some("SIGQUIT"),
+                4 => Some("SIGILL"),
+                6 => Some("SIGABRT"),
+                7 => Some("SIGBUS"),
+                8 => Some("SIGFPE"),
+                9 => Some("SIGKILL"),
+                11 => Some("SIGSEGV"),
+                13 => Some("SIGPIPE"),
+                14 => Some("SIGALRM"),
+                15 => Some("SIGTERM"),
+                _ => None,
+            };
+            return match name {
+                Some(n) => format!("signal: {sig} ({n})"),
+                None => format!("signal: {sig}"),
+            };
+        }
+    }
+    status.to_string()
+}
+
+/// Combine non-empty diagnostic fragments (stderr, stdout, error messages) so quota/auth
+/// classification runs over full bounded diagnostics before any display truncation.
+pub(crate) fn combine_diagnostic_signal_text(parts: &[&str]) -> String {
+    parts
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Read up to and including `b'\n'` (or EOF) into `buf`, capping `buf.len()` at `max_bytes` while
@@ -154,6 +204,550 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
+/// Shared handle tracking auxiliary background tasks spawned by a managed worker process (such as
+/// queued follow-up writers or post-compaction contract re-injectors) so `shutdown()` and `Drop`
+/// never leak detached tasks.
+#[derive(Clone, Default)]
+pub(crate) struct TrackedTasks {
+    handles: std::sync::Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+}
+
+impl TrackedTasks {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn spawn<F>(&self, fut: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let handle = tokio::spawn(fut);
+        let mut guard = self.handles.lock().unwrap_or_else(|p| p.into_inner());
+        guard.retain(|h| !h.is_finished());
+        guard.push(handle);
+    }
+
+    pub(crate) fn abort_all(&self) {
+        let mut guard = self.handles.lock().unwrap_or_else(|p| p.into_inner());
+        for handle in guard.drain(..) {
+            handle.abort();
+        }
+    }
+}
+
+/// Synchronously orders `TurnStarted` strictly before any reader-emitted turn event
+/// (`ToolStarted`, `AssistantMessage`, `AgentSettled`, `Error`) without holding
+/// `ManagedRuntimeState`'s write lock across stdin pipe I/O (`wi-91` C-1 + `wi-88` ordering).
+#[derive(Clone, Default)]
+pub(crate) struct PendingTurnStart {
+    slot: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl PendingTurnStart {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn arm(&self, thread_id: String) {
+        *self.slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(thread_id);
+    }
+
+    pub(crate) fn cancel(&self) -> bool {
+        self.slot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+            .is_some()
+    }
+
+    /// Atomically emit `TurnStarted` once (while holding the micro-lock so a concurrent caller
+    /// cannot emit a subsequent `AgentSettled` before `TurnStarted` lands in `events_tx`).
+    pub(crate) fn flush_if_pending(
+        &self,
+        events_tx: &tokio::sync::broadcast::Sender<crate::types::CanonicalThreadEvent>,
+        project_id: &ProjectId,
+        current_thread_id: Option<&str>,
+    ) {
+        let mut guard = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(armed_tid) = guard.take() {
+            let thread_id = current_thread_id
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+                .unwrap_or(armed_tid);
+            let _ = events_tx.send(crate::types::CanonicalThreadEvent::TurnStarted {
+                project_id: project_id.clone(),
+                thread_id,
+            });
+        }
+    }
+}
+
+struct StdinWriteCommand {
+    payload: Vec<u8>,
+    deadline: tokio::time::Instant,
+    timeout: std::time::Duration,
+    reply: Option<tokio::sync::oneshot::Sender<crate::error::Result<()>>>,
+}
+
+/// Dedicated bounded-timeout async stdin writer for persistent worker subprocesses (`wi-91` C-1).
+///
+/// Decouples stdin pipe writes from stdout readers and `ManagedRuntimeState` locks so large
+/// payloads can never AB-BA deadlock against a child writing to stdout/stderr, and enforces an
+/// explicit write/flush timeout with immediate process-group teardown on wedge so partial JSONL
+/// frames can never corrupt the stream.
+#[derive(Clone)]
+pub(crate) struct PersistentStdinWriter {
+    harness: &'static str,
+    tx: tokio::sync::mpsc::Sender<StdinWriteCommand>,
+    default_timeout: std::time::Duration,
+    closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    writer_task: std::sync::Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
+}
+
+impl PersistentStdinWriter {
+    pub(crate) fn spawn(
+        harness: &'static str,
+        mut stdin: tokio::process::ChildStdin,
+        pgid_guard: std::sync::Arc<std::sync::Mutex<anvil_cli_runtime::ProcessGroupKillGuard>>,
+        default_timeout: std::time::Duration,
+    ) -> Self {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::AsyncWriteExt;
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<StdinWriteCommand>(64);
+        let closed = std::sync::Arc::new(AtomicBool::new(false));
+        let closed_c = std::sync::Arc::clone(&closed);
+        let handle = tokio::spawn(async move {
+            while let Some(cmd) = rx.recv().await {
+                let res = tokio::time::timeout_at(cmd.deadline, async {
+                    stdin.write_all(&cmd.payload).await.map_err(|e| {
+                        crate::error::WorkerError::Process(format!(
+                            "{harness} stdin write failed: {e}"
+                        ))
+                    })?;
+                    stdin.flush().await.map_err(|e| {
+                        crate::error::WorkerError::Process(format!(
+                            "{harness} stdin flush failed: {e}"
+                        ))
+                    })?;
+                    Ok(())
+                })
+                .await;
+                match res {
+                    Ok(Ok(())) => {
+                        if let Some(reply) = cmd.reply {
+                            let _ = reply.send(Ok(()));
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        closed_c.store(true, Ordering::SeqCst);
+                        if let Some(reply) = cmd.reply {
+                            let _ = reply.send(Err(err));
+                        }
+                        break;
+                    }
+                    Err(_) => {
+                        closed_c.store(true, Ordering::SeqCst);
+                        // A cancelled write_all may have left a partial JSONL frame on the pipe
+                        // while the child is wedged; kill the process group BEFORE notifying the
+                        // caller so the teardown has already started when the timeout error returns.
+                        pgid_guard
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .kill_now();
+                        let err = crate::error::WorkerError::Process(format!(
+                            "{harness} stdin write timed out after {}ms (child stopped reading stdin)",
+                            cmd.timeout.as_millis()
+                        ));
+                        if let Some(reply) = cmd.reply {
+                            let _ = reply.send(Err(err));
+                        }
+                        break;
+                    }
+                }
+            }
+            closed_c.store(true, Ordering::SeqCst);
+        });
+        Self {
+            harness,
+            tx,
+            default_timeout,
+            closed,
+            writer_task: std::sync::Arc::new(std::sync::Mutex::new(Some(handle))),
+        }
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(std::sync::atomic::Ordering::SeqCst) || self.tx.is_closed()
+    }
+
+    pub(crate) async fn write_json_line(&self, msg: &serde_json::Value) -> crate::error::Result<()> {
+        self.write_json_line_with_timeout(msg, self.default_timeout)
+            .await
+    }
+
+    pub(crate) async fn write_json_line_with_timeout(
+        &self,
+        msg: &serde_json::Value,
+        timeout: std::time::Duration,
+    ) -> crate::error::Result<()> {
+        let mut payload = serde_json::to_vec(msg)?;
+        payload.push(b'\n');
+        self.write_raw_bytes_with_timeout(payload, timeout).await
+    }
+
+    pub(crate) async fn write_raw_bytes_with_timeout(
+        &self,
+        payload: Vec<u8>,
+        timeout: std::time::Duration,
+    ) -> crate::error::Result<()> {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        let deadline = tokio::time::Instant::now() + timeout;
+        let cmd = StdinWriteCommand {
+            payload,
+            deadline,
+            timeout,
+            reply: Some(reply_tx),
+        };
+        match tokio::time::timeout_at(deadline, self.tx.send(cmd)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                return Err(crate::error::WorkerError::Process(format!(
+                    "{} stdin writer is closed",
+                    self.harness
+                )));
+            }
+            Err(_) => {
+                return Err(crate::error::WorkerError::Process(format!(
+                    "{} stdin write queue timed out after {}ms",
+                    self.harness,
+                    timeout.as_millis()
+                )));
+            }
+        }
+        // Allow a tiny slack beyond `cmd.deadline` so the writer task's own timeout fires first,
+        // marks `closed = true`, kills the wedged process group, and replies deterministically,
+        // while still bounding callers queued behind an earlier long write (e.g. `abort()`).
+        let caller_backstop = deadline + std::time::Duration::from_millis(50);
+        match tokio::time::timeout_at(caller_backstop, reply_rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(crate::error::WorkerError::Process(format!(
+                "{} stdin writer terminated before completing write",
+                self.harness
+            ))),
+            Err(_) => Err(crate::error::WorkerError::Process(format!(
+                "{} stdin write timed out after {}ms",
+                self.harness,
+                timeout.as_millis()
+            ))),
+        }
+    }
+
+    /// Non-blocking enqueue for replies initiated directly inside stdout reader tasks (such as
+    /// Claude `control_request` or Codex server-request approvals) so the stdout reader NEVER
+    /// stalls on stdin pipe backpressure.
+    pub(crate) fn try_enqueue_json_line(&self, msg: &serde_json::Value) -> crate::error::Result<()> {
+        let mut payload = serde_json::to_vec(msg)?;
+        payload.push(b'\n');
+        let cmd = StdinWriteCommand {
+            payload,
+            deadline: tokio::time::Instant::now() + self.default_timeout,
+            timeout: self.default_timeout,
+            reply: None,
+        };
+        self.tx.try_send(cmd).map_err(|e| match e {
+            tokio::sync::mpsc::error::TrySendError::Full(_) => crate::error::WorkerError::Process(
+                format!("{} stdin write queue full (child stopped reading stdin)", self.harness),
+            ),
+            tokio::sync::mpsc::error::TrySendError::Closed(_) => {
+                crate::error::WorkerError::Process(format!("{} stdin writer is closed", self.harness))
+            }
+        })
+    }
+
+    /// Abort the dedicated writer task immediately, dropping `ChildStdin` and unblocking waiters.
+    pub(crate) fn abort(&self) {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(handle) = self
+            .writer_task
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            handle.abort();
+        }
+    }
+}
+
+/// Cloneable handle to a persistent subprocess's bounded head+tail stderr accumulator and EOF
+/// completion signal, eliminating stdout/stderr EOF drain races without unbounded memory growth.
+#[derive(Clone)]
+pub(crate) struct PersistentStderrHandle {
+    buf: std::sync::Arc<std::sync::Mutex<HeadTailBuffer>>,
+    done_rx: tokio::sync::watch::Receiver<bool>,
+}
+
+impl PersistentStderrHandle {
+    pub(crate) async fn drain_and_render(&self, wait: std::time::Duration) -> String {
+        let mut rx = self.done_rx.clone();
+        if !*rx.borrow() {
+            let _ = tokio::time::timeout(wait, rx.wait_for(|done| *done)).await;
+        }
+        self.snapshot_lossy()
+    }
+
+    pub(crate) fn snapshot_lossy(&self) -> String {
+        self.buf
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .render_lossy("\n[stderr omitted]\n")
+    }
+}
+
+/// Spawn a bounded persistent stderr reader using [`read_line_bounded`] + [`HeadTailBuffer`],
+/// returning `(AbortOnDrop<()>, PersistentStderrHandle)` so the reader is always aborted on drop
+/// and stdout EOF handlers can drain trailing stderr cleanly.
+pub(crate) fn spawn_persistent_stderr_reader(
+    err_pipe: tokio::process::ChildStderr,
+    harness: &'static str,
+    project_id: ProjectId,
+    state: std::sync::Arc<tokio::sync::RwLock<ManagedRuntimeState>>,
+    events_tx: tokio::sync::broadcast::Sender<crate::types::CanonicalThreadEvent>,
+    mark_busy_on_backoff: bool,
+) -> (AbortOnDrop<()>, PersistentStderrHandle) {
+    use tokio::io::BufReader;
+
+    const STDERR_HALF: usize = 16 * 1024;
+    let buf_shared = std::sync::Arc::new(std::sync::Mutex::new(HeadTailBuffer::new(
+        STDERR_HALF,
+        STDERR_HALF,
+    )));
+    let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+    let buf_c = std::sync::Arc::clone(&buf_shared);
+    let pid_str = project_id.to_string();
+
+    let task = AbortOnDrop::new(tokio::spawn(async move {
+        let mut reader = BufReader::new(err_pipe);
+        let mut line_buf = Vec::with_capacity(1024);
+        loop {
+            match read_line_bounded(&mut reader, &mut line_buf, MAX_STDERR_LINE_BYTES).await {
+                Ok(0) => {
+                    if !line_buf.is_empty() {
+                        buf_c
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push_bytes(&line_buf);
+                        let line = String::from_utf8_lossy(&line_buf);
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty() {
+                            handle_persistent_stderr_line(
+                                harness,
+                                &pid_str,
+                                &project_id,
+                                &state,
+                                &events_tx,
+                                mark_busy_on_backoff,
+                                trimmed,
+                            )
+                            .await;
+                        }
+                        line_buf.clear();
+                    }
+                    break;
+                }
+                Ok(_) => {
+                    buf_c
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push_bytes(&line_buf);
+                    let line = String::from_utf8_lossy(&line_buf);
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        handle_persistent_stderr_line(
+                            harness,
+                            &pid_str,
+                            &project_id,
+                            &state,
+                            &events_tx,
+                            mark_busy_on_backoff,
+                            trimmed,
+                        )
+                        .await;
+                    }
+                    line_buf.clear();
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = done_tx.send(true);
+    }));
+
+    (
+        task,
+        PersistentStderrHandle {
+            buf: buf_shared,
+            done_rx,
+        },
+    )
+}
+
+async fn handle_persistent_stderr_line(
+    harness: &'static str,
+    pid_str: &str,
+    project_id: &ProjectId,
+    state: &std::sync::Arc<tokio::sync::RwLock<ManagedRuntimeState>>,
+    events_tx: &tokio::sync::broadcast::Sender<crate::types::CanonicalThreadEvent>,
+    mark_busy_on_backoff: bool,
+    trimmed: &str,
+) {
+    tracing::debug!(project = %pid_str, "{harness} stderr: {trimmed}");
+    let cur_model = state.read().await.model.clone();
+    if let Some(backoff) = parse_and_latch_provider_backoff_stderr_line(
+        harness,
+        (!cur_model.trim().is_empty()).then_some(cur_model.as_str()),
+        trimmed,
+        Utc::now(),
+    ) {
+        let tid = {
+            let mut st = state.write().await;
+            if mark_busy_on_backoff {
+                st.is_busy = true;
+            }
+            st.provider_backoff = Some(backoff.clone());
+            st.updated_at = Utc::now();
+            let attempt_tag = match (backoff.attempt, backoff.max_attempts) {
+                (Some(a), Some(m)) => format!(" ({a}/{m})"),
+                (Some(a), None) => format!(" (attempt {a})"),
+                _ => String::new(),
+            };
+            st.push_note(format!("provider backoff{attempt_tag}: {}", backoff.reason));
+            st.thread_id.clone()
+        };
+        let _ = events_tx.send(crate::types::CanonicalThreadEvent::ProviderBackoff {
+            project_id: project_id.clone(),
+            thread_id: tid,
+            backoff,
+        });
+    }
+}
+
+/// Tear down and reap a managed subprocess + its process group + pre-captured Linux descendants,
+/// disarming `pgid_guard` once termination is confirmed so `Drop` never re-signals a reaped PID.
+pub(crate) async fn reap_managed_process_group(
+    child: &tokio::sync::Mutex<tokio::process::Child>,
+    pgid_guard: &std::sync::Mutex<anvil_cli_runtime::ProcessGroupKillGuard>,
+    pgid: Option<u32>,
+    timeout: std::time::Duration,
+) -> crate::error::Result<()> {
+    let mut child_guard = child.lock().await;
+    let already_reaped = matches!(child_guard.try_wait(), Ok(Some(_)));
+    {
+        let mut guard = pgid_guard.lock().unwrap_or_else(|p| p.into_inner());
+        guard.capture_descendants();
+        if already_reaped {
+            guard.kill_now();
+        }
+    }
+    anvil_cli_runtime::kill_and_confirm_process_group(&mut child_guard, pgid, timeout)
+        .await
+        .map_err(crate::error::WorkerError::Process)?;
+    pgid_guard
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .disarm();
+    Ok(())
+}
+
+/// Collect exit code / Unix signal + drained bounded stderr on unexpected persistent subprocess
+/// stdout EOF, classifying quota/auth errors against the full bounded stderr before display.
+pub(crate) async fn collect_persistent_eof_diagnostics(
+    harness: &str,
+    model: &str,
+    child: &tokio::sync::Mutex<tokio::process::Child>,
+    pgid_guard: &std::sync::Mutex<anvil_cli_runtime::ProcessGroupKillGuard>,
+    stderr: Option<&PersistentStderrHandle>,
+    stdout_read_err: Option<&str>,
+) -> String {
+    let stderr_text = match stderr {
+        Some(handle) => {
+            handle
+                .drain_and_render(std::time::Duration::from_millis(250))
+                .await
+        }
+        None => String::new(),
+    };
+
+    // Snapshot Linux descendants before reaping `child` so `setsid()` grandchildren remain tracked.
+    pgid_guard
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .capture_descendants();
+
+    let exit_status = match tokio::time::timeout(
+        std::time::Duration::from_millis(250),
+        child.lock(),
+    )
+    .await
+    {
+        Ok(mut child_guard) => match child_guard.try_wait() {
+            Ok(Some(st)) => Some(st),
+            Ok(None) => tokio::time::timeout(
+                std::time::Duration::from_millis(250),
+                child_guard.wait(),
+            )
+            .await
+            .ok()
+            .and_then(std::result::Result::ok),
+            Err(_) => None,
+        },
+        Err(_) => None,
+    };
+
+    let mut msg = format!("{harness} builder subprocess terminated unexpectedly mid-turn");
+    if let Some(st) = exit_status {
+        msg.push_str(&format!(" ({})", format_exit_status(st)));
+    }
+    if let Some(read_err) = stdout_read_err.filter(|s| !s.trim().is_empty()) {
+        msg.push_str(&format!("\nstdout read error: {}", read_err.trim()));
+    }
+
+    let full_signal = combine_diagnostic_signal_text(&[&stderr_text, &msg]);
+    if !full_signal.is_empty() {
+        let _ = anvil_cli_runtime::record_builder_quota_signal(
+            harness,
+            (!model.trim().is_empty()).then_some(model),
+            &full_signal,
+            Some(1),
+            Some(1),
+        );
+    }
+
+    let trimmed_stderr = stderr_text.trim();
+    if !trimmed_stderr.is_empty() {
+        msg.push_str(&format!("\nstderr: {trimmed_stderr}"));
+    }
+    msg
+}
+
+/// Best-effort non-blocking reap when a persistent worker subprocess hits stdout EOF while idle
+/// so exited children do not linger as zombies until the next `thread_snapshot` or `shutdown`.
+/// Captures Linux descendants into `pgid_guard` before polling `try_wait()` so `setsid()`
+/// grandchildren remain tracked for subsequent `shutdown()` / `Drop`.
+pub(crate) async fn reap_idle_eof_child(
+    child: &tokio::sync::Mutex<tokio::process::Child>,
+    pgid_guard: &std::sync::Mutex<anvil_cli_runtime::ProcessGroupKillGuard>,
+) {
+    pgid_guard
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .capture_descendants();
+    if let Ok(mut child_guard) =
+        tokio::time::timeout(std::time::Duration::from_millis(50), child.lock()).await
+    {
+        let _ = child_guard.try_wait();
+    }
+}
+
 /// Summary of an ephemeral subprocess execution driven by [`run_ephemeral_streaming_process`].
 #[derive(Debug)]
 pub(crate) struct EphemeralProcessRunSummary {
@@ -174,7 +768,8 @@ impl EphemeralProcessRunSummary {
     ) -> crate::error::Result<()> {
         if let Some(status) = self.exit_status.filter(|s| !s.success()) {
             return Err(crate::error::WorkerError::Process(format!(
-                "{harness} ephemeral specialist exited with {status} after result\nstderr: {}\nlast assistant text: {}",
+                "{harness} ephemeral specialist exited with {} after result\nstderr: {}\nlast assistant text: {}",
+                format_exit_status(status),
                 self.stderr.trim(),
                 text.unwrap_or_default(),
             )));
@@ -189,7 +784,10 @@ impl EphemeralProcessRunSummary {
         missing_frame_label: &str,
     ) -> String {
         let mut parts = vec![match self.exit_status.filter(|s| !s.success()) {
-            Some(status) => format!("exited with {status} without {missing_frame_label}"),
+            Some(status) => format!(
+                "exited with {} without {missing_frame_label}",
+                format_exit_status(status)
+            ),
             None => format!("stream ended without {missing_frame_label}"),
         }];
         parts.extend(
@@ -1330,5 +1928,69 @@ mod wi92_ephemeral_runtime_tests {
             !run_dir_exists,
             "StagedEphemeralHome::drop must cleanly remove run_dir without ENOTEMPTY race"
         );
+    }
+
+    #[tokio::test]
+    async fn wi93_format_exit_status_names_unix_signals_and_exit_codes() {
+        let sig_status = std::process::ExitStatus::from_raw(6);
+        let formatted_sig = format_exit_status(sig_status);
+        assert!(
+            formatted_sig.contains("signal: 6") && formatted_sig.contains("SIGABRT"),
+            "unexpected signal format: {formatted_sig}"
+        );
+
+        let code_status = std::process::ExitStatus::from_raw(42 << 8);
+        let formatted_code = format_exit_status(code_status);
+        assert!(
+            formatted_code.contains("42"),
+            "unexpected exit code format: {formatted_code}"
+        );
+    }
+
+    #[test]
+    fn wi93_combine_diagnostic_signal_text_classifies_stdout_quota_despite_benign_stderr() {
+        let combined = combine_diagnostic_signal_text(&[
+            "DeprecationWarning: experimental loader flag",
+            "HTTP 429 Too Many Requests: You have reached your 5-hour usage limit",
+        ]);
+        let sev = anvil_cli_runtime::classify_quota_exhaustion_error(&combined);
+        assert!(
+            sev.is_some(),
+            "benign stderr must not mask stdout/error quota classification: {combined}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wi93_persistent_stdin_writer_times_out_and_kills_wedged_process_group() {
+        let mut child = spawn_python("import time\ntime.sleep(30)\n", &[]);
+        let pgid = child.id();
+        let pgid_guard = std::sync::Arc::new(std::sync::Mutex::new(
+            anvil_cli_runtime::ProcessGroupKillGuard::new(pgid),
+        ));
+        let stdin = child.stdin.take().expect("stdin");
+        let writer = PersistentStdinWriter::spawn(
+            "test-harness",
+            stdin,
+            std::sync::Arc::clone(&pgid_guard),
+            Duration::from_millis(200),
+        );
+
+        let payload = serde_json::json!({"blob": "X".repeat(512 * 1024)});
+        let start = Instant::now();
+        let err = writer
+            .write_json_line(&payload)
+            .await
+            .expect_err("wedged stdin write must time out");
+        assert!(err.to_string().contains("timed out"), "got: {err}");
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(writer.is_closed(), "writer must close after partial-write timeout");
+
+        let child_mutex = tokio::sync::Mutex::new(child);
+        reap_managed_process_group(&child_mutex, &pgid_guard, pgid, Duration::from_secs(3))
+            .await
+            .expect("reap wedged process group");
+        if let Some(pid) = pgid {
+            assert!(!anvil_cli_runtime::is_process_group_alive(pid));
+        }
     }
 }

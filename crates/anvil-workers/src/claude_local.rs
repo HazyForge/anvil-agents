@@ -12,10 +12,10 @@ use anvil_projects::{
 use async_trait::async_trait;
 use chrono::Utc;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::io::BufReader;
+use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, RwLock, broadcast};
-use tracing::debug;
+use tracing::warn;
 
 use crate::claude_sessions::{default_claude_projects_root, discover_claude_external_sessions};
 use crate::error::{Result, WorkerError};
@@ -26,7 +26,11 @@ use crate::registry::{
     persist_deferred_follow_up_recovery,
 };
 use crate::runtime::{
-    HarnessCapabilities, ManagedRuntimeState, run_ephemeral_streaming_process,
+    AbortOnDrop, DEFAULT_PERSISTENT_STDIN_WRITE_TIMEOUT, HarnessCapabilities,
+    MAX_JSONL_LINE_BYTES, ManagedRuntimeState, PendingTurnStart, PersistentStderrHandle,
+    PersistentStdinWriter, TrackedTasks, collect_persistent_eof_diagnostics,
+    combine_diagnostic_signal_text, read_line_bounded, reap_idle_eof_child,
+    reap_managed_process_group, run_ephemeral_streaming_process, spawn_persistent_stderr_reader,
 };
 use crate::skills::{BuilderLaunchScope, apply_launch_scope_extra_env};
 use crate::types::{
@@ -57,41 +61,48 @@ struct PendingClaudeQuestion {
 }
 
 struct ManagedClaudeProcess {
-    child: Mutex<Child>,
+    child: Arc<Mutex<Child>>,
     pgid: Option<u32>,
-    stdin: Arc<Mutex<ChildStdin>>,
+    pgid_guard: Arc<std::sync::Mutex<anvil_cli_runtime::ProcessGroupKillGuard>>,
+    stdin: PersistentStdinWriter,
     pending_user_input: Arc<Mutex<HashMap<String, PendingClaudeQuestion>>>,
     state: Arc<RwLock<ManagedRuntimeState>>,
     launch_scope: BuilderLaunchScope,
     aborted_flag: Arc<AtomicBool>,
+    pending_turn_start: PendingTurnStart,
+    bg_tasks: TrackedTasks,
     reader_task: tokio::task::JoinHandle<()>,
-    stderr_task: Option<tokio::task::JoinHandle<()>>,
+    stderr_task: Option<AbortOnDrop<()>>,
     req_seq: Arc<AtomicU64>,
 }
 
 impl ManagedClaudeProcess {
     async fn write_json_line(&self, msg: &Value) -> Result<()> {
-        write_claude_json_line(&self.stdin, msg).await
+        self.stdin.write_json_line(msg).await
     }
 
     async fn is_alive(&self) -> bool {
         let mut child = self.child.lock().await;
-        !self.reader_task.is_finished() && matches!(child.try_wait(), Ok(None))
+        !self.reader_task.is_finished()
+            && !self.stdin.is_closed()
+            && matches!(child.try_wait(), Ok(None))
     }
 
     async fn shutdown(&self) -> Result<()> {
+        let _ = self.pending_turn_start.cancel();
         self.reader_task.abort();
         if let Some(t) = &self.stderr_task {
             t.abort();
         }
-        let mut child = self.child.lock().await;
-        anvil_cli_runtime::kill_and_confirm_process_group(
-            &mut child,
+        self.stdin.abort();
+        self.bg_tasks.abort_all();
+        reap_managed_process_group(
+            &self.child,
+            &self.pgid_guard,
             self.pgid,
             Duration::from_secs(5),
         )
         .await
-        .map_err(WorkerError::Process)
     }
 }
 
@@ -101,25 +112,13 @@ impl Drop for ManagedClaudeProcess {
         if let Some(t) = &self.stderr_task {
             t.abort();
         }
-        if let Some(pid) = self.pgid {
-            anvil_cli_runtime::kill_process_group(pid);
-        }
+        self.stdin.abort();
+        self.bg_tasks.abort_all();
+        self.pgid_guard
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .kill_now();
     }
-}
-
-async fn write_claude_json_line(stdin_lock: &Arc<Mutex<ChildStdin>>, msg: &Value) -> Result<()> {
-    let mut payload = serde_json::to_string(msg)?;
-    payload.push('\n');
-    let mut stdin = stdin_lock.lock().await;
-    stdin
-        .write_all(payload.as_bytes())
-        .await
-        .map_err(|e| WorkerError::Process(format!("claude stdin write failed: {e}")))?;
-    stdin
-        .flush()
-        .await
-        .map_err(|e| WorkerError::Process(format!("claude stdin flush failed: {e}")))?;
-    Ok(())
 }
 
 fn claude_user_turn_json(content: &str) -> Value {
@@ -159,6 +158,7 @@ pub struct ClaudeLocalAdapter {
     last_session_ids: Arc<RwLock<HashMap<ProjectId, (String, String)>>>,
     admission: Arc<std::sync::RwLock<Option<WorkloadAdmissionHandle>>>,
     ephemeral_min_timeout_secs: u64,
+    stdin_write_timeout: Duration,
 }
 
 impl ClaudeLocalAdapter {
@@ -183,6 +183,7 @@ impl ClaudeLocalAdapter {
             last_session_ids: Arc::new(RwLock::new(HashMap::new())),
             admission: Arc::new(std::sync::RwLock::new(None)),
             ephemeral_min_timeout_secs: 30,
+            stdin_write_timeout: DEFAULT_PERSISTENT_STDIN_WRITE_TIMEOUT,
         }
     }
 
@@ -199,6 +200,11 @@ impl ClaudeLocalAdapter {
 
     pub fn with_ephemeral_min_timeout_secs(mut self, min_secs: u64) -> Self {
         self.ephemeral_min_timeout_secs = min_secs.clamp(1, 900);
+        self
+    }
+
+    pub fn with_stdin_write_timeout(mut self, timeout: Duration) -> Self {
+        self.stdin_write_timeout = timeout.max(Duration::from_millis(50));
         self
     }
 
@@ -354,6 +360,7 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
         )
         .await?;
 
+        let normalized_model = normalize_claude_model(model);
         let outcome = acc.finish();
         if outcome.result_is_error {
             let subtype = outcome.result_subtype.as_deref().unwrap_or("error");
@@ -361,10 +368,11 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
                 .result_error_text
                 .as_deref()
                 .unwrap_or("claude returned an error result");
+            let signal = combine_diagnostic_signal_text(&[detail, &summary.stderr]);
             let _ = anvil_cli_runtime::record_builder_quota_signal(
                 "claude",
-                None,
-                detail,
+                Some(&normalized_model),
+                &signal,
                 Some(1),
                 Some(1),
             );
@@ -387,32 +395,27 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
         if !outcome.saw_result
             || summary.exit_status.is_some_and(|s| !s.success())
             || !summary.stderr.trim().is_empty()
+            || summary.stdin_write_err.is_some()
+            || summary.stdout_read_err.is_some()
         {
             let detail = summary.failure_detail(
                 outcome.last_any_assistant_text.as_deref(),
                 "a final result event",
             );
-            let signal_text = if !summary.stderr.trim().is_empty() {
-                summary.stderr.as_str()
-            } else {
-                detail.as_str()
-            };
-            let _ = anvil_cli_runtime::record_builder_quota_signal(
-                "claude",
-                None,
-                signal_text,
-                Some(1),
-                Some(1),
-            );
-            return Err(WorkerError::Process(format!(
-                "claude side consultation failed: {detail}"
-            )));
-        }
-        if summary.stdin_write_err.is_some() || summary.stdout_read_err.is_some() {
-            let detail = summary.failure_detail(
-                outcome.last_any_assistant_text.as_deref(),
-                "a final result event",
-            );
+            let signal_text = combine_diagnostic_signal_text(&[
+                &summary.stderr,
+                &summary.diag_stdout_excerpt,
+                &detail,
+            ]);
+            if !signal_text.is_empty() {
+                let _ = anvil_cli_runtime::record_builder_quota_signal(
+                    "claude",
+                    Some(&normalized_model),
+                    &signal_text,
+                    Some(1),
+                    Some(1),
+                );
+            }
             return Err(WorkerError::Process(format!(
                 "claude side consultation failed: {detail}"
             )));
@@ -483,10 +486,11 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
             let err_detail = outcome
                 .result_error_text
                 .unwrap_or_else(|| format!("claude returned {subtype}"));
+            let signal = combine_diagnostic_signal_text(&[&err_detail, &summary.stderr]);
             let _ = anvil_cli_runtime::record_builder_quota_signal(
                 "claude",
                 Some(&resolved_model),
-                &err_detail,
+                &signal,
                 Some(1),
                 Some(1),
             );
@@ -534,19 +538,24 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
             outcome.last_any_assistant_text.as_deref(),
             "a final result event",
         );
-        if !summary.stderr.trim().is_empty() || summary.exit_status.is_some_and(|s| !s.success()) {
-            let signal_text = if !summary.stderr.trim().is_empty() {
-                summary.stderr.as_str()
-            } else {
-                detail.as_str()
-            };
-            let _ = anvil_cli_runtime::record_builder_quota_signal(
-                "claude",
-                Some(&resolved_model),
-                signal_text,
-                Some(1),
-                Some(1),
-            );
+        if !summary.stderr.trim().is_empty()
+            || summary.exit_status.is_some_and(|s| !s.success())
+            || !summary.diag_stdout_excerpt.trim().is_empty()
+        {
+            let signal_text = combine_diagnostic_signal_text(&[
+                &summary.stderr,
+                &summary.diag_stdout_excerpt,
+                &detail,
+            ]);
+            if !signal_text.is_empty() {
+                let _ = anvil_cli_runtime::record_builder_quota_signal(
+                    "claude",
+                    Some(&resolved_model),
+                    &signal_text,
+                    Some(1),
+                    Some(1),
+                );
+            }
         }
         Err(WorkerError::Process(format!(
             "claude ephemeral specialist incomplete: {detail}"
@@ -789,6 +798,10 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
                 ws_path.display()
             ))
         })?;
+        let pgid = child.id();
+        let pgid_guard = Arc::new(std::sync::Mutex::new(
+            anvil_cli_runtime::ProcessGroupKillGuard::new(pgid),
+        ));
 
         let stdin = child
             .stdin
@@ -800,11 +813,19 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
             .ok_or_else(|| WorkerError::Process("claude stream-json stdout unavailable".into()))?;
         let stderr = child.stderr.take();
 
-        let stdin_arc = Arc::new(Mutex::new(stdin));
+        let stdin_writer = PersistentStdinWriter::spawn(
+            "claude",
+            stdin,
+            Arc::clone(&pgid_guard),
+            self.stdin_write_timeout,
+        );
         let pending_user_input: Arc<Mutex<HashMap<String, PendingClaudeQuestion>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let req_seq = Arc::new(AtomicU64::new(0));
         let aborted_flag = Arc::new(AtomicBool::new(false));
+        let pending_turn_start = PendingTurnStart::new();
+        let bg_tasks = TrackedTasks::new();
+        let child_arc = Arc::new(Mutex::new(child));
         let initial_tid = resume_session_id
             .clone()
             .unwrap_or_else(|| format!("claude-{project_id}"));
@@ -862,6 +883,21 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
             .to_string(),
         });
 
+        let (stderr_task, stderr_handle) = match stderr {
+            Some(err_pipe) => {
+                let (task, handle) = spawn_persistent_stderr_reader(
+                    err_pipe,
+                    "claude",
+                    project_id.clone(),
+                    Arc::clone(&state),
+                    self.events_tx.clone(),
+                    false,
+                );
+                (Some(task), Some(handle))
+            }
+            None => (None, None),
+        };
+
         let contract_path = self.project_contract_path(project_id);
         let recovery_path = self.deferred_follow_up_recovery_path(project_id);
         // Publish the process before the reader can evict it on an init mismatch.
@@ -871,12 +907,18 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
                 processes: Arc::downgrade(&self.processes),
                 project_id: project_id.clone(),
                 worker_id: self.worker_id.clone(),
-                stdin: Arc::clone(&stdin_arc),
+                child: Arc::clone(&child_arc),
+                pgid,
+                pgid_guard: Arc::clone(&pgid_guard),
+                stdin: stdin_writer.clone(),
+                stderr: stderr_handle,
                 pending_user_input: Arc::clone(&pending_user_input),
                 state: Arc::clone(&state),
                 requested_base_model: (!model.trim().is_empty()).then_some(claude_base_model.clone()),
                 launch_scope: desired_scope.clone(),
                 aborted_flag: Arc::clone(&aborted_flag),
+                pending_turn_start: pending_turn_start.clone(),
+                bg_tasks: bg_tasks.clone(),
                 last_session_ids: Arc::clone(&self.last_session_ids),
                 contract_path,
                 recovery_path,
@@ -887,57 +929,17 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
             stdout,
         );
 
-        let stderr_task = stderr.map(|err_pipe| {
-            let pid_str = project_id.to_string();
-            let err_pid = project_id.clone();
-            let err_state = Arc::clone(&state);
-            let err_events_tx = self.events_tx.clone();
-            tokio::spawn(async move {
-                let mut reader = BufReader::new(err_pipe);
-                let mut buf = Vec::new();
-                while let Ok(n) = reader.read_until(b'\n', &mut buf).await {
-                    if n == 0 {
-                        break;
-                    }
-                    let line = String::from_utf8_lossy(&buf);
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty() {
-                        debug!(project = %pid_str, "claude stderr: {trimmed}");
-                        if let Some(backoff) =
-                            crate::runtime::parse_and_latch_provider_backoff_stderr_line(
-                                "claude",
-                                None,
-                                trimmed,
-                                Utc::now(),
-                            )
-                        {
-                            let tid = {
-                                let mut st = err_state.write().await;
-                                st.provider_backoff = Some(backoff.clone());
-                                st.push_note(format!("provider backoff: {}", backoff.reason));
-                                st.thread_id.clone()
-                            };
-                            let _ = err_events_tx.send(CanonicalThreadEvent::ProviderBackoff {
-                                project_id: err_pid.clone(),
-                                thread_id: tid,
-                                backoff,
-                            });
-                        }
-                    }
-                    buf.clear();
-                }
-            })
-        });
-
-        let pgid = child.id();
         let proc_handle = Arc::new(ManagedClaudeProcess {
-            child: Mutex::new(child),
+            child: child_arc,
             pgid,
-            stdin: stdin_arc,
+            pgid_guard,
+            stdin: stdin_writer,
             pending_user_input,
             state: Arc::clone(&state),
             launch_scope: desired_scope,
             aborted_flag,
+            pending_turn_start,
+            bg_tasks,
             reader_task,
             stderr_task,
             req_seq,
@@ -1028,6 +1030,7 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
             }
             DispatchMode::Steer if st.is_busy => {
                 // Request interrupt on active turn and prioritize the steer message immediately on `result`.
+                // Release `state.write()` BEFORE stdin I/O so stdout/stderr readers never AB-BA deadlock.
                 let req_id = format!(
                     "anvil-int-{}",
                     proc_handle.req_seq.fetch_add(1, Ordering::SeqCst) + 1
@@ -1040,6 +1043,7 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
                     st.push_note(format!("steered: {}", truncate_line(message, 140)));
                     count
                 };
+                drop(st);
                 if let Err(err) = proc_handle
                     .write_json_line(&json!({
                         "type": "control_request",
@@ -1048,7 +1052,10 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
                     }))
                     .await
                 {
-                    st.queued_follow_ups.pop_front();
+                    let mut st = proc_handle.state.write().await;
+                    if st.queued_follow_ups.front().map(String::as_str) == Some(message) {
+                        st.queued_follow_ups.pop_front();
+                    }
                     st.pending_follow_up = st.queued_follow_ups.len();
                     st.pending_steering = st.pending_steering.saturating_sub(1);
                     return Err(err);
@@ -1063,6 +1070,7 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
             }
             _ => {
                 st.is_busy = true;
+                proc_handle.aborted_flag.store(false, Ordering::SeqCst);
                 drop(st);
                 let effective_msg = format_turn_with_contract_delta(
                     &self.project_contract_path(project_id),
@@ -1074,28 +1082,34 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
                 )
                 .await;
 
-                // Serialize publication with the reader so an immediate result cannot
-                // overtake TurnStarted, and a failed write never publishes a start.
-                let mut st = proc_handle.state.write().await;
-                proc_handle.aborted_flag.store(false, Ordering::SeqCst);
+                // Arm TurnStarted ordering BEFORE writing without holding `state.write()` across
+                // stdin pipe I/O (`wi-91` C-1 + `wi-88` ordering invariant).
+                proc_handle.pending_turn_start.arm(thread_id.clone());
                 match proc_handle
                     .write_json_line(&claude_user_turn_json(&effective_msg))
                     .await
                 {
                     Ok(()) => {
-                        st.push_note(format!(
-                            "dispatched ({}): {}",
-                            mode.as_str(),
-                            truncate_line(message, 140)
-                        ));
-                        let _ = self.events_tx.send(CanonicalThreadEvent::TurnStarted {
-                            project_id: project_id.clone(),
-                            thread_id,
-                        });
+                        let cur_tid = {
+                            let mut st = proc_handle.state.write().await;
+                            st.push_note(format!(
+                                "dispatched ({}): {}",
+                                mode.as_str(),
+                                truncate_line(message, 140)
+                            ));
+                            st.thread_id.clone()
+                        };
+                        proc_handle.pending_turn_start.flush_if_pending(
+                            &self.events_tx,
+                            project_id,
+                            Some(&cur_tid),
+                        );
                         Ok("started".to_string())
                     }
                     Err(e) => {
-                        st.is_busy = false;
+                        if proc_handle.pending_turn_start.cancel() {
+                            proc_handle.state.write().await.is_busy = false;
+                        }
                         Err(e)
                     }
                 }
@@ -1178,15 +1192,17 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
         );
         proc_handle.aborted_flag.store(true, Ordering::SeqCst);
 
-        let _ = tokio::time::timeout(
-            Duration::from_millis(500),
-            proc_handle.write_json_line(&json!({
-                "type": "control_request",
-                "request_id": req_id,
-                "request": { "subtype": "interrupt" }
-            })),
-        )
-        .await;
+        let _ = proc_handle
+            .stdin
+            .write_json_line_with_timeout(
+                &json!({
+                    "type": "control_request",
+                    "request_id": req_id,
+                    "request": { "subtype": "interrupt" }
+                }),
+                Duration::from_millis(500),
+            )
+            .await;
         if let Err(err) = proc_handle.shutdown().await {
             let mut st = proc_handle.state.write().await;
             st.push_note(format!("claude abort termination unconfirmed: {err}"));
@@ -1553,12 +1569,18 @@ struct ClaudeReaderCtx {
     processes: std::sync::Weak<RwLock<HashMap<ProjectId, Arc<ManagedClaudeProcess>>>>,
     project_id: ProjectId,
     worker_id: WorkerId,
-    stdin: Arc<Mutex<ChildStdin>>,
+    child: Arc<Mutex<Child>>,
+    pgid: Option<u32>,
+    pgid_guard: Arc<std::sync::Mutex<anvil_cli_runtime::ProcessGroupKillGuard>>,
+    stdin: PersistentStdinWriter,
+    stderr: Option<PersistentStderrHandle>,
     pending_user_input: Arc<Mutex<HashMap<String, PendingClaudeQuestion>>>,
     state: Arc<RwLock<ManagedRuntimeState>>,
     requested_base_model: Option<String>,
     launch_scope: BuilderLaunchScope,
     aborted_flag: Arc<AtomicBool>,
+    pending_turn_start: PendingTurnStart,
+    bg_tasks: TrackedTasks,
     last_session_ids: Arc<RwLock<HashMap<ProjectId, (String, String)>>>,
     contract_path: PathBuf,
     recovery_path: PathBuf,
@@ -1704,19 +1726,60 @@ fn spawn_claude_stdout_reader(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut reader = BufReader::new(stdout);
-        let mut buf = Vec::new();
+        let mut buf = Vec::with_capacity(4096);
         let mut tool_names_by_id: HashMap<String, String> = HashMap::new();
+        let mut stdout_read_err: Option<String> = None;
+        let mut eof_after_line = false;
 
-        while let Ok(n) = reader.read_until(b'\n', &mut buf).await {
-            if n == 0 {
+        loop {
+            if eof_after_line {
                 break;
             }
+            let total_read = match read_line_bounded(&mut reader, &mut buf, MAX_JSONL_LINE_BYTES)
+                .await
+            {
+                Ok(0) => {
+                    if buf.is_empty() {
+                        break;
+                    }
+                    eof_after_line = true;
+                    buf.len()
+                }
+                Ok(n) => n,
+                Err(e) => {
+                    stdout_read_err = Some(e.to_string());
+                    if buf.is_empty() {
+                        break;
+                    }
+                    eof_after_line = true;
+                    buf.len()
+                }
+            };
+            let truncated = total_read > MAX_JSONL_LINE_BYTES;
             let raw_line = String::from_utf8_lossy(&buf).trim().to_string();
             buf.clear();
             if raw_line.is_empty() {
+                if stdout_read_err.is_some() {
+                    break;
+                }
+                continue;
+            }
+            if truncated {
+                warn!(
+                    project = %ctx.project_id,
+                    bytes = total_read,
+                    cap = MAX_JSONL_LINE_BYTES,
+                    "claude stdout line exceeded bounded JSONL cap; skipping oversized line"
+                );
+                if stdout_read_err.is_some() {
+                    break;
+                }
                 continue;
             }
             let Ok(val) = serde_json::from_str::<Value>(&raw_line) else {
+                if stdout_read_err.is_some() {
+                    break;
+                }
                 continue;
             };
 
@@ -1761,42 +1824,69 @@ fn spawn_claude_stdout_reader(
                         && !claude_reported_model_matches(req_base, m)
                     {
                         st.is_busy = false;
+                        st.queued_follow_ups.clear();
+                        st.pending_follow_up = 0;
+                        st.pending_steering = 0;
+                        st.active_tool = None;
+                        st.active_turn_id = None;
+                        st.provider_backoff = None;
                         let err_msg = format!(
                             "claude substituted model `{}` instead of requested `{req_base}` — refusing silent model substitution",
                             m.trim()
                         );
                         st.push_note(err_msg.clone());
                         ctx.aborted_flag.store(true, Ordering::SeqCst);
+                        let _ = ctx.pending_turn_start.cancel();
                         let thread_id = st.thread_id.clone();
                         drop(st);
-                        if let Some(processes) = ctx.processes.upgrade() {
+                        ctx.pending_user_input.lock().await.clear();
+                        ctx.stdin.abort();
+                        ctx.bg_tasks.abort_all();
+                        let removed_process = if let Some(processes) = ctx.processes.upgrade() {
                             let mut processes = processes.write().await;
                             if processes
                                 .get(&ctx.project_id)
                                 .is_some_and(|p| Arc::ptr_eq(&p.state, &ctx.state))
-                                && let Some(process) = processes.remove(&ctx.project_id)
                             {
-                                drop(processes);
-                                // shutdown() aborts this reader, so reap the child directly.
-                                let mut child = process.child.lock().await;
-                                if let Err(error) =
-                                    anvil_cli_runtime::kill_and_confirm_process_group(
-                                        &mut child,
-                                        process.pgid,
-                                        Duration::from_secs(5),
-                                    )
-                                    .await
-                                {
-                                    tracing::warn!(%error, "Claude model mismatch termination unconfirmed");
-                                }
+                                processes.remove(&ctx.project_id)
+                            } else {
+                                None
                             }
+                        } else {
+                            None
+                        };
+                        if let Some(ref process) = removed_process {
+                            if let Some(ref t) = process.stderr_task {
+                                t.abort();
+                            }
+                            if let Err(error) = reap_managed_process_group(
+                                &process.child,
+                                &process.pgid_guard,
+                                process.pgid,
+                                Duration::from_secs(5),
+                            )
+                            .await
+                            {
+                                tracing::warn!(%error, "Claude model mismatch termination unconfirmed");
+                            }
+                        } else {
+                            // Even if process was already removed, ensure the process group is torn down.
+                            let _ = reap_managed_process_group(
+                                &ctx.child,
+                                &ctx.pgid_guard,
+                                ctx.pgid,
+                                Duration::from_secs(5),
+                            )
+                            .await;
                         }
+                        // Publish Error BEFORE dropping `removed_process` (whose Drop aborts `reader_task`).
                         let _ = ctx.events_tx.send(CanonicalThreadEvent::Error {
                             project_id: ctx.project_id.clone(),
                             thread_id,
                             message: err_msg,
                         });
-                        break;
+                        drop(removed_process);
+                        return;
                     }
                     st.model = m.to_string();
                     if let Some((_, _, ref mut model_slot)) = changed_thread {
@@ -1951,15 +2041,31 @@ fn spawn_claude_stdout_reader(
                                     }
                                 })
                             };
-                            let _ = write_claude_json_line(&ctx.stdin, &resp).await;
+                            if let Err(err) = ctx.stdin.try_enqueue_json_line(&resp) {
+                                warn!(
+                                    project = %ctx.project_id,
+                                    "failed to enqueue claude control_response: {err}"
+                                );
+                            }
                         }
                     }
+                }
+                if stdout_read_err.is_some() {
+                    break;
                 }
                 continue;
             }
 
             let parsed_events =
                 parse_claude_stream_events(&ctx.project_id, &thread_id, &val, &mut tool_names_by_id);
+
+            if !parsed_events.is_empty() {
+                ctx.pending_turn_start.flush_if_pending(
+                    &ctx.events_tx,
+                    &ctx.project_id,
+                    Some(&thread_id),
+                );
+            }
 
             for ev in parsed_events {
                 match ev {
@@ -2061,13 +2167,31 @@ fn spawn_claude_stdout_reader(
                         let _ = ctx.events_tx.send(ev);
                     }
                     CanonicalThreadEvent::Error { message, .. } => {
-                        let mut st = ctx.state.write().await;
-                        st.is_busy = false;
-                        st.active_turn_id = None;
-                        st.active_tool = None;
-                        st.pending_steering = 0;
-                        st.provider_backoff = None;
-                        st.push_note(format!("claude error: {}", truncate_line(message, 160)));
+                        let cur_model = {
+                            let mut st = ctx.state.write().await;
+                            st.is_busy = false;
+                            st.active_turn_id = None;
+                            st.active_tool = None;
+                            st.pending_steering = 0;
+                            st.provider_backoff = None;
+                            st.push_note(format!("claude error: {}", truncate_line(message, 160)));
+                            st.model.clone()
+                        };
+                        let stderr_snap = ctx
+                            .stderr
+                            .as_ref()
+                            .map(PersistentStderrHandle::snapshot_lossy)
+                            .unwrap_or_default();
+                        let signal = combine_diagnostic_signal_text(&[message, &stderr_snap]);
+                        if !signal.is_empty() {
+                            let _ = anvil_cli_runtime::record_builder_quota_signal(
+                                "claude",
+                                Some(&cur_model),
+                                &signal,
+                                Some(1),
+                                Some(1),
+                            );
+                        }
                         let _ = ctx.events_tx.send(ev);
                     }
                     CanonicalThreadEvent::AgentSettled {
@@ -2197,38 +2321,57 @@ fn spawn_claude_stdout_reader(
                         };
 
                         if let Some(next_msg) = next_queued {
-                            let _admitted_guard = admitted_guard;
                             let _ = ctx.events_tx.send(CanonicalThreadEvent::QueueUpdated {
                                 project_id: ctx.project_id.clone(),
                                 thread_id: thread_id.clone(),
                                 steering_count: 0,
                                 follow_up_count: remaining_count,
                             });
-                            let effective = format_turn_with_contract_delta(
-                                &ctx.contract_path,
-                                &ctx.state,
-                                &ctx.raw_events_tx,
-                                &ctx.project_id,
-                                &ctx.worker_id,
-                                &next_msg,
-                            )
-                            .await;
-                            if let Err(err) =
-                                write_claude_json_line(&ctx.stdin, &claude_user_turn_json(&effective))
-                                    .await
-                            {
-                                ctx.state.write().await.is_busy = false;
-                                let _ = ctx.events_tx.send(CanonicalThreadEvent::Error {
-                                    project_id: ctx.project_id.clone(),
-                                    thread_id: thread_id.clone(),
-                                    message: format!("failed to send queued follow_up to claude: {err}"),
-                                });
-                            } else {
-                                let _ = ctx.events_tx.send(CanonicalThreadEvent::TurnStarted {
-                                    project_id: ctx.project_id.clone(),
-                                    thread_id: thread_id.clone(),
-                                });
-                            }
+                            // Offload follow-up stdin write onto a tracked task so the stdout
+                            // reader NEVER stalls on stdin backpressure (`wi-91` C-1).
+                            ctx.pending_turn_start.arm(thread_id.clone());
+                            let contract_path = ctx.contract_path.clone();
+                            let state = Arc::clone(&ctx.state);
+                            let raw_events_tx = ctx.raw_events_tx.clone();
+                            let events_tx = ctx.events_tx.clone();
+                            let project_id = ctx.project_id.clone();
+                            let worker_id = ctx.worker_id.clone();
+                            let stdin = ctx.stdin.clone();
+                            let pending_turn_start = ctx.pending_turn_start.clone();
+                            let tid_c = thread_id.clone();
+                            ctx.bg_tasks.spawn(async move {
+                                let _admitted_guard = admitted_guard;
+                                let effective = format_turn_with_contract_delta(
+                                    &contract_path,
+                                    &state,
+                                    &raw_events_tx,
+                                    &project_id,
+                                    &worker_id,
+                                    &next_msg,
+                                )
+                                .await;
+                                if let Err(err) =
+                                    stdin.write_json_line(&claude_user_turn_json(&effective)).await
+                                {
+                                    if pending_turn_start.cancel() {
+                                        state.write().await.is_busy = false;
+                                    }
+                                    let _ = events_tx.send(CanonicalThreadEvent::Error {
+                                        project_id,
+                                        thread_id: tid_c,
+                                        message: format!(
+                                            "failed to send queued follow_up to claude: {err}"
+                                        ),
+                                    });
+                                } else {
+                                    let cur_tid = state.read().await.thread_id.clone();
+                                    pending_turn_start.flush_if_pending(
+                                        &events_tx,
+                                        &project_id,
+                                        Some(&cur_tid),
+                                    );
+                                }
+                            });
                         } else {
                             if let Some(record) = deferred_record {
                                 let persist_err =
@@ -2275,23 +2418,29 @@ fn spawn_claude_stdout_reader(
                 }
                 }
             }
+            if stdout_read_err.is_some() {
+                break;
+            }
         }
 
         // Subprocess EOF: mark idle so caller isn't left stuck busy
-        let was_busy = {
+        let (was_busy, tid, last_text, model) = {
             let mut st = ctx.state.write().await;
             let b = st.is_busy;
             st.is_busy = false;
             st.active_tool = None;
             st.active_turn_id = None;
             st.provider_backoff = None;
-            b
+            (
+                b,
+                st.thread_id.clone(),
+                st.last_assistant_text.clone(),
+                st.model.clone(),
+            )
         };
+        let _ = ctx.pending_turn_start.cancel();
+        ctx.pending_user_input.lock().await.clear();
         if was_busy {
-            let (tid, last_text) = {
-                let st = ctx.state.read().await;
-                (st.thread_id.clone(), st.last_assistant_text.clone())
-            };
             if ctx.aborted_flag.load(Ordering::SeqCst) {
                 let _ = ctx.events_tx.send(CanonicalThreadEvent::AgentSettled {
                     project_id: ctx.project_id,
@@ -2300,13 +2449,23 @@ fn spawn_claude_stdout_reader(
                     last_assistant_text: last_text,
                 });
             } else {
+                let message = collect_persistent_eof_diagnostics(
+                    "claude",
+                    &model,
+                    &ctx.child,
+                    &ctx.pgid_guard,
+                    ctx.stderr.as_ref(),
+                    stdout_read_err.as_deref(),
+                )
+                .await;
                 let _ = ctx.events_tx.send(CanonicalThreadEvent::Error {
                     project_id: ctx.project_id,
                     thread_id: tid,
-                    message: "claude builder subprocess terminated unexpectedly mid-turn"
-                        .to_string(),
+                    message,
                 });
             }
+        } else {
+            reap_idle_eof_child(&ctx.child, &ctx.pgid_guard).await;
         }
     })
 }

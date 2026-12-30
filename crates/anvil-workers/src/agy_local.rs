@@ -12,10 +12,10 @@ use anvil_projects::{
 use async_trait::async_trait;
 use chrono::Utc;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::io::BufReader;
+use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, RwLock, broadcast};
-use tracing::debug;
+use tracing::warn;
 
 use crate::agy_sessions::{default_agy_summaries_db, discover_agy_external_sessions};
 use crate::error::{Result, WorkerError};
@@ -26,7 +26,11 @@ use crate::registry::{
     persist_deferred_follow_up_recovery, read_deferred_follow_up_recovery,
 };
 use crate::runtime::{
-    HarnessCapabilities, ManagedRuntimeState, run_ephemeral_streaming_process,
+    AbortOnDrop, DEFAULT_PERSISTENT_STDIN_WRITE_TIMEOUT, HarnessCapabilities, HeadTailBuffer,
+    MAX_JSONL_LINE_BYTES, ManagedRuntimeState, PendingTurnStart, PersistentStderrHandle,
+    PersistentStdinWriter, TrackedTasks, collect_persistent_eof_diagnostics,
+    combine_diagnostic_signal_text, format_exit_status, read_line_bounded, reap_idle_eof_child,
+    reap_managed_process_group, run_ephemeral_streaming_process, spawn_persistent_stderr_reader,
 };
 use crate::skills::{BuilderLaunchScope, apply_launch_scope_extra_env};
 use crate::types::{
@@ -41,39 +45,46 @@ use crate::workspace::{
 pub const DEFAULT_AGY_MODEL: &str = "gemini-4-neon-high";
 
 struct ManagedAgyProcess {
-    child: Mutex<Child>,
+    child: Arc<Mutex<Child>>,
     pgid: Option<u32>,
-    stdin: Arc<Mutex<ChildStdin>>,
+    pgid_guard: Arc<std::sync::Mutex<anvil_cli_runtime::ProcessGroupKillGuard>>,
+    stdin: PersistentStdinWriter,
     state: Arc<RwLock<ManagedRuntimeState>>,
     launch_scope: BuilderLaunchScope,
     aborted_flag: Arc<AtomicBool>,
+    pending_turn_start: PendingTurnStart,
+    bg_tasks: TrackedTasks,
     reader_task: tokio::task::JoinHandle<()>,
-    stderr_task: Option<tokio::task::JoinHandle<()>>,
+    stderr_task: Option<AbortOnDrop<()>>,
 }
 
 impl ManagedAgyProcess {
     async fn write_json_line(&self, msg: &Value) -> Result<()> {
-        write_agy_json_line(&self.stdin, msg).await
+        self.stdin.write_json_line(msg).await
     }
 
     async fn is_alive(&self) -> bool {
         let mut child = self.child.lock().await;
-        !self.reader_task.is_finished() && matches!(child.try_wait(), Ok(None))
+        !self.reader_task.is_finished()
+            && !self.stdin.is_closed()
+            && matches!(child.try_wait(), Ok(None))
     }
 
     async fn shutdown(&self) -> Result<()> {
+        let _ = self.pending_turn_start.cancel();
         self.reader_task.abort();
         if let Some(t) = &self.stderr_task {
             t.abort();
         }
-        let mut child = self.child.lock().await;
-        anvil_cli_runtime::kill_and_confirm_process_group(
-            &mut child,
+        self.stdin.abort();
+        self.bg_tasks.abort_all();
+        reap_managed_process_group(
+            &self.child,
+            &self.pgid_guard,
             self.pgid,
             Duration::from_secs(5),
         )
         .await
-        .map_err(WorkerError::Process)
     }
 }
 
@@ -83,25 +94,13 @@ impl Drop for ManagedAgyProcess {
         if let Some(t) = &self.stderr_task {
             t.abort();
         }
-        if let Some(pid) = self.pgid {
-            anvil_cli_runtime::kill_process_group(pid);
-        }
+        self.stdin.abort();
+        self.bg_tasks.abort_all();
+        self.pgid_guard
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .kill_now();
     }
-}
-
-async fn write_agy_json_line(stdin_lock: &Arc<Mutex<ChildStdin>>, msg: &Value) -> Result<()> {
-    let mut payload = serde_json::to_string(msg)?;
-    payload.push('\n');
-    let mut stdin = stdin_lock.lock().await;
-    stdin
-        .write_all(payload.as_bytes())
-        .await
-        .map_err(|e| WorkerError::Process(format!("agy stdin write failed: {e}")))?;
-    stdin
-        .flush()
-        .await
-        .map_err(|e| WorkerError::Process(format!("agy stdin flush failed: {e}")))?;
-    Ok(())
 }
 
 fn agy_user_turn_json(content: &str) -> Value {
@@ -168,6 +167,7 @@ pub struct AgyLocalAdapter {
     last_session_ids: Arc<RwLock<HashMap<ProjectId, (String, String)>>>,
     admission: Arc<std::sync::RwLock<Option<WorkloadAdmissionHandle>>>,
     ephemeral_min_timeout_secs: u64,
+    stdin_write_timeout: Duration,
 }
 
 impl AgyLocalAdapter {
@@ -196,6 +196,7 @@ impl AgyLocalAdapter {
             last_session_ids: Arc::new(RwLock::new(HashMap::new())),
             admission: Arc::new(std::sync::RwLock::new(None)),
             ephemeral_min_timeout_secs: 30,
+            stdin_write_timeout: DEFAULT_PERSISTENT_STDIN_WRITE_TIMEOUT,
         }
     }
 
@@ -252,6 +253,11 @@ impl AgyLocalAdapter {
 
     pub fn with_ephemeral_min_timeout_secs(mut self, min_secs: u64) -> Self {
         self.ephemeral_min_timeout_secs = min_secs.clamp(1, 900);
+        self
+    }
+
+    pub fn with_stdin_write_timeout(mut self, timeout: Duration) -> Self {
+        self.stdin_write_timeout = timeout.max(Duration::from_millis(50));
         self
     }
 
@@ -467,11 +473,13 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
         )
         .await?;
 
+        let agy_model = normalize_agy_model(model);
         if let Some(err_msg) = result_err {
+            let signal = combine_diagnostic_signal_text(&[&err_msg, &summary.stderr]);
             let _ = anvil_cli_runtime::record_builder_quota_signal(
                 "agy",
-                Some(model),
-                &err_msg,
+                Some(&agy_model),
+                &signal,
                 Some(1),
                 Some(1),
             );
@@ -505,16 +513,17 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
             let detail = summary.failure_detail(None, "a final result event");
             if !summary.stderr.trim().is_empty()
                 || summary.exit_status.is_some_and(|s| !s.success())
+                || !summary.diag_stdout_excerpt.trim().is_empty()
             {
-                let signal_text = if !summary.stderr.trim().is_empty() {
-                    summary.stderr.as_str()
-                } else {
-                    detail.as_str()
-                };
+                let signal_text = combine_diagnostic_signal_text(&[
+                    &summary.stderr,
+                    &summary.diag_stdout_excerpt,
+                    &detail,
+                ]);
                 let _ = anvil_cli_runtime::record_builder_quota_signal(
                     "agy",
-                    Some(model),
-                    signal_text,
+                    Some(&agy_model),
+                    &signal_text,
                     Some(1),
                     Some(1),
                 );
@@ -608,21 +617,22 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
         let mut result_err: Option<String> = None;
         let mut saw_result_frame = false;
 
-        let mut raw_output = String::new();
-        let mut prior_output = String::new();
+        const AUX_HALF: usize = 64 * 1024;
+        let mut raw_output_buf = HeadTailBuffer::new(AUX_HALF, AUX_HALF);
+        let mut prior_output_buf = HeadTailBuffer::new(AUX_HALF, AUX_HALF);
         let summary = crate::runtime::run_agy_streaming_process(
             child,
             turn_line.into_bytes(),
             Duration::from_secs(timeout_secs),
             |trimmed| {
                 let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-                    raw_output.push_str(trimmed);
-                    raw_output.push('\n');
+                    raw_output_buf.push_bytes(trimmed.as_bytes());
+                    raw_output_buf.push_bytes(b"\n");
                     return false;
                 };
                 if val.get("event").is_none() {
-                    raw_output.push_str(trimmed);
-                    raw_output.push('\n');
+                    raw_output_buf.push_bytes(trimmed.as_bytes());
+                    raw_output_buf.push_bytes(b"\n");
                 }
                 if let Some((di, do_, dc)) = extract_agy_result_usage(&val) {
                     in_tok = in_tok.saturating_add(di);
@@ -716,8 +726,8 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
                                 Some("tool" | "tool_call" | "tool_result" | "command") => {
                                     if !streamed_text_buf.is_empty() {
                                         pre_tool_text = std::mem::take(&mut streamed_text_buf);
-                                        prior_output.push_str(&pre_tool_text);
-                                        prior_output.push('\n');
+                                        prior_output_buf.push_bytes(pre_tool_text.as_bytes());
+                                        prior_output_buf.push_bytes(b"\n");
                                     }
                                 }
                                 _ => {} // Usage and reasoning updates are not tool boundaries.
@@ -757,6 +767,8 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
             } else {
                 answer
             };
+        let raw_output = raw_output_buf.render_lossy("\n[stdout truncated]\n");
+        let prior_output = prior_output_buf.render_lossy("\n[pre-tool text truncated]\n");
         let mut agy_error = false;
         let mut print_timeout = false;
         for line in summary
@@ -803,7 +815,7 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
         };
         let status = summary
             .exit_status
-            .map(|s| s.to_string())
+            .map(format_exit_status)
             .unwrap_or_else(|| "exit status unavailable (cleanup)".into());
         let mut detail = format!(
             "agy ephemeral specialist {failure} ({status}, elapsed={}ms, print limit={inner_timeout_secs}s, deadline={timeout_secs}s)",
@@ -835,18 +847,20 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
             }
         }
         if !summary.timed_out && !print_timeout {
-            let signal = if summary.stderr.trim().is_empty() {
-                result_err.as_deref().unwrap_or_default()
-            } else {
-                summary.stderr.as_str()
-            };
-            let _ = anvil_cli_runtime::record_builder_quota_signal(
-                "agy",
-                Some(&resolved_model),
-                signal,
-                Some(1),
-                Some(1),
-            );
+            let signal = combine_diagnostic_signal_text(&[
+                &summary.stderr,
+                result_err.as_deref().unwrap_or_default(),
+                &raw_output,
+            ]);
+            if !signal.is_empty() {
+                let _ = anvil_cli_runtime::record_builder_quota_signal(
+                    "agy",
+                    Some(&resolved_model),
+                    &signal,
+                    Some(1),
+                    Some(1),
+                );
+            }
         }
         Err(WorkerError::Process(detail))
     }
@@ -1003,6 +1017,10 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
                 ws_path.display()
             ))
         })?;
+        let pgid = child.id();
+        let pgid_guard = Arc::new(std::sync::Mutex::new(
+            anvil_cli_runtime::ProcessGroupKillGuard::new(pgid),
+        ));
 
         let stdin = child
             .stdin
@@ -1014,8 +1032,16 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
             .ok_or_else(|| WorkerError::Process("agy stream-json stdout unavailable".into()))?;
         let stderr = child.stderr.take();
 
-        let stdin_arc = Arc::new(Mutex::new(stdin));
+        let stdin_writer = PersistentStdinWriter::spawn(
+            "agy",
+            stdin,
+            Arc::clone(&pgid_guard),
+            self.stdin_write_timeout,
+        );
         let aborted_flag = Arc::new(AtomicBool::new(false));
+        let pending_turn_start = PendingTurnStart::new();
+        let bg_tasks = TrackedTasks::new();
+        let child_arc = Arc::new(Mutex::new(child));
         let initial_tid = resume_session_id
             .clone()
             .unwrap_or_else(|| format!("agy-{project_id}"));
@@ -1076,15 +1102,35 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
             .to_string(),
         });
 
+        let (stderr_task, stderr_handle) = match stderr {
+            Some(err_pipe) => {
+                let (task, handle) = spawn_persistent_stderr_reader(
+                    err_pipe,
+                    "agy",
+                    project_id.clone(),
+                    Arc::clone(&state),
+                    self.events_tx.clone(),
+                    false,
+                );
+                (Some(task), Some(handle))
+            }
+            None => (None, None),
+        };
+
         let contract_path = self.project_contract_path(project_id);
         let recovery_path = self.deferred_follow_up_recovery_path(project_id);
         let reader_task = spawn_agy_stdout_reader(
             AgyReaderCtx {
                 project_id: project_id.clone(),
                 worker_id: self.worker_id.clone(),
-                stdin: Arc::clone(&stdin_arc),
+                child: Arc::clone(&child_arc),
+                pgid_guard: Arc::clone(&pgid_guard),
+                stdin: stdin_writer.clone(),
+                stderr: stderr_handle,
                 state: Arc::clone(&state),
                 aborted_flag: Arc::clone(&aborted_flag),
+                pending_turn_start: pending_turn_start.clone(),
+                bg_tasks: bg_tasks.clone(),
                 last_session_ids: Arc::clone(&self.last_session_ids),
                 contract_path,
                 recovery_path,
@@ -1095,57 +1141,16 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
             stdout,
         );
 
-        let stderr_task = stderr.map(|err_pipe| {
-            let pid_str = project_id.to_string();
-            let err_pid = project_id.clone();
-            let err_state = Arc::clone(&state);
-            let err_events_tx = self.events_tx.clone();
-            tokio::spawn(async move {
-                let mut reader = BufReader::new(err_pipe);
-                let mut buf = Vec::new();
-                while let Ok(n) = reader.read_until(b'\n', &mut buf).await {
-                    if n == 0 {
-                        break;
-                    }
-                    let line = String::from_utf8_lossy(&buf);
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty() {
-                        debug!(project = %pid_str, "agy stderr: {trimmed}");
-                        let cur_model = err_state.read().await.model.clone();
-                        if let Some(backoff) =
-                            crate::runtime::parse_and_latch_provider_backoff_stderr_line(
-                                "agy",
-                                Some(&cur_model),
-                                trimmed,
-                                Utc::now(),
-                            )
-                        {
-                            let tid = {
-                                let mut st = err_state.write().await;
-                                st.provider_backoff = Some(backoff.clone());
-                                st.push_note(format!("provider backoff: {}", backoff.reason));
-                                st.thread_id.clone()
-                            };
-                            let _ = err_events_tx.send(CanonicalThreadEvent::ProviderBackoff {
-                                project_id: err_pid.clone(),
-                                thread_id: tid,
-                                backoff,
-                            });
-                        }
-                    }
-                    buf.clear();
-                }
-            })
-        });
-
-        let pgid = child.id();
         let proc_handle = Arc::new(ManagedAgyProcess {
-            child: Mutex::new(child),
+            child: child_arc,
             pgid,
-            stdin: stdin_arc,
+            pgid_guard,
+            stdin: stdin_writer,
             state: Arc::clone(&state),
             launch_scope: scope,
             aborted_flag,
+            pending_turn_start,
+            bg_tasks,
             reader_task,
             stderr_task,
         });
@@ -1266,6 +1271,7 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
             }
             _ => {
                 st.is_busy = true;
+                proc_handle.aborted_flag.store(false, Ordering::SeqCst);
                 drop(st);
                 let effective_msg = format_turn_with_contract_delta(
                     &self.project_contract_path(project_id),
@@ -1277,28 +1283,36 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
                 )
                 .await;
 
-                // Serialize publication with the reader so an immediate result cannot
-                // overtake TurnStarted, and a failed write never publishes a start.
-                let mut st = proc_handle.state.write().await;
-                proc_handle.aborted_flag.store(false, Ordering::SeqCst);
+                // Arm TurnStarted ordering BEFORE writing without holding `state.write()` across
+                // stdin pipe I/O (`wi-91` C-1), so stdout/stderr readers stay completely unblocked
+                // while an immediate result can never overtake TurnStarted and a failed write
+                // never publishes TurnStarted (`wi-88`).
+                proc_handle.pending_turn_start.arm(thread_id.clone());
                 match proc_handle
                     .write_json_line(&agy_user_turn_json(&effective_msg))
                     .await
                 {
                     Ok(()) => {
-                        st.push_note(format!(
-                            "dispatched ({}): {}",
-                            mode.as_str(),
-                            truncate_line(message, 140)
-                        ));
-                        let _ = self.events_tx.send(CanonicalThreadEvent::TurnStarted {
-                            project_id: project_id.clone(),
-                            thread_id,
-                        });
+                        let cur_tid = {
+                            let mut st = proc_handle.state.write().await;
+                            st.push_note(format!(
+                                "dispatched ({}): {}",
+                                mode.as_str(),
+                                truncate_line(message, 140)
+                            ));
+                            st.thread_id.clone()
+                        };
+                        proc_handle.pending_turn_start.flush_if_pending(
+                            &self.events_tx,
+                            project_id,
+                            Some(&cur_tid),
+                        );
                         Ok("started".to_string())
                     }
                     Err(e) => {
-                        st.is_busy = false;
+                        if proc_handle.pending_turn_start.cancel() {
+                            proc_handle.state.write().await.is_busy = false;
+                        }
                         Err(e)
                     }
                 }
@@ -1524,9 +1538,14 @@ fn validate_agy_launch_scope(scope: &BuilderLaunchScope) -> Result<()> {
 struct AgyReaderCtx {
     project_id: ProjectId,
     worker_id: WorkerId,
-    stdin: Arc<Mutex<ChildStdin>>,
+    child: Arc<Mutex<Child>>,
+    pgid_guard: Arc<std::sync::Mutex<anvil_cli_runtime::ProcessGroupKillGuard>>,
+    stdin: PersistentStdinWriter,
+    stderr: Option<PersistentStderrHandle>,
     state: Arc<RwLock<ManagedRuntimeState>>,
     aborted_flag: Arc<AtomicBool>,
+    pending_turn_start: PendingTurnStart,
+    bg_tasks: TrackedTasks,
     last_session_ids: Arc<RwLock<HashMap<ProjectId, (String, String)>>>,
     contract_path: PathBuf,
     recovery_path: PathBuf,
@@ -1557,19 +1576,60 @@ fn spawn_agy_stdout_reader(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut reader = BufReader::new(stdout);
-        let mut buf = Vec::new();
+        let mut buf = Vec::with_capacity(4096);
         let mut parser_state = AgyStreamParserState::default();
+        let mut stdout_read_err: Option<String> = None;
+        let mut eof_after_line = false;
 
-        while let Ok(n) = reader.read_until(b'\n', &mut buf).await {
-            if n == 0 {
+        loop {
+            if eof_after_line {
                 break;
             }
+            let total_read = match read_line_bounded(&mut reader, &mut buf, MAX_JSONL_LINE_BYTES)
+                .await
+            {
+                Ok(0) => {
+                    if buf.is_empty() {
+                        break;
+                    }
+                    eof_after_line = true;
+                    buf.len()
+                }
+                Ok(n) => n,
+                Err(e) => {
+                    stdout_read_err = Some(e.to_string());
+                    if buf.is_empty() {
+                        break;
+                    }
+                    eof_after_line = true;
+                    buf.len()
+                }
+            };
+            let truncated = total_read > MAX_JSONL_LINE_BYTES;
             let raw_line = String::from_utf8_lossy(&buf).trim().to_string();
             buf.clear();
             if raw_line.is_empty() {
+                if stdout_read_err.is_some() {
+                    break;
+                }
+                continue;
+            }
+            if truncated {
+                warn!(
+                    project = %ctx.project_id,
+                    bytes = total_read,
+                    cap = MAX_JSONL_LINE_BYTES,
+                    "agy stdout line exceeded bounded JSONL cap; skipping oversized line"
+                );
+                if stdout_read_err.is_some() {
+                    break;
+                }
                 continue;
             }
             let Ok(val) = serde_json::from_str::<Value>(&raw_line) else {
+                if stdout_read_err.is_some() {
+                    break;
+                }
                 continue;
             };
 
@@ -1657,6 +1717,14 @@ fn spawn_agy_stdout_reader(
 
             let parsed_events =
                 parse_agy_stream_events(&ctx.project_id, &thread_id, &val, &mut parser_state);
+
+            if !parsed_events.is_empty() {
+                ctx.pending_turn_start.flush_if_pending(
+                    &ctx.events_tx,
+                    &ctx.project_id,
+                    Some(&thread_id),
+                );
+            }
 
             for ev in parsed_events {
                 match ev {
@@ -1758,13 +1826,31 @@ fn spawn_agy_stdout_reader(
                         let _ = ctx.events_tx.send(ev);
                     }
                     CanonicalThreadEvent::Error { message, .. } => {
-                        let mut st = ctx.state.write().await;
-                        st.is_busy = false;
-                        st.active_turn_id = None;
-                        st.active_tool = None;
-                        st.pending_steering = 0;
-                        st.provider_backoff = None;
-                        st.push_note(format!("agy error: {}", truncate_line(message, 160)));
+                        let cur_model = {
+                            let mut st = ctx.state.write().await;
+                            st.is_busy = false;
+                            st.active_turn_id = None;
+                            st.active_tool = None;
+                            st.pending_steering = 0;
+                            st.provider_backoff = None;
+                            st.push_note(format!("agy error: {}", truncate_line(message, 160)));
+                            st.model.clone()
+                        };
+                        let stderr_snap = ctx
+                            .stderr
+                            .as_ref()
+                            .map(PersistentStderrHandle::snapshot_lossy)
+                            .unwrap_or_default();
+                        let signal = combine_diagnostic_signal_text(&[message, &stderr_snap]);
+                        if !signal.is_empty() {
+                            let _ = anvil_cli_runtime::record_builder_quota_signal(
+                                "agy",
+                                Some(&cur_model),
+                                &signal,
+                                Some(1),
+                                Some(1),
+                            );
+                        }
                         let _ = ctx.events_tx.send(ev);
                     }
                     CanonicalThreadEvent::AgentSettled {
@@ -1883,38 +1969,57 @@ fn spawn_agy_stdout_reader(
                         };
 
                         if let Some(next_msg) = next_queued {
-                            let _admitted_guard = admitted_guard;
                             let _ = ctx.events_tx.send(CanonicalThreadEvent::QueueUpdated {
                                 project_id: ctx.project_id.clone(),
                                 thread_id: thread_id.clone(),
                                 steering_count: 0,
                                 follow_up_count: remaining_count,
                             });
-                            let effective = format_turn_with_contract_delta(
-                                &ctx.contract_path,
-                                &ctx.state,
-                                &ctx.raw_events_tx,
-                                &ctx.project_id,
-                                &ctx.worker_id,
-                                &next_msg,
-                            )
-                            .await;
-                            if let Err(err) =
-                                write_agy_json_line(&ctx.stdin, &agy_user_turn_json(&effective))
-                                    .await
-                            {
-                                ctx.state.write().await.is_busy = false;
-                                let _ = ctx.events_tx.send(CanonicalThreadEvent::Error {
-                                    project_id: ctx.project_id.clone(),
-                                    thread_id: thread_id.clone(),
-                                    message: format!("failed to send queued follow_up to agy: {err}"),
-                                });
-                            } else {
-                                let _ = ctx.events_tx.send(CanonicalThreadEvent::TurnStarted {
-                                    project_id: ctx.project_id.clone(),
-                                    thread_id: thread_id.clone(),
-                                });
-                            }
+                            // Offload follow-up stdin write onto a tracked task so the stdout
+                            // reader NEVER stalls on stdin backpressure (`wi-91` C-1).
+                            ctx.pending_turn_start.arm(thread_id.clone());
+                            let contract_path = ctx.contract_path.clone();
+                            let state = Arc::clone(&ctx.state);
+                            let raw_events_tx = ctx.raw_events_tx.clone();
+                            let events_tx = ctx.events_tx.clone();
+                            let project_id = ctx.project_id.clone();
+                            let worker_id = ctx.worker_id.clone();
+                            let stdin = ctx.stdin.clone();
+                            let pending_turn_start = ctx.pending_turn_start.clone();
+                            let tid_c = thread_id.clone();
+                            ctx.bg_tasks.spawn(async move {
+                                let _admitted_guard = admitted_guard;
+                                let effective = format_turn_with_contract_delta(
+                                    &contract_path,
+                                    &state,
+                                    &raw_events_tx,
+                                    &project_id,
+                                    &worker_id,
+                                    &next_msg,
+                                )
+                                .await;
+                                if let Err(err) =
+                                    stdin.write_json_line(&agy_user_turn_json(&effective)).await
+                                {
+                                    if pending_turn_start.cancel() {
+                                        state.write().await.is_busy = false;
+                                    }
+                                    let _ = events_tx.send(CanonicalThreadEvent::Error {
+                                        project_id,
+                                        thread_id: tid_c,
+                                        message: format!(
+                                            "failed to send queued follow_up to agy: {err}"
+                                        ),
+                                    });
+                                } else {
+                                    let cur_tid = state.read().await.thread_id.clone();
+                                    pending_turn_start.flush_if_pending(
+                                        &events_tx,
+                                        &project_id,
+                                        Some(&cur_tid),
+                                    );
+                                }
+                            });
                         } else {
                             if let Some(record) = deferred_record {
                                 let persist_err =
@@ -1962,23 +2067,28 @@ fn spawn_agy_stdout_reader(
                 }
                 }
             }
+            if stdout_read_err.is_some() {
+                break;
+            }
         }
 
         // Subprocess EOF: mark idle so caller isn't left stuck busy
-        let was_busy = {
+        let (was_busy, tid, last_text, model) = {
             let mut st = ctx.state.write().await;
             let b = st.is_busy;
             st.is_busy = false;
             st.active_tool = None;
             st.active_turn_id = None;
             st.provider_backoff = None;
-            b
+            (
+                b,
+                st.thread_id.clone(),
+                st.last_assistant_text.clone(),
+                st.model.clone(),
+            )
         };
+        let _ = ctx.pending_turn_start.cancel();
         if was_busy {
-            let (tid, last_text) = {
-                let st = ctx.state.read().await;
-                (st.thread_id.clone(), st.last_assistant_text.clone())
-            };
             if ctx.aborted_flag.load(Ordering::SeqCst) {
                 let _ = ctx.events_tx.send(CanonicalThreadEvent::AgentSettled {
                     project_id: ctx.project_id,
@@ -1987,12 +2097,23 @@ fn spawn_agy_stdout_reader(
                     last_assistant_text: last_text,
                 });
             } else {
+                let message = collect_persistent_eof_diagnostics(
+                    "agy",
+                    &model,
+                    &ctx.child,
+                    &ctx.pgid_guard,
+                    ctx.stderr.as_ref(),
+                    stdout_read_err.as_deref(),
+                )
+                .await;
                 let _ = ctx.events_tx.send(CanonicalThreadEvent::Error {
                     project_id: ctx.project_id,
                     thread_id: tid,
-                    message: "agy builder subprocess terminated unexpectedly mid-turn".to_string(),
+                    message,
                 });
             }
+        } else {
+            reap_idle_eof_child(&ctx.child, &ctx.pgid_guard).await;
         }
     })
 }

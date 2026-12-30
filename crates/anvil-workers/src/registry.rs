@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anvil_projects::{
     HarnessKind, LOCAL_WORKER_ID, ProjectId, TrackedThread, WorkerId, WorkspaceBinding,
@@ -14,7 +15,7 @@ use crate::error::{Result, WorkerError};
 use crate::master_local::MasterHarnessAdapter;
 use crate::pi_local::PiLocalAdapter;
 use crate::ports::WorkerHarnessAdapter;
-use crate::runtime::HarnessCapabilities;
+use crate::runtime::{AbortOnDrop, HarnessCapabilities};
 use crate::skills::BuilderLaunchScope;
 use crate::types::{
     BuilderUserInputResolution, CanonicalThreadEvent, DispatchMode, ExternalSessionSummary,
@@ -33,6 +34,11 @@ use crate::workspace_sync::{
 type AdapterKey = (WorkerId, HarnessKind);
 type RelayEvent = (Option<uuid::Uuid>, CanonicalThreadEvent);
 type AdapterMap = HashMap<AdapterKey, Arc<dyn WorkerHarnessAdapter>>;
+
+/// Default upper bound for a single `abort` / `shutdown_project` confirmation round-trip in
+/// [`WorkerRegistry::terminate_confirmed`] so a wedged adapter or unresponsive remote peer cannot
+/// hang global pause or project teardown indefinitely.
+const DEFAULT_TERMINATE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Sentinel path prefix passed to a remote worker's `InitGitWorkspace` RPC when no explicit
 /// path was specified, instructing the remote host to resolve its own local scratch workspace path.
@@ -117,6 +123,11 @@ pub struct WorkerRegistry {
     /// scheduled, or queued follow-up run can start once draining begins, and updates cannot
     /// proceed while admitted work is still live.
     admission: WorkloadAdmissionHandle,
+    /// Tracked canonical + raw event forwarder tasks per registered `(WorkerId, HarnessKind)` so
+    /// re-registration, `unregister_remote_host`, and registry drop cleanly abort old forwarders.
+    forwarder_tasks: Arc<RwLock<HashMap<AdapterKey, Vec<AbortOnDrop<()>>>>>,
+    /// Upper bound for `terminate_confirmed` abort/shutdown RPCs and post-stop verification probes.
+    terminate_timeout: Duration,
 }
 
 /// Categories of local workloads tracked under the unified self-update drain admission gate (`wi-68` / M2).
@@ -389,7 +400,14 @@ impl WorkerRegistry {
             replicator: Arc::new(RwLock::new(None)),
             launch_scope_cache: Arc::new(RwLock::new(HashMap::new())),
             admission: WorkloadAdmissionHandle::new(),
+            forwarder_tasks: Arc::new(RwLock::new(HashMap::new())),
+            terminate_timeout: DEFAULT_TERMINATE_TIMEOUT,
         }
+    }
+
+    pub fn with_terminate_timeout(mut self, timeout: Duration) -> Self {
+        self.terminate_timeout = timeout.max(Duration::from_millis(50));
+        self
     }
 
     /// Return a cloneable handle to this node's unified workload admission & drain gate (`wi-68` / M2).
@@ -986,7 +1004,7 @@ impl WorkerRegistry {
         let terminals = self.local_terminals.clone();
         let relay = self.relay_tx.clone();
         let key_canon = key.clone();
-        tokio::spawn(async move {
+        let canonical_task = AbortOnDrop::new(tokio::spawn(async move {
             loop {
                 match rx.recv().await {
                     Ok(ev) => {
@@ -1022,12 +1040,12 @@ impl WorkerRegistry {
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
-        });
+        }));
         let mut raw_rx = adapter.subscribe_raw();
         let raw_tx = self.raw_events_tx.clone();
         let local_raw_tx = is_local.then(|| self.local_raw_events_tx.clone());
         let key_raw = key.clone();
-        tokio::spawn(async move {
+        let raw_task = AbortOnDrop::new(tokio::spawn(async move {
             loop {
                 match raw_rx.recv().await {
                     Ok(ev) => {
@@ -1047,7 +1065,7 @@ impl WorkerRegistry {
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
-        });
+        }));
         let (ref wid, harness) = key;
         if is_local {
             adapter.attach_admission_handle(self.admission.clone());
@@ -1056,6 +1074,10 @@ impl WorkerRegistry {
             .write()
             .await
             .retain(|(_, cached_wid, cached_harness), _| !(cached_wid == wid && *cached_harness == harness));
+        self.forwarder_tasks
+            .write()
+            .await
+            .insert(key.clone(), vec![canonical_task, raw_task]);
         self.adapters.write().await.insert(key, adapter);
     }
 
@@ -1081,10 +1103,24 @@ impl WorkerRegistry {
         if self.is_local_worker(wid).await {
             return;
         }
-        self.adapters
-            .write()
-            .await
-            .retain(|_, adapter| adapter.worker_id() != wid);
+        let mut removed_keys = Vec::new();
+        {
+            let mut adapters = self.adapters.write().await;
+            adapters.retain(|key, adapter| {
+                let keep = adapter.worker_id() != wid;
+                if !keep {
+                    removed_keys.push(key.clone());
+                }
+                keep
+            });
+        }
+        {
+            let mut forwarders = self.forwarder_tasks.write().await;
+            for key in &removed_keys {
+                forwarders.remove(key);
+            }
+            forwarders.retain(|(fwid, _), _| fwid != wid);
+        }
         self.worker_hosts.write().await.remove(wid);
         self.launch_scope_cache
             .write()
@@ -1362,33 +1398,62 @@ impl WorkerRegistry {
                 "remote worker '{worker_id}' ({harness}) unreachable/unregistered: {err}"
             ))),
         };
-        let before = adapter.thread_snapshot(project_id).await;
+        let probe_timeout = self.terminate_timeout.min(Duration::from_secs(10));
+        let before = tokio::time::timeout(probe_timeout, adapter.thread_snapshot(project_id)).await;
         let was_running = match before {
-            Ok(Some(snap)) => shutdown || snap.is_busy,
-            Ok(None) => false,
-            Err(_) => true,
-        };
-        let result = if shutdown {
-            adapter.shutdown_project(project_id).await
-        } else {
-            adapter.abort(project_id).await
+            Ok(Ok(Some(snap))) => shutdown || snap.is_busy,
+            Ok(Ok(None)) => false,
+            Ok(Err(_)) | Err(_) => true,
         };
         let action = if shutdown { "shutdown" } else { "abort" };
+        let result = match tokio::time::timeout(self.terminate_timeout, async {
+            if shutdown {
+                adapter.shutdown_project(project_id).await
+            } else {
+                adapter.abort(project_id).await
+            }
+        })
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => {
+                return outcome(
+                    true,
+                    Some(format!(
+                        "worker '{worker_id}' ({harness}) {action} timed out after {}ms",
+                        self.terminate_timeout.as_millis()
+                    )),
+                );
+            }
+        };
         if let Err(err) = result
             && !matches!(err, WorkerError::ThreadNotRunning(_))
         {
             return outcome(was_running || !local, Some(err.to_string()));
         }
         // ThreadNotRunning requires the same verification as an acknowledged stop.
-        match adapter.thread_snapshot(project_id).await {
-            Ok(Some(snap)) if snap.is_busy => outcome(true, Some(format!(
-                "worker '{worker_id}' ({harness}) thread '{}' is still busy after {action}",
-                snap.thread_id
-            ))),
-            Ok(_) => outcome(was_running, None),
-            Err(err) => outcome(was_running, Some(format!(
-                "worker '{worker_id}' ({harness}) post-{action} verification failed: {err}"
-            ))),
+        match tokio::time::timeout(probe_timeout, adapter.thread_snapshot(project_id)).await {
+            Ok(Ok(Some(snap))) if snap.is_busy => outcome(
+                true,
+                Some(format!(
+                    "worker '{worker_id}' ({harness}) thread '{}' is still busy after {action}",
+                    snap.thread_id
+                )),
+            ),
+            Ok(Ok(_)) => outcome(was_running, None),
+            Ok(Err(err)) => outcome(
+                was_running || !local,
+                Some(format!(
+                    "worker '{worker_id}' ({harness}) post-{action} verification failed: {err}"
+                )),
+            ),
+            Err(_) => outcome(
+                true,
+                Some(format!(
+                    "worker '{worker_id}' ({harness}) post-{action} verification timed out after {}ms",
+                    probe_timeout.as_millis()
+                )),
+            ),
         }
     }
 
@@ -2123,5 +2188,205 @@ mod tests {
         assert!(task.await.unwrap().is_ok());
         assert_eq!(reg.in_flight_local_workloads(), 0);
         drop(drain_guard);
+    }
+
+    struct HangingTerminateAdapter {
+        worker_id: WorkerId,
+        harness: HarnessKind,
+        events_tx: broadcast::Sender<CanonicalThreadEvent>,
+        raw_tx: broadcast::Sender<RawHarnessEmit>,
+    }
+
+    impl HangingTerminateAdapter {
+        fn new(worker_id: WorkerId, harness: HarnessKind) -> Self {
+            let (events_tx, _) = broadcast::channel(16);
+            let (raw_tx, _) = broadcast::channel(16);
+            Self {
+                worker_id,
+                harness,
+                events_tx,
+                raw_tx,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl WorkerHarnessAdapter for HangingTerminateAdapter {
+        fn worker_id(&self) -> &WorkerId {
+            &self.worker_id
+        }
+        fn harness_kind(&self) -> HarnessKind {
+            self.harness
+        }
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                harness_kind: self.harness,
+                transport: "mock".into(),
+                contract_injection: "mock".into(),
+                native_follow_up_queue: false,
+                supports_mid_turn_steer: false,
+                native_plan_stream: false,
+                side_thread_strategy: "mock".into(),
+                default_model: "mock".into(),
+                persist_external_sessions: None,
+            }
+        }
+        async fn verify_workspace(&self, _: &str) -> Result<WorkspaceCheckResult> {
+            unimplemented!()
+        }
+        async fn inspect_workspace_diff(&self, _: &str) -> Result<WorkspaceEvidence> {
+            unimplemented!()
+        }
+        async fn init_git_workspace(&self, _: &str) -> Result<WorkspaceBinding> {
+            unimplemented!()
+        }
+        async fn sync_stack_contract(&self, _: &ProjectId, _: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn configure_launch_scope(&self, _: &ProjectId, _: BuilderLaunchScope) -> Result<()> {
+            Ok(())
+        }
+        async fn consult_side_thread(&self, _: &WorkspaceBinding, _: &str, _: &str) -> Result<String> {
+            Ok(String::new())
+        }
+        async fn discover_external_sessions(
+            &self,
+            _: &ProjectId,
+            _: &WorkspaceBinding,
+            _: usize,
+        ) -> Result<Vec<ExternalSessionSummary>> {
+            Ok(Vec::new())
+        }
+        async fn ensure_managed_thread(
+            &self,
+            _: &ProjectId,
+            _: &WorkspaceBinding,
+            _: &str,
+        ) -> Result<TrackedThread> {
+            unimplemented!()
+        }
+        async fn dispatch(&self, _: &ProjectId, _: DispatchMode, _: &str) -> Result<String> {
+            Ok("ok".into())
+        }
+        async fn abort(&self, _: &ProjectId) -> Result<()> {
+            std::future::pending::<()>().await;
+            Ok(())
+        }
+        async fn clear_queue(&self, _: &ProjectId) -> Result<()> {
+            Ok(())
+        }
+        async fn thread_snapshot(&self, _: &ProjectId) -> Result<Option<ThreadSnapshot>> {
+            Ok(None)
+        }
+        async fn take_delta_since_last_check(
+            &self,
+            _: &ProjectId,
+        ) -> Result<Option<(String, ThreadSnapshot)>> {
+            Ok(None)
+        }
+        fn subscribe(&self) -> broadcast::Receiver<CanonicalThreadEvent> {
+            self.events_tx.subscribe()
+        }
+        fn subscribe_raw(&self) -> broadcast::Receiver<RawHarnessEmit> {
+            self.raw_tx.subscribe()
+        }
+        async fn shutdown_project(&self, _: &ProjectId) -> Result<()> {
+            std::future::pending::<()>().await;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn wi93_terminate_confirmed_bounds_hanging_abort_and_shutdown_with_timeout() {
+        let reg = WorkerRegistry::new(std::env::temp_dir())
+            .with_terminate_timeout(Duration::from_millis(120));
+        let wid = WorkerId::new("remote-hung");
+        let adapter = Arc::new(HangingTerminateAdapter::new(wid.clone(), HarnessKind::Codex));
+        reg.register_remote(adapter).await;
+
+        let pid = ProjectId::new("hung-proj");
+        let start = std::time::Instant::now();
+        let abort_outcome = reg.abort_confirmed(&pid, &wid, HarnessKind::Codex).await;
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(!abort_outcome.confirmed);
+        assert!(
+            abort_outcome
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("timed out"),
+            "expected timeout error on hanging abort, got: {abort_outcome:?}"
+        );
+
+        let start = std::time::Instant::now();
+        let stop_outcome = reg
+            .shutdown_for_project_confirmed(&pid, &wid, HarnessKind::Codex)
+            .await;
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(!stop_outcome.confirmed);
+        assert!(
+            stop_outcome
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("timed out"),
+            "expected timeout error on hanging shutdown, got: {stop_outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wi93_reregister_and_unregister_remote_aborts_stale_forwarders_without_duplicates() {
+        let reg = WorkerRegistry::new(std::env::temp_dir());
+        let wid = WorkerId::new("peer-reconn");
+        let first = Arc::new(HangingTerminateAdapter::new(wid.clone(), HarnessKind::Agy));
+        let second = Arc::new(HangingTerminateAdapter::new(wid.clone(), HarnessKind::Agy));
+
+        reg.register_remote(first.clone()).await;
+        let mut rx = reg.subscribe();
+
+        // Re-registering the same (worker_id, harness) must abort the first adapter's forwarder.
+        reg.register_remote(second.clone()).await;
+        tokio::task::yield_now().await;
+
+        let pid = ProjectId::new("reconn-proj");
+        let _ = first.events_tx.send(CanonicalThreadEvent::TurnStarted {
+            project_id: pid.clone(),
+            thread_id: "stale-from-first".into(),
+        });
+        let _ = second.events_tx.send(CanonicalThreadEvent::TurnStarted {
+            project_id: pid.clone(),
+            thread_id: "fresh-from-second".into(),
+        });
+
+        let ev = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("must receive event from second adapter")
+            .unwrap();
+        match ev {
+            CanonicalThreadEvent::TurnStarted { thread_id, .. } => {
+                assert_eq!(thread_id, "fresh-from-second");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), rx.recv())
+                .await
+                .is_err(),
+            "stale forwarder from replaced adapter must not emit duplicate events"
+        );
+
+        // Unregistering the remote host must abort `second`'s forwarder too.
+        reg.unregister_remote_host(&wid).await;
+        tokio::task::yield_now().await;
+        let _ = second.events_tx.send(CanonicalThreadEvent::TurnStarted {
+            project_id: pid,
+            thread_id: "after-unregister".into(),
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), rx.recv())
+                .await
+                .is_err(),
+            "unregistered remote host forwarder must be aborted"
+        );
     }
 }
