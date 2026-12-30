@@ -43,41 +43,47 @@ pub(crate) struct EphemeralProcessRunSummary {
 }
 
 impl EphemeralProcessRunSummary {
-    /// Combine non-empty diagnostic signals (`stderr`, `stdin_write_err`, `stdout_read_err`,
-    /// non-zero exit status, optional last-text hint, or stdout excerpt) into one concise string.
+    /// A result frame cannot turn a failed CLI invocation into a successful QA run.
+    pub(crate) fn check_result_exit(
+        &self,
+        harness: &str,
+        text: Option<&str>,
+    ) -> crate::error::Result<()> {
+        if let Some(status) = self.exit_status.filter(|s| !s.success()) {
+            return Err(crate::error::WorkerError::Process(format!(
+                "{harness} ephemeral specialist exited with {status} after result\nstderr: {}\nlast assistant text: {}",
+                self.stderr.trim(),
+                text.unwrap_or_default(),
+            )));
+        }
+        Ok(())
+    }
+
+    /// Keep the exit cause even when the process also printed diagnostics.
     pub(crate) fn failure_detail(
         &self,
         last_text_hint: Option<&str>,
         missing_frame_label: &str,
     ) -> String {
-        let mut parts: Vec<String> = Vec::new();
+        let mut parts = vec![match self.exit_status.filter(|s| !s.success()) {
+            Some(status) => format!("exited with {status} without {missing_frame_label}"),
+            None => format!("stream ended without {missing_frame_label}"),
+        }];
+        parts.extend(
+            self.stdin_write_err
+                .iter()
+                .chain(&self.stdout_read_err)
+                .cloned(),
+        );
         if !self.stderr.trim().is_empty() {
-            parts.push(truncate_line(&self.stderr, 240));
+            parts.push(format!("stderr: {}", self.stderr.trim()));
         }
-        if let Some(ref e) = self.stdin_write_err {
-            parts.push(truncate_line(e, 160));
+        if let Some(text) = last_text_hint.filter(|s| !s.trim().is_empty()) {
+            parts.push(format!("last assistant text: {text}"));
+        } else if !self.diag_stdout_excerpt.trim().is_empty() && self.stderr.trim().is_empty() {
+            parts.push(format!("stdout: {}", self.diag_stdout_excerpt.trim()));
         }
-        if let Some(ref e) = self.stdout_read_err {
-            parts.push(truncate_line(e, 160));
-        }
-        if parts.is_empty() {
-            if let Some(s) = self.exit_status.filter(|s| !s.success()) {
-                parts.push(format!("exited with {s} without {missing_frame_label}"));
-            } else if let Some(last) = last_text_hint.filter(|s| !s.trim().is_empty()) {
-                parts.push(format!(
-                    "stream ended without {missing_frame_label} (last text: {})",
-                    truncate_line(last, 160)
-                ));
-            } else if !self.diag_stdout_excerpt.trim().is_empty() {
-                parts.push(format!(
-                    "stream ended without {missing_frame_label} ({})",
-                    truncate_line(&self.diag_stdout_excerpt, 200)
-                ));
-            } else {
-                parts.push(format!("exited without {missing_frame_label}"));
-            }
-        }
-        parts.join("; ")
+        parts.join("\n")
     }
 }
 
@@ -116,19 +122,30 @@ where
 
     // 1. Spawn bounded stderr reader FIRST so stderr output during stdin writes can never block.
     let stderr_task = AbortOnDrop::new(tokio::spawn(async move {
+        // Preserve startup context and the final error even for noisy CLIs.
+        const HALF: usize = 16 * 1024;
         let mut buf = Vec::new();
+        let mut tail = std::collections::VecDeque::<u8>::new();
+        let mut omitted = false;
         if let Some(mut se) = stderr_pipe {
             let mut tmp = [0u8; 4096];
             while let Ok(n) = se.read(&mut tmp).await {
                 if n == 0 {
                     break;
                 }
-                if buf.len() < 32 * 1024 {
-                    let take = (32 * 1024 - buf.len()).min(n);
-                    buf.extend_from_slice(&tmp[..take]);
+                let take = (HALF - buf.len()).min(n);
+                buf.extend_from_slice(&tmp[..take]);
+                tail.extend(&tmp[take..n]);
+                if tail.len() > HALF {
+                    omitted = true;
+                    tail.drain(..tail.len() - HALF);
                 }
             }
         }
+        if omitted {
+            buf.extend_from_slice(b"\n[stderr omitted]\n");
+        }
+        buf.extend(tail);
         String::from_utf8_lossy(&buf).into_owned()
     }));
 
@@ -271,12 +288,11 @@ where
     .await
     .is_err();
 
-    // 4. Only wait briefly for natural exit status if stdout hit clean EOF without a terminal
-    //    frame (e.g. process printed error and closed stdout right before exit).
+    // 4. Allow a brief natural exit even after a result so an immediate nonzero status
+    //    is distinguishable from our own cleanup of persistent stream-json processes.
     //    NEVER call `child.kill()` before `pgid_guard` drops!
     if child_exit_status.is_none()
         && !timed_out
-        && !saw_terminal
         && let Ok(Ok(st)) = tokio::time::timeout(Duration::from_millis(150), child.wait()).await
     {
         child_exit_status = Some(st);
@@ -289,9 +305,8 @@ where
 
     if child_exit_status.is_none() {
         let _ = child.kill().await;
-        if let Ok(Ok(st)) = tokio::time::timeout(Duration::from_millis(500), child.wait()).await {
-            child_exit_status = Some(st);
-        }
+        // A cleanup signal is not a harness failure.
+        let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
     }
 
     // 6. Collect any non-BrokenPipe stdin write error (when no terminal frame arrived) and stderr.

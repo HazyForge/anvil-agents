@@ -538,17 +538,14 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
             );
             return Err(WorkerError::Process(format!(
                 "pi ephemeral specialist failed: {}",
-                truncate_line(&err, 240)
+                err
             )));
         }
         if summary.timed_out && !acc.saw_agent_end {
-            let last_hint = acc
-                .last_any_assistant
-                .as_deref()
-                .map(|t| format!(" (last assistant text before timeout: {})", truncate_line(t, 160)))
-                .unwrap_or_default();
+            let last_hint =
+                summary.failure_detail(acc.last_any_assistant.as_deref(), "a final response");
             return Err(WorkerError::Process(format!(
-                "pi ephemeral specialist timed out after {timeout_secs}s before agent_end{last_hint}"
+                "pi ephemeral specialist timed out after {timeout_secs}s before agent_end\n{last_hint}"
             )));
         }
         if !acc.saw_agent_end {
@@ -576,6 +573,7 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
                 "pi ephemeral specialist incomplete: {detail}"
             )));
         }
+        summary.check_result_exit("pi", acc.last_any_assistant.as_deref())?;
         if let Some(answer) = acc.last_final_assistant {
             return Ok(crate::types::EphemeralHarnessRunOutput {
                 final_text: answer,
@@ -588,10 +586,10 @@ impl WorkerHarnessAdapter for PiLocalAdapter {
         let pre_tool_hint = acc
             .last_any_assistant
             .as_deref()
-            .map(|t| format!(" (last pre-tool narration: {})", truncate_line(t, 160)))
+            .map(|t| format!(" (last pre-tool narration: {})", t))
             .unwrap_or_default();
         let stderr_hint = if !summary.stderr.trim().is_empty() {
-            format!(" (stderr: {})", truncate_line(&summary.stderr, 240))
+            format!(" (stderr: {})", summary.stderr)
         } else {
             String::new()
         };

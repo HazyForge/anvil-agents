@@ -163,30 +163,7 @@ pub(crate) fn build_external_human_trier_prompt(
     prompt.push_str(
         "\n- Execute completely autonomously — NEVER write an implementation plan, NEVER pause asking the user to approve or confirm actions. Run the live read-only QA walkthrough end-to-end and return your final JSON verdict immediately.\n\
          - NEVER edit, write, or modify any project source files or git history. Test the live running app strictly like a human user.\n\
-         - Report delivery: Do NOT search for or attempt to call any Anvil-native packet or observation tools — they do not exist in this external harness. Instead, return your complete structured QA report directly in your final response text (stdout), and Anvil will automatically parse and deploy the Feedback Packet to the Project Manager.\n\
-         - End your final response with ONE valid JSON object (fenced in ```json ... ```) strictly matching:\n\
-           ```json\n\
-           {\n\
-             \"verdict\": \"looks_good\" | \"issues_found\" | \"blocked\" | \"needs_clarification\",\n\
-             \"summary\": \"2-4 sentence human-tester impression of what you tested and found\",\n\
-             \"recommended_focus\": \"optional concise pointer for the Project Manager\",\n\
-             \"open_questions\": [\"optional product/UX ambiguity questions\"],\n\
-             \"observations\": [\n\
-               {\n\
-                 \"category\": \"pass|bug|visual|ux_friction|error|performance|question\",\n\
-                 \"severity\": \"info|low|medium|high|blocker\",\n\
-                 \"title\": \"short concrete title\",\n\
-                 \"what_i_did\": \"exact action taken\",\n\
-                 \"what_i_saw\": \"exact behavior observed\",\n\
-                 \"expected\": \"optional human expectation\",\n\
-                 \"evidence\": \"optional URL/viewport/console error\"\n\
-               }\n\
-             ],\n\
-             \"steps_taken\": [\n\
-               { \"step\": 1, \"tool_name\": \"browser\", \"action_summary\": \"...\", \"outcome_summary\": \"...\", \"success\": true }\n\
-             ]\n\
-           }\n\
-           ```\n",
+         - Report delivery: Do NOT search for or attempt to call any Anvil-native packet or observation tools — they do not exist in this external harness. Instead, return your complete structured QA report directly in your final response text (stdout), and Anvil will automatically parse and deploy the Feedback Packet to the Project Manager.\n",
     );
     prompt.push_str("\n## Human Trier Testing Assignment\n");
     if let Some(pid) = target_project {
@@ -215,6 +192,43 @@ pub(crate) fn build_external_human_trier_prompt(
         "\n### Testing Directive (topic=`{}`)\n{}\n",
         req.topic, req.directive
     ));
+    prompt.push_str(
+        "- End your final response with ONE valid JSON object (fenced in ```json ... ```) strictly matching:\n\
+           ```json\n\
+           {\n\
+             \"verdict\": \"looks_good\" | \"issues_found\" | \"blocked\" | \"needs_clarification\",\n\
+             \"summary\": \"2-4 sentence human-tester impression of what you tested and found\",\n\
+             \"recommended_focus\": \"optional concise pointer for the Project Manager\",\n\
+             \"open_questions\": [\"optional product/UX ambiguity questions\"],\n\
+             \"observations\": [\n\
+               {\n\
+                 \"category\": \"pass|bug|visual|ux_friction|error|performance|question\",\n\
+                 \"severity\": \"info|low|medium|high|blocker\",\n\
+                 \"title\": \"short concrete title\",\n\
+                 \"what_i_did\": \"exact action taken\",\n\
+                 \"what_i_saw\": \"exact behavior observed\",\n\
+                 \"expected\": \"optional human expectation\",\n\
+                 \"evidence\": \"optional URL/viewport/console error\"\n\
+               }\n\
+             ],\n\
+             \"steps_taken\": [\n\
+               { \"step\": 1, \"tool_name\": \"browser\", \"action_summary\": \"...\", \"outcome_summary\": \"...\", \"success\": true }\n\
+             ]\n\
+           }\n\
+           ```\n",
+    );
+    prompt.push_str(
+        r#"
+## Required final response
+After cleanup, return only ONE fenced ```json block using the report schema above.
+Choose exactly one verdict string (looks_good, issues_found, blocked, needs_clarification)
+and include a non-empty summary of actual results. Put the scorecard in observations
+and steps_taken, with open_questions and recommended_focus as needed. Use [] for empty
+lists. Reserve time for this block. If checks remain unfinished, report blocked and
+identify them. Use valid JSON with double quotes and no comments or trailing commas.
+Close the fence on its own line and stop. Prose alone cannot complete QA.
+"#,
+    );
     prompt
 }
 
@@ -718,27 +732,49 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
             allow_shell: false,
             timeout_secs: 720,
         };
-        let run_out = match workers
+        let (run_out, parsed) = match workers
             .run_ephemeral_specialist(&binding, exec_harness, &spec)
             .await
         {
-            Ok(out) => out,
+            Ok(out) => {
+                let parsed = parse_external_trier_feedback(&out.final_text);
+                (out, parsed)
+            }
             Err(e) => {
                 let err_msg = format!(
                     "Human Trier external harness `{exec_harness}` (`{requested_model}`) failed: {e}"
                 );
-                if let Some(ev_tx) = events {
-                    let _ = ev_tx.send(CategorizerEvent::FactoryCapabilityCompleted {
-                        factory_id: ext_factory_id,
-                        call_id: req.call_id.clone(),
-                        invocation_id: ext_inv_id,
-                        capability_name: ext_cap_name,
-                        capability_kind: "tool".to_string(),
-                        success: false,
-                        result_summary: truncate_chars(&err_msg, 140),
-                    });
+                let error = CategorizerError::Other(err_msg.clone());
+                // Keep provider routing and launch errors on the existing retry path.
+                // Never parse partial stdout inside a worker failure as a verdict.
+                let reason = err_msg.lines().next().unwrap_or("external harness failure");
+                let incomplete =
+                    reason
+                        .split_once("ephemeral specialist ")
+                        .is_some_and(|(_, cause)| {
+                            cause.starts_with("timed out")
+                                || cause.starts_with("incomplete")
+                                || cause.starts_with("exited with")
+                                || cause.starts_with("completed with")
+                        });
+                if !incomplete || qa_provider_unavailable(&error) {
+                    if let Some(ev_tx) = events {
+                        let _ = ev_tx.send(CategorizerEvent::FactoryCapabilityCompleted {
+                            factory_id: ext_factory_id,
+                            call_id: req.call_id.clone(),
+                            invocation_id: ext_inv_id,
+                            capability_name: ext_cap_name,
+                            capability_kind: "tool".to_string(),
+                            success: false,
+                            result_summary: err_msg,
+                        });
+                    }
+                    return Err(error);
                 }
-                return Err(CategorizerError::Other(err_msg));
+                (
+                    Default::default(),
+                    incomplete_trier_feedback(reason, &err_msg),
+                )
             }
         };
 
@@ -750,7 +786,6 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
             .map(|m| format!("{exec_harness}:{m}"))
             .unwrap_or_else(|| model_badge.clone());
 
-        let parsed = parse_external_trier_feedback(&run_out.final_text);
         let summary_with_badge = format!(
             "[{persona_badge} · `{resolved_model_str}`] {}",
             parsed.summary
@@ -818,7 +853,7 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                 capability_name: ext_cap_name,
                 capability_kind: "tool".to_string(),
                 success: !parsed.incomplete_output && !parsed.verdict.eq_ignore_ascii_case("blocked"),
-                result_summary: truncate_chars(&summary_with_badge, 140),
+                result_summary: summary_with_badge.clone(),
             });
             let bay_status = if parsed.incomplete_output {
                 "failed"
@@ -2900,7 +2935,7 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                                         if trimmed.is_empty() {
                                             "Session finished without calling deploy_feedback_packet, logging any passing observation, or returning a structured JSON verdict.".to_string()
                                         } else {
-                                            truncate_chars(trimmed, 400)
+                                            trimmed.to_owned()
                                         }
                                     },
                                     expected: Some(
@@ -2932,7 +2967,7 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                             obs_snap.len()
                         )
                     } else {
-                        truncate_chars(trimmed, 800)
+                        trimmed.to_owned()
                     }
                 };
                 let mut body = render_feedback_packet_markdown(
@@ -3138,7 +3173,7 @@ impl<M: Model + Clone + 'static> HarnessHumanTrierAgent<M> {
                     error: format!(
                         "Human Trier returned incomplete output (verdict={}): {}",
                         out.verdict,
-                        truncate_chars(&out.content, 240)
+                        out.content
                     ),
                     destination: reply_context
                         .as_ref()
@@ -3510,7 +3545,7 @@ pub async fn record_trier_outcome_on_linked_work_items_with_artifacts(
         "info"
     };
     let clean_summary = if ev_status == "failed" {
-        crate::runtime::diagnostic_preview(summary)
+        summary.trim().to_owned()
     } else {
         truncate_chars(summary.trim(), 320)
     };
@@ -4062,380 +4097,26 @@ pub struct ParsedExternalTrierFeedback {
     pub incomplete_output: bool,
 }
 
-fn is_trier_verdict_object(val: &Value) -> bool {
-    let Some(obj) = val.as_object() else {
-        return false;
+fn incomplete_trier_feedback(reason: &str, raw: &str) -> ParsedExternalTrierFeedback {
+    let diagnostic = if raw.is_empty() {
+        "(empty output)"
+    } else {
+        raw
     };
-    if obj.get("verdict").and_then(|v| v.as_str()).is_some() {
-        return true;
-    }
-    obj.get("summary").and_then(|v| v.as_str()).is_some()
-        && (obj.contains_key("observations")
-            || obj.contains_key("steps_taken")
-            || obj.contains_key("open_questions")
-            || obj.contains_key("recommended_focus"))
-}
-
-fn looks_like_mid_turn_or_truncated_output(trimmed: &str) -> bool {
-    if trimmed.is_empty() {
-        return true;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    // Placeholder strings emitted when an external harness produced no text.
-    if lower.starts_with('(') && lower.contains("completed with no assistant text") {
-        return true;
-    }
-    // Unclosed markdown code fence indicates truncated output (e.g. cut off mid-JSON).
-    if trimmed.matches("```").count() % 2 == 1 {
-        return true;
-    }
-    // Explicit timeout / truncation notes.
-    if lower.contains("[note:") && (lower.contains("time limit") || lower.contains("partial findings")) {
-        return true;
-    }
-    // Classic pre-tool narration prefixes (e.g. "Next I'll read the per-harness usage parsers...").
-    let first_line = trimmed
-        .lines()
-        .map(|l| l.trim().trim_start_matches(|c: char| matches!(c, '-' | '*' | '>' | ' ')))
-        .find(|l| !l.is_empty())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    const MID_TURN_PREFIXES: &[&str] = &[
-        "next i'll ",
-        "next, i'll ",
-        "next i will ",
-        "next, i will ",
-        "now i'll ",
-        "now, i'll ",
-        "now i will ",
-        "now, i will ",
-        "now let me ",
-        "now, let me ",
-        "let me ",
-        "first, let me ",
-        "first let me ",
-        "first i'll ",
-        "first, i'll ",
-        "first i will ",
-        "first, i will ",
-        "i'll read ",
-        "i'll check ",
-        "i'll inspect ",
-        "i'll search ",
-        "i'll look ",
-        "i'll open ",
-        "i'll run ",
-        "i'll grep ",
-        "i'll examine ",
-        "i'll trace ",
-        "i will read ",
-        "i will check ",
-        "i will inspect ",
-        "i will search ",
-        "i will look ",
-        "i will open ",
-        "i will run ",
-        "i will grep ",
-        "i will examine ",
-        "i will trace ",
-        "i'm going to ",
-        "i am going to ",
-    ];
-    if MID_TURN_PREFIXES.iter().any(|p| first_line.starts_with(p)) {
-        return true;
-    }
-    if trimmed.chars().count() < 220
-        && ["reading ", "checking ", "inspecting ", "searching ", "looking at "]
-            .iter()
-            .any(|p| first_line.starts_with(p))
-    {
-        return true;
-    }
-    false
-}
-
-/// Parse structured JSON feedback returned by an external-harness Human Trier run.
-///
-/// Missing, unparseable, truncated, or mid-turn prose NEVER defaults to `looks_good`: only an
-/// explicit structured JSON verdict with `"verdict": "looks_good"` and non-empty summary/evidence
-/// may produce a passing `looks_good` packet.
-pub fn parse_external_trier_feedback(raw: &str) -> ParsedExternalTrierFeedback {
-    let trimmed = raw.trim();
-    if let Some(val) = extract_trier_verdict_json(trimmed) {
-        let raw_verdict = val["verdict"]
-            .as_str()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        let explicit_summary = val["summary"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        let recommended_focus = val["recommended_focus"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        let open_questions = val["open_questions"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(str::trim))
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut observations: Vec<HumanTrierObservation> = val["observations"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| {
-                        let title = v["title"].as_str()?.trim();
-                        if title.is_empty() {
-                            return None;
-                        }
-                        Some(HumanTrierObservation {
-                            category: v["category"]
-                                .as_str()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or("ux_friction")
-                                .to_string(),
-                            severity: v["severity"]
-                                .as_str()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or("medium")
-                                .to_string(),
-                            title: title.to_string(),
-                            what_i_did: v["what_i_did"].as_str().unwrap_or("").trim().to_string(),
-                            what_i_saw: v["what_i_saw"].as_str().unwrap_or("").trim().to_string(),
-                            expected: v["expected"]
-                                .as_str()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(ToString::to_string),
-                            evidence: v["evidence"]
-                                .as_str()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(ToString::to_string),
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let steps_taken: Vec<HumanTrierStepRecord> = val["steps_taken"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .enumerate()
-                    .filter_map(|(i, v)| {
-                        let action = v["action_summary"].as_str()?.trim();
-                        if action.is_empty() {
-                            return None;
-                        }
-                        Some(HumanTrierStepRecord {
-                            step: v["step"].as_u64().map(|n| n as usize).unwrap_or(i + 1),
-                            tool_name: v["tool_name"]
-                                .as_str()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or("browser")
-                                .to_string(),
-                            action_summary: action.to_string(),
-                            outcome_summary: v["outcome_summary"]
-                                .as_str()
-                                .unwrap_or("")
-                                .trim()
-                                .to_string(),
-                            success: v["success"].as_bool().unwrap_or(true),
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let (verdict, structured_verdict, incomplete_output, summary) = match raw_verdict.as_str() {
-            "looks_good" => {
-                if explicit_summary.is_none() && observations.is_empty() && steps_taken.is_empty() {
-                    observations.push(HumanTrierObservation {
-                        category: "error".to_string(),
-                        severity: "blocker".to_string(),
-                        title: "Incomplete structured Human Trier verdict (empty looks_good payload)".to_string(),
-                        what_i_did: "Parsed external Human Trier JSON response".to_string(),
-                        what_i_saw: "JSON specified verdict=\"looks_good\" with empty summary, zero observations, and zero steps.".to_string(),
-                        expected: Some("A non-empty QA summary or verification observations/steps explaining what was tested.".to_string()),
-                        evidence: None,
-                    });
-                    (
-                        "blocked".to_string(),
-                        false,
-                        true,
-                        "Incomplete Human Trier verdict: received `looks_good` with no summary, observations, or steps (refusing false-green pass).".to_string(),
-                    )
-                } else {
-                    (
-                        "looks_good".to_string(),
-                        true,
-                        false,
-                        explicit_summary.unwrap_or_else(|| truncate_chars(trimmed, 600)),
-                    )
-                }
-            }
-            "issues_found" | "blocked" | "needs_clarification" => (
-                raw_verdict,
-                true,
-                false,
-                explicit_summary.unwrap_or_else(|| truncate_chars(trimmed, 600)),
-            ),
-            _ => {
-                let has_non_pass_obs = observations.iter().any(|o| o.category != "pass");
-                if has_non_pass_obs {
-                    (
-                        "issues_found".to_string(),
-                        false,
-                        false,
-                        explicit_summary.unwrap_or_else(|| truncate_chars(trimmed, 600)),
-                    )
-                } else {
-                    observations.push(HumanTrierObservation {
-                        category: "error".to_string(),
-                        severity: "blocker".to_string(),
-                        title: "Invalid or missing verdict field in Human Trier JSON".to_string(),
-                        what_i_did: "Parsed external Human Trier JSON response".to_string(),
-                        what_i_saw: format!("Unrecognized verdict `{raw_verdict}`"),
-                        expected: Some(
-                            "One of looks_good | issues_found | blocked | needs_clarification."
-                                .to_string(),
-                        ),
-                        evidence: None,
-                    });
-                    (
-                        "blocked".to_string(),
-                        false,
-                        true,
-                        explicit_summary.unwrap_or_else(|| {
-                            format!(
-                                "Incomplete Human Trier verdict: unrecognized `verdict` field `{raw_verdict}` (refusing false-green pass)."
-                            )
-                        }),
-                    )
-                }
-            }
-        };
-
-        return ParsedExternalTrierFeedback {
-            verdict,
-            summary,
-            recommended_focus,
-            open_questions,
-            observations,
-            steps_taken,
-            structured_verdict,
-            incomplete_output,
-        };
-    }
-
-    // No valid structured JSON verdict was found: NEVER default to `looks_good`.
-    if looks_like_mid_turn_or_truncated_output(trimmed) {
-        let excerpt = if trimmed.is_empty() {
-            "(empty output)".to_string()
-        } else {
-            truncate_chars(trimmed, 400)
-        };
-        let summary = if trimmed.is_empty() {
-            "Incomplete Human Trier session: harness returned empty output without a structured JSON verdict (refusing false-green looks_good).".to_string()
-        } else {
-            format!(
-                "Incomplete Human Trier session (mid-turn/truncated output without final structured JSON verdict — refusing false-green looks_good): {excerpt}"
-            )
-        };
-        return ParsedExternalTrierFeedback {
-            verdict: "blocked".to_string(),
-            summary,
-            recommended_focus: Some(
-                "Re-run Human Trier or inspect harness turn/timeout limits; previous run stopped before producing a final JSON verdict.".to_string(),
-            ),
-            open_questions: Vec::new(),
-            observations: vec![HumanTrierObservation {
-                category: "error".to_string(),
-                severity: "blocker".to_string(),
-                title: "Incomplete Human Trier output (missing final structured JSON verdict)"
-                    .to_string(),
-                what_i_did: "Parsed external Human Trier harness output".to_string(),
-                what_i_saw: excerpt,
-                expected: Some(
-                    "A complete QA walkthrough concluding with a fenced ```json verdict block."
-                        .to_string(),
-                ),
-                evidence: None,
-            }],
-            steps_taken: Vec::new(),
-            structured_verdict: false,
-            incomplete_output: true,
-        };
-    }
-
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.contains("blocked") || lower.contains("failed to load") {
-        return ParsedExternalTrierFeedback {
-            verdict: "blocked".to_string(),
-            summary: truncate_chars(trimmed, 800),
-            recommended_focus: None,
-            open_questions: Vec::new(),
-            observations: Vec::new(),
-            steps_taken: Vec::new(),
-            structured_verdict: false,
-            incomplete_output: false,
-        };
-    }
-    if lower.contains("bug")
-        || lower.contains("error")
-        || lower.contains("broken")
-        || lower.contains("issue")
-        || lower.contains("clip")
-        || lower.contains("confusing")
-        || lower.contains("crash")
-        || lower.contains("exception")
-        || lower.contains("fail")
-    {
-        return ParsedExternalTrierFeedback {
-            verdict: "issues_found".to_string(),
-            summary: truncate_chars(trimmed, 800),
-            recommended_focus: None,
-            open_questions: Vec::new(),
-            observations: Vec::new(),
-            steps_taken: Vec::new(),
-            structured_verdict: false,
-            incomplete_output: false,
-        };
-    }
-
-    // Unstructured prose without a JSON verdict block and without explicit issue signals:
-    // refuse false-green `looks_good` and mark `blocked` (incomplete).
-    let excerpt = truncate_chars(trimmed, 500);
     ParsedExternalTrierFeedback {
-        verdict: "blocked".to_string(),
+        verdict: "blocked".into(),
         summary: format!(
-            "Unstructured Human Trier output (missing required JSON verdict block — refusing false-green looks_good): {excerpt}"
+            "Incomplete Human Trier session ({reason} — refusing false-green looks_good):\n{diagnostic}"
         ),
-        recommended_focus: Some(
-            "Verify why the Human Trier run did not emit the required fenced JSON verdict block."
-                .to_string(),
-        ),
+        recommended_focus: None,
         open_questions: Vec::new(),
         observations: vec![HumanTrierObservation {
-            category: "error".to_string(),
-            severity: "blocker".to_string(),
-            title: "Missing structured JSON verdict in Human Trier output".to_string(),
-            what_i_did: "Parsed external Human Trier harness output".to_string(),
-            what_i_saw: excerpt,
-            expected: Some(
-                "A fenced ```json block with explicit `verdict` and `summary` fields.".to_string(),
-            ),
+            category: "error".into(),
+            severity: "blocker".into(),
+            title: format!("Incomplete Human Trier output ({reason})"),
+            what_i_did: "Checked the external Human Trier response".into(),
+            what_i_saw: diagnostic.to_owned(),
+            expected: Some("A complete fenced JSON verdict and QA summary.".into()),
             evidence: None,
         }],
         steps_taken: Vec::new(),
@@ -4444,63 +4125,267 @@ pub fn parse_external_trier_feedback(raw: &str) -> ParsedExternalTrierFeedback {
     }
 }
 
-fn extract_trier_verdict_json(raw: &str) -> Option<Value> {
-    if raw.is_empty() {
-        return None;
+/// Only a complete, explicit verdict can pass. In particular "0 errors" in a
+/// prose scorecard is neither proof of success nor a structured issue report.
+pub fn parse_external_trier_feedback(raw: &str) -> ParsedExternalTrierFeedback {
+    let trimmed = raw.trim();
+    let val = match extract_trier_verdict_json(trimmed) {
+        Ok(val) => val,
+        Err(reason) => return incomplete_trier_feedback(&reason, raw),
+    };
+    let Some(verdict) = val["verdict"].as_str() else {
+        return incomplete_trier_feedback("JSON schema error: missing or non-string verdict", raw);
+    };
+    let verdict = verdict.trim().to_ascii_lowercase();
+    if !matches!(
+        verdict.as_str(),
+        "looks_good" | "issues_found" | "blocked" | "needs_clarification"
+    ) {
+        return incomplete_trier_feedback(
+            &format!("JSON schema error: unknown verdict {verdict:?}"),
+            raw,
+        );
     }
-    // 1. Direct JSON object payload.
-    if raw.starts_with('{')
-        && raw.ends_with('}')
-        && let Ok(val) = serde_json::from_str::<Value>(raw)
-        && is_trier_verdict_object(&val)
+    for key in ["summary", "observations", "steps_taken", "open_questions"] {
+        let field = &val[key];
+        let (valid, expected) = if key == "summary" {
+            (field.is_string(), "a string")
+        } else {
+            (field.is_array(), "an array")
+        };
+        if !field.is_null() && !valid {
+            return incomplete_trier_feedback(
+                &format!("JSON schema error: {key} must be {expected}"),
+                raw,
+            );
+        }
+    }
+    let explicit_summary = val["summary"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let recommended_focus = val["recommended_focus"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let open_questions = val["open_questions"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::trim))
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let observations: Vec<HumanTrierObservation> = val["observations"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| {
+                    let title = v["title"].as_str()?.trim();
+                    if title.is_empty() {
+                        return None;
+                    }
+                    Some(HumanTrierObservation {
+                        category: v["category"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("ux_friction")
+                            .to_string(),
+                        severity: v["severity"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("medium")
+                            .to_string(),
+                        title: title.to_string(),
+                        what_i_did: v["what_i_did"].as_str().unwrap_or("").trim().to_string(),
+                        what_i_saw: v["what_i_saw"].as_str().unwrap_or("").trim().to_string(),
+                        expected: v["expected"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string),
+                        evidence: v["evidence"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let steps_taken: Vec<HumanTrierStepRecord> = val["steps_taken"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .enumerate()
+                .filter_map(|(i, v)| {
+                    let action = v["action_summary"].as_str()?.trim();
+                    if action.is_empty() {
+                        return None;
+                    }
+                    Some(HumanTrierStepRecord {
+                        step: v["step"].as_u64().map(|n| n as usize).unwrap_or(i + 1),
+                        tool_name: v["tool_name"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("browser")
+                            .to_string(),
+                        action_summary: action.to_string(),
+                        outcome_summary: v["outcome_summary"]
+                            .as_str()
+                            .unwrap_or("")
+                            .trim()
+                            .to_string(),
+                        success: v["success"].as_bool().unwrap_or(true),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if verdict == "looks_good"
+        && explicit_summary.is_none()
+        && observations.is_empty()
+        && steps_taken.is_empty()
     {
-        return Some(val);
+        return incomplete_trier_feedback(
+            "JSON schema error: looks_good requires a summary or evidence",
+            raw,
+        );
+    }
+    ParsedExternalTrierFeedback {
+        verdict,
+        summary: explicit_summary.unwrap_or_else(|| trimmed.to_owned()),
+        recommended_focus,
+        open_questions,
+        observations,
+        steps_taken,
+        structured_verdict: true,
+        incomplete_output: false,
+    }
+}
+
+// Normalize only the report keys. Reject duplicates before a later value can
+// overwrite a conflicting verdict (including identical spellings).
+struct ReportFields;
+
+impl<'de> serde::de::Visitor<'de> for ReportFields {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a Human Trier JSON object")
     }
 
-    // 2. Scan fenced code blocks (```json, ```JSON, or unlabeled ```) preferring the LAST valid
-    //    Trier verdict object so earlier code/log snippets never shadow the final verdict.
-    let mut best_fenced: Option<Value> = None;
-    let mut rest = raw;
-    while let Some(start) = rest.find("```") {
-        let after_ticks = &rest[start + 3..];
-        let Some(nl) = after_ticks.find('\n') else {
-            break;
-        };
-        let lang = after_ticks[..nl].trim();
-        let body_slice = &after_ticks[nl + 1..];
-        let Some(end) = body_slice.find("```") else {
-            break;
-        };
-        if lang.is_empty() || lang.eq_ignore_ascii_case("json") {
-            let candidate = body_slice[..end].trim();
-            if candidate.starts_with('{')
-                && candidate.ends_with('}')
-                && let Ok(val) = serde_json::from_str::<Value>(candidate)
-                && is_trier_verdict_object(&val)
-            {
-                best_fenced = Some(val);
+    fn visit_map<A: serde::de::MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> std::result::Result<Value, A::Error> {
+        let mut fields = serde_json::Map::new();
+        while let Some((key, value)) = map.next_entry::<String, Value>()? {
+            let key = key.trim().to_ascii_lowercase();
+            if fields.insert(key.clone(), value).is_some() {
+                return Err(serde::de::Error::custom(format!("duplicate field {key:?}")));
             }
         }
-        rest = &body_slice[end + 3..];
+        Ok(Value::Object(fields))
     }
-    if best_fenced.is_some() {
-        return best_fenced;
+}
+
+fn parse_report_object(body: &str) -> std::result::Result<Value, String> {
+    use serde::Deserializer;
+    let mut de = serde_json::Deserializer::from_str(body);
+    de.deserialize_map(ReportFields)
+        .and_then(|value| de.end().map(|_| value))
+        .map_err(|err| format!("JSON parse error: {err}"))
+}
+
+fn extract_trier_verdict_json(raw: &str) -> std::result::Result<Value, String> {
+    if raw.is_empty() || (raw.starts_with('(') && raw.contains("completed with no assistant text"))
+    {
+        return Err("empty harness output".into());
+    }
+    // Pair fences by line so inline backticks (even in a JSON string) do
+    // not consume the next opening fence. Never parse inside an unclosed fence.
+    let mut blocks = Vec::new();
+    let mut open: Option<(usize, bool)> = None;
+    let mut offset = 0;
+    let mut tail_start = 0;
+    for line in raw.split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
+        let Some(info) = line.trim().strip_prefix("```") else {
+            continue;
+        };
+        if let Some((body_start, eligible)) = open {
+            if info.is_empty() {
+                if eligible {
+                    blocks.push(raw[body_start..start].trim());
+                }
+                open = None;
+                tail_start = offset;
+            }
+        } else {
+            open = Some((
+                offset,
+                info.trim().is_empty() || info.trim().eq_ignore_ascii_case("json"),
+            ));
+        }
+    }
+    if let Some((start, true)) = open
+        && let Err(err) = parse_report_object(raw[start..].trim())
+    {
+        return Err(format!("truncated output: unclosed code fence, {err}"));
+    }
+    if open.is_some() {
+        return Err("truncated output: unclosed code fence".into());
     }
 
-    // 3. Reverse-scan `{` starts using streaming serde_json deserialization so a trailing raw JSON
-    //    verdict object still parses cleanly even when earlier prose contains `{braces}`.
-    for (idx, _) in raw.rmatch_indices('{') {
-        let mut de = serde_json::Deserializer::from_str(&raw[idx..]).into_iter::<Value>();
-        if let Some(Ok(val)) = de.next()
-            && is_trier_verdict_object(&val)
-        {
-            let trailing = raw[idx + de.byte_offset()..].trim();
-            if trailing.is_empty() || trailing.starts_with("```") {
-                return Some(val);
+    // A bare report must consume the entire suffix. Walk from the outside
+    // in source order so a nested object in a truncated envelope cannot pass.
+    let mut tail = &raw[tail_start..];
+    while let Some(start) = tail.find('{') {
+        if tail[..start].trim_end().ends_with('[') {
+            return Err("JSON schema error: expected a report object, not an array".into());
+        }
+        let candidate = &tail[start..];
+        let mut stream = serde_json::Deserializer::from_str(candidate).into_iter::<Value>();
+        match stream.next() {
+            Some(Ok(_)) => {
+                tail = &candidate[stream.byte_offset()..];
+                if tail.trim().is_empty() {
+                    return parse_report_object(candidate);
+                }
             }
+            _ if candidate[1..].trim_start().starts_with('"') => {
+                return parse_report_object(candidate);
+            }
+            _ => tail = &candidate[1..],
         }
     }
-    None
+    let mut reason = "missing final structured JSON verdict".to_owned();
+    for body in blocks.into_iter().rev() {
+        if !body.starts_with('{') && !body.to_ascii_lowercase().contains("\"verdict\"") {
+            continue;
+        }
+        match parse_report_object(body) {
+            Ok(val) if val.get("verdict").is_some() || val.get("summary").is_some() => {
+                return Ok(val);
+            }
+            // An invalid final report must not resurrect an earlier example pass.
+            Err(err) if body.to_ascii_lowercase().contains("verdict") => return Err(err),
+            Err(err) => reason = err,
+            _ => {}
+        }
+    }
+    Err(reason)
 }
 
 struct LoopbackPreviewGuard {
@@ -4803,11 +4688,11 @@ mod tests {
         assert_eq!(parsed.open_questions.len(), 1);
         assert_eq!(parsed.steps_taken.len(), 1);
 
-        // 5. Even a tiny/dumb model returning plain prose still yields a valid structured packet!
+        // 5. Prose alone cannot establish a verdict.
         let prose = parse_external_trier_feedback(
             "I clicked the globe zoom button and got a confusing error popup when searching empty text.",
         );
-        assert_eq!(prose.verdict, "issues_found");
+        assert_eq!(prose.verdict, "blocked");
         assert!(prose.summary.contains("confusing error"));
     }
 
@@ -5700,6 +5585,99 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn trier_prefers_final_report_after_long_markdown_and_earlier_examples() {
+        let scorecard = format!(
+            "### Summary Scorecard (7dd052e1cc54)\n```rust\nfn example() {{}}\n```\n\
+             ```json\n{{\"verdict\":\"looks_good\",\"summary\":\"example\"}}\n```\n{}",
+            "PASS — 0 console/page errors across all flows\n".repeat(500)
+        );
+        let report =
+            r#"{" VERDICT ":" Issues_Found ","Summary":"actual result","observations":null}"#;
+        for suffix in [
+            format!("  ``` JsOn  \r\n{report}\r\n  ```"),
+            format!("```\n{report}\n```\n```json\n{{\"id\":42}}\n```"),
+            format!("Final report: {report}"),
+        ] {
+            let parsed = parse_external_trier_feedback(&format!("{scorecard}{suffix}"));
+            assert!(parsed.structured_verdict && !parsed.incomplete_output);
+            assert_eq!(parsed.verdict, "issues_found");
+            assert_eq!(parsed.summary, "actual result");
+        }
+    }
+
+    #[test]
+    fn trier_preserves_full_blocked_diagnostics_through_packet_rendering() {
+        let broken = r#"{"verdict":"looks_good","summary":}"#;
+        let exact = serde_json::from_str::<Value>(broken)
+            .unwrap_err()
+            .to_string();
+        for (suffix, cause) in [
+            (format!("```json\n{broken}\n```"), exact.as_str()),
+            (
+                "test tab closed cleanly — end".into(),
+                "missing final structured JSON verdict",
+            ),
+            (
+                "```json\n{\"verdict\":\"looks_good\"".into(),
+                "unclosed code fence",
+            ),
+            (r#"{"verdict":false}"#.into(), "non-string verdict"),
+            (
+                r#"{"verdict":"looks_good","summary":42}"#.into(),
+                "summary must be",
+            ),
+        ] {
+            let raw = format!(
+                "### Summary Scorecard\n{}{suffix}",
+                "PASS — 0 errors\n".repeat(700)
+            );
+            let parsed = parse_external_trier_feedback(&raw);
+            assert_eq!(parsed.verdict, "blocked");
+            assert!(!parsed.structured_verdict && parsed.incomplete_output);
+            assert!(
+                parsed.summary.contains(cause),
+                "{}",
+                parsed.observations[0].title
+            );
+            assert!(parsed.summary.ends_with(&raw));
+            assert_eq!(parsed.observations[0].what_i_saw, raw);
+            let packet = render_feedback_packet_markdown(
+                "trier-pkt-21bc7633f6",
+                &parsed.verdict,
+                &parsed.summary,
+                &parsed.observations,
+                &[],
+                &[],
+                None,
+                None,
+            );
+            assert_eq!(packet.matches(&raw).count(), 2);
+        }
+        assert!(
+            parse_external_trier_feedback("")
+                .summary
+                .contains("empty harness output")
+        );
+    }
+
+    #[test]
+    fn trier_does_not_promote_nested_conflicting_or_partial_verdicts() {
+        let pass = r#"{"verdict":"looks_good","summary":"example"}"#;
+        for raw in [
+            format!("{{\"wrapper\":{pass}"),
+            format!("[{pass}"),
+            format!("\n```json\n{pass}\n```\n```json\n{{\"verdict\":\n```"),
+            format!("```json\n{pass}"),
+            format!("{pass} trailing text"),
+            r#"{"verdict":"blocked","verdict":"looks_good","summary":"example"}"#.into(),
+        ] {
+            let parsed = parse_external_trier_feedback(&raw);
+            assert_eq!(parsed.verdict, "blocked", "{raw}");
+            assert!(parsed.incomplete_output);
+        }
     }
 
     #[test]
@@ -6761,6 +6739,13 @@ elif "SCENARIO=max_turns" in prompt:
                 if spec.prompt.contains("MODE=ERR") {
                     return Err(WorkerError::Process("simulated adapter error".into()));
                 }
+                if spec.prompt.contains("MODE=TIMEOUT") {
+                    return Err(WorkerError::Process(format!(
+                        "ephemeral specialist timed out after 720s\n{}\n{}",
+                        "step result\n".repeat(800),
+                        json!({"verdict":"looks_good","summary":"partial"})
+                    )));
+                }
                 if spec.prompt.contains("MODE=INCOMPLETE") {
                     return Ok(EphemeralHarnessRunOutput {
                         final_text: "I will now inspect the page...".into(),
@@ -6886,6 +6871,15 @@ elif "SCENARIO=max_turns" in prompt:
         let last_spec = prompts.lock().unwrap().last().cloned().unwrap();
         assert!(!last_spec.prompt.contains("evaluate_in_page"));
         assert!(!last_spec.allow_shell);
+
+        let timeout = bridge
+            .dispatch_human_trier(make_bridge_req("MODE=TIMEOUT", wi_err.id.as_str()), &ev_tx)
+            .await
+            .unwrap();
+        assert_eq!(timeout.verdict, "blocked");
+        assert!(timeout.summary.contains("timed out after 720s"));
+        assert!(timeout.summary.contains("What I saw:"));
+        assert!(timeout.summary.contains("partial"));
 
         // 2. Incomplete output => emits ResponderFailed (NOT ResponderCompleted), and emitted completed_work_ids is empty!
         let wi_inc = runtime
@@ -7157,6 +7151,7 @@ elif "SCENARIO=max_turns" in prompt:
 
             let (cap_h, spec) = captured.lock().unwrap().last().cloned().unwrap();
             assert_eq!(cap_h, h);
+            assert!(spec.prompt.ends_with("Prose alone cannot complete QA.\n"));
             assert!(spec.allow_browseros, "{h} Human Trier must request BrowserOS MCP");
             assert!(!spec.allow_shell, "{h} Human Trier must keep allow_shell=false");
 

@@ -901,6 +901,22 @@ if "MODE=multichunk_pretool_utf8" in prompt:
     print(json.dumps({{"event":"step_update","step_update":{{"step_type":"agent_response","text_delta":" world"}}}}), flush=True)
     print(json.dumps({{"event":"step_update","step_update":{{"step_type":"agent_response","text_delta":"!"}}}}), flush=True)
     print(json.dumps({{"event":"result","result":{{"status":"SUCCESS","usage":{{"input_tokens":40,"output_tokens":12,"cache_read_tokens":10}}}}}}), flush=True)
+elif "MODE=scorecard" in prompt:
+    head = '### Summary Scorecard\n' + "PASS — verified\n" * 5000
+    for step in [dict(step_type="agent_response", text_delta="Starting"),
+                 dict(step_type="tool"), dict(step_type="agent_response", text_delta=head),
+                 dict(step_type="usage"), dict(step_type="agent_response", text_delta="FINAL VERDICT")]:
+        print(json.dumps(dict(event="step_update", step_update=step)))
+    response = "Starting" if "stale" in prompt else head
+    print(json.dumps(dict(event="result", result=dict(status="SUCCESS", response=response))), end="")
+elif "MODE=snapshot" in prompt:
+    print(json.dumps(dict(event="step_update", step_update=dict(step_type="agent_response", text_delta="final"))))
+    print(json.dumps(dict(event="assistant", message=dict(content="final answer"))))
+    print(json.dumps(dict(event="result", result=dict(status="SUCCESS", response="final"))))
+elif "MODE=exit_failure" in prompt:
+    print(json.dumps(dict(event="result", result=dict(status="SUCCESS", response="apparent pass"))))
+    sys.stderr.write("start\n" + "x" * 50000 + "stderr tail")
+    sys.exit(7)
 elif "MODE=large_leading_dash" in prompt:
     print(json.dumps({{"event":"result","result":{{"status":"SUCCESS","response":f"len={{len(prompt)}}"}}}}), flush=True)
 elif "MODE=setsid_grandchild" in prompt:
@@ -1018,6 +1034,40 @@ elif "MODE=result_error_quota" in prompt:
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
     assert_eq!(cap_lines[1]["has_dev_server_hint"], serde_json::json!(true));
+
+    let run = |mode: &str| anvil_workers::EphemeralHarnessRunSpec {
+        model: "gemini-4-neon-high".into(),
+        prompt: mode.to_owned(),
+        allow_browseros: true,
+        allow_shell: false,
+        allow_web_research: false,
+        timeout_secs: 30,
+    };
+    for mode in ["MODE=scorecard prefix", "MODE=scorecard stale"] {
+        let output = adapter
+            .run_ephemeral_specialist(&binding, &run(mode))
+            .await
+            .unwrap();
+        assert_eq!(
+            output.final_text,
+            format!(
+                "### Summary Scorecard\n{}FINAL VERDICT",
+                "PASS — verified\n".repeat(5000)
+            )
+        );
+    }
+    let snapshot = adapter
+        .run_ephemeral_specialist(&binding, &run("MODE=snapshot"))
+        .await
+        .unwrap();
+    assert_eq!(snapshot.final_text, "final answer");
+    let error = adapter
+        .run_ephemeral_specialist(&binding, &run("MODE=exit_failure"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("exit status: 7") && error.contains("stderr tail"));
+    assert!(error.contains("apparent pass"));
 
     // 3. H2: >128 KiB stdin + stalled child times out promptly at 2s (no pre-timeout stdin deadlock).
     let stall_start = std::time::Instant::now();

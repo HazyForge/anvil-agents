@@ -6795,7 +6795,11 @@ impl AnvilRuntime {
             source_id: packet.source_id.clone(),
             source_label: packet.source_label.clone(),
             trigger_reason: packet.trigger_reason.clone(),
-            summary: packet.summary.chars().take(240).collect(),
+            summary: if packet.source_kind == anvil_projects::ProjectSignalSourceKind::HumanTrier {
+                packet.summary.clone()
+            } else {
+                packet.summary.chars().take(240).collect()
+            },
             completed_work_ids: packet.completed_work_ids.clone(),
             proposed_work_titles: packet
                 .proposed_work_items

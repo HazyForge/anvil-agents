@@ -489,20 +489,20 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
             );
             return Err(WorkerError::Process(format!(
                 "claude ephemeral specialist failed ({subtype}): {}",
-                truncate_line(&err_detail, 320)
+                err_detail
             )));
         }
         if summary.timed_out && !outcome.saw_result {
-            let last_hint = outcome
-                .last_any_assistant_text
-                .as_deref()
-                .map(|t| format!(" (last assistant text before timeout: {})", truncate_line(t, 160)))
-                .unwrap_or_default();
+            let last_hint = summary.failure_detail(
+                outcome.last_any_assistant_text.as_deref(),
+                "a final response",
+            );
             return Err(WorkerError::Process(format!(
-                "claude ephemeral specialist timed out after {timeout_secs}s before emitting a final result{last_hint}"
+                "claude ephemeral specialist timed out after {timeout_secs}s before emitting a final result\n{last_hint}"
             )));
         }
         if outcome.saw_result {
+            summary.check_result_exit("claude", outcome.final_answer())?;
             if let Some(answer) = outcome.final_answer() {
                 return Ok(crate::types::EphemeralHarnessRunOutput {
                     final_text: answer.to_string(),
@@ -515,10 +515,10 @@ impl WorkerHarnessAdapter for ClaudeLocalAdapter {
             let last_hint = outcome
                 .last_any_assistant_text
                 .as_deref()
-                .map(|t| format!(" (last pre-tool narration: {})", truncate_line(t, 160)))
+                .map(|t| format!(" (last pre-tool narration: {})", t))
                 .unwrap_or_default();
             let stderr_hint = if !summary.stderr.trim().is_empty() {
-                format!(" (stderr: {})", truncate_line(&summary.stderr, 200))
+                format!(" (stderr: {})", summary.stderr)
             } else {
                 String::new()
             };

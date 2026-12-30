@@ -677,17 +677,14 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
             );
             return Err(WorkerError::Process(format!(
                 "codex ephemeral specialist failed: {}",
-                truncate_line(&err_msg, 240)
+                err_msg
             )));
         }
         if summary.timed_out && !acc.saw_turn_completed {
-            let last_hint = acc
-                .last_any_agent_message
-                .as_deref()
-                .map(|t| format!(" (last assistant text before timeout: {})", truncate_line(t, 160)))
-                .unwrap_or_default();
+            let last_hint =
+                summary.failure_detail(acc.last_any_agent_message.as_deref(), "a final response");
             return Err(WorkerError::Process(format!(
-                "codex ephemeral specialist timed out after {timeout_secs}s before turn.completed{last_hint}"
+                "codex ephemeral specialist timed out after {timeout_secs}s before turn.completed\n{last_hint}"
             )));
         }
         if !acc.saw_turn_completed {
@@ -715,6 +712,7 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
                 "codex ephemeral specialist incomplete: {detail}"
             )));
         }
+        summary.check_result_exit("codex", acc.last_any_agent_message.as_deref())?;
         if let Some(answer) = acc.last_final_agent_message {
             return Ok(crate::types::EphemeralHarnessRunOutput {
                 final_text: answer,
@@ -727,10 +725,10 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
         let pre_tool_hint = acc
             .last_any_agent_message
             .as_deref()
-            .map(|t| format!(" (last pre-tool narration: {})", truncate_line(t, 160)))
+            .map(|t| format!(" (last pre-tool narration: {})", t))
             .unwrap_or_default();
         let stderr_hint = if !summary.stderr.trim().is_empty() {
-            format!(" (stderr: {})", truncate_line(&summary.stderr, 240))
+            format!(" (stderr: {})", summary.stderr)
         } else {
             String::new()
         };

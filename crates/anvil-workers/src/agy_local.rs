@@ -594,6 +594,8 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
         let mut step_out_tok = 0u64;
         let mut step_cached_tok = 0u64;
         let mut result_answer: Option<String> = None;
+        let mut pre_tool_text = String::new();
+        let mut structured = false;
         let mut streamed_text_buf = String::new();
         let mut result_err: Option<String> = None;
         let mut saw_result_frame = false;
@@ -619,38 +621,62 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
                     Some("result") => {
                         saw_result_frame = true;
                         let res = val.get("result").unwrap_or(&val);
-                        if let Some(status_str) = res.get("status").and_then(|v| v.as_str())
-                            && !status_str.eq_ignore_ascii_case("SUCCESS")
+                        let status = res
+                            .get("status")
+                            .or_else(|| val.get("status"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("SUCCESS");
+                        let error = res
+                            .get("error")
+                            .or_else(|| val.get("error"))
+                            .filter(|e| !e.is_null() && **e != false && **e != "");
+                        if !status.eq_ignore_ascii_case("SUCCESS")
+                            || error.is_some()
+                            || res["is_error"] == true
+                            || val["is_error"] == true
                         {
-                            result_err = Some(
-                                res.get("error")
-                                    .or_else(|| res.get("message"))
-                                    .and_then(|v| v.as_str())
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .map(|s| format!("{status_str}: {s}"))
-                                    .unwrap_or_else(|| format!("status={status_str}")),
-                            );
+                            let detail = error
+                                .or_else(|| res.get("message"))
+                                .map(|v| {
+                                    v.as_str()
+                                        .map(str::to_owned)
+                                        .unwrap_or_else(|| v.to_string())
+                                })
+                                .unwrap_or_default();
+                            result_err = Some(format!("status={status} {detail}"));
                         }
-                        if let Some(text) = res
-                            .get("structured_output")
-                            .filter(|v| v.is_object())
-                            .and_then(|v| serde_json::to_string(v).ok())
-                            .or_else(|| {
-                                res.get("response")
-                                    .or_else(|| res.get("text"))
-                                    .or_else(|| val.get("response"))
-                                    .and_then(|v| v.as_str())
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .map(str::to_string)
-                            })
-                        {
-                            result_answer = Some(text);
+                        if let Some(obj) = res.get("structured_output").filter(|v| v.is_object()) {
+                            structured = true;
+                            result_answer = Some(obj.to_string());
+                        } else {
+                            result_answer = [
+                                res.get("response"),
+                                res.get("text"),
+                                val.get("response"),
+                                Some(res),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .find(|s| !s.is_empty())
+                            .map(str::to_owned);
                         }
                         // Return immediately once the canonical result frame arrives — NEVER wait
                         // for background child processes holding inherited stdout FDs!
                         true
+                    }
+                    Some("assistant") => {
+                        // Full assistant snapshots may repeat preceding deltas.
+                        let message = &val["message"];
+                        if let Some(snapshot) =
+                            message["content"].as_str().or_else(|| val["text"].as_str())
+                            && !snapshot.trim().is_empty()
+                            && !streamed_text_buf.starts_with(snapshot)
+                        {
+                            streamed_text_buf = snapshot.to_owned();
+                        }
+                        false
                     }
                     Some("step_update") => {
                         if let Some(su) = val.get("step_update") {
@@ -664,17 +690,22 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
                             match su.get("step_type").and_then(|v| v.as_str()) {
                                 Some("agent_response") => {
                                     if let Some(delta) =
-                                        su.get("text_delta").and_then(|v| v.as_str())
+                                        su.get("text_delta").and_then(Value::as_str)
                                     {
                                         streamed_text_buf.push_str(delta);
                                     }
+                                    if let Some(snapshot) = su.get("text").and_then(Value::as_str)
+                                        && snapshot.starts_with(&streamed_text_buf)
+                                    {
+                                        streamed_text_buf = snapshot.to_owned();
+                                    }
                                 }
-                                Some("thinking" | "reasoning" | "thought") | None => {}
-                                Some(_) => {
-                                    // Non-response tool/command step invalidates prior pre-tool
-                                    // narration so only post-tool final text survives.
-                                    streamed_text_buf.clear();
+                                Some("tool" | "tool_call" | "tool_result" | "command") => {
+                                    if !streamed_text_buf.is_empty() {
+                                        pre_tool_text = std::mem::take(&mut streamed_text_buf);
+                                    }
                                 }
+                                _ => {} // Usage and reasoning updates are not tool boundaries.
                             }
                         }
                         false
@@ -701,77 +732,70 @@ impl WorkerHarnessAdapter for AgyLocalAdapter {
             _ => agy_model,
         };
 
-        if let Some(err_msg) = result_err {
+        let streamed = streamed_text_buf.trim();
+        let answer = result_answer.as_deref().unwrap_or_default();
+        // Some result frames repeat a prefix or the pre-tool message. Keep a complete
+        // post-tool stream in those cases, but never stitch together unrelated turns.
+        let final_text =
+            if !structured && (streamed.starts_with(answer) || answer == pre_tool_text.trim()) {
+                streamed
+            } else {
+                answer
+            };
+        if saw_result_frame && result_err.is_none() {
+            summary.check_result_exit("agy", Some(final_text))?;
+        }
+        let failure = if summary.timed_out {
+            format!("timed out after {timeout_secs}s before emitting a final result")
+        } else if let Some(err) = result_err {
+            format!("error: {err}")
+        } else if !saw_result_frame {
+            "incomplete".to_owned()
+        } else if final_text.is_empty() {
+            "completed with empty final result".to_owned()
+        } else {
+            return Ok(crate::types::EphemeralHarnessRunOutput {
+                final_text: final_text.to_owned(),
+                resolved_model: Some(resolved_model),
+                input_tokens: in_tok,
+                output_tokens: out_tok,
+                cached_input_tokens: cached_tok,
+            });
+        };
+        let mut detail = format!("agy ephemeral specialist {failure}");
+        let last_text = if streamed.is_empty() {
+            pre_tool_text.trim()
+        } else {
+            streamed
+        };
+        if !saw_result_frame {
+            detail.push_str(": ");
+            detail.push_str(&summary.failure_detail(Some(last_text), "a final result event"));
+        } else {
+            if !summary.stderr.trim().is_empty() {
+                detail.push_str(&format!("\nstderr: {}", summary.stderr.trim()));
+            }
+            if !final_text.is_empty() {
+                detail.push_str(&format!("\nlast assistant text: {final_text}"));
+            } else if !last_text.is_empty() {
+                detail.push_str(&format!("\nlast pre-tool text: {last_text}"));
+            }
+        }
+        if !summary.timed_out {
+            let signal = if summary.stderr.trim().is_empty() {
+                detail.lines().next().unwrap_or_default()
+            } else {
+                summary.stderr.as_str()
+            };
             let _ = anvil_cli_runtime::record_builder_quota_signal(
                 "agy",
                 Some(&resolved_model),
-                &err_msg,
+                signal,
                 Some(1),
                 Some(1),
             );
-            return Err(WorkerError::Process(format!(
-                "agy ephemeral specialist error: {}",
-                truncate_line(&err_msg, 240)
-            )));
         }
-        let streamed_trimmed = streamed_text_buf.trim();
-        let streamed_hint = (!streamed_trimmed.is_empty()).then_some(streamed_trimmed);
-        if summary.timed_out && !saw_result_frame {
-            let last_hint = streamed_hint
-                .map(|t| format!(" (last streamed text before timeout: {})", truncate_line(t, 160)))
-                .unwrap_or_default();
-            return Err(WorkerError::Process(format!(
-                "agy ephemeral specialist timed out after {timeout_secs}s before emitting a final result{last_hint}"
-            )));
-        }
-        if !saw_result_frame {
-            let detail = summary.failure_detail(streamed_hint, "a final result event");
-            if !summary.stderr.trim().is_empty()
-                || summary.exit_status.is_some_and(|s| !s.success())
-            {
-                let signal_text = if !summary.stderr.trim().is_empty() {
-                    summary.stderr.as_str()
-                } else {
-                    detail.as_str()
-                };
-                let _ = anvil_cli_runtime::record_builder_quota_signal(
-                    "agy",
-                    Some(&resolved_model),
-                    signal_text,
-                    Some(1),
-                    Some(1),
-                );
-            }
-            return Err(WorkerError::Process(format!(
-                "agy ephemeral specialist incomplete: {detail}"
-            )));
-        }
-        if let Some(answer) = result_answer {
-            return Ok(crate::types::EphemeralHarnessRunOutput {
-                final_text: answer,
-                resolved_model: Some(resolved_model),
-                input_tokens: in_tok,
-                output_tokens: out_tok,
-                cached_input_tokens: cached_tok,
-            });
-        }
-        if let Some(streamed) = streamed_hint {
-            return Ok(crate::types::EphemeralHarnessRunOutput {
-                final_text: streamed.to_string(),
-                resolved_model: Some(resolved_model),
-                input_tokens: in_tok,
-                output_tokens: out_tok,
-                cached_input_tokens: cached_tok,
-            });
-        }
-        let stderr_hint = if !summary.stderr.trim().is_empty() {
-            format!(" (stderr: {})", truncate_line(&summary.stderr, 200))
-        } else {
-            String::new()
-        };
-        Err(WorkerError::Process(format!(
-            "agy ephemeral specialist completed with empty final result{stderr_hint}"
-        )))
+        Err(WorkerError::Process(detail))
     }
 
     async fn discover_external_sessions(
