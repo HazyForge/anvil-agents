@@ -18,6 +18,7 @@
 //! - `anthropic/<model>` -> [`AnthropicHttpModel`] (`ANTHROPIC_API_KEY`, ephemeral prompt caching)
 //! - `local/<model>` / `ollama/<model>` -> local Ollama OpenAI-compatible Chat Completions
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -25,7 +26,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anvil_cli_runtime::{
-    ProcessGroupKillGuard, configure_process_group, read_secret_or_env,
+    ProcessGroupKillGuard, configure_process_group, is_process_group_alive,
+    kill_and_confirm_process_group, read_secret_or_env,
 };
 pub use anvil_cli_runtime::{
     ExhaustionSeverity, ProviderExhaustionRecord, classify_provider_auth_error,
@@ -50,7 +52,7 @@ use harness::prelude::{
 use reqwest::{Client, StatusCode, redirect};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
@@ -1736,8 +1738,357 @@ fn extract_json_objects_from_text(raw: &str) -> Vec<Value> {
     out
 }
 
-fn extract_json_object_from_text(raw: &str) -> Option<Value> {
-    extract_json_objects_from_text(raw).into_iter().last()
+// ============================================================================
+// 2b. Shared Hardened CLI Subprocess Driver (C-2)
+//     Concurrently writes stdin + drains bounded head+tail stdout/stderr inside
+//     the timeout, preserves drop ordering (`pg_guard` before `child`), and
+//     classifies full bounded error output BEFORE display truncation.
+// ============================================================================
+
+const CLI_STDOUT_HEAD_TAIL_HALF: usize = 2 * 1024 * 1024;
+const CLI_STDERR_HEAD_TAIL_HALF: usize = 64 * 1024;
+
+struct CliAbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> CliAbortOnDrop<T> {
+    fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+        Self(handle)
+    }
+}
+
+impl<T> std::ops::Deref for CliAbortOnDrop<T> {
+    type Target = tokio::task::JoinHandle<T>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T> std::ops::DerefMut for CliAbortOnDrop<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl<T> Drop for CliAbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct CliHeadTailBuffer {
+    head_cap: usize,
+    tail_cap: usize,
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    omitted: bool,
+}
+
+impl CliHeadTailBuffer {
+    fn new(head_cap: usize, tail_cap: usize) -> Self {
+        Self {
+            head_cap,
+            tail_cap,
+            head: Vec::new(),
+            tail: VecDeque::new(),
+            omitted: false,
+        }
+    }
+
+    fn push_bytes(&mut self, chunk: &[u8]) {
+        let take = self
+            .head_cap
+            .saturating_sub(self.head.len())
+            .min(chunk.len());
+        self.head.extend_from_slice(&chunk[..take]);
+        let rest = &chunk[take..];
+        if rest.is_empty() {
+            return;
+        }
+        if self.tail_cap == 0 {
+            self.omitted = true;
+            return;
+        }
+        if rest.len() >= self.tail_cap {
+            if !self.tail.is_empty() || rest.len() > self.tail_cap {
+                self.omitted = true;
+            }
+            self.tail.clear();
+            self.tail.extend(&rest[rest.len() - self.tail_cap..]);
+        } else {
+            self.tail.extend(rest);
+            if self.tail.len() > self.tail_cap {
+                self.omitted = true;
+                let excess = self.tail.len() - self.tail_cap;
+                self.tail.drain(..excess);
+            }
+        }
+    }
+
+    fn render_lossy(&self, omission_marker: &str) -> String {
+        let mut combined = Vec::with_capacity(
+            self.head.len()
+                + self.tail.len()
+                + if self.omitted {
+                    omission_marker.len()
+                } else {
+                    0
+                },
+        );
+        combined.extend_from_slice(&self.head);
+        if self.omitted {
+            combined.extend_from_slice(omission_marker.as_bytes());
+        }
+        let (a, b) = self.tail.as_slices();
+        combined.extend_from_slice(a);
+        combined.extend_from_slice(b);
+        String::from_utf8_lossy(&combined).into_owned()
+    }
+}
+
+struct CliSubprocessOutput {
+    status: std::process::ExitStatus,
+    stdout: String,
+    stderr: String,
+}
+
+fn describe_exit_status(status: std::process::ExitStatus) -> String {
+    let rendered = status.to_string();
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal()
+            && !rendered.contains("signal")
+        {
+            return format!("signal {sig} ({rendered})");
+        }
+    }
+    rendered
+}
+
+fn truncate_head_tail_chars(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    let total = trimmed.chars().count();
+    if total <= max_chars {
+        return trimmed.to_string();
+    }
+    let sep = " ... ";
+    let budget = max_chars.saturating_sub(sep.len());
+    let head_len = budget / 2;
+    let tail_len = budget.saturating_sub(head_len);
+    let head: String = trimmed.chars().take(head_len).collect();
+    let tail: String = trimmed.chars().skip(total.saturating_sub(tail_len)).collect();
+    format!("{head}{sep}{tail}")
+}
+
+fn combine_cli_error_corpus(primary: Option<&str>, stderr: &str, stdout: &str) -> String {
+    let mut parts = Vec::new();
+    if let Some(p) = primary.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(p);
+    }
+    let se = stderr.trim();
+    if !se.is_empty() {
+        parts.push(se);
+    }
+    let so = stdout.trim();
+    if !so.is_empty() {
+        let mut tail_start = so.len().saturating_sub(4096);
+        while tail_start < so.len() && !so.is_char_boundary(tail_start) {
+            tail_start += 1;
+        }
+        parts.push(&so[tail_start..]);
+    }
+    parts.join("\n")
+}
+
+/// Classify quota/auth exhaustion against the FULL bounded primary error + stderr + stdout tail
+/// BEFORE truncating display text to 260 chars, so verbose warning headers never mask trailing
+/// 429 / monthly allowance / auth errors.
+fn format_and_record_cli_provider_error(
+    pool: &str,
+    context: &str,
+    primary_err: Option<&str>,
+    stderr: &str,
+    stdout: &str,
+) -> HarnessError {
+    let full_corpus = combine_cli_error_corpus(primary_err, stderr, stdout);
+    let display_source = primary_err
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let se = stderr.trim();
+            (!se.is_empty()).then_some(se)
+        })
+        .or_else(|| {
+            let so = stdout.trim();
+            (!so.is_empty()).then_some(so)
+        })
+        .unwrap_or("empty output");
+    let display_detail = truncate_head_tail_chars(display_source, 260);
+
+    if let Some(sev) = classify_quota_exhaustion_error(&full_corpus) {
+        let record_reason = if classify_quota_exhaustion_error(&display_detail) == Some(sev) {
+            display_detail.clone()
+        } else {
+            let total = full_corpus.chars().count();
+            if total <= 260 {
+                full_corpus
+            } else {
+                full_corpus.chars().skip(total.saturating_sub(260)).collect()
+            }
+        };
+        record_provider_quota_exhausted(pool, &record_reason, sev);
+        return normalize_provider_failover_error(sev, context, &display_detail);
+    }
+    HarnessError::Model(format!("{context}: {display_detail}"))
+}
+
+async fn run_cli_subprocess(
+    cmd: &mut Command,
+    stdin_payload: Vec<u8>,
+    timeout: Duration,
+    label: &str,
+) -> HarnessResult<CliSubprocessOutput> {
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_process_group(cmd);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| HarnessError::Model(format!("failed spawning {label}: {e}")))?;
+    let child_pid = child.id();
+    // Declared AFTER `child` so Rust's LIFO drop order ALWAYS runs `pg_guard` (reaping the
+    // process group and escaped `/proc` descendants while `root_pid` is alive) BEFORE `child`
+    // drops and triggers `kill_on_drop`. Never move `child` into `wait_with_output()`.
+    let mut pg_guard = ProcessGroupKillGuard::new(child_pid);
+
+    let stdout_buf = Arc::new(std::sync::Mutex::new(CliHeadTailBuffer::new(
+        CLI_STDOUT_HEAD_TAIL_HALF,
+        CLI_STDOUT_HEAD_TAIL_HALF,
+    )));
+    let stderr_buf = Arc::new(std::sync::Mutex::new(CliHeadTailBuffer::new(
+        CLI_STDERR_HEAD_TAIL_HALF,
+        CLI_STDERR_HEAD_TAIL_HALF,
+    )));
+
+    let mut stdout_task = child.stdout.take().map(|mut pipe| {
+        let buf = Arc::clone(&stdout_buf);
+        CliAbortOnDrop::new(tokio::spawn(async move {
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = pipe.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                buf.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push_bytes(&chunk[..n]);
+            }
+        }))
+    });
+
+    let mut stderr_task = child.stderr.take().map(|mut pipe| {
+        let buf = Arc::clone(&stderr_buf);
+        CliAbortOnDrop::new(tokio::spawn(async move {
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = pipe.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                buf.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push_bytes(&chunk[..n]);
+            }
+        }))
+    });
+
+    // Write stdin concurrently INSIDE the timeout lifecycle while stdout & stderr drain so >64 KiB
+    // prompts and early stderr bursts never deadlock.
+    let mut stdin_task = child.stdin.take().map(|mut stdin| {
+        CliAbortOnDrop::new(tokio::spawn(async move {
+            let _ = stdin.write_all(&stdin_payload).await;
+            let _ = stdin.shutdown().await;
+        }))
+    });
+
+    let status = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(e)) => {
+            pg_guard.capture_descendants();
+            if kill_and_confirm_process_group(&mut child, child_pid, Duration::from_secs(3))
+                .await
+                .is_ok()
+            {
+                pg_guard.disarm();
+            }
+            drop(stdin_task);
+            drop(stdout_task);
+            drop(stderr_task);
+            return Err(HarnessError::Model(format!("{label} wait failed: {e}")));
+        }
+        Err(_) => {
+            pg_guard.capture_descendants();
+            if kill_and_confirm_process_group(&mut child, child_pid, Duration::from_secs(3))
+                .await
+                .is_ok()
+            {
+                pg_guard.disarm();
+            }
+            drop(stdin_task);
+            drop(stdout_task);
+            drop(stderr_task);
+            return Err(HarnessError::Model(format!(
+                "{label} timed out after {timeout:?}"
+            )));
+        }
+    };
+
+    // Child exited; drain any remaining pipe bytes briefly while keeping `CliAbortOnDrop` armed.
+    let _ = tokio::time::timeout(Duration::from_millis(500), async {
+        let _ = tokio::join!(
+            async {
+                if let Some(ref mut task) = stdout_task {
+                    let _ = (&mut **task).await;
+                }
+            },
+            async {
+                if let Some(ref mut task) = stderr_task {
+                    let _ = (&mut **task).await;
+                }
+            },
+        );
+    })
+    .await;
+    if let Some(ref mut task) = stdin_task {
+        let _ = tokio::time::timeout(Duration::from_millis(100), &mut **task).await;
+    }
+
+    // Reap any lingering process-group children before disarming `pg_guard`.
+    if let Some(pid) = child_pid
+        && is_process_group_alive(pid)
+    {
+        let _ = kill_and_confirm_process_group(&mut child, child_pid, Duration::from_secs(2)).await;
+    }
+    pg_guard.disarm();
+
+    drop(stdin_task);
+    drop(stdout_task);
+    drop(stderr_task);
+
+    let stdout = stdout_buf
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .render_lossy("\n[stdout truncated]\n");
+    let stderr = stderr_buf
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .render_lossy("\n[stderr truncated]\n");
+
+    Ok(CliSubprocessOutput {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 // ============================================================================
@@ -1845,44 +2196,45 @@ impl PiCliModel {
         }
         // Always pipe the user prompt over stdin (`-p` with no positional message arg) so
         // large multi-turn control-plane prompts never hit Linux MAX_ARG_STRLEN.
-        cmd.arg("-p")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        configure_process_group(&mut cmd);
+        cmd.arg("-p");
+        let output = run_cli_subprocess(
+            &mut cmd,
+            user_prompt.as_bytes().to_vec(),
+            self.timeout,
+            "pi CLI",
+        )
+        .await?;
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| HarnessError::Model(format!("failed spawning pi CLI: {e}")))?;
-        let mut pg_guard = ProcessGroupKillGuard::new(child.id());
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(user_prompt.as_bytes()).await;
-            let _ = stdin.shutdown().await;
-        }
-        let output = tokio::time::timeout(self.timeout, child.wait_with_output())
-            .await
-            .map_err(|_| HarnessError::Model(format!("pi CLI timed out after {:?}", self.timeout)))?
-            .map_err(|e| HarnessError::Model(format!("pi CLI wait failed: {e}")))?;
-        pg_guard.disarm();
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let (text, usage, cached, err_msg) = parse_pi_json_events(&stdout);
-        if !output.status.success() && text.trim().is_empty() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let detail = err_msg.unwrap_or_else(|| stderr.trim().chars().take(260).collect());
-            return Err(format_and_record_provider_error(
+        let (text, usage, cached, err_msg) = parse_pi_json_events(&output.stdout);
+        if !output.status.success() {
+            return Err(format_and_record_cli_provider_error(
                 self.pool,
-                &format!("pi CLI ({}) exited with {}", self.pi_model_arg, output.status),
-                &detail,
+                &format!(
+                    "pi CLI ({}) exited with {}",
+                    self.pi_model_arg,
+                    describe_exit_status(output.status)
+                ),
+                err_msg.as_deref(),
+                &output.stderr,
+                &output.stdout,
             ));
         }
-        if let Some(err) = err_msg
-            && text.trim().is_empty()
-        {
-            return Err(format_and_record_provider_error(
+        if let Some(err) = err_msg.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return Err(format_and_record_cli_provider_error(
                 self.pool,
                 &format!("pi CLI ({}) error", self.pi_model_arg),
-                &err,
+                Some(err),
+                &output.stderr,
+                &output.stdout,
+            ));
+        }
+        if text.trim().is_empty() {
+            return Err(format_and_record_cli_provider_error(
+                self.pool,
+                &format!("pi CLI ({}) returned empty output", self.pi_model_arg),
+                None,
+                &output.stderr,
+                &output.stdout,
             ));
         }
         clear_provider_quota_exhausted(self.pool);
@@ -2039,6 +2391,8 @@ pub fn parse_pi_json_events(stdout: &str) -> (String, Option<Usage>, u64, Option
             let error = msg
                 .get("errorMessage")
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(str::to_string);
             match parsed_usage {
                 Some((us, c)) => (text, Some(us), c, error),
@@ -2200,33 +2554,16 @@ impl AgyCliModel {
         }
         // Always pass the prompt via NDJSON stdin (`--input-format stream-json`) so arbitrarily
         // large multi-turn control-plane prompts never hit Linux MAX_ARG_STRLEN or `--print` errors.
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        configure_process_group(&mut cmd);
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| HarnessError::Model(format!("failed spawning agy CLI: {e}")))?;
-        let mut pg_guard = ProcessGroupKillGuard::new(child.id());
-        if let Some(mut stdin) = child.stdin.take() {
-            let mut turn_line = serde_json::to_string(&json!({
-                "event": "user",
-                "message": { "content": prompt }
-            }))
-            .map_err(|e| HarnessError::Model(format!("failed encoding agy stream-json turn: {e}")))?;
-            turn_line.push('\n');
-            let _ = stdin.write_all(turn_line.as_bytes()).await;
-            let _ = stdin.shutdown().await;
-        }
-        let output = tokio::time::timeout(self.timeout, child.wait_with_output())
-            .await
-            .map_err(|_| {
-                HarnessError::Model(format!("agy CLI timed out after {:?}", self.timeout))
-            })?
-            .map_err(|e| HarnessError::Model(format!("agy CLI wait failed: {e}")))?;
-        pg_guard.disarm();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let returned_conv_id = extract_agy_conversation_id_from_stdout(&stdout)
+        let mut turn_line = serde_json::to_string(&json!({
+            "event": "user",
+            "message": { "content": prompt }
+        }))
+        .map_err(|e| HarnessError::Model(format!("failed encoding agy stream-json turn: {e}")))?;
+        turn_line.push('\n');
+
+        let output =
+            run_cli_subprocess(&mut cmd, turn_line.into_bytes(), self.timeout, "agy CLI").await?;
+        let returned_conv_id = extract_agy_conversation_id_from_stdout(&output.stdout)
             .or_else(|| conversation_id.map(str::to_string));
         let resp = parse_agy_cli_output(
             &output,
@@ -2361,7 +2698,8 @@ fn extract_agy_conversation_id_from_stdout(stdout: &str) -> Option<String> {
 }
 
 fn extract_agy_result_payload(stdout: &str) -> Option<Value> {
-    // 1. Prefer the final NDJSON `{"event":"result","result":{...}}` frame from `--output-format stream-json`.
+    // Require an explicit NDJSON `{"event":"result","result":{...}}` frame from
+    // `--output-format stream-json`; never fall back to `{"event":"init"}` or other frames.
     let mut stream_result: Option<Value> = None;
     for line in stdout.lines() {
         let trimmed = line.trim();
@@ -2370,64 +2708,82 @@ fn extract_agy_result_payload(stdout: &str) -> Option<Value> {
         }
         if let Ok(v) = serde_json::from_str::<Value>(trimmed)
             && v.get("event").and_then(Value::as_str) == Some("result")
-            && let Some(inner) = v.get("result")
-            && inner.is_object()
         {
-            stream_result = Some(inner.clone());
+            if let Some(inner) = v.get("result").filter(|r| r.is_object()) {
+                stream_result = Some(inner.clone());
+            } else if v.is_object() {
+                stream_result = Some(v);
+            }
         }
     }
-    if stream_result.is_some() {
-        return stream_result;
-    }
-    // 2. Fallback to single JSON object (`--output-format json`).
-    extract_json_object_from_text(stdout)
+    stream_result
 }
 
 fn parse_agy_cli_output(
-    output: &std::process::Output,
+    output: &CliSubprocessOutput,
     pool: &str,
     agy_model: &str,
     display_name: &str,
     tools: &[ToolSpec],
     expect_json_schema: bool,
 ) -> HarnessResult<ModelResponse> {
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let parsed = match extract_agy_result_payload(&stdout) {
-        Some(v) => v,
-        None => {
-            let detail = if !stderr.trim().is_empty() {
-                stderr.trim().chars().take(240).collect::<String>()
-            } else {
-                stdout.trim().chars().take(240).collect::<String>()
-            };
-            return Err(format_and_record_provider_error(
-                pool,
-                &format!(
-                    "agy CLI ({agy_model}) returned non-JSON output (status {})",
-                    output.status
-                ),
-                &detail,
-            ));
-        }
-    };
-    if parsed
-        .get("status")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.eq_ignore_ascii_case("SUCCESS"))
-    {
-        let err = parsed
-            .get("error")
-            .or_else(|| parsed.get("message"))
+    let parsed = extract_agy_result_payload(&output.stdout);
+    let frame_err: Option<String> = parsed.as_ref().and_then(|p| {
+        let bad_status = p
+            .get("status")
             .and_then(Value::as_str)
-            .unwrap_or("agy CLI failed");
-        return Err(format_and_record_provider_error(
+            .is_some_and(|s| !s.eq_ignore_ascii_case("SUCCESS"));
+        let is_error = p.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+        let err_text = p
+            .get("error")
+            .or_else(|| p.get("message"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if bad_status || is_error {
+            Some(err_text.unwrap_or_else(|| "agy CLI failed".to_string()))
+        } else {
+            err_text
+        }
+    });
+
+    if !output.status.success() {
+        return Err(format_and_record_cli_provider_error(
             pool,
-            &format!("agy CLI ({agy_model})"),
-            err,
+            &format!(
+                "agy CLI ({agy_model}) exited with {}",
+                describe_exit_status(output.status)
+            ),
+            frame_err.as_deref(),
+            &output.stderr,
+            &output.stdout,
         ));
     }
-    clear_provider_quota_exhausted(pool);
+
+    let Some(parsed) = parsed else {
+        return Err(format_and_record_cli_provider_error(
+            pool,
+            &format!(
+                "agy CLI ({agy_model}) returned no result frame (status {})",
+                describe_exit_status(output.status)
+            ),
+            None,
+            &output.stderr,
+            &output.stdout,
+        ));
+    };
+
+    if let Some(err) = frame_err {
+        return Err(format_and_record_cli_provider_error(
+            pool,
+            &format!("agy CLI ({agy_model})"),
+            Some(&err),
+            &output.stderr,
+            &output.stdout,
+        ));
+    }
+
     let response_text = parsed
         .get("structured_output")
         .filter(|v| v.is_object())
@@ -2435,10 +2791,21 @@ fn parse_agy_cli_output(
         .or_else(|| {
             parsed
                 .get("response")
+                .or_else(|| parsed.get("text"))
                 .and_then(Value::as_str)
                 .map(str::to_string)
         })
         .unwrap_or_default();
+    if response_text.trim().is_empty() {
+        return Err(format_and_record_cli_provider_error(
+            pool,
+            &format!("agy CLI ({agy_model}) returned empty result"),
+            None,
+            &output.stderr,
+            &output.stdout,
+        ));
+    }
+    clear_provider_quota_exhausted(pool);
     let (usage, cached) = match parsed.get("usage") {
         Some(u) => {
             let raw_in = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
@@ -2595,56 +2962,76 @@ impl ClaudeCliModel {
                 sys_prompt
             });
         }
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        configure_process_group(&mut cmd);
+        let output = run_cli_subprocess(
+            &mut cmd,
+            user_prompt.as_bytes().to_vec(),
+            self.timeout,
+            "claude CLI",
+        )
+        .await?;
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| HarnessError::Model(format!("failed spawning claude CLI: {e}")))?;
-        let mut pg_guard = ProcessGroupKillGuard::new(child.id());
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(user_prompt.as_bytes()).await;
-            let _ = stdin.shutdown().await;
-        }
-        let output = tokio::time::timeout(self.timeout, child.wait_with_output())
-            .await
-            .map_err(|_| {
-                HarnessError::Model(format!("claude CLI timed out after {:?}", self.timeout))
-            })?
-            .map_err(|e| HarnessError::Model(format!("claude CLI wait failed: {e}")))?;
-        pg_guard.disarm();
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let parsed = match extract_json_object_from_text(&stdout) {
-            Some(v) => v,
-            None => {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                let detail = if !stderr.trim().is_empty() {
-                    stderr.trim().chars().take(240).collect::<String>()
-                } else {
-                    stdout.trim().chars().take(240).collect::<String>()
-                };
-                return Err(format_and_record_provider_error(
-                    "anthropic-claude",
-                    &format!("claude CLI ({}) non-JSON response", self.claude_model),
-                    &detail,
-                ));
+        let parsed = extract_json_objects_from_text(&output.stdout)
+            .into_iter()
+            .rev()
+            .find(|v| {
+                v.get("type").and_then(Value::as_str) == Some("result")
+                    || (v.get("type").and_then(Value::as_str) != Some("system")
+                        && (v.get("result").is_some()
+                            || v.get("is_error").is_some()
+                            || v.get("structured_output").is_some()))
+            });
+        let frame_err: Option<String> = parsed.as_ref().and_then(|p| {
+            if p.get("is_error").and_then(Value::as_bool).unwrap_or(false) {
+                Some(
+                    p.get("result")
+                        .or_else(|| p.get("error"))
+                        .or_else(|| p.get("message"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("claude CLI error")
+                        .to_string(),
+                )
+            } else {
+                None
             }
-        };
-        if parsed.get("is_error").and_then(Value::as_bool).unwrap_or(false) {
-            let err = parsed
-                .get("result")
-                .and_then(Value::as_str)
-                .unwrap_or("claude CLI error");
-            return Err(format_and_record_provider_error(
+        });
+
+        if !output.status.success() {
+            return Err(format_and_record_cli_provider_error(
                 "anthropic-claude",
-                &format!("claude CLI ({})", self.claude_model),
-                err,
+                &format!(
+                    "claude CLI ({}) exited with {}",
+                    self.claude_model,
+                    describe_exit_status(output.status)
+                ),
+                frame_err.as_deref(),
+                &output.stderr,
+                &output.stdout,
             ));
         }
-        clear_provider_quota_exhausted("anthropic-claude");
+        let Some(parsed) = parsed else {
+            return Err(format_and_record_cli_provider_error(
+                "anthropic-claude",
+                &format!(
+                    "claude CLI ({}) returned no result JSON (status {})",
+                    self.claude_model,
+                    describe_exit_status(output.status)
+                ),
+                None,
+                &output.stderr,
+                &output.stdout,
+            ));
+        };
+        if let Some(err) = frame_err {
+            return Err(format_and_record_cli_provider_error(
+                "anthropic-claude",
+                &format!("claude CLI ({})", self.claude_model),
+                Some(&err),
+                &output.stderr,
+                &output.stdout,
+            ));
+        }
         let returned_session_id = parsed
             .get("session_id")
             .and_then(Value::as_str)
@@ -2653,10 +3040,26 @@ impl ClaudeCliModel {
             .map(str::to_string)
             .or_else(|| resume_session_id.map(str::to_string));
         let result_text = parsed
-            .get("result")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
+            .get("structured_output")
+            .filter(|v| v.is_object())
+            .and_then(|v| serde_json::to_string(v).ok())
+            .or_else(|| {
+                parsed
+                    .get("result")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
+        if result_text.trim().is_empty() {
+            return Err(format_and_record_cli_provider_error(
+                "anthropic-claude",
+                &format!("claude CLI ({}) returned empty result", self.claude_model),
+                None,
+                &output.stderr,
+                &output.stdout,
+            ));
+        }
+        clear_provider_quota_exhausted("anthropic-claude");
         let (usage, cached) = match parsed.get("usage") {
             Some(u) => {
                 let raw_in = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
@@ -3916,7 +4319,13 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn agy_cli_reuses_conversation_id_across_turns_and_falls_back_on_resume_error() {
+        let _lock = WI92_EXHAUSTION_ENV_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
         let tmp = TempSessionDirGuard::create("anvil-test-agy-conv").unwrap();
+        let latch_file = tmp.path().join("exhaustion.json");
+        let _env = ExhaustionFileEnvGuard::set(&latch_file);
         let log_file = tmp.path().join("invocations.log");
         let fail_flag = tmp.path().join("fail-once");
         let script = format!(
@@ -4009,7 +4418,13 @@ fi
     #[cfg(unix)]
     #[tokio::test]
     async fn claude_and_pi_cli_reuse_session_ids_across_multi_turn_runs() {
+        let _lock = WI92_EXHAUSTION_ENV_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
         let tmp = TempSessionDirGuard::create("anvil-test-claude-pi-conv").unwrap();
+        let latch_file = tmp.path().join("exhaustion.json");
+        let _env = ExhaustionFileEnvGuard::set(&latch_file);
 
         // Mock Claude CLI
         let claude_log = tmp.path().join("claude.log");
@@ -4103,7 +4518,13 @@ fi
     #[cfg(unix)]
     #[tokio::test]
     async fn claude_and_agy_cli_models_split_effort_into_flag_instead_of_model_arg() {
+        let _lock = WI92_EXHAUSTION_ENV_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
         let tmp = TempSessionDirGuard::create("anvil-test-cli-effort").unwrap();
+        let latch_file = tmp.path().join("exhaustion.json");
+        let _env = ExhaustionFileEnvGuard::set(&latch_file);
 
         // 1. ClaudeCliModel: `claude-cli/claude-sonnet-5-5:high` -> `--model claude-sonnet-5-5 --effort high`
         let claude_log = tmp.path().join("claude-effort.log");
@@ -4198,5 +4619,403 @@ echo '{{"event":"result","result":{{"status":"SUCCESS","response":"ok_agy","usag
             .collect();
         assert_eq!(entries, vec!["auth.json".to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    static WI92_EXHAUSTION_ENV_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+        std::sync::OnceLock::new();
+
+    #[cfg(unix)]
+    struct ExhaustionFileEnvGuard {
+        prev: Option<std::ffi::OsString>,
+    }
+
+    #[cfg(unix)]
+    impl ExhaustionFileEnvGuard {
+        fn set(path: &Path) -> Self {
+            let prev = std::env::var_os("ANVIL_PROVIDER_EXHAUSTION_FILE");
+            // SAFETY: serialized via `WI92_EXHAUSTION_ENV_LOCK` within this test binary.
+            unsafe {
+                std::env::set_var("ANVIL_PROVIDER_EXHAUSTION_FILE", path);
+            }
+            Self { prev }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for ExhaustionFileEnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: serialized via `WI92_EXHAUSTION_ENV_LOCK` within this test binary.
+            unsafe {
+                match &self.prev {
+                    Some(v) => std::env::set_var("ANVIL_PROVIDER_EXHAUSTION_FILE", v),
+                    None => std::env::remove_var("ANVIL_PROVIDER_EXHAUSTION_FILE"),
+                }
+            }
+        }
+    }
+
+    #[cfg(all(unix, target_os = "linux"))]
+    fn linux_pid_non_zombie(pid: i32) -> bool {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let Some(rparen) = stat.rfind(')') else {
+            return false;
+        };
+        let state = stat[rparen + 1..].split_whitespace().next();
+        !matches!(state, Some("Z") | Some("X") | None)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wi92_cli_providers_handle_128k_prompt_and_96k_early_stderr_without_deadlock() {
+        let _lock = WI92_EXHAUSTION_ENV_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+        let tmp = TempSessionDirGuard::create("anvil-wi92-pipe-deadlock").unwrap();
+        let latch_file = tmp.path().join("exhaustion.json");
+        let _env = ExhaustionFileEnvGuard::set(&latch_file);
+
+        // Emit 96 KiB to stderr BEFORE reading stdin, then read all >=128 KiB of stdin and emit a
+        // valid result frame for each provider CLI format.
+        let make_script = |response_json: &str| {
+            format!(
+                "#!/usr/bin/env python3\n\
+                 import sys\n\
+                 sys.stderr.write('E' * (96 * 1024) + '\\n')\n\
+                 sys.stderr.flush()\n\
+                 data = sys.stdin.read()\n\
+                 assert len(data) >= 128 * 1024, f'short stdin: {{len(data)}}'\n\
+                 print({response_json:?}, flush=True)\n",
+                response_json = response_json,
+            )
+        };
+
+        let big_prompt = "P".repeat(128 * 1024);
+
+        // 1. PiCliModel
+        let pi_bin = write_mock_cli_script(
+            tmp.path(),
+            "mock-pi-big",
+            &make_script(
+                r#"{"type":"agent_end","messages":[{"role":"assistant","content":[{"type":"text","text":"pi_big_ok"}],"usage":{"input":10,"output":2}}]}"#,
+            ),
+        );
+        let pi = PiCliModel::with_binary_for_test(pi_bin, "pi/google-ai-ultra/gemini-4-neon");
+        let resp_pi = tokio::time::timeout(
+            Duration::from_secs(10),
+            harness::prelude::Harness::builder(pi)
+                .max_turns(1)
+                .build()
+                .unwrap()
+                .run(big_prompt.clone()),
+        )
+        .await
+        .expect("pi 128K stdin + 96K stderr must not deadlock")
+        .expect("pi big prompt must succeed");
+        assert_eq!(resp_pi.final_message.content, "pi_big_ok");
+
+        // 2. AgyCliModel
+        let agy_bin = write_mock_cli_script(
+            tmp.path(),
+            "mock-agy-big",
+            &make_script(
+                r#"{"event":"result","result":{"status":"SUCCESS","response":"agy_big_ok","usage":{"input_tokens":10,"output_tokens":2}}}"#,
+            ),
+        );
+        let agy = AgyCliModel::with_binary_for_test(agy_bin, "agy/gemini-4-neon-xhigh");
+        let resp_agy = tokio::time::timeout(
+            Duration::from_secs(10),
+            harness::prelude::Harness::builder(agy)
+                .max_turns(1)
+                .build()
+                .unwrap()
+                .run(big_prompt.clone()),
+        )
+        .await
+        .expect("agy 128K stdin + 96K stderr must not deadlock")
+        .expect("agy big prompt must succeed");
+        assert_eq!(resp_agy.final_message.content, "agy_big_ok");
+
+        // 3. ClaudeCliModel
+        let claude_bin = write_mock_cli_script(
+            tmp.path(),
+            "mock-claude-big",
+            &make_script(
+                r#"{"type":"result","session_id":"s1","is_error":false,"result":"claude_big_ok","usage":{"input_tokens":10,"output_tokens":2}}"#,
+            ),
+        );
+        let claude = ClaudeCliModel::with_binary_for_test(claude_bin, "claude-cli/sonnet");
+        let resp_claude = tokio::time::timeout(
+            Duration::from_secs(10),
+            harness::prelude::Harness::builder(claude)
+                .max_turns(1)
+                .build()
+                .unwrap()
+                .run(big_prompt),
+        )
+        .await
+        .expect("claude 128K stdin + 96K stderr must not deadlock")
+        .expect("claude big prompt must succeed");
+        assert_eq!(resp_claude.final_message.content, "claude_big_ok");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wi92_stalled_stdin_times_out_within_1s_and_kills_setsid_grandchild() {
+        let _lock = WI92_EXHAUSTION_ENV_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+        let tmp = TempSessionDirGuard::create("anvil-wi92-stalled-stdin").unwrap();
+        let latch_file = tmp.path().join("exhaustion.json");
+        let _env = ExhaustionFileEnvGuard::set(&latch_file);
+        let grandchild_pid_file = tmp.path().join("grandchild.pid");
+
+        // Never reads stdin (stalling >64 KiB pipe writer), spawns a setsid() grandchild, sleeps 30s.
+        let script = format!(
+            concat!(
+                "#!/usr/bin/env python3\n",
+                "import subprocess, time\n",
+                "p = subprocess.Popen(['sleep', '120'], start_new_session=True)\n",
+                "with open({pid_file:?}, 'w') as f:\n",
+                "    f.write(str(p.pid))\n",
+                "time.sleep(30)\n",
+            ),
+            pid_file = grandchild_pid_file.to_string_lossy(),
+        );
+        let bin = write_mock_cli_script(tmp.path(), "mock-agy-stall", &script);
+        let mut agy = AgyCliModel::with_binary_for_test(bin, "agy/gemini-4-neon-xhigh");
+        agy.timeout = Duration::from_secs(1);
+
+        let start = std::time::Instant::now();
+        let err = harness::prelude::Harness::builder(agy)
+            .max_turns(1)
+            .build()
+            .unwrap()
+            .run("S".repeat(128 * 1024))
+            .await
+            .expect_err("stalled stdin CLI must time out");
+        let elapsed = start.elapsed();
+
+        assert!(
+            err.to_string().contains("timed out"),
+            "expected timeout error, got: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "1s timeout must complete promptly, took {elapsed:?}"
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            let gpid: i32 = std::fs::read_to_string(&grandchild_pid_file)
+                .expect("grandchild pid written")
+                .trim()
+                .parse()
+                .expect("parse grandchild pid");
+            let alive = linux_pid_non_zombie(gpid);
+            if alive {
+                anvil_cli_runtime::kill_process_group(gpid as u32);
+            }
+            assert!(
+                !alive,
+                "setsid() grandchild pid {gpid} must be killed and confirmed dead on timeout"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wi92_agy_init_only_with_exit_1_and_429_fails_and_latches_pool() {
+        let _lock = WI92_EXHAUSTION_ENV_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+        let tmp = TempSessionDirGuard::create("anvil-wi92-agy-init-429").unwrap();
+        let latch_file = tmp.path().join("exhaustion.json");
+        let _env = ExhaustionFileEnvGuard::set(&latch_file);
+
+        let script = r#"#!/usr/bin/env bash
+cat >/dev/null
+echo '{"event":"init","conversation_id":"conv-init-only"}'
+echo 'HTTP 429 Too Many Requests' >&2
+exit 1
+"#;
+        let bin = write_mock_cli_script(tmp.path(), "mock-agy-429", script);
+        let agy = AgyCliModel::with_binary_for_test(bin, "agy/gemini-4-neon-xhigh");
+        let err = harness::prelude::Harness::builder(agy)
+            .max_turns(1)
+            .build()
+            .unwrap()
+            .run("ping")
+            .await
+            .expect_err("agy init-only + exit 1 + 429 MUST fail");
+        assert!(
+            err.to_string().contains("429"),
+            "error must normalize 429 for failover: {err}"
+        );
+        let rec = get_provider_quota_exhausted("google-ai-ultra")
+            .expect("google-ai-ultra pool MUST be latched");
+        assert_eq!(rec.severity, ExhaustionSeverity::TransientRateLimit);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wi92_claude_system_frame_plus_sigkill_fails_with_signal_and_preserves_latch() {
+        let _lock = WI92_EXHAUSTION_ENV_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+        let tmp = TempSessionDirGuard::create("anvil-wi92-claude-sigkill").unwrap();
+        let latch_file = tmp.path().join("exhaustion.json");
+        let _env = ExhaustionFileEnvGuard::set(&latch_file);
+
+        // Pre-seed an active latch for anthropic-claude and confirm failed/killed runs NEVER clear it.
+        record_provider_quota_exhausted(
+            "anthropic-claude",
+            "weekly limit reached",
+            ExhaustionSeverity::HardQuota,
+        );
+
+        let script = r#"#!/usr/bin/env bash
+cat >/dev/null
+echo '{"type":"system","subtype":"init","session_id":"s-killed"}'
+kill -9 $$
+"#;
+        let bin = write_mock_cli_script(tmp.path(), "mock-claude-sigkill", script);
+        let claude = ClaudeCliModel::with_binary_for_test(bin, "claude-cli/sonnet");
+        let err = harness::prelude::Harness::builder(claude)
+            .max_turns(1)
+            .build()
+            .unwrap()
+            .run("ping")
+            .await
+            .expect_err("claude system frame + SIGKILL MUST fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("signal") || msg.contains("SIGKILL") || msg.contains('9'),
+            "error must surface Unix signal death: {msg}"
+        );
+        let still_latched = get_provider_quota_exhausted("anthropic-claude")
+            .expect("failed/killed claude run MUST NOT clear existing exhaustion latch");
+        assert_eq!(still_latched.severity, ExhaustionSeverity::HardQuota);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wi92_pi_partial_message_end_exit_1_429_and_empty_error_message_handling() {
+        let _lock = WI92_EXHAUSTION_ENV_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+        let tmp = TempSessionDirGuard::create("anvil-wi92-pi-partial-429").unwrap();
+        let latch_file = tmp.path().join("exhaustion.json");
+        let _env = ExhaustionFileEnvGuard::set(&latch_file);
+
+        // 1. Partial `message_end` with empty `"errorMessage": ""` + exit 1 + stderr 429
+        //    must fail (never return partial text, never let "" shadow stderr) and latch the pool.
+        let script1 = r#"#!/usr/bin/env bash
+cat >/dev/null
+echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"partial truncated output"}],"errorMessage":""}}'
+echo 'HTTP 429 Too Many Requests' >&2
+exit 1
+"#;
+        let bin1 = write_mock_cli_script(tmp.path(), "mock-pi-partial-429", script1);
+        let pi1 = PiCliModel::with_binary_for_test(bin1, "pi/google-ai-ultra/gemini-4-neon");
+        let err1 = harness::prelude::Harness::builder(pi1)
+            .max_turns(1)
+            .build()
+            .unwrap()
+            .run("ping")
+            .await
+            .expect_err("pi partial text + exit 1 + stderr 429 MUST fail");
+        assert!(err1.to_string().contains("429"), "expected 429 error: {err1}");
+        let rec1 = get_provider_quota_exhausted("google-ai-ultra-external")
+            .expect("google-ai-ultra-external MUST be latched");
+        assert_eq!(rec1.severity, ExhaustionSeverity::TransientRateLimit);
+
+        clear_provider_quota_exhausted("google-ai-ultra-external");
+
+        // 2. Exit 0 + empty stdout + non-empty stderr auth error MUST fail and latch AuthError.
+        let script2 = r#"#!/usr/bin/env bash
+cat >/dev/null
+echo 'Error: not authenticated. Run /login' >&2
+exit 0
+"#;
+        let bin2 = write_mock_cli_script(tmp.path(), "mock-pi-empty-stderr", script2);
+        let pi2 = PiCliModel::with_binary_for_test(bin2, "pi/google-ai-ultra/gemini-4-neon");
+        let err2 = harness::prelude::Harness::builder(pi2)
+            .max_turns(1)
+            .build()
+            .unwrap()
+            .run("ping")
+            .await
+            .expect_err("pi exit 0 + empty stdout + stderr auth error MUST fail");
+        assert!(err2.to_string().contains("401"), "expected normalized 401: {err2}");
+        let rec2 = get_provider_quota_exhausted("google-ai-ultra-external")
+            .expect("google-ai-ultra-external AuthError MUST be latched");
+        assert_eq!(rec2.severity, ExhaustionSeverity::AuthError);
+
+        clear_provider_quota_exhausted("google-ai-ultra-external");
+
+        // 3. Exit 0 + partial text + non-empty `errorMessage` MUST still fail and latch.
+        let script3 = r#"#!/usr/bin/env bash
+cat >/dev/null
+echo '{"type":"agent_end","messages":[{"role":"assistant","content":[{"type":"text","text":"half-finished response"}],"errorMessage":"rate limit exceeded"}]}'
+exit 0
+"#;
+        let bin3 = write_mock_cli_script(tmp.path(), "mock-pi-partial-errmsg", script3);
+        let pi3 = PiCliModel::with_binary_for_test(bin3, "pi/google-ai-ultra/gemini-4-neon");
+        let err3 = harness::prelude::Harness::builder(pi3)
+            .max_turns(1)
+            .build()
+            .unwrap()
+            .run("ping")
+            .await
+            .expect_err("pi exit 0 + partial text + non-empty errorMessage MUST fail");
+        assert!(err3.to_string().contains("429"), "expected normalized 429: {err3}");
+        let rec3 = get_provider_quota_exhausted("google-ai-ultra-external")
+            .expect("google-ai-ultra-external MUST be latched on non-empty errorMessage");
+        assert_eq!(rec3.severity, ExhaustionSeverity::TransientRateLimit);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wi92_long_warning_header_before_trailing_429_monthly_allowance_latches_hard_quota() {
+        let _lock = WI92_EXHAUSTION_ENV_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+        let tmp = TempSessionDirGuard::create("anvil-wi92-long-stderr-429").unwrap();
+        let latch_file = tmp.path().join("exhaustion.json");
+        let _env = ExhaustionFileEnvGuard::set(&latch_file);
+
+        let warning_header = "WARN: ".to_string() + &"W".repeat(420);
+        let script = format!(
+            "#!/usr/bin/env bash\n\
+             cat >/dev/null\n\
+             printf '%s\\n429 monthly allowance exhausted in third-party apps\\n' {hdr:?} >&2\n\
+             exit 1\n",
+            hdr = warning_header,
+        );
+        let bin = write_mock_cli_script(tmp.path(), "mock-pi-long-hdr", &script);
+        let pi = PiCliModel::with_binary_for_test(bin, "pi/google-ai-ultra/gemini-4-neon");
+        let err = harness::prelude::Harness::builder(pi)
+            .max_turns(1)
+            .build()
+            .unwrap()
+            .run("ping")
+            .await
+            .expect_err("long stderr header + trailing 429 monthly allowance MUST fail");
+        assert!(
+            err.to_string().contains("429") && err.to_string().contains("monthly allowance"),
+            "expected normalized 429 with preserved trailing allowance detail: {err}"
+        );
+        let rec = get_provider_quota_exhausted("google-ai-ultra-external")
+            .expect("HardQuota latch MUST be recorded even after 400+ char warning header");
+        assert_eq!(rec.severity, ExhaustionSeverity::HardQuota);
     }
 }

@@ -46,6 +46,17 @@ impl ExhaustionSeverity {
             Self::AuthError => AUTH_ERROR_COOLDOWN_SECS,
         }
     }
+
+    fn is_weaker_than(self, other: Self) -> bool {
+        match (self, other) {
+            (
+                Self::TransientRateLimit,
+                Self::BurstLimit | Self::HardQuota | Self::AuthError,
+            ) => true,
+            (Self::BurstLimit, Self::HardQuota | Self::AuthError) => true,
+            _ => false,
+        }
+    }
 }
 
 /// Persisted observation that a provider quota pool returned a rate-limit, allowance-exhausted,
@@ -81,10 +92,35 @@ pub fn now_epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Match an HTTP status code token (`401`, `402`, `403`, `429`, `529`) only on non-digit
-/// boundaries so unrelated numbers like `port: 4010` or `line: 4290` never trigger false positives.
+/// Match an HTTP status code token (`401`, `402`, `403`, `429`, `529`) only inside explicit
+/// HTTP, JSON, or key-value status contexts (e.g. `{"status":429}`, `{"code":401}`, `status=429`,
+/// `HTTP/2 429`, `HTTP 429`, `status code 429`) while rejecting prose/numbers like
+/// `"Processed 429 files"`, `"line: 401"`, `"port: 4010"`, or `"exit code 401"`.
+fn is_http_version_token(tok: &str) -> bool {
+    if tok == "http" {
+        return true;
+    }
+    let Some(ver) = tok.strip_prefix("http/") else {
+        return false;
+    };
+    !ver.is_empty() && ver.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+}
+
+fn prev_ascii_word(prefix: &str) -> Option<&str> {
+    let trimmed = prefix.trim_end();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut i = bytes.len();
+    while i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_' || bytes[i - 1] == b'-') {
+        i -= 1;
+    }
+    (i < bytes.len()).then_some(&trimmed[i..])
+}
+
 fn contains_http_status_code(lower: &str, code: &str) -> bool {
-    if lower == code {
+    if lower.trim() == code {
         return true;
     }
     let bytes = lower.as_bytes();
@@ -93,22 +129,134 @@ fn contains_http_status_code(lower: &str, code: &str) -> bool {
     while let Some(rel) = lower[start..].find(code) {
         let idx = start + rel;
         let end = idx + needle.len();
-        let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_digit();
-        let after_ok = end == bytes.len() || !bytes[end].is_ascii_digit();
+        let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
         if before_ok && after_ok {
-            let prefix = &lower[..idx];
-            let has_http_context = idx == 0
-                || prefix.ends_with("http ")
-                || prefix.ends_with("status ")
-                || prefix.ends_with("status: ")
-                || prefix.ends_with("code ")
-                || prefix.ends_with("code: ")
-                || prefix.ends_with("error: ")
-                || prefix.ends_with("error ")
-                || prefix.ends_with(": ")
-                || (prefix.ends_with(' ') && lower[end..].starts_with(' '));
-            if has_http_context {
-                return true;
+            let mut p = &lower[..idx];
+            let mut unwrapped_paren = false;
+            if (p.ends_with('"') && lower[end..].starts_with('"'))
+                || (p.ends_with('\'') && lower[end..].starts_with('\''))
+            {
+                p = &p[..p.len() - 1];
+            } else if p.ends_with('(') && lower[end..].starts_with(')') {
+                p = &p[..p.len() - 1];
+                unwrapped_paren = true;
+            }
+
+            let had_ws_before = p.ends_with(char::is_whitespace);
+            let p_ws = p.trim_end();
+
+            // Case 1: explicit key-value separator (`:` or `=`) right before the status code
+            // (covers `{"status":429}`, `{"code":401}`, `status=429`, `status: 429`, `http/2: 429`).
+            if let Some(before_sep) = p_ws
+                .strip_suffix(':')
+                .or_else(|| p_ws.strip_suffix('='))
+            {
+                let mut key_area = before_sep.trim_end();
+                let was_quoted_key = key_area.ends_with('"') || key_area.ends_with('\'');
+                if was_quoted_key {
+                    key_area = &key_area[..key_area.len() - 1];
+                }
+                // Check HTTP/version token (e.g. `http/2: 429`) or identifier key.
+                let ws_tok = key_area
+                    .rsplit(|c: char| {
+                        c.is_whitespace() || matches!(c, '{' | '[' | '(' | ',' | ';' | '"' | '\'')
+                    })
+                    .next()
+                    .unwrap_or("");
+                if is_http_version_token(ws_tok) {
+                    return true;
+                }
+                if let Some(key) = prev_ascii_word(key_area) {
+                    let before_key = &key_area[..key_area.len() - key.len()];
+                    let prev_word = if was_quoted_key {
+                        None
+                    } else {
+                        prev_ascii_word(before_key)
+                    };
+                    let key_ok = match key {
+                        "http"
+                        | "status"
+                        | "status_code"
+                        | "statuscode"
+                        | "status-code"
+                        | "http_status"
+                        | "httpstatus"
+                        | "http-status"
+                        | "http_status_code"
+                        | "httpstatuscode"
+                        | "http-status-code"
+                        | "http_code"
+                        | "httpcode"
+                        | "http-code"
+                        | "error_code"
+                        | "errorcode"
+                        | "error-code"
+                        | "error" => true,
+                        "code" => !matches!(
+                            prev_word,
+                            Some("exit" | "return" | "zip" | "area" | "postal" | "pin" | "line" | "char")
+                        ),
+                        _ => false,
+                    };
+                    if key_ok {
+                        return true;
+                    }
+                }
+            } else if had_ws_before || unwrapped_paren {
+                // Case 2: whitespace-separated HTTP / status label (`HTTP 429`, `HTTP/2 429`,
+                // `status 429`, `status code 429`, `error code 401`, `http (429)`).
+                let ws_tok = p_ws
+                    .rsplit(|c: char| {
+                        c.is_whitespace() || matches!(c, '{' | '[' | '(' | ',' | ';' | '"' | '\'')
+                    })
+                    .next()
+                    .unwrap_or("");
+                if is_http_version_token(ws_tok) {
+                    return true;
+                }
+                if let Some(word) = prev_ascii_word(p_ws) {
+                    let before_word = &p_ws[..p_ws.len() - word.len()];
+                    let prev_word = prev_ascii_word(before_word);
+                    let word_ok = match word {
+                        "status"
+                        | "status_code"
+                        | "statuscode"
+                        | "status-code"
+                        | "http_status"
+                        | "httpstatus"
+                        | "http-status"
+                        | "http_status_code"
+                        | "httpstatuscode"
+                        | "http-status-code"
+                        | "http_code"
+                        | "httpcode"
+                        | "http-code"
+                        | "error_code"
+                        | "errorcode"
+                        | "error-code"
+                        | "error" => true,
+                        "code" => matches!(
+                            prev_word,
+                            None
+                                | Some(
+                                    "status"
+                                        | "http"
+                                        | "error"
+                                        | "response"
+                                        | "with"
+                                        | "returned"
+                                        | "rpc"
+                                        | "grpc"
+                                        | "api"
+                                )
+                        ),
+                        _ => false,
+                    };
+                    if word_ok {
+                        return true;
+                    }
+                }
             }
         }
         start = idx + 1;
@@ -156,6 +304,7 @@ pub fn classify_provider_auth_error(message: &str) -> bool {
         "authentication_error",
         "authentication failed",
         "authentication required",
+        "not authenticated",
         "invalid_api_key",
         "incorrect api key",
         "invalid x-api-key",
@@ -175,13 +324,19 @@ pub fn classify_provider_auth_error(message: &str) -> bool {
 pub fn classify_quota_exhaustion_error(message: &str) -> Option<ExhaustionSeverity> {
     let lower = message.to_ascii_lowercase();
     // Check explicit short-window burst patterns before generic `"usage limit"` so messages like
-    // `"You've hit your 5-hour usage limit"` latch a 15-minute BurstLimit instead of 6-hour HardQuota.
+    // `"You've hit your 5-hour usage limit"` / `"5 hour usage limit"` latch a 15-minute BurstLimit
+    // instead of 6-hour HardQuota.
     const EXPLICIT_SHORT_BURST_PATTERNS: &[&str] = &[
         "5-hour limit",
+        "5 hour limit",
         "five-hour limit",
+        "five hour limit",
         "5-hour usage limit",
+        "5 hour usage limit",
         "five-hour usage limit",
+        "five hour usage limit",
         "hit your 5-hour",
+        "hit your 5 hour",
         "session limit",
     ];
     if EXPLICIT_SHORT_BURST_PATTERNS
@@ -199,6 +354,7 @@ pub fn classify_quota_exhaustion_error(message: &str) -> Option<ExhaustionSeveri
         "quota exceeded",
         "quota_exceeded",
         "usage limit",
+        "usage_limit_reached",
         "out of quota",
         "out of credits",
         "payment required",
@@ -227,6 +383,8 @@ pub fn classify_quota_exhaustion_error(message: &str) -> Option<ExhaustionSeveri
         "rate limit",
         "rate_limit",
         "resource_exhausted",
+        "resource exhausted",
+        "at capacity",
         "overloaded_error",
         "overloaded",
     ];
@@ -239,11 +397,24 @@ pub fn classify_quota_exhaustion_error(message: &str) -> Option<ExhaustionSeveri
     None
 }
 
-/// Canonical on-disk credential file watched for automatic [`ExhaustionSeverity::AuthError`]
-/// recovery when the operator completes a CLI login or updates API keys.
-pub fn credential_watch_path_for_pool(pool: &str) -> Option<PathBuf> {
-    let home = std::env::var("HOME").ok().map(PathBuf::from);
+fn agy_credential_candidate_paths(home: &Path) -> [PathBuf; 3] {
+    [
+        home.join(".gemini/antigravity-cli/antigravity-oauth-token"),
+        home.join(".gemini/jetski-standalone-oauth-token"),
+        home.join(".gemini/oauth_creds.json"),
+    ]
+}
+
+fn credential_watch_path_for_pool_with_home(pool: &str, home: Option<&Path>) -> Option<PathBuf> {
     match pool.trim().to_ascii_lowercase().as_str() {
+        "google-ai-ultra" | "antigravity-3p" => home.map(|h| {
+            let candidates = agy_credential_candidate_paths(h);
+            candidates
+                .iter()
+                .find(|p| p.is_file())
+                .cloned()
+                .unwrap_or_else(|| candidates[0].clone())
+        }),
         "google-ai-ultra-external" => home.map(|h| h.join(".pi/agent/auth.json")),
         "anthropic-claude" => home.map(|h| h.join(".claude/.credentials.json")),
         "openai-codex" => crate::codex_oauth::resolve_codex_auth_path(None),
@@ -252,6 +423,16 @@ pub fn credential_watch_path_for_pool(pool: &str) -> Option<PathBuf> {
         }
         _ => None,
     }
+}
+
+/// Canonical on-disk credential file watched for automatic [`ExhaustionSeverity::AuthError`]
+/// recovery when the operator completes a CLI login or updates API keys.
+pub fn credential_watch_path_for_pool(pool: &str) -> Option<PathBuf> {
+    let home = std::env::var("HOME")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from);
+    credential_watch_path_for_pool_with_home(pool, home.as_deref())
 }
 
 pub fn credential_stamp_for_path(path: &Path) -> Option<String> {
@@ -279,12 +460,20 @@ where
 {
     let mut removed = false;
     records.retain(|pool, rec| {
-        if rec.severity == ExhaustionSeverity::AuthError
-            && let Some(ref saved) = rec.credential_stamp
-            && stamp_for_pool(pool).as_deref() != Some(saved.as_str())
-        {
-            removed = true;
-            return false;
+        if rec.severity == ExhaustionSeverity::AuthError {
+            let current = stamp_for_pool(pool);
+            let recovered = match (&rec.credential_stamp, current.as_deref()) {
+                // Fresh login created a credential file where none existed before.
+                (None, Some(_)) => true,
+                // Existing credential file changed on disk (e.g. re-authenticated / refreshed).
+                (Some(saved), Some(curr)) => curr != saved.as_str(),
+                // Still missing (`None -> None`) or credentials deleted (`Some -> None`): NOT recovered.
+                (_, None) => false,
+            };
+            if recovered {
+                removed = true;
+                return false;
+            }
         }
         true
     });
@@ -457,7 +646,15 @@ fn record_provider_quota_exhausted_inner(
         sync_exhaustion_state_from_disk(&mut guard, None);
     }
     guard.records.retain(|_, r| r.is_active_at(now_secs));
-    guard.records.insert(key, rec);
+    // Never let a shorter/weaker cooldown (e.g. 2m TransientRateLimit) overwrite or downgrade an
+    // active stricter latch (e.g. 6h HardQuota or AuthError).
+    let keep_existing = guard
+        .records
+        .get(&key)
+        .is_some_and(|existing| rec.severity.is_weaker_than(existing.severity));
+    if !keep_existing {
+        guard.records.insert(key, rec);
+    }
     if let Some(ref p) = guard.path {
         if let Err(err) = write_exhaustion_file(p, &guard.records) {
             tracing::warn!(path = %p.display(), error = %err, "failed persisting provider exhaustion state");
@@ -558,6 +755,47 @@ pub fn clear_provider_quota_exhausted_at(path: Option<&Path>, pool: &str) {
     }
 }
 
+/// Acquire the cross-process lock BEFORE reading, pruning expired or credential-recovered latches,
+/// and persisting any state changes so concurrent writers are never clobbered.
+fn refresh_and_prune_exhaustion_store_locked<F>(
+    guard: &mut ExhaustionStoreState,
+    path: Option<PathBuf>,
+    now_secs: u64,
+    stamp_for_pool: F,
+) where
+    F: Fn(&str) -> Option<String>,
+{
+    let file_lock = path.as_deref().and_then(|p| lock_exhaustion_file(p).ok());
+    if let Some(ref p) = path {
+        if file_lock.is_some() {
+            // Always read directly from disk inside the lock to eliminate mtime/TOCTOU races.
+            guard.path = Some(p.clone());
+            guard.records = read_exhaustion_file(p);
+            guard.last_mtime = std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        } else {
+            sync_exhaustion_state_from_disk(guard, Some(p.clone()));
+        }
+    } else {
+        sync_exhaustion_state_from_disk(guard, None);
+    }
+
+    let before_len = guard.records.len();
+    guard.records.retain(|_, r| r.is_active_at(now_secs));
+    let expired_removed = guard.records.len() != before_len;
+    let recovered_removed = evict_credential_recovered_auth_latches(&mut guard.records, stamp_for_pool);
+
+    if (expired_removed || recovered_removed)
+        && file_lock.is_some()
+        && let Some(ref p) = guard.path
+    {
+        if let Err(err) = write_exhaustion_file(p, &guard.records) {
+            tracing::warn!(path = %p.display(), error = %err, "failed persisting pruned exhaustion state");
+        } else {
+            guard.last_mtime = std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        }
+    }
+}
+
 /// Look up an active (unexpired) exhaustion or auth-error record for `pool`.
 ///
 /// Automatically clears any [`ExhaustionSeverity::AuthError`] latch whose watched credential file
@@ -570,16 +808,12 @@ pub fn get_provider_quota_exhausted(pool: &str) -> Option<ProviderExhaustionReco
     }
     let now_secs = now_epoch_secs();
     let mut guard = exhaustion_store().lock().unwrap_or_else(|e| e.into_inner());
-    let _flock = path.as_deref().and_then(|p| lock_exhaustion_file(p).ok());
-    sync_exhaustion_state_from_disk(&mut guard, path);
-    if evict_credential_recovered_auth_latches(&mut guard.records, credential_stamp_for_pool)
-        && let Some(ref p) = guard.path
-    {
-        if let Err(err) = write_exhaustion_file(p, &guard.records) {
-            tracing::warn!(path = %p.display(), error = %err, "failed persisting evicted auth latch");
-        }
-        guard.last_mtime = std::fs::metadata(p).and_then(|m| m.modified()).ok();
-    }
+    refresh_and_prune_exhaustion_store_locked(
+        &mut guard,
+        path,
+        now_secs,
+        credential_stamp_for_pool,
+    );
     guard
         .records
         .get(&key)
@@ -605,35 +839,34 @@ pub fn get_provider_quota_exhausted_at(
         .cloned()
 }
 
-/// Return all currently active (unexpired) provider exhaustion / auth-error records.
-///
-/// Automatically clears any [`ExhaustionSeverity::AuthError`] latch whose watched credential file
-/// changed on disk since the failure was observed.
-pub fn list_exhausted_provider_pools() -> Vec<ProviderExhaustionRecord> {
-    let path = default_provider_exhaustion_path();
-    let now_secs = now_epoch_secs();
+fn list_exhausted_provider_pools_with_eviction_at<F>(
+    path: Option<PathBuf>,
+    now_secs: u64,
+    stamp_for_pool: F,
+) -> Vec<ProviderExhaustionRecord>
+where
+    F: Fn(&str) -> Option<String>,
+{
     let mut guard = exhaustion_store().lock().unwrap_or_else(|e| e.into_inner());
-    sync_exhaustion_state_from_disk(&mut guard, path);
-    if evict_credential_recovered_auth_latches(&mut guard.records, credential_stamp_for_pool)
-        && let Some(ref p) = guard.path
-    {
-        if let Ok(_file_lock) = lock_exhaustion_file(p) {
-            if let Err(err) = write_exhaustion_file(p, &guard.records) {
-                eprintln!(
-                    "anvil-cli-runtime: failed persisting credential-recovered exhaustion state to {}: {err}",
-                    p.display()
-                );
-            } else {
-                guard.last_mtime = std::fs::metadata(p).and_then(|m| m.modified()).ok();
-            }
-        }
-    }
+    refresh_and_prune_exhaustion_store_locked(&mut guard, path, now_secs, stamp_for_pool);
     guard
         .records
         .values()
         .filter(|r| r.is_active_at(now_secs))
         .cloned()
         .collect()
+}
+
+/// Return all currently active (unexpired) provider exhaustion / auth-error records.
+///
+/// Automatically clears any [`ExhaustionSeverity::AuthError`] latch whose watched credential file
+/// changed on disk since the failure was observed.
+pub fn list_exhausted_provider_pools() -> Vec<ProviderExhaustionRecord> {
+    list_exhausted_provider_pools_with_eviction_at(
+        default_provider_exhaustion_path(),
+        now_epoch_secs(),
+        credential_stamp_for_pool,
+    )
 }
 
 pub fn list_exhausted_provider_pools_at(
@@ -898,5 +1131,341 @@ mod tests {
             classify_quota_exhaustion_error("You have reached your monthly usage limit"),
             Some(ExhaustionSeverity::HardQuota)
         );
+    }
+
+    #[test]
+    fn wi92_http_status_contexts_and_prose_false_positives() {
+        // Explicit HTTP / JSON / key-value status contexts MUST match.
+        assert_eq!(
+            classify_quota_exhaustion_error(r#"{"error":{"status":429,"message":"slow down"}}"#),
+            Some(ExhaustionSeverity::TransientRateLimit)
+        );
+        assert_eq!(
+            classify_quota_exhaustion_error(r#"{"code":401,"detail":"bad token"}"#),
+            Some(ExhaustionSeverity::AuthError)
+        );
+        assert_eq!(
+            classify_quota_exhaustion_error(r#"{"status":"429"}"#),
+            Some(ExhaustionSeverity::TransientRateLimit)
+        );
+        assert_eq!(
+            classify_quota_exhaustion_error("upstream failure status=429 retry soon"),
+            Some(ExhaustionSeverity::TransientRateLimit)
+        );
+        assert_eq!(
+            classify_quota_exhaustion_error("HTTP/2 429 received from edge proxy"),
+            Some(ExhaustionSeverity::TransientRateLimit)
+        );
+        assert_eq!(
+            classify_quota_exhaustion_error("HTTP 429 received"),
+            Some(ExhaustionSeverity::TransientRateLimit)
+        );
+        assert_eq!(
+            classify_quota_exhaustion_error("request failed with status code 429"),
+            Some(ExhaustionSeverity::TransientRateLimit)
+        );
+        assert_eq!(
+            classify_quota_exhaustion_error("API returned error code 403"),
+            Some(ExhaustionSeverity::AuthError)
+        );
+
+        // Prose and unrelated numeric fields MUST NOT false-positive.
+        for non_match in [
+            "Processed 429 files successfully",
+            "syntax error at line: 401",
+            "found 403 matches in workspace",
+            "exit code 401 from build tool",
+            "exit_code=429",
+            "count: 429",
+            "source code 401 lines changed",
+            "429 files processed",
+            "401: matched log line",
+            "duration 429ms",
+        ] {
+            assert_eq!(
+                classify_quota_exhaustion_error(non_match),
+                None,
+                "unexpected classification for prose: {non_match}"
+            );
+        }
+    }
+
+    #[test]
+    fn wi92_classifies_five_hour_usage_limit_capacity_resource_exhausted_and_auth() {
+        assert_eq!(
+            classify_quota_exhaustion_error("You hit the 5 hour usage limit, please wait"),
+            Some(ExhaustionSeverity::BurstLimit)
+        );
+        assert_eq!(
+            classify_quota_exhaustion_error("You hit the 5-hour usage limit, please wait"),
+            Some(ExhaustionSeverity::BurstLimit)
+        );
+        assert_eq!(
+            classify_quota_exhaustion_error("Selected model is at capacity. Try again shortly."),
+            Some(ExhaustionSeverity::TransientRateLimit)
+        );
+        assert_eq!(
+            classify_quota_exhaustion_error("gRPC error: resource exhausted on backend"),
+            Some(ExhaustionSeverity::TransientRateLimit)
+        );
+        assert_eq!(
+            classify_quota_exhaustion_error(r#"{"type":"usage_limit_reached"}"#),
+            Some(ExhaustionSeverity::HardQuota)
+        );
+        assert_eq!(
+            classify_quota_exhaustion_error("Error: user is not authenticated"),
+            Some(ExhaustionSeverity::AuthError)
+        );
+        assert!(classify_provider_auth_error("Client is not authenticated"));
+    }
+
+    #[test]
+    fn wi92_agy_credential_watch_paths_and_none_some_eviction_transitions() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let fake_home = std::env::temp_dir().join(format!(
+            "anvil-exhaustion-agy-watch-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&fake_home).unwrap();
+
+        // Default watch path when no agy OAuth file exists yet.
+        let expected_primary = fake_home.join(".gemini/antigravity-cli/antigravity-oauth-token");
+        assert_eq!(
+            credential_watch_path_for_pool_with_home("google-ai-ultra", Some(&fake_home)),
+            Some(expected_primary.clone())
+        );
+        assert_eq!(
+            credential_watch_path_for_pool_with_home("antigravity-3p", Some(&fake_home)),
+            Some(expected_primary.clone())
+        );
+
+        // Falls back to existing oauth_creds.json when primary file doesn't exist yet.
+        let oauth_creds = fake_home.join(".gemini/oauth_creds.json");
+        std::fs::create_dir_all(oauth_creds.parent().unwrap()).unwrap();
+        std::fs::write(&oauth_creds, r#"{"access_token":"tok"}"#).unwrap();
+        assert_eq!(
+            credential_watch_path_for_pool_with_home("google-ai-ultra", Some(&fake_home)),
+            Some(oauth_creds)
+        );
+
+        // Prefers antigravity-oauth-token once created by `agy login`.
+        std::fs::create_dir_all(expected_primary.parent().unwrap()).unwrap();
+        std::fs::write(&expected_primary, "fresh-oauth-token").unwrap();
+        assert_eq!(
+            credential_watch_path_for_pool_with_home("antigravity-3p", Some(&fake_home)),
+            Some(expected_primary)
+        );
+        let _ = std::fs::remove_dir_all(&fake_home);
+
+        // Eviction transitions:
+        // 1. None -> Some (fresh login created credentials) MUST evict stale AuthError.
+        let mut recs = BTreeMap::new();
+        recs.insert(
+            "google-ai-ultra".to_string(),
+            ProviderExhaustionRecord {
+                pool: "google-ai-ultra".to_string(),
+                severity: ExhaustionSeverity::AuthError,
+                reason: "not authenticated".to_string(),
+                observed_at_epoch_secs: 1000,
+                cooldown_until_epoch_secs: 1000 + ExhaustionSeverity::AuthError.cooldown_secs(),
+                credential_stamp: None,
+            },
+        );
+        // None -> None stays latched.
+        assert!(!evict_credential_recovered_auth_latches(&mut recs, |_| None));
+        assert!(recs.contains_key("google-ai-ultra"));
+        // None -> Some evicts immediately.
+        assert!(evict_credential_recovered_auth_latches(&mut recs, |pool| {
+            (pool == "google-ai-ultra").then(|| "500:0:128".to_string())
+        }));
+        assert!(!recs.contains_key("google-ai-ultra"));
+
+        // 2. Some -> None (credentials deleted) MUST NOT falsely evict AuthError.
+        recs.insert(
+            "antigravity-3p".to_string(),
+            ProviderExhaustionRecord {
+                pool: "antigravity-3p".to_string(),
+                severity: ExhaustionSeverity::AuthError,
+                reason: "401 unauthorized".to_string(),
+                observed_at_epoch_secs: 1000,
+                cooldown_until_epoch_secs: 1000 + ExhaustionSeverity::AuthError.cooldown_secs(),
+                credential_stamp: Some("100:0:64".to_string()),
+            },
+        );
+        assert!(!evict_credential_recovered_auth_latches(&mut recs, |_| None));
+        assert!(
+            recs.contains_key("antigravity-3p"),
+            "Some -> None (deleted credentials) must NOT evict AuthError latch"
+        );
+    }
+
+    #[test]
+    fn wi92_transient_rate_limit_does_not_downgrade_active_hard_quota_or_auth_error() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!(
+            "anvil-exhaustion-severity-{}-{nanos}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+
+        // Active HardQuota must NOT be overwritten by TransientRateLimit or BurstLimit.
+        record_provider_quota_exhausted_at(
+            Some(&tmp),
+            "google-ai-ultra-external",
+            "monthly allowance exhausted",
+            ExhaustionSeverity::HardQuota,
+            10_000,
+        );
+        record_provider_quota_exhausted_at(
+            Some(&tmp),
+            "google-ai-ultra-external",
+            "HTTP 429 Too Many Requests",
+            ExhaustionSeverity::TransientRateLimit,
+            10_050,
+        );
+        record_provider_quota_exhausted_at(
+            Some(&tmp),
+            "google-ai-ultra-external",
+            "5 hour usage limit",
+            ExhaustionSeverity::BurstLimit,
+            10_060,
+        );
+        let hard = get_provider_quota_exhausted_at(Some(&tmp), "google-ai-ultra-external", 10_100)
+            .expect("HardQuota latch must remain active");
+        assert_eq!(hard.severity, ExhaustionSeverity::HardQuota);
+        assert!(hard.reason.contains("monthly allowance"));
+        assert_eq!(
+            hard.cooldown_until_epoch_secs,
+            10_000 + ExhaustionSeverity::HardQuota.cooldown_secs()
+        );
+
+        // Active AuthError must NOT be overwritten by TransientRateLimit.
+        record_provider_quota_exhausted_inner(
+            Some(&tmp),
+            "anthropic-claude",
+            "HTTP 401 unauthorized",
+            ExhaustionSeverity::AuthError,
+            10_000,
+            Some("111:0:50".to_string()),
+        )
+        .unwrap();
+        record_provider_quota_exhausted_at(
+            Some(&tmp),
+            "anthropic-claude",
+            "HTTP 429 Too Many Requests",
+            ExhaustionSeverity::TransientRateLimit,
+            10_050,
+        );
+        let auth = get_provider_quota_exhausted_at(Some(&tmp), "anthropic-claude", 10_100)
+            .expect("AuthError latch must remain active");
+        assert_eq!(auth.severity, ExhaustionSeverity::AuthError);
+        assert_eq!(auth.credential_stamp.as_deref(), Some("111:0:50"));
+
+        // Weaker TransientRateLimit CAN be upgraded to HardQuota.
+        record_provider_quota_exhausted_at(
+            Some(&tmp),
+            "openai-codex",
+            "HTTP 429 Too Many Requests",
+            ExhaustionSeverity::TransientRateLimit,
+            10_000,
+        );
+        record_provider_quota_exhausted_at(
+            Some(&tmp),
+            "openai-codex",
+            "weekly limit reached",
+            ExhaustionSeverity::HardQuota,
+            10_020,
+        );
+        let upgraded = get_provider_quota_exhausted_at(Some(&tmp), "openai-codex", 10_030)
+            .expect("upgraded HardQuota must be active");
+        assert_eq!(upgraded.severity, ExhaustionSeverity::HardQuota);
+
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(format!("{}.lock", tmp.display()));
+    }
+
+    #[test]
+    fn wi92_list_exhausted_provider_pools_acquires_lock_before_read_modify_write() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-exhaustion-locked-list-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("provider-exhaustion.json");
+
+        let now = 50_000u64;
+        let mut initial = BTreeMap::new();
+        initial.insert(
+            "google-ai-ultra".to_string(),
+            ProviderExhaustionRecord {
+                pool: "google-ai-ultra".to_string(),
+                severity: ExhaustionSeverity::AuthError,
+                reason: "not authenticated".to_string(),
+                observed_at_epoch_secs: now - 10,
+                cooldown_until_epoch_secs: now + 3600,
+                credential_stamp: Some("old-stamp".to_string()),
+            },
+        );
+        initial.insert(
+            "expired-pool".to_string(),
+            ProviderExhaustionRecord {
+                pool: "expired-pool".to_string(),
+                severity: ExhaustionSeverity::TransientRateLimit,
+                reason: "HTTP 429".to_string(),
+                observed_at_epoch_secs: now - 500,
+                cooldown_until_epoch_secs: now - 100,
+                credential_stamp: None,
+            },
+        );
+
+        // Hold the file lock while writing initial state, spawn a concurrent lister that must
+        // wait on the file lock BEFORE reading, then add a sibling HardQuota record while still
+        // holding the lock. If the lister read before locking, it would clobber the sibling record!
+        let flock = lock_exhaustion_file(&target).unwrap();
+        write_exhaustion_file(&target, &initial).unwrap();
+
+        let target_bg = target.clone();
+        let lister = std::thread::spawn(move || {
+            list_exhausted_provider_pools_with_eviction_at(Some(target_bg), now, |pool| {
+                (pool == "google-ai-ultra").then(|| "new-recovered-stamp".to_string())
+            })
+        });
+
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let mut updated = initial;
+        updated.insert(
+            "openai-codex".to_string(),
+            ProviderExhaustionRecord {
+                pool: "openai-codex".to_string(),
+                severity: ExhaustionSeverity::HardQuota,
+                reason: "weekly limit reached".to_string(),
+                observed_at_epoch_secs: now,
+                cooldown_until_epoch_secs: now + 3600,
+                credential_stamp: None,
+            },
+        );
+        write_exhaustion_file(&target, &updated).unwrap();
+        drop(flock);
+
+        let listed = lister.join().unwrap();
+        assert_eq!(listed.len(), 1, "expected only openai-codex active: {listed:?}");
+        assert_eq!(listed[0].pool, "openai-codex");
+
+        let on_disk = read_exhaustion_file(&target);
+        assert!(on_disk.contains_key("openai-codex"), "concurrent writer entry must not be clobbered");
+        assert!(!on_disk.contains_key("google-ai-ultra"), "recovered AuthError must be evicted on disk");
+        assert!(!on_disk.contains_key("expired-pool"), "expired record must be pruned on disk");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

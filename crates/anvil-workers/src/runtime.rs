@@ -7,27 +7,150 @@ use serde::{Deserialize, Serialize};
 use crate::pi_sessions::truncate_line;
 use crate::types::ThreadSnapshot;
 
-/// RAII guard that aborts a spawned [`tokio::task::JoinHandle`] when dropped unless explicitly
-/// unwrapped via [`Self::into_inner`], preventing detached reader/stderr tasks on early returns.
-pub(crate) struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+/// Default maximum bytes buffered for a single JSONL stdout/stderr line before overflow bytes are
+/// drained through the next `\n`, preventing OOM from huge single-line payloads while preserving
+/// subsequent valid JSONL lines.
+pub(crate) const MAX_JSONL_LINE_BYTES: usize = 1024 * 1024;
+
+/// Bounded head + tail byte accumulator so noisy streams preserve both startup context and final
+/// trailing errors without unbounded memory growth.
+#[derive(Debug)]
+struct HeadTailBuffer {
+    head_cap: usize,
+    tail_cap: usize,
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    omitted: bool,
+}
+
+impl HeadTailBuffer {
+    fn new(head_cap: usize, tail_cap: usize) -> Self {
+        Self {
+            head_cap,
+            tail_cap,
+            head: Vec::new(),
+            tail: VecDeque::new(),
+            omitted: false,
+        }
+    }
+
+    fn push_bytes(&mut self, chunk: &[u8]) {
+        let take = self
+            .head_cap
+            .saturating_sub(self.head.len())
+            .min(chunk.len());
+        self.head.extend_from_slice(&chunk[..take]);
+        let rest = &chunk[take..];
+        if rest.is_empty() {
+            return;
+        }
+        if self.tail_cap == 0 {
+            self.omitted = true;
+            return;
+        }
+        if rest.len() >= self.tail_cap {
+            if !self.tail.is_empty() || rest.len() > self.tail_cap {
+                self.omitted = true;
+            }
+            self.tail.clear();
+            self.tail.extend(&rest[rest.len() - self.tail_cap..]);
+        } else {
+            self.tail.extend(rest);
+            if self.tail.len() > self.tail_cap {
+                self.omitted = true;
+                let excess = self.tail.len() - self.tail_cap;
+                self.tail.drain(..excess);
+            }
+        }
+    }
+
+    fn render_lossy(&self, omission_marker: &str) -> String {
+        let mut combined = Vec::with_capacity(
+            self.head.len()
+                + self.tail.len()
+                + if self.omitted {
+                    omission_marker.len()
+                } else {
+                    0
+                },
+        );
+        combined.extend_from_slice(&self.head);
+        if self.omitted {
+            combined.extend_from_slice(omission_marker.as_bytes());
+        }
+        let (a, b) = self.tail.as_slices();
+        combined.extend_from_slice(a);
+        combined.extend_from_slice(b);
+        String::from_utf8_lossy(&combined).into_owned()
+    }
+}
+
+/// Read up to and including `b'\n'` (or EOF) into `buf`, capping `buf.len()` at `max_bytes` while
+/// draining overflow bytes through the next `b'\n'` without OOMing and preserving subsequent lines.
+///
+/// Returns `Ok(total_bytes_consumed)` where `0` signals EOF (matching `AsyncBufReadExt::read_until`).
+/// Uses `fill_buf()` + `consume()` directly so it is cancellation-safe inside `tokio::select!`.
+pub(crate) async fn read_line_bounded<R>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<usize>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    use tokio::io::AsyncBufReadExt;
+
+    let mut total_read = 0usize;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(total_read);
+        }
+        let (consume_len, found_nl) = match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
+        };
+        let remaining_cap = max_bytes.saturating_sub(buf.len());
+        if remaining_cap > 0 {
+            let copy_len = consume_len.min(remaining_cap);
+            buf.extend_from_slice(&available[..copy_len]);
+        }
+        reader.consume(consume_len);
+        total_read = total_read.saturating_add(consume_len);
+        if found_nl {
+            return Ok(total_read);
+        }
+    }
+}
+
+/// RAII guard that ALWAYS aborts a spawned [`tokio::task::JoinHandle`] when dropped, preventing
+/// detached reader/writer tasks on early returns or timeouts. Implements `Deref`/`DerefMut` so
+/// callers can await `&mut *guard` inside `tokio::time::timeout` without disarming abort-on-drop.
+pub(crate) struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
 
 impl<T> AbortOnDrop<T> {
     pub(crate) fn new(handle: tokio::task::JoinHandle<T>) -> Self {
-        Self(Some(handle))
+        Self(handle)
     }
+}
 
-    pub(crate) fn into_inner(mut self) -> tokio::task::JoinHandle<T> {
-        self.0
-            .take()
-            .expect("AbortOnDrop handle taken more than once")
+impl<T> std::ops::Deref for AbortOnDrop<T> {
+    type Target = tokio::task::JoinHandle<T>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T> std::ops::DerefMut for AbortOnDrop<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
     }
 }
 
 impl<T> Drop for AbortOnDrop<T> {
     fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
-            handle.abort();
-        }
+        self.0.abort();
     }
 }
 
@@ -80,8 +203,15 @@ impl EphemeralProcessRunSummary {
         }
         if let Some(text) = last_text_hint.filter(|s| !s.trim().is_empty()) {
             parts.push(format!("last assistant text: {text}"));
-        } else if !self.diag_stdout_excerpt.trim().is_empty() && self.stderr.trim().is_empty() {
-            parts.push(format!("stdout: {}", self.diag_stdout_excerpt.trim()));
+        }
+        if !self.diag_stdout_excerpt.trim().is_empty() {
+            let stdout_trimmed = self.diag_stdout_excerpt.trim();
+            let redundant_with_hint = last_text_hint
+                .map(str::trim)
+                .is_some_and(|h| !h.is_empty() && stdout_trimmed == h);
+            if !redundant_with_hint {
+                parts.push(format!("stdout: {stdout_trimmed}"));
+            }
         }
         parts.join("\n")
     }
@@ -102,9 +232,7 @@ pub(crate) async fn run_agy_streaming_process(
         .ok_or_else(|| crate::error::WorkerError::Process("agy stderr unavailable".into()))?;
     // Keep the first and last 512 KiB, continuing to drain even after truncation.
     const HALF: usize = 512 * 1024;
-    let mut bytes = Vec::new();
-    let mut tail = VecDeque::<u8>::new();
-    let mut truncated = false;
+    let mut stderr_buf = HeadTailBuffer::new(HALF, HALF);
     let mut summary = {
         let drain = async {
             let mut chunk = [0u8; 8192];
@@ -112,13 +240,7 @@ pub(crate) async fn run_agy_streaming_process(
                 if n == 0 {
                     break;
                 }
-                let keep = n.min(HALF - bytes.len());
-                bytes.extend_from_slice(&chunk[..keep]);
-                tail.extend(&chunk[keep..n]);
-                if tail.len() > HALF {
-                    truncated = true;
-                    tail.drain(..tail.len() - HALF);
-                }
+                stderr_buf.push_bytes(&chunk[..n]);
             }
         };
         // agy may flush a result before its print-timeout diagnostic and exit.
@@ -138,11 +260,7 @@ pub(crate) async fn run_agy_streaming_process(
             _ = &mut drain => run.await?,
         }
     };
-    if truncated {
-        bytes.extend_from_slice(b"\n[stderr truncated]\n");
-    }
-    bytes.extend(tail);
-    summary.stderr = String::from_utf8_lossy(&bytes).into_owned();
+    summary.stderr = stderr_buf.render_lossy("\n[stderr truncated]\n");
     Ok(summary)
 }
 
@@ -150,14 +268,15 @@ pub(crate) async fn run_agy_streaming_process(
 /// and piped stdin when `stdin_payload.is_some()`):
 ///
 /// 1. Keeps [`anvil_cli_runtime::ProcessGroupKillGuard`] armed for the entire run and ALWAYS tears
-///    down the process group + Linux `/proc` descendants BEFORE `child.kill()` / `child.wait()` so
-///    `setsid()` grandchildren are discovered while `root_pid` is still alive.
+///    down the process group + Linux `/proc` descendants BEFORE `child.start_kill()` / `child.wait()`
+///    so `setsid()` grandchildren are discovered while `root_pid` is still alive.
 /// 2. Spawns bounded stderr draining BEFORE writing stdin, and executes stdin `write_all` +
 ///    `shutdown` concurrently inside the outer `timeout` alongside stdout reading so >64 KiB
 ///    prompts never deadlock before the timeout starts.
-/// 3. Reads stdout with `BufReader::read_until(b'\n', &mut buf)` + `String::from_utf8_lossy` inside
-///    `tokio::select!` against `child.wait()` so non-UTF-8 bytes never truncate the stream and
-///    inherited stdout/stderr FDs never stall until `timeout` after the child exits.
+/// 3. Reads stdout with [`read_line_bounded`] + `String::from_utf8_lossy` inside
+///    `tokio::select!` against `child.wait()` so non-UTF-8 bytes never truncate the stream,
+///    huge single-line payloads cannot OOM, and inherited stdout/stderr FDs never stall until
+///    `timeout` after the child exits.
 /// 4. Captures non-`BrokenPipe` stdin write errors and real stdout I/O errors into diagnostics.
 pub(crate) async fn run_ephemeral_streaming_process(
     child: tokio::process::Child,
@@ -187,43 +306,35 @@ where
 {
     use std::sync::{Arc, Mutex as StdMutex};
     use std::time::Duration;
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 
-    let pgid_guard = anvil_cli_runtime::ProcessGroupKillGuard::new(child.id());
+    let mut pgid_guard = anvil_cli_runtime::ProcessGroupKillGuard::new(child.id());
 
     let stdout_pipe = child.stdout.take().ok_or_else(|| {
         crate::error::WorkerError::Process("ephemeral subprocess stdout unavailable".into())
     })?;
     let stderr_pipe = child.stderr.take();
 
-    // 1. Spawn bounded stderr reader FIRST so stderr output during stdin writes can never block.
-    let stderr_task = AbortOnDrop::new(tokio::spawn(async move {
-        // Preserve startup context and the final error even for noisy CLIs.
-        const HALF: usize = 16 * 1024;
-        let mut buf = Vec::new();
-        let mut tail = std::collections::VecDeque::<u8>::new();
-        let mut omitted = false;
-        if let Some(mut se) = stderr_pipe {
+    // 1. Spawn bounded stderr reader FIRST into a shared head+tail buffer so stderr output during
+    //    stdin writes can never block AND hitting the 500ms drain timeout aborts the reader while
+    //    preserving 100% of already-collected stderr bytes.
+    const STDERR_HALF: usize = 16 * 1024;
+    let stderr_buf = Arc::new(StdMutex::new(HeadTailBuffer::new(STDERR_HALF, STDERR_HALF)));
+    let mut stderr_task = stderr_pipe.map(|mut se| {
+        let shared = Arc::clone(&stderr_buf);
+        AbortOnDrop::new(tokio::spawn(async move {
             let mut tmp = [0u8; 4096];
             while let Ok(n) = se.read(&mut tmp).await {
                 if n == 0 {
                     break;
                 }
-                let take = (HALF - buf.len()).min(n);
-                buf.extend_from_slice(&tmp[..take]);
-                tail.extend(&tmp[take..n]);
-                if tail.len() > HALF {
-                    omitted = true;
-                    tail.drain(..tail.len() - HALF);
-                }
+                shared
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push_bytes(&tmp[..n]);
             }
-        }
-        if omitted {
-            buf.extend_from_slice(b"\n[stderr omitted]\n");
-        }
-        buf.extend(tail);
-        String::from_utf8_lossy(&buf).into_owned()
-    }));
+        }))
+    });
 
     // 2. Write stdin concurrently (inside the outer timeout lifecycle) instead of blocking
     //    synchronously before the timeout starts; record non-BrokenPipe write errors.
@@ -255,11 +366,12 @@ where
         (None, _) => None,
     };
 
-    // 3. Stream stdout line-by-line via `BufReader::read_until(b'\n', &mut line_buf)` +
-    //    `String::from_utf8_lossy` multiplexed with `child.wait()` under `timeout`.
+    // 3. Stream stdout line-by-line via `read_line_bounded` + `String::from_utf8_lossy`
+    //    multiplexed with `child.wait()` under `timeout`.
+    const DIAG_STDOUT_HALF: usize = 4 * 1024;
     let mut reader = BufReader::new(stdout_pipe);
     let mut line_buf: Vec<u8> = Vec::with_capacity(4096);
-    let mut diag_stdout_excerpt = String::new();
+    let mut diag_stdout_buf = HeadTailBuffer::new(DIAG_STDOUT_HALF, DIAG_STDOUT_HALF);
     let mut stdout_read_err: Option<String> = None;
     let mut child_exit_status: Option<std::process::ExitStatus> = None;
     let mut saw_terminal = false;
@@ -270,20 +382,8 @@ where
         if trimmed.is_empty() {
             return false;
         }
-        if diag_stdout_excerpt.len() < 8 * 1024usize {
-            let remaining = (8 * 1024usize).saturating_sub(diag_stdout_excerpt.len());
-            if trimmed.len() <= remaining {
-                diag_stdout_excerpt.push_str(trimmed);
-                diag_stdout_excerpt.push('\n');
-            } else {
-                let mut cut = remaining;
-                while cut > 0 && !trimmed.is_char_boundary(cut) {
-                    cut -= 1;
-                }
-                diag_stdout_excerpt.push_str(&trimmed[..cut]);
-                diag_stdout_excerpt.push('\n');
-            }
-        }
+        diag_stdout_buf.push_bytes(trimmed.as_bytes());
+        diag_stdout_buf.push_bytes(b"\n");
         on_line(trimmed)
     };
 
@@ -292,7 +392,7 @@ where
         loop {
             tokio::select! {
                 biased;
-                read_res = reader.read_until(b'\n', &mut line_buf) => {
+                read_res = read_line_bounded(&mut reader, &mut line_buf, MAX_JSONL_LINE_BYTES) => {
                     match read_res {
                         Ok(0) => {
                             if !line_buf.is_empty() {
@@ -331,7 +431,7 @@ where
                     // hanging if a background grandchild inherited stdout/stderr FDs.
                     let _ = tokio::time::timeout(Duration::from_millis(200), async {
                         loop {
-                            match reader.read_until(b'\n', &mut line_buf).await {
+                            match read_line_bounded(&mut reader, &mut line_buf, MAX_JSONL_LINE_BYTES).await {
                                 Ok(0) => {
                                     if !line_buf.is_empty() {
                                         let tail = std::mem::take(&mut line_buf);
@@ -365,14 +465,17 @@ where
     .await
     .is_err();
 
-    // A cancelled read_until can leave an unterminated final frame.
-    if !line_buf.is_empty() {
-        handle_line_bytes(&line_buf);
+    // A cancelled bounded read can leave an unterminated final frame; propagate terminal status.
+    if !line_buf.is_empty() && handle_line_bytes(&line_buf) {
+        saw_terminal = true;
     }
 
-    // 4. Allow a brief natural exit even after a result so an immediate nonzero status
-    //    is distinguishable from our own cleanup of persistent stream-json processes.
-    //    NEVER call `child.kill()` before `pgid_guard` drops!
+    // Snapshot any escaped descendants before `exit_grace` in case `child` exits during grace.
+    pgid_guard.capture_descendants();
+
+    // 4. Allow a brief natural exit even after a result so an immediate nonzero status or signal
+    //    crash is distinguishable from our own cleanup of persistent stream-json processes.
+    //    NEVER kill `child` before signalling the process group!
     if child_exit_status.is_none()
         && !timed_out
         && let Ok(Ok(st)) = tokio::time::timeout_at(
@@ -384,39 +487,64 @@ where
         child_exit_status = Some(st);
     }
 
-    // 5. ALWAYS tear down the entire process group AND Linux `/proc` descendant tree BEFORE
-    //    calling `child.kill()` / `child.wait()` so `setsid()` grandchildren are discovered while
-    //    `root_pid` is still their parent. Never disarm `pgid_guard` on ephemeral runs.
-    drop(pgid_guard);
+    // Capture any already-exited status (including genuine OOM/signal crashes) BEFORE signalling
+    // the process group.
+    if child_exit_status.is_none()
+        && let Ok(Some(st)) = child.try_wait()
+    {
+        child_exit_status = Some(st);
+    }
+
+    // 5. ALWAYS tear down the entire process group AND captured Linux `/proc` descendant tree
+    //    BEFORE calling `child.start_kill()` / `child.wait()` so `setsid()` grandchildren are
+    //    discovered while `root_pid` is still alive.
+    pgid_guard.kill_now();
 
     if child_exit_status.is_none() {
-        let _ = child.kill().await;
-        // A cleanup signal is not a harness failure.
+        let _ = child.start_kill();
         if let Ok(Ok(status)) = tokio::time::timeout(Duration::from_millis(500), child.wait()).await
-            && (timed_out || status.code().is_some())
         {
-            child_exit_status = Some(status);
+            #[cfg(unix)]
+            let is_sigkill = {
+                const UNIX_SIGKILL: i32 = 9;
+                std::os::unix::process::ExitStatusExt::signal(&status) == Some(UNIX_SIGKILL)
+            };
+            #[cfg(not(unix))]
+            let is_sigkill = false;
+            // Never attribute our own timeout or cleanup SIGKILL as a child OOM/signal crash.
+            if !timed_out && (status.code().is_some() || !is_sigkill) {
+                child_exit_status = Some(status);
+            }
         }
     }
 
-    // 6. Collect any non-BrokenPipe stdin write error (when no terminal frame arrived) and stderr.
-    if let Some(task) = stdin_task {
+    // Wait briefly (<= 250ms) for the process group and any captured escaped descendants to stop
+    // running (even when `child_exit_status.is_some()`) so callers like `StagedEphemeralHome::drop`
+    // do not race dying grandchildren (`ENOTEMPTY`).
+    let _ = pgid_guard.confirm_gone(Duration::from_millis(250)).await;
+
+    // 6. Collect any non-BrokenPipe stdin write error (when no terminal frame arrived) and stderr,
+    //    keeping `AbortOnDrop` armed so timed-out reader/writer tasks are always aborted on drop.
+    if let Some(mut task) = stdin_task {
         if !saw_terminal {
-            let _ = tokio::time::timeout(Duration::from_millis(100), task.into_inner()).await;
-        } else {
-            drop(task);
+            let _ = tokio::time::timeout(Duration::from_millis(100), &mut *task).await;
         }
+        drop(task);
     }
     let stdin_write_err = stdin_err_slot
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .clone();
 
-    let stderr = tokio::time::timeout(Duration::from_millis(500), stderr_task.into_inner())
-        .await
-        .ok()
-        .and_then(|r| r.ok())
-        .unwrap_or_default();
+    if let Some(mut task) = stderr_task.take() {
+        let _ = tokio::time::timeout(Duration::from_millis(500), &mut *task).await;
+        drop(task);
+    }
+    let stderr = stderr_buf
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .render_lossy("\n[stderr omitted]\n");
+    let diag_stdout_excerpt = diag_stdout_buf.render_lossy("\n[stdout omitted]\n");
 
     Ok(EphemeralProcessRunSummary {
         timed_out,
@@ -850,5 +978,357 @@ mod anv33_backoff_tests {
             .expect("must parse retry delay even when prose contains ' in '");
         assert_eq!(parsed.retry_delay_ms, Some(30_000));
         assert!(parsed.next_retry_at.is_some());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod wi92_ephemeral_runtime_tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    use tokio::process::Command;
+
+    fn spawn_python(code: &str, extra_env: &[(&str, &str)]) -> tokio::process::Child {
+        let mut cmd = Command::new("python3");
+        cmd.arg("-c").arg(code);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        anvil_cli_runtime::configure_process_group(&mut cmd);
+        cmd.spawn().expect("spawn python3")
+    }
+
+    #[cfg(target_os = "linux")]
+    fn pid_is_alive_non_zombie(pid: i32) -> bool {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let Some(rparen) = stat.rfind(')') else {
+            return false;
+        };
+        let state = stat[rparen + 1..].split_whitespace().next();
+        !matches!(state, Some("Z") | Some("X") | None)
+    }
+
+    #[tokio::test]
+    async fn detached_stderr_fd_holder_returns_under_1_5s_preserves_stderr_and_aborts_reader() {
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-wi92-detached-stderr-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("daemon.pid");
+        let probe_file = dir.join("epipe.probe");
+
+        let script = format!(
+            concat!(
+                "import os, sys, time\n",
+                "sys.stderr.write('CAPTURED_EARLY_STDERR_LINE\\n')\n",
+                "sys.stderr.flush()\n",
+                "if os.fork() == 0:\n",
+                "    os.setsid()\n",
+                "    if os.fork() == 0:\n",
+                "        os.close(0)\n",
+                "        os.close(1)\n",
+                "        with open({pid_file:?}, 'w') as f:\n",
+                "            f.write(str(os.getpid()))\n",
+                "        time.sleep(1.0)\n",
+                "        try:\n",
+                "            os.write(2, b'AFTER_ABORT_PROBE\\n')\n",
+                "            res = 'STILL_OPEN'\n",
+                "        except OSError:\n",
+                "            res = 'ABORTED_EPIPE'\n",
+                "        with open({probe_file:?}, 'w') as f:\n",
+                "            f.write(res)\n",
+                "        os._exit(0)\n",
+                "    os._exit(0)\n",
+                "time.sleep(0.05)\n",
+                "print('{{\"event\":\"result\",\"ok\":true}}', flush=True)\n",
+            ),
+            pid_file = pid_file.to_string_lossy(),
+            probe_file = probe_file.to_string_lossy(),
+        );
+
+        let child = spawn_python(&script, &[]);
+        let start = Instant::now();
+        let summary = run_ephemeral_streaming_process(
+            child,
+            None,
+            Duration::from_secs(10),
+            |line| line.contains("\"event\":\"result\""),
+        )
+        .await
+        .expect("run_ephemeral_streaming_process should succeed");
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "detached stderr FD holder must return <1.5s, took {elapsed:?}"
+        );
+        assert!(
+            summary.stderr.contains("CAPTURED_EARLY_STDERR_LINE"),
+            "already-captured stderr bytes must be preserved on drain timeout; got: {:?}",
+            summary.stderr
+        );
+
+        // Give the detached daemon up to 2s to hit its post-return probe write and verify the
+        // aborted `stderr_task` dropped the pipe read end (causing EPIPE).
+        let mut probe_result = None;
+        for _ in 0..80 {
+            if let Ok(content) = std::fs::read_to_string(&probe_file)
+                && !content.is_empty()
+            {
+                probe_result = Some(content);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        if let Ok(raw_pid) = std::fs::read_to_string(&pid_file)
+            && let Ok(dpid) = raw_pid.trim().parse::<u32>()
+        {
+            anvil_cli_runtime::kill_process_group(dpid);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            probe_result.as_deref(),
+            Some("ABORTED_EPIPE"),
+            "timed-out stderr reader task must be aborted and close the read end of stderr pipe"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_result_sigabrt_crash_is_detected_as_signal_6() {
+        let script = "import os, signal, sys\n\
+             print('{\"event\":\"result\",\"ok\":true}', flush=True)\n\
+             os.kill(os.getpid(), signal.SIGABRT)\n";
+        let child = spawn_python(script, &[]);
+        let summary = run_ephemeral_streaming_process(
+            child,
+            None,
+            Duration::from_secs(5),
+            |line| line.contains("\"event\":\"result\""),
+        )
+        .await
+        .expect("run_ephemeral_streaming_process");
+
+        assert!(!summary.timed_out);
+        let status = summary
+            .exit_status
+            .expect("post-result SIGABRT exit status must be captured");
+        assert_eq!(status.signal(), Some(6), "expected SIGABRT (signal 6), got {status}");
+        let err = summary
+            .check_result_exit("claude", Some("partial"))
+            .expect_err("post-result SIGABRT must fail check_result_exit");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("6") || msg.contains("SIGABRT"),
+            "error should surface signal 6 / SIGABRT: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn timeout_error_does_not_report_cleanup_sigkill() {
+        let script = "import time\ntime.sleep(30)\n";
+        let child = spawn_python(script, &[]);
+        let summary = run_ephemeral_streaming_process(
+            child,
+            None,
+            Duration::from_millis(250),
+            |_| false,
+        )
+        .await
+        .expect("run_ephemeral_streaming_process");
+
+        assert!(summary.timed_out, "expected timeout");
+        assert!(
+            summary.exit_status.is_none(),
+            "timeout cleanup SIGKILL must not be recorded as child exit_status: {:?}",
+            summary.exit_status
+        );
+        let detail = summary.failure_detail(None, "a final result");
+        assert!(
+            !detail.contains("SIGKILL") && !detail.contains("signal: 9"),
+            "timeout failure_detail must not report signal: 9 (SIGKILL): {detail}"
+        );
+    }
+
+    #[tokio::test]
+    async fn diag_stdout_excerpt_keeps_head_and_tail_and_combines_with_benign_stderr() {
+        let script = "import sys\n\
+             sys.stderr.write('benign deprecation warning on stderr\\n')\n\
+             sys.stderr.flush()\n\
+             print('{\"type\":\"system.init\",\"blob\":\"' + ('A' * 16384) + '\"}', flush=True)\n\
+             print('{\"type\":\"error\",\"detail\":\"FATAL_TAIL\"}', flush=True)\n\
+             sys.exit(1)\n";
+        let child = spawn_python(script, &[]);
+        let summary = run_ephemeral_streaming_process(child, None, Duration::from_secs(5), |_| false)
+            .await
+            .expect("run_ephemeral_streaming_process");
+
+        assert!(
+            summary.diag_stdout_excerpt.contains("system.init"),
+            "head of diag_stdout_excerpt must be preserved"
+        );
+        assert!(
+            summary.diag_stdout_excerpt.contains("FATAL_TAIL"),
+            "tail of diag_stdout_excerpt must preserve trailing FATAL_TAIL"
+        );
+        assert!(
+            summary.diag_stdout_excerpt.contains("[stdout omitted]"),
+            "middle of >8 KiB stdout excerpt should be omitted"
+        );
+
+        let detail = summary.failure_detail(None, "a final result");
+        assert!(
+            detail.contains("benign deprecation warning on stderr"),
+            "stderr must remain visible: {detail}"
+        );
+        assert!(
+            detail.contains("FATAL_TAIL"),
+            "benign stderr must NOT suppress stdout FATAL_TAIL in failure_detail: {detail}"
+        );
+    }
+
+    #[tokio::test]
+    async fn two_mib_single_line_output_is_bounded_without_losing_next_jsonl_line() {
+        let script = "import sys\n\
+             sys.stdout.write('{\"type\":\"giant\",\"data\":\"' + ('X' * (2 * 1024 * 1024)) + '\"}\\n')\n\
+             sys.stdout.write('{\"event\":\"result\",\"answer\":\"NEXT_JSONL_INTACT\"}\\n')\n\
+             sys.stdout.flush()\n";
+        let child = spawn_python(script, &[]);
+        let mut seen_lens = Vec::new();
+        let mut saw_next = false;
+        let summary = run_ephemeral_streaming_process(child, None, Duration::from_secs(10), |line| {
+            seen_lens.push(line.len());
+            if line == r#"{"event":"result","answer":"NEXT_JSONL_INTACT"}"# {
+                saw_next = true;
+                return true;
+            }
+            false
+        })
+        .await
+        .expect("run_ephemeral_streaming_process");
+
+        assert!(!summary.timed_out);
+        assert_eq!(seen_lens.len(), 2, "expected giant line + next valid JSONL line");
+        assert!(
+            seen_lens[0] <= MAX_JSONL_LINE_BYTES,
+            "2 MiB line must be capped to MAX_JSONL_LINE_BYTES ({MAX_JSONL_LINE_BYTES}), got {}",
+            seen_lens[0]
+        );
+        assert!(saw_next, "subsequent valid JSONL line must be preserved intact");
+    }
+
+    #[tokio::test]
+    async fn read_line_bounded_drains_overflow_and_preserves_following_lines() {
+        let mut input = Vec::new();
+        input.extend_from_slice(&vec![b'A'; 4096]);
+        input.push(b'\n');
+        input.extend_from_slice(b"{\"ok\":true}\n");
+        input.extend_from_slice(b"trailing_no_newline");
+
+        let mut reader = tokio::io::BufReader::new(std::io::Cursor::new(input));
+        let mut buf = Vec::new();
+
+        let n1 = read_line_bounded(&mut reader, &mut buf, 128).await.unwrap();
+        assert_eq!(n1, 4097);
+        assert_eq!(buf.len(), 128);
+        assert!(buf.iter().all(|&b| b == b'A'));
+
+        buf.clear();
+        let n2 = read_line_bounded(&mut reader, &mut buf, 128).await.unwrap();
+        assert_eq!(n2, 12);
+        assert_eq!(buf, b"{\"ok\":true}\n");
+
+        buf.clear();
+        let n3 = read_line_bounded(&mut reader, &mut buf, 128).await.unwrap();
+        assert_eq!(n3, b"trailing_no_newline".len());
+        assert_eq!(buf, b"trailing_no_newline");
+
+        buf.clear();
+        let n4 = read_line_bounded(&mut reader, &mut buf, 128).await.unwrap();
+        assert_eq!(n4, 0);
+    }
+
+    #[tokio::test]
+    async fn staged_ephemeral_home_cleans_up_without_enotempty_race_on_setsid_grandchild() {
+        let managed_root = std::env::temp_dir().join(format!(
+            "anvil-wi92-staged-home-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&managed_root).unwrap();
+        let staged = crate::skills::stage_codex_ephemeral_run_home(&managed_root, false, false)
+            .expect("stage ephemeral home");
+        let run_dir = staged.run_dir().to_path_buf();
+        let pid_file = managed_root.join("grandchild.pid");
+
+        let script = format!(
+            concat!(
+                "import os, subprocess, sys, time\n",
+                "writer_code = (\n",
+                "    'import os, time\\n'\n",
+                "    'd = os.environ[\"TMPDIR\"]\\n'\n",
+                "    'i = 0\\n'\n",
+                "    'while True:\\n'\n",
+                "    '    p = os.path.join(d, f\"churn_{{i % 8}}\")\\n'\n",
+                "    '    try:\\n'\n",
+                "    '        with open(p, \"w\") as f: f.write(\"x\")\\n'\n",
+                "    '    except OSError:\\n'\n",
+                "    '        pass\\n'\n",
+                "    '    i += 1\\n'\n",
+                "    '    time.sleep(0.002)\\n'\n",
+                ")\n",
+                "p = subprocess.Popen([sys.executable, '-c', writer_code], start_new_session=True)\n",
+                "with open({pid_file:?}, 'w') as f:\n",
+                "    f.write(str(p.pid))\n",
+                "time.sleep(0.05)\n",
+                "print('{{\"event\":\"result\",\"ok\":true}}', flush=True)\n",
+                "time.sleep(0.5)\n",
+            ),
+            pid_file = pid_file.to_string_lossy(),
+        );
+
+        let run_dir_str = run_dir.to_string_lossy().to_string();
+        let child = spawn_python(&script, &[("TMPDIR", &run_dir_str)]);
+        let summary = run_ephemeral_streaming_process(
+            child,
+            None,
+            Duration::from_secs(5),
+            |line| line.contains("\"event\":\"result\""),
+        )
+        .await
+        .expect("run_ephemeral_streaming_process");
+        assert!(!summary.timed_out);
+
+        // Immediately drop `StagedEphemeralHome` after `run_ephemeral_streaming_process` returns;
+        // because `confirm_gone` waited for the process group + setsid grandchild to exit,
+        // `remove_dir_all` must succeed cleanly without ENOTEMPTY.
+        drop(staged);
+        let run_dir_exists = run_dir.exists();
+
+        #[cfg(target_os = "linux")]
+        if let Ok(raw) = std::fs::read_to_string(&pid_file)
+            && let Ok(gpid) = raw.trim().parse::<i32>()
+        {
+            let still_alive = pid_is_alive_non_zombie(gpid);
+            if still_alive {
+                anvil_cli_runtime::kill_process_group(gpid as u32);
+            }
+            assert!(
+                !still_alive,
+                "setsid grandchild pid {gpid} must be dead before run_ephemeral_streaming_process returns"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&managed_root);
+        assert!(
+            !run_dir_exists,
+            "StagedEphemeralHome::drop must cleanly remove run_dir without ENOTEMPTY race"
+        );
     }
 }
