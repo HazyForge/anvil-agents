@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
+use std::time::Duration;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
@@ -41,6 +42,54 @@ use crate::process_context::{compose_project_contexts, compose_project_contexts_
 use crate::specialist::{
     SpecialistBrowserMcpPort, SpecialistRuntimeDeps, run_specialist_agent,
 };
+
+fn pm_tool_timeout(name: &str) -> Duration {
+    match name {
+        // Two Studio builds (600s each), cargo (1200s), drain and teardown
+        // (900s each), plus 300s for preflight, checkpoints and detached handoff.
+        "self_update_from_source" => Duration::from_secs(2 * 600 + 1200 + 2 * 900 + 300),
+        _ => Duration::from_secs(240),
+    }
+}
+
+// Harness has a single global timeout. Apply the limit inside each registered
+// handler instead, preserving the harness's normal ToolTimeout error handling.
+struct PmToolBuilder(HarnessBuilder);
+
+impl PmToolBuilder {
+    fn tool_fn<F, Fut>(self, spec: ToolSpec, handler: F) -> Self
+    where
+        F: Fn(Value, RunContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = harness::Result<ToolOutput>> + Send + 'static,
+    {
+        let name = spec.name.clone();
+        let timeout = pm_tool_timeout(&name);
+        Self(self.0.tool_fn(spec, move |args, ctx| {
+            let execution = handler(args, ctx);
+            let name = name.clone();
+            async move {
+                tokio::time::timeout(timeout, execution)
+                    .await
+                    .map_err(|_| HarnessError::ToolTimeout { name, timeout })?
+            }
+        }))
+    }
+}
+
+#[test]
+fn only_source_updates_receive_the_build_and_drain_budget() {
+    assert_eq!(
+        pm_tool_timeout("self_update_from_source"),
+        Duration::from_secs(4500)
+    );
+    for tool in ProjectManagerTool::ALL {
+        assert_eq!(pm_tool_timeout(tool.name()), Duration::from_secs(240));
+    }
+    assert_eq!(
+        pm_tool_timeout("self_update_from_source_extra"),
+        Duration::from_secs(240)
+    );
+}
 
 const MAX_NEGOTIATION_ROUNDS: u8 = 2;
 const PROJECT_FLOOR_MAX_TURNS: usize = 12;
@@ -1150,12 +1199,13 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
         let active_pm_model_name = active_pm_model.name().trim().to_string();
         let pm_system_prompt_chars = pm_system_prompt.chars().count();
         let pm_system_prompt_hash = fnv1a_64(pm_system_prompt.as_bytes());
-        let mut builder = Harness::builder(active_pm_model)
+        let builder = Harness::builder(active_pm_model)
             .system_prompt(pm_system_prompt)
             .max_turns(PROJECT_FLOOR_MAX_TURNS)
-            .tool_timeout(Some(std::time::Duration::from_secs(240)))
+            .tool_timeout(None)
             .tool_error_as_result(true)
             .hook(hook);
+        let mut builder = PmToolBuilder(builder);
 
         let mut registered_tools: Vec<ProjectManagerTool> = Vec::with_capacity(ProjectManagerTool::ALL.len());
         let mut tool_schema_chars = 0usize;
@@ -7060,7 +7110,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
         } else {
             user_prompt
         };
-        let h = builder.build()?;
+        let h = builder.0.build()?;
         let out = match h.run(user_prompt).await {
             Ok(out) => out,
             Err(HarnessError::MaxTurnsExceeded(limit))
