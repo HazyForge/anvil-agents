@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   FALLBACK_BUILDER_DEFAULT_MODEL_BY_HARNESS,
   resolveBuilderDefaultModels,
@@ -620,6 +620,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
 
     const hoveredIdRef = useRef<string | null>(null);
     const hoverCardEnteredRef = useRef(false);
+    const footerControlsRef = useRef<HTMLDivElement | null>(null);
     const hoverCloseTimerRef = useRef<number | null>(null);
     const [hovered, setHovered] = useState<{
       id: string;
@@ -842,6 +843,22 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
 
     useEffect(() => {
       return () => cancelHoverClose();
+    }, [cancelHoverClose]);
+
+    const clearHover = useCallback(() => {
+      const wasLit =
+        hoveredIdRef.current ||
+        hoveredRouteIdRef.current ||
+        hoveredContextIdRef.current ||
+        hoveredNodeIdRef.current;
+      hoveredIdRef.current = null;
+      hoveredRouteIdRef.current = null;
+      hoveredContextIdRef.current = null;
+      hoveredNodeIdRef.current = null;
+      hoverCardEnteredRef.current = false;
+      cancelHoverClose();
+      setHovered(null);
+      if (wasLit) requestRenderRef.current();
     }, [cancelHoverClose]);
 
     const computeFitCamera = useCallback((): IsoCamera | null => {
@@ -3616,6 +3633,12 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
 
       // Hover hit-testing (keeps interactive FS folder/file hover cards stable so user can click Open in Editor!)
       if (hoverCardEnteredRef.current) return;
+      // Controls laid over the canvas hide the building beneath them from the pointer.
+      if (e.target !== canvasRef.current) {
+        setCursorStyle("default");
+        clearHover();
+        return;
+      }
       const hit = hitTest(e.clientX, e.clientY);
       const prevHoverId = hoveredIdRef.current;
       const prevRouteId = hoveredRouteIdRef.current;
@@ -3868,6 +3891,22 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
       return { left, top };
     })();
 
+    // A card for a building near the zoom and Mats controls moves up to sit above them.
+    const hoverCardRef = useRef<HTMLDivElement | null>(null);
+    useLayoutEffect(() => {
+      const card = hoverCardRef.current;
+      const footer = footerControlsRef.current;
+      if (!card || !footer || !tooltipPos) return;
+      card.style.top = `${tooltipPos.top}px`;
+      const box = card.getBoundingClientRect();
+      const covered = Array.from(footer.children, (el) => el.getBoundingClientRect()).filter(
+        (r) => r.left < box.right && r.right > box.left && r.top < box.bottom && r.bottom > box.top
+      );
+      if (covered.length === 0) return;
+      const lift = box.bottom - Math.min(...covered.map((r) => r.top)) + 8;
+      card.style.top = `${Math.max(12, tooltipPos.top - lift)}px`;
+    });
+
     return (
       <div
         ref={containerRef}
@@ -3877,16 +3916,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerCancel}
-        onPointerLeave={() => {
-          hoveredIdRef.current = null;
-          hoveredRouteIdRef.current = null;
-          hoveredContextIdRef.current = null;
-          hoveredNodeIdRef.current = null;
-          hoverCardEnteredRef.current = false;
-          cancelHoverClose();
-          setHovered(null);
-          requestRenderRef.current();
-        }}
+        onPointerLeave={clearHover}
         onWheel={handleWheel}
       >
         <canvas
@@ -3953,6 +3983,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
 
         {/* Subtle bottom-left zoom, gesture & project mat visibility bar */}
         <div
+          ref={footerControlsRef}
           className={`viewport-footer-controls ${matsFloat ? "mats-float" : ""}`}
           onPointerDown={(e) => e.stopPropagation()}
           onWheel={(e) => e.stopPropagation()}
@@ -4107,6 +4138,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
         {/* Floating Hover Inspector Tooltip (interactive when hovering an FS node or Worktree slab!) */}
         {hovered && tooltipPos && (
           <div
+            ref={hoverCardRef}
             className={`iso-tooltip ${isInteractiveHover ? "interactive" : ""}`}
             style={{
               left: tooltipPos.left,

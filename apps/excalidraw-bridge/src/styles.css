@@ -489,7 +489,7 @@ button.project-mat-chip-main:hover .project-mat-name {
 
 .iso-tooltip {
   position: absolute;
-  z-index: 35;
+  z-index: 14; /* under the canvas controls (.viewport-footer-controls) */
   width: 292px;
   padding: 10px 12px;
   border-radius: 10px;
