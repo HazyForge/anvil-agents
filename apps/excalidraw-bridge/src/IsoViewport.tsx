@@ -21,6 +21,8 @@ import type {
   WorktreeHoverMeta,
 } from "./types";
 import { bridgeApi } from "./client";
+import { DOCK_SHEET_MAX_WIDTH, PHONE_MAX_WIDTH } from "./layoutPrefs";
+import { useMediaQuery } from "./useMediaQuery";
 import { InlineCodeText } from "./InlineCodeText";
 import {
   flattenContextPieces,
@@ -456,7 +458,15 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
     },
     ref
   ) {
-    const [matsBarCollapsed, setMatsBarCollapsed] = useState(false);
+    // On a small canvas the Mats list floats above its toggle and starts folded, so it does not cover
+    // the scene. Each layout remembers its own state.
+    const matsFloat = useMediaQuery(
+      `(max-width: ${splitPane ? DOCK_SHEET_MAX_WIDTH : PHONE_MAX_WIDTH}px)`
+    );
+    const [matsRowCollapsed, setMatsRowCollapsed] = useState(false);
+    const [matsFloatCollapsed, setMatsFloatCollapsed] = useState(true);
+    const matsBarCollapsed = matsFloat ? matsFloatCollapsed : matsRowCollapsed;
+    const setMatsBarCollapsed = matsFloat ? setMatsFloatCollapsed : setMatsRowCollapsed;
     const builderDefaultModelByHarness = useMemo(
       () => resolveBuilderDefaultModels(modelCatalog),
       [modelCatalog]
@@ -3943,7 +3953,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
 
         {/* Subtle bottom-left zoom, gesture & project mat visibility bar */}
         <div
-          className="viewport-footer-controls"
+          className={`viewport-footer-controls ${matsFloat ? "mats-float" : ""}`}
           onPointerDown={(e) => e.stopPropagation()}
           onWheel={(e) => e.stopPropagation()}
         >
@@ -3981,6 +3991,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
                     type="button"
                     className="project-mats-toggle"
                     onClick={() => setMatsBarCollapsed((v) => !v)}
+                    aria-expanded={!matsBarCollapsed}
                     title={
                       matsBarCollapsed
                         ? "Expand project mat visibility controls"

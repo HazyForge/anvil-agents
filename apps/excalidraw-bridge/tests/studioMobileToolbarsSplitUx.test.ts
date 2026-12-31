@@ -211,6 +211,7 @@ for (const viewport of [DESKTOP, PHONE]) {
       const mats = page.getByRole("region", { name: "Factory pane" }).getByRole("group", { name: "Factory mats" });
       await mats.getByText("Factory mats", { exact: true }).waitFor();
       await mats.getByText("2/3", { exact: true }).waitFor();
+      if (viewport === PHONE) await mats.locator(".project-mats-toggle").click(); // starts folded
       const filter = page.getByLabel("Filter work items by project");
       await page.getByRole("button", { name: "Next →" }).waitFor();
       const url = page.url();

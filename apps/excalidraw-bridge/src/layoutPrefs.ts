@@ -199,6 +199,9 @@ export function clampSplitFactoryWidth(px: number, vw = viewportWidth()): number
  */
 export const DOCK_SHEET_MAX_WIDTH = 768;
 
+/** At or below this width the canvas controls and Split Factory chrome are compact. Keep in step with `styles.css`. */
+export const PHONE_MAX_WIDTH = 480;
+
 /** The engine renders at most this many project mats (`MAX_RENDERED_PROJECTS` in `anvil-iso`). */
 const MAX_FACTORY_MATS = 8;
 

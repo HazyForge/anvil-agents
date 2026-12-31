@@ -834,6 +834,8 @@ test(
         await page.waitForSelector(".project-mats-bar");
         await page.waitForSelector(".timeline-dock");
         await page.waitForSelector(".timeline-step-caption");
+        // Phones start with the Mats list folded.
+        if (viewport.width <= 480) await page.locator(".project-mats-toggle").click();
 
         // Scrub back so "Live (+N)" button appears and exercises maximum timeline top-row pressure
         await page.locator('.timeline-transport button[aria-label="Step back 1 event"]').click();

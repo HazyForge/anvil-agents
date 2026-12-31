@@ -8717,7 +8717,7 @@ label.field-label {
 
 .wb-card-grid-2 {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr));
   gap: 12px;
 }
 
@@ -12300,25 +12300,8 @@ textarea:focus-visible,
   }
 
   /* The short stacked canvas keeps to one swipeable row of mats. */
-  .split-factory-pane .viewport-footer-controls {
-    flex-wrap: nowrap;
-  }
-
-  .split-factory-pane .zoom-pill,
-  .split-factory-pane .project-mats-toggle,
-  .split-factory-pane .project-mat-chip,
-  .split-factory-pane .project-mats-show-all {
-    flex-shrink: 0;
-    white-space: nowrap;
-  }
-
-  .split-factory-pane .project-mats-bar,
   .split-factory-pane .project-mats-chips {
     flex-wrap: nowrap;
-    min-width: 0;
-  }
-
-  .split-factory-pane .project-mats-chips {
     overflow-x: auto;
   }
 
@@ -12390,10 +12373,6 @@ textarea:focus-visible,
     padding: 14px 14px 48px;
   }
 
-  .wb-detail-pane .wb-uri-pill {
-    overflow-wrap: anywhere;
-  }
-
   .wb-detail-pane .wb-iv-head {
     flex-wrap: wrap;
   }
@@ -12402,4 +12381,170 @@ textarea:focus-visible,
     width: 100%;
     margin-left: 0;
   }
+}
+
+/* Small canvas: zoom and the Mats toggle sit in the bottom corners, and the Mats list opens above them. */
+.viewport-footer-controls.mats-float {
+  left: 8px;
+  right: 8px;
+  bottom: 8px;
+  flex-wrap: nowrap;
+  justify-content: space-between;
+}
+
+.mats-float .zoom-pill,
+.mats-float .project-mats-toggle,
+.mats-float .project-mat-chip,
+.mats-float .project-mats-show-all {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.mats-float .zoom-pill button,
+.mats-float .project-mats-toggle {
+  min-height: 28px;
+}
+
+.mats-float .project-mats-bar {
+  max-width: none;
+  padding: 0 3px;
+  /* A backdrop filter would make the list position against this pill instead of the canvas. */
+  backdrop-filter: none;
+}
+
+.mats-float .project-mats-chips {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 6px);
+  display: flex;
+  max-height: 40vh;
+  overflow-y: auto;
+  padding: 5px 6px;
+  background: rgba(255, 255, 255, 0.96);
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.08);
+}
+
+/* Phone Split: the header and playback give their height to the canvas. Keep in step with PHONE_MAX_WIDTH. */
+@media (max-width: 480px) {
+  .split-factory-mode .top-floating-bar.studio-nav-bar {
+    justify-content: flex-start;
+    padding: 4px 6px;
+    gap: 4px;
+  }
+
+  /* Status and tools share lines instead of each starting its own. */
+  .split-factory-mode .studio-nav-bar > .top-bar-group {
+    display: contents;
+  }
+
+  .split-factory-mode .studio-nav-bar .pill-btn,
+  .split-factory-mode .studio-nav-bar .token-metric-pill,
+  .split-factory-mode .studio-nav-bar .profile-switcher-pill,
+  .split-factory-mode .studio-nav-bar .status-dot {
+    min-height: 24px;
+    padding: 2px 6px;
+  }
+
+  .split-factory-mode .studio-nav-bar .cmd-topbar-kbd {
+    padding: 0;
+    border: none;
+    background: none;
+  }
+
+  .split-factory-mode .studio-nav-bar .studio-view-nav {
+    gap: 0 2px;
+    padding: 1px 2px;
+  }
+
+  .split-factory-mode .studio-nav-bar .view-nav-btn {
+    min-height: 24px;
+    padding: 2px 6px;
+  }
+
+  .canvas-pane.split-factory-pane {
+    flex-basis: 43% !important;
+  }
+
+  /* One swipeable line of playback controls over the slider. */
+  .split-factory-pane .timeline-dock {
+    gap: 2px;
+    padding: 4px 8px;
+  }
+
+  .split-factory-pane .timeline-top-row {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .split-factory-pane .timeline-transport button,
+  .split-factory-pane .timeline-speed-group button {
+    min-height: 24px;
+  }
+
+  .split-factory-pane .timeline-step-caption {
+    flex: 0 0 auto;
+    min-width: 0;
+  }
+
+  .split-factory-pane .timeline-step-badge ~ .timeline-step-detail,
+  .split-factory-pane .timeline-ticks {
+    display: none;
+  }
+
+  .split-factory-pane .timeline-speed-group {
+    flex-wrap: nowrap;
+    max-width: none;
+    white-space: nowrap;
+  }
+
+  .split-factory-pane .timeline-live-btn {
+    order: -1;
+    margin-left: 0;
+  }
+
+  .split-factory-pane .timeline-slider {
+    height: 16px;
+  }
+
+  .split-factory-pane .timeline-swimlanes {
+    max-height: 54px;
+    overflow-y: auto;
+  }
+
+  .split-factory-pane .swimlane-row {
+    flex-shrink: 0;
+  }
+}
+
+/* Work details: links, paths and ids of any length wrap inside their card. `anywhere` also lets flex
+   and grid items shrink to fit; short labels opt out below so they are not squeezed mid-word. */
+.wb-detail-pane {
+  overflow-wrap: anywhere;
+}
+
+.wb-detail-pane :is(.wb-detail-scroll, .wb-detail-head, .wb-card-grid-2, .wb-list-compact, .wb-iv-head, .wb-mini-row, .wb-before-after) > *,
+.wb-detail-pane .wb-collapsible > summary > * {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.wb-detail-pane :is(.wb-iv-head, summary) > :is([class*="wb-pill"], .wb-mono-xs, .wb-meta-xs) {
+  flex: 0 1 auto;
+  max-width: 60%;
+}
+
+.wb-detail-pane .wb-iv-head > [class*="wb-pill"] {
+  flex-shrink: 0;
+}
+
+.wb-detail-pane .chat-md-pre {
+  white-space: pre-wrap;
+}
+
+.wb-detail-pane .chat-md-table :is(th, td) {
+  min-width: 64px;
 }

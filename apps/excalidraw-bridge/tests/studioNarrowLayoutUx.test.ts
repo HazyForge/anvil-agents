@@ -219,6 +219,7 @@ for (const [width, height, rows] of [
             const name = el.textContent!.trim();
             if (el.scrollWidth > el.clientWidth + 1) cut.push(`${name}: text`);
             for (let p = el.parentElement; p; p = p === header ? null : p.parentElement) {
+              if (getComputedStyle(p).display === "contents") continue; // draws no box of its own
               const b = p.getBoundingClientRect();
               if (r.left < b.left - 0.5 || r.right > b.right + 0.5 || r.top < b.top - 0.5 || r.bottom > b.bottom + 0.5) {
                 cut.push(`${name}: outside ${p.className}`);

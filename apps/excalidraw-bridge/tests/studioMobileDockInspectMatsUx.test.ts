@@ -34,6 +34,8 @@ const drawer = (page: Page) => page.locator(".studio-drawer");
 const count = (page: Page, text: string) => page.locator(".project-mats-count").getByText(text, { exact: true }).waitFor();
 const inspect = (page: Page, id: string) =>
   page.locator(".project-mats-bar").getByRole("button", { name: `Inspect Project ${id}`, exact: true });
+/** Phones start with the Mats list folded. */
+const unfoldMats = (page: Page) => page.locator(".project-mats-toggle[aria-expanded='false']").click();
 const savedLayout = (page: Page) =>
   page.evaluate(() => JSON.parse(localStorage.getItem("anvil_studio_layout_v2:default")!));
 /** Whether the element is the one a tap at its centre would reach. */
@@ -133,6 +135,7 @@ for (const viewport of [DESKTOP, PHONE]) {
   test(`Inspect <project> puts that project first in the dock (${viewport.width}px)`, { skip }, async () => {
     await withStudio({ path: "/?view=factory", viewport, layout: { dockOpen: false, dockTab: "chat" }, snapshot }, async (page) => {
       await count(page, "7/7");
+      if (viewport === PHONE) await unfoldMats(page);
       const first = () => page.locator("[data-builder-project]").first().getAttribute("data-builder-project");
       const inspected = async (id: string) => {
         await inspect(page, id).click();
@@ -189,6 +192,7 @@ test("hiding every mat offers a way back, and a reload shows them all again", { 
   await withStudio({ path: "/?view=factory", viewport: PHONE, snapshot }, async (page) => {
     await count(page, "7/7");
     const hide = async (ids: string[]) => {
+      await unfoldMats(page);
       for (const id of ids) await page.getByRole("button", { name: `Show Project ${id} mat on Factory` }).click();
     };
     const callout = page.locator(".empty-floor-callout");

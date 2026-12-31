@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useMediaQuery } from "./useMediaQuery";
 import type { ModelCatalogSnapshot } from "@anvil/ui";
 
 import initWasm, { WasmIsoBridge } from "./wasm-pkg/anvil_iso";
@@ -1879,18 +1880,6 @@ function reconcileChatLists(
     return item;
   });
   return allSame ? prev : merged;
-}
-
-function useMediaQuery(query: string): boolean {
-  const [matches, setMatches] = useState(() => window.matchMedia(query).matches);
-  useEffect(() => {
-    const media = window.matchMedia(query);
-    const update = () => setMatches(media.matches);
-    update();
-    media.addEventListener("change", update);
-    return () => media.removeEventListener("change", update);
-  }, [query]);
-  return matches;
 }
 
 export default function App() {
@@ -6978,7 +6967,7 @@ export default function App() {
   }, [activeView, liveIsoMode, inboxCount, totalOpenTodos, pendingGoalVetosCount]);
 
   return (
-    <div className={`app-shell ${showcaseMode ? "showcase-mode" : ""} ${liveIsoMode ? "live-iso-mode" : ""}`}>
+    <div className={`app-shell ${showcaseMode ? "showcase-mode" : ""} ${liveIsoMode ? "live-iso-mode" : ""} ${showFactoryCanvas && splitFactoryPane ? "split-factory-mode" : ""}`}>
       {liveIsoMode ? (
         <header className="live-iso-hud">
           <div className="live-iso-hud-group">
