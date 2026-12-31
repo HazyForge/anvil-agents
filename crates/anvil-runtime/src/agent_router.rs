@@ -1750,11 +1750,11 @@ async fn dispatch_to_target_entity(
             let mut resolved_proj = None;
             for cand in candidate_pids {
                 match reg.get_project(&ProjectId::new(cand)).await {
-                    Ok(Some(p)) => {
+                    Ok(Some(p)) if prof.applies_to_project(p.id.as_str()) => {
                         resolved_proj = Some(p);
                         break;
                     }
-                    Ok(None) => {}
+                    Ok(_) => {}
                     Err(err) => {
                         return (
                             "failed".to_string(),

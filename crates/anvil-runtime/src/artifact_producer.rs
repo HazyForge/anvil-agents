@@ -133,6 +133,7 @@ fn validate_artifact_producer_harness(
 ) -> std::result::Result<(), String> {
     if let Some(raw) = effective_harness.map(str::trim).filter(|s| !s.is_empty())
         && !raw.eq_ignore_ascii_case("native")
+        && !raw.eq_ignore_ascii_case("default")
     {
         return Err(format!(
             "artifact producer `{profile_id}` only supports native in-process execution (`harness_override=null|native`), not external harness `{raw}`"

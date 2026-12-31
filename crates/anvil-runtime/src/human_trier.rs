@@ -7579,22 +7579,6 @@ elif "SCENARIO=max_turns" in prompt:
         use anvil_projects::{NewWorkItem, Project, ProjectId, WorkItemStatus};
         use crate::runtime::{AnvilRuntimeConfig, AnvilRuntimeOverrides};
 
-        #[derive(Clone)]
-        struct UnusedModel;
-        #[async_trait]
-        impl harness::Model for UnusedModel {
-            fn name(&self) -> &str {
-                "unused"
-            }
-            async fn complete(
-                &self,
-                _req: ModelRequest,
-                _ctx: &harness::RunContext,
-            ) -> harness::Result<ModelResponse> {
-                Ok(ModelResponse::text("unused"))
-            }
-        }
-
         let tmp = std::env::temp_dir().join(format!(
             "anvil-wi101-ht-qaskip-{}",
             uuid::Uuid::new_v4().simple()
@@ -7648,12 +7632,7 @@ elif "SCENARIO=max_turns" in prompt:
         assigned_item.assigned_thread_id = Some("thr-codex-1".into());
         reg.store().upsert_work_item(&assigned_item).await.unwrap();
 
-        // Set a Claude-only model override while activating `claude-ui-only-qa-model-policy` AFTER
-        // dispatch starts? Even simpler: `qa_skip_reason` checks active policy or an in-flight
-        // builder/policy skip inside `handle()`! Let's check: with active `claude-ui-only-qa-model-policy`
-        // AND no healthy Gemini/Codex fallback, `handle()` returns `Err(QA_SKIPPED: ...)`, while
-        // `runtime.qa_skip_reason` returns `None` when the policy isn't blocking pre-flight — OR
-        // better yet, use a mock HumanTrierAgent that returns `Err(format!("{QA_SKIPPED}: simulated skip"))`!
+        // Simulate an in-flight QA_SKIPPED return inside `handle()` via a stub HumanTrierAgent.
         struct SkippingTrierAgent;
         #[async_trait]
         impl HumanTrierAgent for SkippingTrierAgent {
@@ -7734,7 +7713,6 @@ elif "SCENARIO=max_turns" in prompt:
             "builder-assigned Active item must not be reverted"
         );
 
-        let _ = UnusedModel;
         runtime.shutdown().await;
         let _ = std::fs::remove_dir_all(&tmp);
     }

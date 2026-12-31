@@ -2625,23 +2625,26 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             ));
                         }
 
-                        let Some(profile) = reg
-                            .get_agent_profile(&pid, &profile_id)
-                            .await
-                            .ok()
-                            .flatten()
-                        else {
-                            let available: Vec<String> = reg
-                                .list_agent_profiles(&pid)
-                                .await
-                                .unwrap_or_default()
-                                .into_iter()
-                                .map(|p| p.id)
-                                .collect();
-                            return Ok(ToolOutput::error(format!(
-                                "agent profile `{profile_id}` not found on `{pid}` (available: [{}])",
-                                available.join(", ")
-                            )));
+                        let profile = match reg.get_agent_profile(&pid, &profile_id).await {
+                            Ok(Some(p)) => p,
+                            Ok(None) => {
+                                let available: Vec<String> = reg
+                                    .list_agent_profiles(&pid)
+                                    .await
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .map(|p| p.id)
+                                    .collect();
+                                return Ok(ToolOutput::error(format!(
+                                    "agent profile `{profile_id}` not found on `{pid}` (available: [{}])",
+                                    available.join(", ")
+                                )));
+                            }
+                            Err(err) => {
+                                return Ok(ToolOutput::error(format!(
+                                    "invoke_agent failed looking up agent profile `{profile_id}`: {err}"
+                                )));
+                            }
                         };
                         if !profile.enabled {
                             return Ok(ToolOutput::error(format!(
@@ -2785,7 +2788,8 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 target_node: call_target_node,
                                 work_ids: linked_work_ids,
                                 requested_by_user,
-                                harness_override: call_harness_override,
+                                harness_override: parsed_call_harness
+                                    .map(|h| h.as_str().to_string()),
                                 model_override: call_model_override,
                                 delivery_mode,
                             };
@@ -2808,17 +2812,22 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 )),
                                 Err(err) => {
                                     for wid in &newly_activated {
-                                        let _ = reg
-                                            .sync_work_status(
-                                                &pid,
-                                                wid,
-                                                WorkItemStatus::Queued,
-                                                Some(format!(
-                                                    "returned to queue (artifact_producer `{}` dispatch failed: {err})",
-                                                    profile.id
-                                                )),
-                                            )
-                                            .await;
+                                        if let Ok(Some(item)) = reg.get_work_item(&pid, wid).await
+                                            && item.status == WorkItemStatus::Active
+                                            && item.assigned_thread_id.is_none()
+                                        {
+                                            let _ = reg
+                                                .sync_work_status(
+                                                    &pid,
+                                                    wid,
+                                                    WorkItemStatus::Queued,
+                                                    Some(format!(
+                                                        "returned to queue (artifact_producer `{}` dispatch failed: {err})",
+                                                        profile.id
+                                                    )),
+                                                )
+                                                .await;
+                                        }
                                     }
                                     Ok(ToolOutput::error(format!(
                                         "invoke_agent artifact_producer `{profile_id}` failed: {err}"
@@ -2891,7 +2900,8 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 focus_areas,
                                 question,
                                 work_ids: linked_work_ids.clone(),
-                                harness_override: call_harness_override,
+                                harness_override: parsed_call_harness
+                                    .map(|h| h.as_str().to_string()),
                                 model_override: call_model_override,
                                 profile_id: Some(profile.id.clone()),
                                 persona_name: Some(profile.name.clone()),
@@ -2925,17 +2935,22 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 )),
                                 Err(err) => {
                                     for wid in &newly_activated {
-                                        let _ = reg
-                                            .sync_work_status(
-                                                &pid,
-                                                wid,
-                                                WorkItemStatus::Queued,
-                                                Some(format!(
-                                                    "returned to queue (human_trier `{}` dispatch failed: {err})",
-                                                    profile.id
-                                                )),
-                                            )
-                                            .await;
+                                        if let Ok(Some(item)) = reg.get_work_item(&pid, wid).await
+                                            && item.status == WorkItemStatus::Active
+                                            && item.assigned_thread_id.is_none()
+                                        {
+                                            let _ = reg
+                                                .sync_work_status(
+                                                    &pid,
+                                                    wid,
+                                                    WorkItemStatus::Queued,
+                                                    Some(format!(
+                                                        "returned to queue (human_trier `{}` dispatch failed: {err})",
+                                                        profile.id
+                                                    )),
+                                                )
+                                                .await;
+                                        }
                                     }
                                     Ok(ToolOutput::error(format!(
                                         "invoke_agent human_trier `{profile_id}` failed: {err}"
@@ -3537,9 +3552,14 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                     ];
                                 }
 
-                                if let Some(kind_raw) =
-                                    args.get("agent_kind").and_then(|v| v.as_str())
+                                if let Some(kind_val) = args.get("agent_kind")
+                                    && !kind_val.is_null()
                                 {
+                                    let Some(kind_raw) = kind_val.as_str() else {
+                                        return Ok(ToolOutput::error(format!(
+                                            "unsupported agent_kind `{kind_val}` (expected specialist|human_trier|artifact_producer)"
+                                        )));
+                                    };
                                     if let Some(parsed) = AgentKind::parse_loose(kind_raw) {
                                         profile.agent_kind = parsed;
                                     } else {
@@ -3712,6 +3732,10 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                                 "unsupported specialist harness `{h_raw}` (expected native|codex|claude|agy|pi|master)"
                                             )));
                                         }
+                                    } else {
+                                        return Ok(ToolOutput::error(format!(
+                                            "unsupported specialist harness `{harness_val}` (expected native|codex|claude|agy|pi|master)"
+                                        )));
                                     }
                                 }
 
@@ -4104,13 +4128,21 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                                     profile.id
                                                 )));
                                             }
-                                            if let Ok(Some(proj)) = reg.get_project(&pid).await
-                                                && proj.properties.is_agent_disabled(&profile.id)
-                                            {
-                                                return Ok(ToolOutput::error(format!(
-                                                    "schedule_task(target_kind='run_agent'): agent profile `{}` is disabled for project `{pid}` in per-project tuning",
-                                                    profile.id
-                                                )));
+                                            match reg.get_project(&pid).await {
+                                                Ok(Some(proj))
+                                                    if proj.properties.is_agent_disabled(&profile.id) =>
+                                                {
+                                                    return Ok(ToolOutput::error(format!(
+                                                        "schedule_task(target_kind='run_agent'): agent profile `{}` is disabled for project `{pid}` in per-project tuning",
+                                                        profile.id
+                                                    )));
+                                                }
+                                                Ok(_) => {}
+                                                Err(err) => {
+                                                    return Ok(ToolOutput::error(format!(
+                                                        "schedule_task failed looking up project `{pid}`: {err}"
+                                                    )));
+                                                }
                                             }
                                             ScheduleTarget::RunAgent {
                                                 profile_id: profile.id,

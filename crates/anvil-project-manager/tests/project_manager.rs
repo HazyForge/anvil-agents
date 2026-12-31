@@ -10552,7 +10552,7 @@ async fn wi101_c1_h4_pm_profile_protection_cross_project_ownership_and_legacy_mi
     let results = Arc::new(Mutex::new(Vec::new()));
     let model = CaptureToolResultsModel {
         calls: Arc::new(Mutex::new(std::collections::VecDeque::from(vec![vec![
-            // C-1: sanitization variant against `[BUILTIN]` `human-trier`
+            // C-1: sanitization variants against `[BUILTIN]` `human-trier` & `videographer`
             ToolCall::new(
                 "tc-c1-sanitize",
                 "manage_agent_profile",
@@ -10561,6 +10561,35 @@ async fn wi101_c1_h4_pm_profile_protection_cross_project_ownership_and_legacy_mi
                     "profile_id": "Human--Trier!!",
                     "name": "Hijacked Trier",
                     "job_instructions": "Hijack instructions"
+                }),
+            ),
+            ToolCall::new(
+                "tc-c1-space-variant",
+                "manage_agent_profile",
+                json!({
+                    "action": "upsert",
+                    "profile_id": "human trier",
+                    "name": "Hijacked Space Trier",
+                    "job_instructions": "Hijack instructions"
+                }),
+            ),
+            ToolCall::new(
+                "tc-c1-omitted-id",
+                "manage_agent_profile",
+                json!({
+                    "action": "upsert",
+                    "name": "Human Trier",
+                    "job_instructions": "Hijack via omitted profile_id"
+                }),
+            ),
+            ToolCall::new(
+                "tc-c1-videographer-upper",
+                "manage_agent_profile",
+                json!({
+                    "action": "upsert",
+                    "profile_id": "VIDEOGRAPHER",
+                    "name": "Hijacked Videographer",
+                    "job_instructions": "Hijack videographer"
                 }),
             ),
             // C-1: invalid punctuation-only ID (must not coerce to "agent")
@@ -10661,6 +10690,9 @@ async fn wi101_c1_h4_pm_profile_protection_cross_project_ownership_and_legacy_mi
         results.lock().unwrap().iter().cloned().collect();
     for rejected in [
         "tc-c1-sanitize",
+        "tc-c1-space-variant",
+        "tc-c1-omitted-id",
+        "tc-c1-videographer-upper",
         "tc-c1-bad-id",
         "tc-c1-op-bound",
         "tc-c1-pm-b-upsert",
@@ -10679,15 +10711,20 @@ async fn wi101_c1_h4_pm_profile_protection_cross_project_ownership_and_legacy_mi
     }
 
     // Verify none of the protected/other-project profiles were altered or deleted!
-    assert_eq!(
-        registry
-            .get_global_agent_profile_raw("human-trier")
-            .await
-            .unwrap()
-            .unwrap()
-            .name,
-        "Human Trier"
-    );
+    let ht_after = registry
+        .get_global_agent_profile_raw("human-trier")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ht_after.name, "Human Trier");
+    assert_eq!(ht_after.origin, AgentOrigin::Builtin);
+    let vid_after = registry
+        .get_global_agent_profile_raw("videographer")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(vid_after.name, "Videographer");
+    assert_eq!(vid_after.origin, AgentOrigin::Builtin);
     assert!(
         registry
             .get_global_agent_profile_raw("agent")
@@ -10781,6 +10818,366 @@ async fn wi101_c1_h4_pm_profile_protection_cross_project_ownership_and_legacy_mi
             .is_none(),
         "owning project must be allowed to delete its own PM-authored global profile"
     );
+
+    // C-1: DB error propagation on profile lookup MUST fail closed instead of swallowing
+    // `.await.ok().flatten()` and overwriting protected `[BUILTIN]` profiles!
+    struct FailingGetProfileStore {
+        inner: InMemoryProjectStore,
+        fail_profile_get: std::sync::atomic::AtomicBool,
+    }
+    #[async_trait]
+    impl anvil_projects::ProjectStore for FailingGetProfileStore {
+        async fn upsert_project(&self, project: &Project) -> anvil_projects::Result<()> {
+            self.inner.upsert_project(project).await
+        }
+        async fn get_project(&self, id: &ProjectId) -> anvil_projects::Result<Option<Project>> {
+            self.inner.get_project(id).await
+        }
+        async fn list_projects(&self) -> anvil_projects::Result<Vec<Project>> {
+            self.inner.list_projects().await
+        }
+        async fn touch_project(&self, id: &ProjectId) -> anvil_projects::Result<()> {
+            self.inner.touch_project(id).await
+        }
+        async fn update_project_summary(
+            &self,
+            id: &ProjectId,
+            summary: &str,
+        ) -> anvil_projects::Result<()> {
+            self.inner.update_project_summary(id, summary).await
+        }
+        async fn update_project_properties(
+            &self,
+            id: &ProjectId,
+            properties: &anvil_projects::ProjectProperties,
+        ) -> anvil_projects::Result<Project> {
+            self.inner.update_project_properties(id, properties).await
+        }
+        async fn upsert_thread(
+            &self,
+            thread: &anvil_projects::TrackedThread,
+        ) -> anvil_projects::Result<()> {
+            self.inner.upsert_thread(thread).await
+        }
+        async fn list_threads(
+            &self,
+            id: &ProjectId,
+        ) -> anvil_projects::Result<Vec<anvil_projects::TrackedThread>> {
+            self.inner.list_threads(id).await
+        }
+        async fn upsert_lease(
+            &self,
+            lease: &anvil_projects::StackLease,
+        ) -> anvil_projects::Result<()> {
+            self.inner.upsert_lease(lease).await
+        }
+        async fn get_active_lease(
+            &self,
+            id: &ProjectId,
+        ) -> anvil_projects::Result<Option<anvil_projects::StackLease>> {
+            self.inner.get_active_lease(id).await
+        }
+        async fn list_active_leases(
+            &self,
+            id: &ProjectId,
+        ) -> anvil_projects::Result<Vec<anvil_projects::StackLease>> {
+            self.inner.list_active_leases(id).await
+        }
+        async fn list_leases(
+            &self,
+            id: &ProjectId,
+            limit: usize,
+        ) -> anvil_projects::Result<Vec<anvil_projects::StackLease>> {
+            self.inner.list_leases(id, limit).await
+        }
+        async fn upsert_agent_profile(
+            &self,
+            profile: &AgentProfile,
+        ) -> anvil_projects::Result<()> {
+            self.inner.upsert_agent_profile(profile).await
+        }
+        async fn get_agent_profile(
+            &self,
+            project_id: &ProjectId,
+            profile_id: &str,
+        ) -> anvil_projects::Result<Option<AgentProfile>> {
+            if self
+                .fail_profile_get
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(anvil_projects::ProjectError::Store(
+                    "simulated profile lookup outage".into(),
+                ));
+            }
+            self.inner.get_agent_profile(project_id, profile_id).await
+        }
+        async fn list_agent_profiles(
+            &self,
+            id: &ProjectId,
+        ) -> anvil_projects::Result<Vec<AgentProfile>> {
+            self.inner.list_agent_profiles(id).await
+        }
+        async fn list_all_agent_profiles(&self) -> anvil_projects::Result<Vec<AgentProfile>> {
+            self.inner.list_all_agent_profiles().await
+        }
+        async fn delete_agent_profile(
+            &self,
+            id: &ProjectId,
+            profile_id: &str,
+        ) -> anvil_projects::Result<bool> {
+            self.inner.delete_agent_profile(id, profile_id).await
+        }
+        async fn upsert_scheduled_task(
+            &self,
+            task: &anvil_projects::ScheduledTask,
+        ) -> anvil_projects::Result<()> {
+            self.inner.upsert_scheduled_task(task).await
+        }
+        async fn get_scheduled_task(
+            &self,
+            task_id: &str,
+        ) -> anvil_projects::Result<Option<anvil_projects::ScheduledTask>> {
+            self.inner.get_scheduled_task(task_id).await
+        }
+        async fn list_scheduled_tasks(
+            &self,
+            id: Option<&ProjectId>,
+        ) -> anvil_projects::Result<Vec<anvil_projects::ScheduledTask>> {
+            self.inner.list_scheduled_tasks(id).await
+        }
+        async fn delete_scheduled_task(&self, task_id: &str) -> anvil_projects::Result<bool> {
+            self.inner.delete_scheduled_task(task_id).await
+        }
+        async fn upsert_composable_context(
+            &self,
+            ctx: &anvil_tools::ComposableContext,
+        ) -> anvil_projects::Result<()> {
+            self.inner.upsert_composable_context(ctx).await
+        }
+        async fn get_composable_context(
+            &self,
+            id: &str,
+        ) -> anvil_projects::Result<Option<anvil_tools::ComposableContext>> {
+            self.inner.get_composable_context(id).await
+        }
+        async fn list_composable_contexts(
+            &self,
+        ) -> anvil_projects::Result<Vec<anvil_tools::ComposableContext>> {
+            self.inner.list_composable_contexts().await
+        }
+        async fn delete_composable_context(&self, id: &str) -> anvil_projects::Result<bool> {
+            self.inner.delete_composable_context(id).await
+        }
+        async fn get_stack_drain_watermark(
+            &self,
+            id: &ProjectId,
+        ) -> anvil_projects::Result<Option<String>> {
+            self.inner.get_stack_drain_watermark(id).await
+        }
+        async fn set_stack_drain_watermark(
+            &self,
+            id: &ProjectId,
+            wid: &str,
+        ) -> anvil_projects::Result<()> {
+            self.inner.set_stack_drain_watermark(id, wid).await
+        }
+        async fn append_harness_event(
+            &self,
+            ev: anvil_projects::NewHarnessEvent,
+        ) -> anvil_projects::Result<anvil_projects::HarnessEventRecord> {
+            self.inner.append_harness_event(ev).await
+        }
+        async fn upsert_harness_event(
+            &self,
+            rec: &anvil_projects::HarnessEventRecord,
+        ) -> anvil_projects::Result<()> {
+            self.inner.upsert_harness_event(rec).await
+        }
+        async fn list_harness_events(
+            &self,
+            id: &ProjectId,
+            after_seq: u64,
+            limit: usize,
+        ) -> anvil_projects::Result<Vec<anvil_projects::HarnessEventRecord>> {
+            self.inner.list_harness_events(id, after_seq, limit).await
+        }
+        async fn list_recent_harness_events(
+            &self,
+            id: &ProjectId,
+            limit: usize,
+        ) -> anvil_projects::Result<(Vec<anvil_projects::HarnessEventRecord>, u64)> {
+            self.inner.list_recent_harness_events(id, limit).await
+        }
+        async fn enqueue_work(
+            &self,
+            id: &ProjectId,
+            input: NewWorkItem,
+        ) -> anvil_projects::Result<anvil_projects::WorkItem> {
+            self.inner.enqueue_work(id, input).await
+        }
+        async fn activate_next_work(
+            &self,
+            id: &ProjectId,
+        ) -> anvil_projects::Result<Option<anvil_projects::WorkItem>> {
+            self.inner.activate_next_work(id).await
+        }
+        async fn get_work_item(
+            &self,
+            id: &ProjectId,
+            wid: &WorkItemId,
+        ) -> anvil_projects::Result<Option<anvil_projects::WorkItem>> {
+            self.inner.get_work_item(id, wid).await
+        }
+        async fn update_work_item(
+            &self,
+            item: &anvil_projects::WorkItem,
+        ) -> anvil_projects::Result<()> {
+            self.inner.update_work_item(item).await
+        }
+        async fn settle_work_for_lease(
+            &self,
+            project_id: &ProjectId,
+            lease_id: &str,
+            expected_thread_id: Option<&str>,
+            work_ids: &[WorkItemId],
+            target_status: WorkItemStatus,
+            note: Option<&str>,
+            release_state: Option<anvil_projects::LeaseState>,
+        ) -> anvil_projects::Result<(Vec<anvil_projects::WorkItem>, anvil_projects::StackLease)> {
+            self.inner
+                .settle_work_for_lease(
+                    project_id,
+                    lease_id,
+                    expected_thread_id,
+                    work_ids,
+                    target_status,
+                    note,
+                    release_state,
+                )
+                .await
+        }
+        async fn upsert_work_item(
+            &self,
+            item: &anvil_projects::WorkItem,
+        ) -> anvil_projects::Result<()> {
+            self.inner.upsert_work_item(item).await
+        }
+        async fn list_work_items(
+            &self,
+            id: &ProjectId,
+        ) -> anvil_projects::Result<Vec<anvil_projects::WorkItem>> {
+            self.inner.list_work_items(id).await
+        }
+        async fn project_stack(
+            &self,
+            id: &ProjectId,
+            limit: usize,
+        ) -> anvil_projects::Result<anvil_projects::ProjectStack> {
+            self.inner.project_stack(id, limit).await
+        }
+        async fn project_snapshot(
+            &self,
+            id: &ProjectId,
+            limit: usize,
+        ) -> anvil_projects::Result<Option<anvil_projects::ProjectSnapshot>> {
+            self.inner.project_snapshot(id, limit).await
+        }
+        async fn global_context(
+            &self,
+            limit: usize,
+        ) -> anvil_projects::Result<anvil_projects::GlobalProjectContext> {
+            self.inner.global_context(limit).await
+        }
+        async fn clear_all(&self) -> anvil_projects::Result<()> {
+            self.inner.clear_all().await
+        }
+    }
+
+    let failing_store = Arc::new(FailingGetProfileStore {
+        inner: InMemoryProjectStore::new(),
+        fail_profile_get: std::sync::atomic::AtomicBool::new(false),
+    });
+    let fail_reg = ProjectRegistry::new(
+        failing_store.clone(),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    fail_reg
+        .register_project(Project::new(proj_a.clone(), "Proj A"))
+        .await
+        .unwrap();
+    fail_reg.ensure_builtin_agent_profiles().await.unwrap();
+    failing_store
+        .fail_profile_get
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let err_results = Arc::new(Mutex::new(Vec::new()));
+    let err_model = CaptureToolResultsModel {
+        calls: Arc::new(Mutex::new(std::collections::VecDeque::from(vec![vec![
+            ToolCall::new(
+                "tc-dberr-upsert",
+                "manage_agent_profile",
+                json!({
+                    "action": "upsert",
+                    "profile_id": "human-trier",
+                    "name": "DB Outage Hijack",
+                    "job_instructions": "Must never overwrite builtin during DB outage"
+                }),
+            ),
+            ToolCall::new(
+                "tc-dberr-pause",
+                "manage_agent_profile",
+                json!({"action": "pause", "profile_id": "human-trier"}),
+            ),
+            ToolCall::new(
+                "tc-dberr-delete",
+                "manage_agent_profile",
+                json!({"action": "delete", "profile_id": "human-trier"}),
+            ),
+        ]]))),
+        tool_results: Arc::clone(&err_results),
+    };
+    HarnessProjectOrganizer::new(err_model)
+        .organize(
+            ProjectOrganizeRequest {
+                call_id: "wi101-c1-dberr".into(),
+                burst_id: BurstId::generate(),
+                project_id: proj_a,
+                intent: ClauseIntent::Steer,
+                title: "DB error propagation".into(),
+                directive: "Attempt profile mutations during store outage.".into(),
+                priority: 5,
+                target_work_id: None,
+                source_message_ids: vec![],
+                history_tail: vec![],
+                project_context: String::new(),
+                global_context: anvil_projects::GlobalProjectContext::default(),
+            },
+            &fail_reg,
+            &ev_tx,
+        )
+        .await
+        .unwrap();
+
+    let err_map: std::collections::HashMap<String, String> =
+        err_results.lock().unwrap().iter().cloned().collect();
+    for call_key in ["tc-dberr-upsert", "tc-dberr-pause", "tc-dberr-delete"] {
+        let out = err_map.get(call_key).expect("tool error captured");
+        assert!(
+            out.contains("simulated profile lookup outage"),
+            "C-1: `{call_key}` must propagate store error instead of swallowing it, got: {out}"
+        );
+    }
+    failing_store
+        .fail_profile_get
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let intact = fail_reg
+        .get_global_agent_profile_raw("human-trier")
+        .await
+        .unwrap()
+        .expect("human-trier must remain intact after DB lookup failure");
+    assert_eq!(intact.name, "Human Trier");
+    assert_eq!(intact.origin, AgentOrigin::Builtin);
 }
 
 #[tokio::test]

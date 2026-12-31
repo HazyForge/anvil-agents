@@ -1041,7 +1041,7 @@ impl AgentProfile {
         changed_files: &[String],
         owned_paths: &[String],
     ) -> bool {
-        if !self.enabled {
+        if !self.enabled || self.agent_kind != AgentKind::Specialist {
             return false;
         }
         let norm_h = harness.trim().to_ascii_lowercase();
@@ -1581,7 +1581,7 @@ mod tests {
             .with_allowed_tools(VALID_SPECIALIST_TOOLS);
         assert!(good_tools.validate().is_ok());
 
-        // M-2: HumanTrier & ArtifactProducer cannot carry OnAgentSettled triggers.
+        // M-2: HumanTrier & ArtifactProducer cannot carry OnAgentSettled triggers and never match.
         let bad_trier = AgentProfile::new_global("trier-settled", "Trier", "Desc", "Instr")
             .with_agent_kind(AgentKind::HumanTrier)
             .with_triggers(vec![AgentTrigger::OnAgentSettled {
@@ -1589,6 +1589,7 @@ mod tests {
                 path_globs: vec![],
             }]);
         assert!(bad_trier.validate().is_err());
+        assert!(!bad_trier.matches_agent_settled("codex", &[], &[]));
 
         let bad_producer =
             AgentProfile::new_global("prod-settled", "Producer", "Desc", "Instr")
@@ -1598,5 +1599,6 @@ mod tests {
                     path_globs: vec![],
                 }]);
         assert!(bad_producer.validate().is_err());
+        assert!(!bad_producer.matches_agent_settled("codex", &[], &[]));
     }
 }
