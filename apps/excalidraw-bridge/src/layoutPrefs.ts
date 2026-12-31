@@ -139,13 +139,16 @@ export function loadStudioLayoutPrefs(userScope = "default"): StudioLayoutPrefs 
     return {
       ...base,
       ...parsed,
-      dockWidth: clampDockWidth(
-        typeof parsed.dockWidth === "number" ? parsed.dockWidth : base.dockWidth
+      // Bounded, but not to this window: loading on a phone must not shrink the saved desktop widths.
+      dockWidth: boundWidth(
+        typeof parsed.dockWidth === "number" ? parsed.dockWidth : base.dockWidth,
+        DOCK_WIDTH
       ),
-      splitFactoryWidth: clampSplitFactoryWidth(
+      splitFactoryWidth: boundWidth(
         typeof parsed.splitFactoryWidth === "number"
           ? parsed.splitFactoryWidth
-          : base.splitFactoryWidth
+          : base.splitFactoryWidth,
+        SPLIT_FACTORY_WIDTH
       ),
       detachedPanels: mergedPanels,
       floatingZOrder: zOrder,
@@ -167,19 +170,33 @@ export function saveStudioLayoutPrefs(prefs: StudioLayoutPrefs, userScope = "def
   }
 }
 
-export function clampDockWidth(px: number): number {
-  const vw = typeof window !== "undefined" ? window.innerWidth : 1680;
-  const max = Math.min(820, Math.max(460, Math.floor(vw * 0.52)));
-  return Math.max(320, Math.min(max, Math.round(px)));
+const DOCK_WIDTH = { min: 320, max: 820, share: 0.52, floor: 460 };
+const SPLIT_FACTORY_WIDTH = { min: 300, max: 920, share: 0.62, floor: 420 };
+type PaneLimits = typeof DOCK_WIDTH;
+
+const boundWidth = (px: number, { min, max }: PaneLimits) =>
+  Math.max(min, Math.min(max, Math.round(px)));
+
+function fitWidth(px: number, limits: PaneLimits, vw: number): number {
+  const max = Math.max(limits.floor, Math.floor(vw * limits.share));
+  return boundWidth(Math.min(px, max), limits);
 }
 
-export function clampSplitFactoryWidth(px: number): number {
-  const vw = typeof window !== "undefined" ? window.innerWidth : 1680;
-  const max = Math.min(920, Math.max(420, Math.floor(vw * 0.62)));
-  return Math.max(300, Math.min(max, Math.round(px)));
+const viewportWidth = () => (typeof window !== "undefined" ? window.innerWidth : 1680);
+
+/** Widths that fit the current window: for drawing and dragging, never for restoring a saved width. */
+export function clampDockWidth(px: number, vw = viewportWidth()): number {
+  return fitWidth(px, DOCK_WIDTH, vw);
 }
 
-/** At or below this width the Execution Dock is a sheet over the Factory instead of a side column. */
+export function clampSplitFactoryWidth(px: number, vw = viewportWidth()): number {
+  return fitWidth(px, SPLIT_FACTORY_WIDTH, vw);
+}
+
+/**
+ * At or below this width panes stack instead of sitting side by side: the Execution Dock is a sheet
+ * over the Factory, and Split Factory puts the canvas above the view. Keep in step with `styles.css`.
+ */
 export const DOCK_SHEET_MAX_WIDTH = 768;
 
 /** The engine renders at most this many project mats (`MAX_RENDERED_PROJECTS` in `anvil-iso`). */

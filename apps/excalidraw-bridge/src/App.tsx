@@ -2013,18 +2013,19 @@ export default function App() {
   } | null>(null);
   const [deleteWorktreeModal, setDeleteWorktreeModal] = useState<WorktreeHoverMeta | null>(null);
   const [snapStep, setSnapStep] = useState<number>(1);
-  // Wide screens remember whether the dock is open. Narrow ones show it as a sheet over the Factory,
-  // which starts closed and never changes the remembered choice.
+  // Only the desktop column's open state is remembered. Narrow screens show the dock as a sheet over
+  // the Factory, and Live Iso hides it; both start closed and never change the remembered choice.
   const [dockColumnOpen, setDockColumnOpen] = useState(
-    showcaseMode ? true : initialLiveIso ? false : initialLayoutPrefs.dockOpen
+    showcaseMode ? true : initialLayoutPrefs.dockOpen
   );
   const [dockSheetOpen, setDockSheetOpen] = useState(false);
   const dockIsSheet = useMediaQuery(`(max-width: ${DOCK_SHEET_MAX_WIDTH}px)`) && !showcaseMode;
-  const dockIsSheetRef = useRef(dockIsSheet);
-  dockIsSheetRef.current = dockIsSheet;
-  const studioOpen = dockIsSheet ? dockSheetOpen : dockColumnOpen;
+  const dockIsTransient = dockIsSheet || liveIsoMode;
+  const dockIsTransientRef = useRef(dockIsTransient);
+  dockIsTransientRef.current = dockIsTransient;
+  const studioOpen = dockIsTransient ? dockSheetOpen : dockColumnOpen;
   const setStudioOpen = useCallback((next: React.SetStateAction<boolean>) => {
-    (dockIsSheetRef.current ? setDockSheetOpen : setDockColumnOpen)(next);
+    (dockIsTransientRef.current ? setDockSheetOpen : setDockColumnOpen)(next);
   }, []);
   const dockRef = useRef<HTMLElement | null>(null);
   const dockToggleRef = useRef<HTMLButtonElement | null>(null);
@@ -2572,7 +2573,7 @@ export default function App() {
       if (e.button !== 0) return;
       e.preventDefault();
       const startX = e.clientX;
-      const startW = dockWidth;
+      const startW = clampDockWidth(dockWidth);
       const onMove = (ev: PointerEvent) => {
         const dx = startX - ev.clientX;
         setDockWidth(clampDockWidth(startW + dx));
@@ -2592,7 +2593,7 @@ export default function App() {
       if (e.button !== 0) return;
       e.preventDefault();
       const startX = e.clientX;
-      const startW = splitFactoryWidth;
+      const startW = clampSplitFactoryWidth(splitFactoryWidth);
       const onMove = (ev: PointerEvent) => {
         const dx = ev.clientX - startX;
         setSplitFactoryWidth(clampSplitFactoryWidth(startW + dx));
@@ -2733,13 +2734,14 @@ export default function App() {
   const [daemonCluster, setDaemonCluster] = useState<DaemonClusterSnapshot | null>(null);
   const [selectedTargetWorker, setSelectedTargetWorker] = useState<string | null>(null);
 
-  // Persist per-user/node Studio layout preferences (ANV-17)
-  const layoutUserScope = useMemo(() => {
-    const node = daemonHealth?.node?.node_id?.trim() || "local";
-    return `${node}`;
-  }, [daemonHealth?.node?.node_id]);
+  // Persist per-user/node Studio layout preferences (ANV-17). Until the node is known, "default"
+  // (always the latest layout) applies, so an older layout never shows or overwrites it meanwhile.
+  const layoutUserScope = daemonHealth?.node?.node_id?.trim() || "default";
 
-  const hydratedLayoutScopeRef = useRef<string>("default");
+  /** Live Iso and showcase start from built-in defaults, so leaving Live still has a layout to load. */
+  const hydratedLayoutScopeRef = useRef<string | null>(
+    showcaseMode || initialLiveIso ? null : "default"
+  );
   /** A view Studio opened on its own (restored layout, recording link): not a Back/Forward step. */
   const replaceHistoryForViewRef = useRef<StudioWorkspaceView | null>(null);
   useEffect(() => {
@@ -2889,7 +2891,7 @@ export default function App() {
       const live = /^\/live\/?$/.test(window.location.pathname);
       setLiveIsoMode(live);
       if (live) {
-        setStudioOpen(false);
+        setDockSheetOpen(false);
         return;
       }
       // Applied in one batch, so the sync effect above sees a URL that already matches.
@@ -5674,8 +5676,8 @@ export default function App() {
   const toggleLiveIsoMode = useCallback(() => {
     setLiveIsoMode((prev) => {
       const next = !prev;
+      setDockSheetOpen(false);
       if (next) {
-        setStudioOpen(false);
         setPlaybackSpeed("live");
         setIsPlaying(true);
         if (activeRecordingRef.current) {
@@ -5689,7 +5691,6 @@ export default function App() {
           // ignore history errors in sandboxed iframes
         }
       } else {
-        setDockColumnOpen(true);
         try {
           window.history.replaceState(null, "", "/");
         } catch {
@@ -5724,6 +5725,21 @@ export default function App() {
       setBuilderRefreshNonce((n) => n + 1);
     },
     [detachedPanels.builder.open, focusFloatingPanel]
+  );
+
+  /** Split Factory: picks a project in the canvas pane and leaves the view beside it alone. */
+  const selectProjectInSplitFactory = useCallback(
+    (projectId: string, nodeId: string) => {
+      setInspectedProjectId(projectId);
+      setPiSelectedProject(projectId);
+      if (hiddenProjectsRef.current.includes(projectId)) toggleProjectHidden(projectId);
+      if (detachedPanels.builder.open) {
+        focusFloatingPanel("builder");
+        setRevealBuilderProjectId(projectId);
+      }
+      window.requestAnimationFrame(() => viewportRef.current?.focusNode(nodeId));
+    },
+    [detachedPanels.builder.open, focusFloatingPanel, toggleProjectHidden]
   );
 
   const inboxProjects = useMemo(
@@ -6320,6 +6336,8 @@ export default function App() {
   }, []);
 
   const showFactoryCanvas = showcaseMode || liveIsoMode || activeView === "factory" || factorySplitMode;
+  /** The canvas shares the screen with another view. */
+  const splitFactoryPane = !showcaseMode && !liveIsoMode && activeView !== "factory";
   const showSideDock =
     studioOpen && (showcaseMode || liveIsoMode || activeView === "factory");
   const dockedChatVisible = showSideDock && tab === "chat" && (!detachedPanels.chat.open || showcaseMode);
@@ -6346,8 +6364,8 @@ export default function App() {
     dockToggleRef.current?.focus();
   }, []);
   useEffect(() => {
-    if (!dockIsSheet || activeView !== "factory") setDockSheetOpen(false);
-  }, [dockIsSheet, activeView]);
+    if (!dockIsTransient || (activeView !== "factory" && !liveIsoMode)) setDockSheetOpen(false);
+  }, [dockIsTransient, liveIsoMode, activeView]);
   useEffect(() => {
     if (!dockSheetVisible) return;
     const dock = dockRef.current;
@@ -7551,14 +7569,15 @@ export default function App() {
       <div className={`workspace-row ${!showcaseMode && !liveIsoMode && activeView !== "factory" ? "view-mode" : ""}`}>
         {showFactoryCanvas && (
         <div
-          className={`canvas-pane ${!showcaseMode && !liveIsoMode && activeView !== "factory" ? "split-factory-pane" : ""}`}
+          className={`canvas-pane ${splitFactoryPane ? "split-factory-pane" : ""}`}
           style={
-            !showcaseMode && !liveIsoMode && activeView !== "factory"
-              ? { width: splitFactoryWidth, flex: `0 0 ${splitFactoryWidth}px`, maxWidth: "62%" }
+            splitFactoryPane
+              ? { flex: `0 0 ${clampSplitFactoryWidth(splitFactoryWidth)}px`, maxWidth: "62%" }
               : undefined
           }
+          {...(splitFactoryPane ? { role: "region", "aria-label": "Factory pane" } : {})}
         >
-          {!showcaseMode && !liveIsoMode && activeView !== "factory" && (
+          {splitFactoryPane && (
             <div
               className="split-resize-handle"
               onPointerDown={startSplitFactoryResize}
@@ -7627,8 +7646,15 @@ export default function App() {
               onToggleProjectHidden={toggleProjectHidden}
               onFocusOnlyProject={focusOnlyProject}
               onShowAllProjects={showAllProjects}
-              onInspectProject={showcaseMode || liveIsoMode ? undefined : inspectProject}
-              inspectedProjectId={buildersOnScreen ? inspectedProjectId : null}
+              splitPane={splitFactoryPane}
+              onInspectProject={
+                showcaseMode || liveIsoMode
+                  ? undefined
+                  : splitFactoryPane
+                    ? selectProjectInSplitFactory
+                    : inspectProject
+              }
+              inspectedProjectId={buildersOnScreen || splitFactoryPane ? inspectedProjectId : null}
             />
           )}
 
@@ -8702,10 +8728,10 @@ export default function App() {
           <aside
             ref={dockRef}
             className="studio-drawer"
-            style={showcaseMode ? undefined : { width: dockWidth }}
+            style={showcaseMode ? undefined : { width: clampDockWidth(dockWidth) }}
             {...(dockSheetVisible
               ? { role: "dialog", "aria-label": "Execution Dock", tabIndex: -1 }
-              : {})}
+              : { role: "complementary", "aria-label": "Execution Dock" })}
           >
             {!showcaseMode && (
               <div

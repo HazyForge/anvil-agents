@@ -251,6 +251,16 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
   const deferredSearch = useDeferredValue(searchQuery);
   const [cardsPage, setCardsPage] = useState(1);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const scrollCardsToTop = () => {
+    const cards = scrollContainerRef.current;
+    if (!cards) return;
+    cards.scrollTop = 0;
+    // On narrow screens the whole view scrolls instead of this container.
+    const view = cards.parentElement;
+    if (view && cards.getBoundingClientRect().top < view.getBoundingClientRect().top) {
+      cards.scrollIntoView({ block: "start" });
+    }
+  };
   const [voiceModalOpen, setVoiceModalOpen] = useState(false);
 
   const runStewardCuration = async () => {
@@ -1782,7 +1792,7 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
                     disabled={pagedGridEntries.page <= 1}
                     onClick={() => {
                       setCardsPage(pagedGridEntries.page - 1);
-                      if (scrollContainerRef.current) scrollContainerRef.current.scrollTop = 0;
+                      scrollCardsToTop();
                     }}
                   >
                     ← Prev
@@ -1796,7 +1806,7 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
                     disabled={pagedGridEntries.page >= pagedGridEntries.totalPages}
                     onClick={() => {
                       setCardsPage(pagedGridEntries.page + 1);
-                      if (scrollContainerRef.current) scrollContainerRef.current.scrollTop = 0;
+                      scrollCardsToTop();
                     }}
                   >
                     Next →
@@ -1820,7 +1830,7 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
                     disabled={pagedGridEntries.page <= 1}
                     onClick={() => {
                       setCardsPage(pagedGridEntries.page - 1);
-                      if (scrollContainerRef.current) scrollContainerRef.current.scrollTop = 0;
+                      scrollCardsToTop();
                     }}
                   >
                     ← Prev
@@ -1834,7 +1844,7 @@ export const ExecutionInboxView: React.FC<ExecutionInboxViewProps> = ({
                     disabled={pagedGridEntries.page >= pagedGridEntries.totalPages}
                     onClick={() => {
                       setCardsPage(pagedGridEntries.page + 1);
-                      if (scrollContainerRef.current) scrollContainerRef.current.scrollTop = 0;
+                      scrollCardsToTop();
                     }}
                   >
                     Next →

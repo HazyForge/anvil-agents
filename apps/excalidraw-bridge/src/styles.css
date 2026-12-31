@@ -12277,3 +12277,129 @@ textarea:focus-visible,
   border: 1px solid #fcd34d;
   border-radius: 10px;
 }
+
+/* Stacked panes: keep in step with DOCK_SHEET_MAX_WIDTH. Views scroll as one page, so their toolbars
+   can wrap onto as many lines as they need. */
+@media (max-width: 768px) {
+  .workspace-row.view-mode {
+    flex-direction: column;
+  }
+
+  .canvas-pane.split-factory-pane {
+    flex: 0 0 36% !important;
+    width: 100%;
+    min-width: 0;
+    max-width: none !important;
+    min-height: 0;
+    border-right: none;
+    border-bottom: 1px solid #cbd5e1;
+  }
+
+  .split-resize-handle {
+    display: none;
+  }
+
+  /* The short stacked canvas keeps to one swipeable row of mats. */
+  .split-factory-pane .viewport-footer-controls {
+    flex-wrap: nowrap;
+  }
+
+  .split-factory-pane .zoom-pill,
+  .split-factory-pane .project-mats-toggle,
+  .split-factory-pane .project-mat-chip,
+  .split-factory-pane .project-mats-show-all {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+
+  .split-factory-pane .project-mats-bar,
+  .split-factory-pane .project-mats-chips {
+    flex-wrap: nowrap;
+    min-width: 0;
+  }
+
+  .split-factory-pane .project-mats-chips {
+    overflow-x: auto;
+  }
+
+  .wb-view-container {
+    width: 100%;
+    height: auto;
+    min-height: 0;
+  }
+
+  .wb-fullscreen-view {
+    overflow-x: hidden;
+    overflow-y: auto;
+  }
+
+  .wb-fullscreen-view > * {
+    flex-shrink: 0;
+  }
+
+  .wb-view-header {
+    padding: 12px 14px 10px;
+    gap: 10px;
+  }
+
+  .wb-view-header > *,
+  .wb-header-stats {
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .wb-header-stats {
+    gap: 6px;
+  }
+
+  .wb-header-stats > button {
+    max-width: 100%;
+    white-space: normal;
+  }
+
+  .wb-filter-bar {
+    padding: 10px 14px;
+  }
+
+  .wb-fullscreen-view > .wb-view-scroll {
+    flex: none;
+    overflow: visible;
+    padding: 14px 14px 48px;
+  }
+
+  .wb-master-detail {
+    flex: none;
+    flex-direction: column;
+    overflow: visible;
+  }
+
+  .wb-master-pane {
+    width: 100%;
+    border-right: none;
+    border-bottom: 1px solid #e2e8f0;
+  }
+
+  .wb-master-list {
+    flex: none;
+    max-height: 340px;
+  }
+
+  .wb-detail-pane {
+    flex: none;
+    overflow: visible;
+    padding: 14px 14px 48px;
+  }
+
+  .wb-detail-pane .wb-uri-pill {
+    overflow-wrap: anywhere;
+  }
+
+  .wb-detail-pane .wb-iv-head {
+    flex-wrap: wrap;
+  }
+
+  .wb-inbox-filter-controls {
+    width: 100%;
+    margin-left: 0;
+  }
+}

@@ -345,8 +345,13 @@ interface IsoViewportProps {
   onToggleProjectHidden?: (projectId: string) => void;
   onFocusOnlyProject?: (projectId: string, nodeId?: string) => void;
   onShowAllProjects?: () => void;
-  /** Opens a project in the Execution Dock; omitted where there is no dock (Live Iso, showcase). */
-  onInspectProject?: (projectId: string) => void;
+  /**
+   * Opens a project in the Execution Dock, or picks it in the canvas when `splitPane` is set;
+   * omitted where neither applies (Live Iso, showcase).
+   */
+  onInspectProject?: (projectId: string, nodeId: string) => void;
+  /** The canvas sits beside another view, so its controls say they belong to the Factory. */
+  splitPane?: boolean;
   /** Project whose details are on screen, marked in the Mats bar. */
   inspectedProjectId?: string | null;
 }
@@ -447,6 +452,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
       onShowAllProjects,
       onInspectProject,
       inspectedProjectId = null,
+      splitPane = false,
     },
     ref
   ) {
@@ -3966,7 +3972,11 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
                   ? allProjs.find((p) => !p.hidden)?.id ?? null
                   : null;
               return (
-                <div className={`project-mats-bar ${hiddenCount > 0 ? "filtered" : ""}`}>
+                <div
+                  className={`project-mats-bar ${hiddenCount > 0 ? "filtered" : ""}`}
+                  role="group"
+                  aria-label="Factory mats"
+                >
                   <button
                     type="button"
                     className="project-mats-toggle"
@@ -3977,7 +3987,7 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
                         : "Collapse project mat visibility controls"
                     }
                   >
-                    <span className="project-mats-title">Mats</span>
+                    <span className="project-mats-title">{splitPane ? "Factory mats" : "Mats"}</span>
                     <span className="project-mats-count">
                       {visibleCount}/{allProjs.length}
                     </span>
@@ -4012,10 +4022,14 @@ export const IsoViewport = React.forwardRef<IsoViewportHandle, IsoViewportProps>
                               <button
                                 type="button"
                                 className="project-mat-chip-main"
-                                onClick={() => onInspectProject(proj.id)}
-                                aria-label={`Inspect ${proj.name}`}
+                                onClick={() => onInspectProject(proj.id, proj.node_id)}
+                                aria-label={splitPane ? `Focus ${proj.name} in Factory` : `Inspect ${proj.name}`}
                                 aria-pressed={inspectedProjectId === proj.id}
-                                title={`Inspect ${proj.name} in the Execution Dock`}
+                                title={
+                                  splitPane
+                                    ? `Focus ${proj.name} in the Factory pane`
+                                    : `Inspect ${proj.name} in the Execution Dock`
+                                }
                               >
                                 {chipLabel}
                               </button>
