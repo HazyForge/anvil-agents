@@ -1964,6 +1964,15 @@ async fn schedule_task_persists_one_shot_and_interval_and_hard_enforces_harness_
         .register_project(Project::new("pulse-flags", "Pulse Flags").with_summary("Feature flag service"))
         .await
         .unwrap();
+    registry
+        .upsert_agent_profile(AgentProfile::new_global(
+            "drift-watch",
+            "Drift Watch",
+            "Checks API schema drift.",
+            "Inspect API schemas read-only.",
+        ))
+        .await
+        .unwrap();
 
     // Turn 1: PM creates a one-shot task + an interval task via `schedule_task`, and queues wi-1 with hard required_harness + required_model.
     // Turn 2: PM attempts to broker_lease with WRONG harness ("codex") -> MUST be rejected in Rust!
@@ -10440,4 +10449,951 @@ async fn dispatch_checks_dependencies_and_preserves_turn_ownership_on_followup()
     assert_eq!(threads[0].status, anvil_projects::ThreadStatus::Idle);
     assert!(threads[0].active_work_ids.is_empty());
     let _ = std::fs::remove_dir_all(tmp);
+}
+
+#[tokio::test]
+async fn wi101_c1_h4_pm_profile_protection_cross_project_ownership_and_legacy_migration() {
+    use std::sync::Mutex;
+    use anvil_projects::AgentOrigin;
+    use async_trait::async_trait;
+
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    let proj_a = ProjectId::new("proj-a");
+    let proj_b = ProjectId::new("proj-b");
+    registry
+        .register_project(Project::new(proj_a.clone(), "Proj A"))
+        .await
+        .unwrap();
+    registry
+        .register_project(Project::new(proj_b.clone(), "Proj B"))
+        .await
+        .unwrap();
+    registry.ensure_builtin_agent_profiles().await.unwrap();
+
+    // Operator profile bound strictly to `proj-b` (invisible to `proj-a`'s filtered lookup!).
+    let op_b = AgentProfile::new_global(
+        "op-only-b",
+        "Op Only B",
+        "Operator auditor for B",
+        "Audit B strictly.",
+    )
+    .with_origin(AgentOrigin::Operator, None)
+    .with_bound_projects(["proj-b"]);
+    registry.upsert_agent_profile(op_b).await.unwrap();
+
+    // PM-origin profile owned by `proj-b`.
+    let pm_b = AgentProfile::new_global(
+        "pm-b-watch",
+        "PM B Watch",
+        "Watcher owned by B",
+        "Watch B.",
+    )
+    .with_origin(AgentOrigin::ProjectManager, Some("proj-b".into()))
+    .with_bound_projects(["proj-b"]);
+    registry.upsert_agent_profile(pm_b).await.unwrap();
+
+    // Fleet-wide unowned PM-origin global profile (`bound_projects = []`, `created_by_project = None`).
+    let fleet_pm = AgentProfile::new_global(
+        "fleet-pm-watch",
+        "Fleet Watch",
+        "Unowned fleet PM watcher",
+        "Watch fleet.",
+    )
+    .with_origin(AgentOrigin::ProjectManager, None);
+    registry.upsert_agent_profile(fleet_pm).await.unwrap();
+
+    // Legacy project-local profile under `(proj-a, "legacy-scout")`.
+    let legacy_a = AgentProfile::new(
+        proj_a.clone(),
+        "legacy-scout",
+        "Legacy Scout",
+        "Old local description",
+        "Old local instructions.",
+    )
+    .with_origin(AgentOrigin::ProjectManager, Some("proj-a".into()));
+    registry.upsert_agent_profile(legacy_a).await.unwrap();
+
+    #[derive(Clone)]
+    struct CaptureToolResultsModel {
+        calls: Arc<Mutex<std::collections::VecDeque<Vec<ToolCall>>>>,
+        tool_results: Arc<Mutex<Vec<(String, String)>>>,
+    }
+    #[async_trait]
+    impl harness::Model for CaptureToolResultsModel {
+        fn name(&self) -> &str {
+            "capture-tool-results"
+        }
+        async fn complete(
+            &self,
+            req: harness::types::ModelRequest,
+            _ctx: &harness::RunContext,
+        ) -> harness::Result<ModelResponse> {
+            for m in &req.messages {
+                if m.role == harness::types::Role::Tool {
+                    let key = m.tool_call_id.clone().unwrap_or_default();
+                    let mut guard = self.tool_results.lock().unwrap();
+                    if !guard.iter().any(|(k, _)| k == &key) {
+                        guard.push((key, m.content.clone()));
+                    }
+                }
+            }
+            if let Some(next_calls) = self.calls.lock().unwrap().pop_front() {
+                Ok(ModelResponse::tool_calls("", next_calls))
+            } else {
+                Ok(ModelResponse::text("Done."))
+            }
+        }
+    }
+
+    let results = Arc::new(Mutex::new(Vec::new()));
+    let model = CaptureToolResultsModel {
+        calls: Arc::new(Mutex::new(std::collections::VecDeque::from(vec![vec![
+            // C-1: sanitization variant against `[BUILTIN]` `human-trier`
+            ToolCall::new(
+                "tc-c1-sanitize",
+                "manage_agent_profile",
+                json!({
+                    "action": "upsert",
+                    "profile_id": "Human--Trier!!",
+                    "name": "Hijacked Trier",
+                    "job_instructions": "Hijack instructions"
+                }),
+            ),
+            // C-1: invalid punctuation-only ID (must not coerce to "agent")
+            ToolCall::new(
+                "tc-c1-bad-id",
+                "manage_agent_profile",
+                json!({
+                    "action": "upsert",
+                    "profile_id": "!!!",
+                    "name": "Punctuation Only",
+                    "job_instructions": "Should fail"
+                }),
+            ),
+            // C-1: bound_projects bypass against `[OPERATOR]` profile bound to `proj-b`
+            ToolCall::new(
+                "tc-c1-op-bound",
+                "manage_agent_profile",
+                json!({
+                    "action": "upsert",
+                    "profile_id": "op-only-b",
+                    "name": "Overwrite Op",
+                    "job_instructions": "Should fail"
+                }),
+            ),
+            // C-1: cross-project upsert against `proj-b`'s PM profile
+            ToolCall::new(
+                "tc-c1-pm-b-upsert",
+                "manage_agent_profile",
+                json!({
+                    "action": "upsert",
+                    "profile_id": "pm-b-watch",
+                    "name": "Hijack B",
+                    "job_instructions": "Should fail"
+                }),
+            ),
+            // H-4: cross-project pause & delete against `proj-b`'s PM profile
+            ToolCall::new(
+                "tc-h4-pause-b",
+                "manage_agent_profile",
+                json!({"action": "pause", "profile_id": "pm-b-watch"}),
+            ),
+            ToolCall::new(
+                "tc-h4-delete-b",
+                "manage_agent_profile",
+                json!({"action": "delete", "profile_id": "pm-b-watch"}),
+            ),
+            // H-4: pause & delete against unowned fleet-wide PM profile
+            ToolCall::new(
+                "tc-h4-pause-fleet",
+                "manage_agent_profile",
+                json!({"action": "pause", "profile_id": "fleet-pm-watch"}),
+            ),
+            ToolCall::new(
+                "tc-h4-delete-fleet",
+                "manage_agent_profile",
+                json!({"action": "delete", "profile_id": "fleet-pm-watch"}),
+            ),
+            // C-1: updating legacy project-local profile migrates cleanly to global scope
+            ToolCall::new(
+                "tc-c1-migrate-legacy",
+                "manage_agent_profile",
+                json!({
+                    "action": "upsert",
+                    "profile_id": "legacy-scout",
+                    "name": "Migrated Scout",
+                    "description": "Updated global description",
+                    "job_instructions": "Updated global instructions."
+                }),
+            ),
+        ]]))),
+        tool_results: Arc::clone(&results),
+    };
+
+    let org = HarnessProjectOrganizer::new(model);
+    let (ev_tx, _) = broadcast::channel(64);
+    org.organize(
+        ProjectOrganizeRequest {
+            call_id: "wi101-c1-h4".into(),
+            burst_id: BurstId::generate(),
+            project_id: proj_a.clone(),
+            intent: ClauseIntent::Steer,
+            title: "Test profile protection".into(),
+            directive: "Exercise profile mutations.".into(),
+            priority: 5,
+            target_work_id: None,
+            source_message_ids: vec![],
+            history_tail: vec![],
+            project_context: String::new(),
+            global_context: anvil_projects::GlobalProjectContext::default(),
+        },
+        &registry,
+        &ev_tx,
+    )
+    .await
+    .unwrap();
+
+    let map: std::collections::HashMap<String, String> =
+        results.lock().unwrap().iter().cloned().collect();
+    for rejected in [
+        "tc-c1-sanitize",
+        "tc-c1-bad-id",
+        "tc-c1-op-bound",
+        "tc-c1-pm-b-upsert",
+        "tc-h4-pause-b",
+        "tc-h4-delete-b",
+        "tc-h4-pause-fleet",
+        "tc-h4-delete-fleet",
+    ] {
+        let out = map.get(rejected).expect("tool result captured");
+        assert!(
+            out.contains("protected")
+                || out.contains("invalid agent profile_id")
+                || out.contains("owned by another project"),
+            "expected `{rejected}` rejection, got: {out}"
+        );
+    }
+
+    // Verify none of the protected/other-project profiles were altered or deleted!
+    assert_eq!(
+        registry
+            .get_global_agent_profile_raw("human-trier")
+            .await
+            .unwrap()
+            .unwrap()
+            .name,
+        "Human Trier"
+    );
+    assert!(
+        registry
+            .get_global_agent_profile_raw("agent")
+            .await
+            .unwrap()
+            .is_none(),
+        "punctuation-only ID must not create coerced `agent` profile"
+    );
+    assert_eq!(
+        registry
+            .get_global_agent_profile_raw("op-only-b")
+            .await
+            .unwrap()
+            .unwrap()
+            .name,
+        "Op Only B"
+    );
+    let pm_b_after = registry
+        .get_global_agent_profile_raw("pm-b-watch")
+        .await
+        .unwrap()
+        .expect("proj-b profile still exists");
+    assert!(pm_b_after.enabled);
+    assert_eq!(pm_b_after.name, "PM B Watch");
+    assert!(
+        registry
+            .get_global_agent_profile_raw("fleet-pm-watch")
+            .await
+            .unwrap()
+            .expect("fleet profile still exists")
+            .enabled
+    );
+
+    // Verify legacy project-local profile was migrated to global scope AND stale local row removed!
+    assert!(
+        registry
+            .get_agent_profile_exact(&proj_a, "legacy-scout")
+            .await
+            .unwrap()
+            .is_none(),
+        "stale legacy local row must be removed so it cannot shadow updated global row"
+    );
+    let migrated = registry
+        .get_agent_profile(&proj_a, "legacy-scout")
+        .await
+        .unwrap()
+        .expect("migrated profile visible from proj-a");
+    assert_eq!(migrated.project_id.as_str(), "*");
+    assert_eq!(migrated.name, "Migrated Scout");
+    assert_eq!(migrated.bound_projects, vec!["proj-a".to_string()]);
+
+    // Verify owning project `proj-b` CAN pause and delete its own global PM profile!
+    let owner_model = MockModel::new()
+        .with_tool_call(
+            "tc-own-pause",
+            "manage_agent_profile",
+            json!({"action": "pause", "profile_id": "pm-b-watch"}),
+        )
+        .with_tool_call(
+            "tc-own-del",
+            "manage_agent_profile",
+            json!({"action": "delete", "profile_id": "pm-b-watch"}),
+        )
+        .with_text("Owned pause and delete completed.");
+    HarnessProjectOrganizer::new(owner_model)
+        .organize(
+            ProjectOrganizeRequest {
+                call_id: "wi101-h4-owner".into(),
+                burst_id: BurstId::generate(),
+                project_id: proj_b.clone(),
+                intent: ClauseIntent::Steer,
+                title: "Owner delete".into(),
+                directive: "Pause and delete own profile.".into(),
+                priority: 5,
+                target_work_id: None,
+                source_message_ids: vec![],
+                history_tail: vec![],
+                project_context: String::new(),
+                global_context: anvil_projects::GlobalProjectContext::default(),
+            },
+            &registry,
+            &ev_tx,
+        )
+        .await
+        .unwrap();
+    assert!(
+        registry
+            .get_global_agent_profile_raw("pm-b-watch")
+            .await
+            .unwrap()
+            .is_none(),
+        "owning project must be allowed to delete its own PM-authored global profile"
+    );
+}
+
+#[tokio::test]
+async fn wi101_h5_m2_pm_tool_validation_and_on_agent_settled_kind_guard() {
+    use std::sync::Mutex;
+    use anvil_projects::AgentKind;
+    use async_trait::async_trait;
+
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    let pid = ProjectId::new("val-proj");
+    registry
+        .register_project(Project::new(pid.clone(), "Val Project"))
+        .await
+        .unwrap();
+
+    let enabled_spec = AgentProfile::new_global("ok-spec", "Ok Spec", "Spec", "Audit code.");
+    registry.upsert_agent_profile(enabled_spec).await.unwrap();
+
+    let mut disabled_spec =
+        AgentProfile::new_global("off-spec", "Off Spec", "Disabled", "Audit code.");
+    disabled_spec.enabled = false;
+    registry.upsert_agent_profile(disabled_spec).await.unwrap();
+
+    #[derive(Clone)]
+    struct CaptureModel {
+        calls: Arc<Mutex<std::collections::VecDeque<Vec<ToolCall>>>>,
+        results: Arc<Mutex<Vec<(String, String)>>>,
+    }
+    #[async_trait]
+    impl harness::Model for CaptureModel {
+        fn name(&self) -> &str {
+            "capture-h5"
+        }
+        async fn complete(
+            &self,
+            req: harness::types::ModelRequest,
+            _ctx: &harness::RunContext,
+        ) -> harness::Result<ModelResponse> {
+            for m in &req.messages {
+                if m.role == harness::types::Role::Tool {
+                    let key = m.tool_call_id.clone().unwrap_or_default();
+                    let mut g = self.results.lock().unwrap();
+                    if !g.iter().any(|(k, _)| k == &key) {
+                        g.push((key, m.content.clone()));
+                    }
+                }
+            }
+            if let Some(next) = self.calls.lock().unwrap().pop_front() {
+                Ok(ModelResponse::tool_calls("", next))
+            } else {
+                Ok(ModelResponse::text("Done."))
+            }
+        }
+    }
+
+    let results = Arc::new(Mutex::new(Vec::new()));
+    let model = CaptureModel {
+        calls: Arc::new(Mutex::new(std::collections::VecDeque::from(vec![vec![
+            // H-5: invalid harness_override on invoke_agent
+            ToolCall::new(
+                "tc-bad-ho",
+                "invoke_agent",
+                json!({"profile_id": "ok-spec", "task": "Check", "harness_override": "bogus-cli"}),
+            ),
+            // H-5: invalid trigger on manage_agent_profile
+            ToolCall::new(
+                "tc-bad-trig",
+                "manage_agent_profile",
+                json!({
+                    "action": "upsert",
+                    "profile_id": "bad-trig-spec",
+                    "name": "Bad Trig",
+                    "job_instructions": "Audit",
+                    "triggers": ["on_imaginary_event"]
+                }),
+            ),
+            // M-2: on_agent_settled on HumanTrier rejected by manage_agent_profile / validate
+            ToolCall::new(
+                "tc-trier-settled",
+                "manage_agent_profile",
+                json!({
+                    "action": "upsert",
+                    "profile_id": "trier-settled",
+                    "name": "Trier Settled",
+                    "agent_kind": "human_trier",
+                    "job_instructions": "Test UI",
+                    "triggers": ["on_agent_settled"]
+                }),
+            ),
+            // H-5: schedule_task nonexistent target_agent_id
+            ToolCall::new(
+                "tc-sched-missing",
+                "schedule_task",
+                json!({
+                    "action": "create",
+                    "title": "Ghost agent",
+                    "prompt": "Run ghost",
+                    "after_secs": 30,
+                    "target_kind": "run_agent",
+                    "target_agent_id": "nonexistent-agent"
+                }),
+            ),
+            // H-5: schedule_task disabled target_agent_id
+            ToolCall::new(
+                "tc-sched-disabled",
+                "schedule_task",
+                json!({
+                    "action": "create",
+                    "title": "Disabled agent",
+                    "prompt": "Run disabled",
+                    "after_secs": 30,
+                    "target_kind": "run_agent",
+                    "target_agent_id": "off-spec"
+                }),
+            ),
+            // H-5: schedule_task invalid required_harness
+            ToolCall::new(
+                "tc-sched-bad-h",
+                "schedule_task",
+                json!({
+                    "action": "create",
+                    "title": "Bad harness",
+                    "prompt": "Run with bad harness",
+                    "after_secs": 30,
+                    "required_harness": "bogus-harness"
+                }),
+            ),
+            // H-5: schedule_task invalid access
+            ToolCall::new(
+                "tc-sched-bad-acc",
+                "schedule_task",
+                json!({
+                    "action": "create",
+                    "title": "Bad access",
+                    "prompt": "Run with bad access",
+                    "after_secs": 30,
+                    "access": "root_sudo"
+                }),
+            ),
+        ]]))),
+        results: Arc::clone(&results),
+    };
+
+    let org = HarnessProjectOrganizer::new(model);
+    let (ev_tx, _) = broadcast::channel(64);
+    org.organize(
+        ProjectOrganizeRequest {
+            call_id: "wi101-h5".into(),
+            burst_id: BurstId::generate(),
+            project_id: pid.clone(),
+            intent: ClauseIntent::Steer,
+            title: "Validation".into(),
+            directive: "Run invalid calls.".into(),
+            priority: 5,
+            target_work_id: None,
+            source_message_ids: vec![],
+            history_tail: vec![],
+            project_context: String::new(),
+            global_context: anvil_projects::GlobalProjectContext::default(),
+        },
+        &registry,
+        &ev_tx,
+    )
+    .await
+    .unwrap();
+
+    let map: std::collections::HashMap<String, String> =
+        results.lock().unwrap().iter().cloned().collect();
+    assert!(map["tc-bad-ho"].contains("unsupported harness_override"), "got: {}", map["tc-bad-ho"]);
+    assert!(map["tc-bad-trig"].contains("unsupported agent trigger"), "got: {}", map["tc-bad-trig"]);
+    assert!(map["tc-trier-settled"].contains("on_agent_settled"), "got: {}", map["tc-trier-settled"]);
+    assert!(map["tc-sched-missing"].contains("not found"), "got: {}", map["tc-sched-missing"]);
+    assert!(map["tc-sched-disabled"].contains("disabled"), "got: {}", map["tc-sched-disabled"]);
+    assert!(map["tc-sched-bad-h"].contains("unsupported schedule_task required_harness"), "got: {}", map["tc-sched-bad-h"]);
+    assert!(map["tc-sched-bad-acc"].contains("unsupported schedule_task access"), "got: {}", map["tc-sched-bad-acc"]);
+    assert!(registry.list_scheduled_tasks(Some(&pid)).await.unwrap().is_empty());
+
+    // M-2: Even if a legacy HumanTrier row with `OnAgentSettled` already exists directly in the
+    // store, `handle_trigger(ThreadCheckpoint { reason: "agent_settled:codex" })` MUST NOT execute
+    // `run_specialist_agent` on it!
+    let mut legacy_trier = AgentProfile::new_global(
+        "legacy-settled-trier",
+        "Legacy Trier",
+        "Black-box QA",
+        "Never read source code.",
+    )
+    .with_agent_kind(AgentKind::HumanTrier)
+    .with_triggers(vec![AgentTrigger::OnAgentSettled {
+        harnesses: vec![],
+        path_globs: vec![],
+    }]);
+    legacy_trier.enabled = true;
+    registry.store().upsert_agent_profile(&legacy_trier).await.unwrap();
+
+    let (ev_tx2, mut ev_rx2) = broadcast::channel(64);
+    let settled_org = HarnessProjectOrganizer::new(MockModel::new().with_text("PM checkpoint ack."));
+    settled_org
+        .handle_trigger(
+            ProjectFloorTrigger::ThreadCheckpoint {
+                project_id: pid,
+                reason: "agent_settled:codex".into(),
+                delta_text: "Builder finished.".into(),
+            },
+            &registry,
+            &ev_tx2,
+        )
+        .await
+        .unwrap();
+    while let Ok(ev) = ev_rx2.try_recv() {
+        if let CategorizerEvent::SpecialistAgentUpdated { profile_id, .. } = ev {
+            assert_ne!(
+                profile_id, "legacy-settled-trier",
+                "M-2: HumanTrier must NEVER run inline via run_specialist_agent on agent_settled"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn wi101_m1_internal_signal_does_not_fall_through_on_quiet_noop_or_skipped() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use anvil_project_manager::{
+        ProjectHumanTrierPort, ProjectHumanTrierReport, ProjectHumanTrierRequest,
+    };
+    use async_trait::async_trait;
+
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    let pid = ProjectId::new("m1-proj");
+    registry
+        .register_project(Project::new(pid.clone(), "M1 Project"))
+        .await
+        .unwrap();
+    registry.ensure_builtin_agent_profiles().await.unwrap();
+
+    let spec = AgentProfile::new_global("quiet-spec", "Quiet Spec", "Quiet", "Return noop.");
+    registry.upsert_agent_profile(spec).await.unwrap();
+
+    let mut disabled = AgentProfile::new_global("off-spec", "Off Spec", "Off", "Disabled.");
+    disabled.enabled = false;
+    registry.upsert_agent_profile(disabled).await.unwrap();
+
+    // Model that returns a quiet noop verdict for `quiet-spec` and panics if a PM turn ever runs!
+    let calls = Arc::new(AtomicUsize::new(0));
+    #[derive(Clone)]
+    struct NoPmTurnModel {
+        calls: Arc<AtomicUsize>,
+    }
+    #[async_trait]
+    impl harness::Model for NoPmTurnModel {
+        fn name(&self) -> &str {
+            "no-pm-turn"
+        }
+        async fn complete(
+            &self,
+            req: harness::types::ModelRequest,
+            _ctx: &harness::RunContext,
+        ) -> harness::Result<ModelResponse> {
+            let sys = req.system_prompt.as_deref().unwrap_or("");
+            if sys.contains("Quiet Spec") {
+                let already_called = req.messages.iter().any(|m| m.role == harness::types::Role::Tool);
+                if !already_called {
+                    return Ok(ModelResponse::tool_calls(
+                        "",
+                        vec![ToolCall::new(
+                            "tc-noop",
+                            "submit_report",
+                            json!({"outcome": "noop", "summary": "All quiet", "findings": []}),
+                        )],
+                    ));
+                }
+                return Ok(ModelResponse::text("Done."));
+            }
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            panic!("PM turn MUST NOT execute when wake_shared_agent_outcome returns QuietNoop/Skipped");
+        }
+    }
+
+    struct AsyncTrierStub {
+        dispatches: Arc<AtomicUsize>,
+    }
+    #[async_trait]
+    impl ProjectHumanTrierPort for AsyncTrierStub {
+        async fn dispatch_human_trier(
+            &self,
+            _req: ProjectHumanTrierRequest,
+            _events: &broadcast::Sender<CategorizerEvent>,
+        ) -> std::result::Result<ProjectHumanTrierReport, String> {
+            self.dispatches.fetch_add(1, Ordering::SeqCst);
+            Ok(ProjectHumanTrierReport {
+                packet_id: "pkt-async-1".into(),
+                dispatched_async: true,
+                verdict: "running".into(),
+                summary: "Dispatched async".into(),
+                model: Some("stub".into()),
+                tool_calls_executed: 0,
+            })
+        }
+    }
+
+    let trier_dispatches = Arc::new(AtomicUsize::new(0));
+    let org = HarnessProjectOrganizer::new(NoPmTurnModel {
+        calls: Arc::clone(&calls),
+    })
+    .with_human_trier(Arc::new(AsyncTrierStub {
+        dispatches: Arc::clone(&trier_dispatches),
+    }));
+    let (ev_tx, mut ev_rx) = broadcast::channel(64);
+
+    // 1. QuietNoop specialist -> Ok(None), 0 PM turns, 0 ProjectSignalEmitted
+    let mut sig_noop = ProjectSignalPacket::new(
+        "sig-noop",
+        pid.clone(),
+        ProjectSignalSourceKind::Scheduler,
+        "sched-1",
+        "Quiet Sched",
+        "scheduled_interval",
+        "Check for drift",
+    );
+    sig_noop.profile_id = Some("quiet-spec".into());
+    let out1 = org
+        .handle_trigger(
+            ProjectFloorTrigger::InternalSignal {
+                project_id: pid.clone(),
+                signal: Box::new(sig_noop),
+            },
+            &registry,
+            &ev_tx,
+        )
+        .await
+        .unwrap();
+    assert!(out1.is_none());
+
+    // 2. Disabled profile (`Skipped`) -> Ok(None), 0 PM turns
+    let mut sig_skip = ProjectSignalPacket::new(
+        "sig-skip",
+        pid.clone(),
+        ProjectSignalSourceKind::Scheduler,
+        "sched-2",
+        "Disabled Sched",
+        "scheduled_interval",
+        "Check disabled",
+    );
+    sig_skip.profile_id = Some("off-spec".into());
+    let out2 = org
+        .handle_trigger(
+            ProjectFloorTrigger::InternalSignal {
+                project_id: pid.clone(),
+                signal: Box::new(sig_skip),
+            },
+            &registry,
+            &ev_tx,
+        )
+        .await
+        .unwrap();
+    assert!(out2.is_none());
+
+    // 3. Async HumanTrier (`QuietNoop` after async dispatch) -> Ok(None), 0 duplicate PM turns
+    let mut sig_trier = ProjectSignalPacket::new(
+        "sig-trier",
+        pid.clone(),
+        ProjectSignalSourceKind::Scheduler,
+        "sched-3",
+        "Trier Sched",
+        "scheduled_interval",
+        "Run QA",
+    );
+    sig_trier.profile_id = Some("human-trier".into());
+    let out3 = org
+        .handle_trigger(
+            ProjectFloorTrigger::InternalSignal {
+                project_id: pid,
+                signal: Box::new(sig_trier),
+            },
+            &registry,
+            &ev_tx,
+        )
+        .await
+        .unwrap();
+    assert!(out3.is_none());
+    assert_eq!(trier_dispatches.load(Ordering::SeqCst), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    while let Ok(ev) = ev_rx.try_recv() {
+        assert!(
+            !matches!(ev, CategorizerEvent::ProjectSignalEmitted { .. }),
+            "QuietNoop/Skipped InternalSignal must not emit ProjectSignalEmitted to PM"
+        );
+    }
+}
+
+#[tokio::test]
+async fn wi101_l1_trier_skip_does_not_burn_dispatch_budget_and_native_override_clears_model_hint() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use anvil_project_manager::{
+        ProjectHumanTrierPort, ProjectHumanTrierReport, ProjectHumanTrierRequest,
+    };
+    use async_trait::async_trait;
+
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    let pid = ProjectId::new("l1-proj");
+    registry
+        .register_project(Project::new(pid.clone(), "L1 Project"))
+        .await
+        .unwrap();
+    registry.ensure_builtin_agent_profiles().await.unwrap();
+
+    // Part A: `automatic_skip_reason` returning `Some` on first 2 calls MUST NOT burn `trier_count`
+    // so the 3rd call (when skip clears) still succeeds instead of hitting the per-run limit!
+    struct FlakySkipTrier {
+        checks: AtomicUsize,
+        dispatches: Arc<AtomicUsize>,
+    }
+    #[async_trait]
+    impl ProjectHumanTrierPort for FlakySkipTrier {
+        async fn automatic_skip_reason(&self, _project_id: &ProjectId) -> Option<String> {
+            let n = self.checks.fetch_add(1, Ordering::SeqCst);
+            if n < 2 {
+                Some("temporarily skipped".into())
+            } else {
+                None
+            }
+        }
+        async fn dispatch_human_trier(
+            &self,
+            _req: ProjectHumanTrierRequest,
+            _events: &broadcast::Sender<CategorizerEvent>,
+        ) -> std::result::Result<ProjectHumanTrierReport, String> {
+            self.dispatches.fetch_add(1, Ordering::SeqCst);
+            Ok(ProjectHumanTrierReport {
+                packet_id: "pkt-l1".into(),
+                dispatched_async: false,
+                verdict: "looks_good".into(),
+                summary: "Clean QA".into(),
+                model: Some("gemini-4-hydrogen".into()),
+                tool_calls_executed: 1,
+            })
+        }
+    }
+
+    let dispatches = Arc::new(AtomicUsize::new(0));
+    let trier_mock = MockModel::new()
+        .with_tool_call(
+            "tc-ht-1",
+            "invoke_agent",
+            json!({"profile_id": "human-trier", "task": "Check 1"}),
+        )
+        .with_tool_call(
+            "tc-ht-2",
+            "invoke_agent",
+            json!({"profile_id": "human-trier", "task": "Check 2"}),
+        )
+        .with_tool_call(
+            "tc-ht-3",
+            "invoke_agent",
+            json!({"profile_id": "human-trier", "task": "Check 3"}),
+        )
+        .with_text("All done.");
+    let org = HarnessProjectOrganizer::new(trier_mock).with_human_trier(Arc::new(FlakySkipTrier {
+        checks: AtomicUsize::new(0),
+        dispatches: Arc::clone(&dispatches),
+    }));
+    let (ev_tx, _) = broadcast::channel(64);
+    org.organize(
+        ProjectOrganizeRequest {
+            call_id: "wi101-l1-trier".into(),
+            burst_id: BurstId::generate(),
+            project_id: pid.clone(),
+            intent: ClauseIntent::Steer,
+            title: "Trier budget".into(),
+            directive: "Invoke human trier.".into(),
+            priority: 5,
+            target_work_id: None,
+            source_message_ids: vec![],
+            history_tail: vec![],
+            project_context: String::new(),
+            global_context: anvil_projects::GlobalProjectContext::default(),
+        },
+        &registry,
+        &ev_tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        dispatches.load(Ordering::SeqCst),
+        1,
+        "L-1: skipped Human Trier calls must not burn per-run dispatch budget"
+    );
+
+    // Part B: Specialist with external `profile.model` overridden via `harness_override: "native"`
+    // and `model_override: null` resolves `native_model_hint = None` (uses default slot model
+    // rather than trying to resolve the external `claude-opus-5-5` model on native!).
+    let ext_spec = AgentProfile::new_global("ext-spec", "Ext Spec", "External", "Audit.")
+        .with_harness(Some(HarnessKind::Claude))
+        .with_model("claude-opus-5-5");
+    registry.upsert_agent_profile(ext_spec).await.unwrap();
+
+    #[derive(Clone)]
+    struct CountingNativeModel {
+        hits: Arc<AtomicUsize>,
+    }
+    #[async_trait]
+    impl harness::Model for CountingNativeModel {
+        fn name(&self) -> &str {
+            "default-native-slot"
+        }
+        async fn complete(
+            &self,
+            _req: harness::types::ModelRequest,
+            _ctx: &harness::RunContext,
+        ) -> harness::Result<ModelResponse> {
+            self.hits.fetch_add(1, Ordering::SeqCst);
+            Ok(ModelResponse::text("Native specialist passed."))
+        }
+    }
+
+    let native_hits = Arc::new(AtomicUsize::new(0));
+    let bm_fallback = harness::FallbackModel::new(vec![harness::FallbackTier::new(
+        "default-native-slot",
+        Arc::new(CountingNativeModel {
+            hits: Arc::clone(&native_hits),
+        }),
+    )])
+    .unwrap();
+    let bmr = anvil_categorizer::BuildingModelRegistry::new(bm_fallback, "default-native-slot");
+
+    let (ev_tx2, mut ev_rx2) = broadcast::channel(64);
+    let pm_native_mock = MockModel::new()
+        .with_tool_call(
+            "tc-nat",
+            "invoke_agent",
+            json!({
+                "profile_id": "ext-spec",
+                "task": "Run natively",
+                "harness_override": "native"
+            }),
+        )
+        .with_text("Ran natively.");
+    let org2 = HarnessProjectOrganizer::new(pm_native_mock).with_building_models(bmr);
+    org2.organize(
+        ProjectOrganizeRequest {
+            call_id: "wi101-l1-native".into(),
+            burst_id: BurstId::generate(),
+            project_id: pid.clone(),
+            intent: ClauseIntent::Steer,
+            title: "Native override".into(),
+            directive: "Run ext-spec natively.".into(),
+            priority: 5,
+            target_work_id: None,
+            source_message_ids: vec![],
+            history_tail: vec![],
+            project_context: String::new(),
+            global_context: anvil_projects::GlobalProjectContext::default(),
+        },
+        &registry,
+        &ev_tx2,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        native_hits.load(Ordering::SeqCst),
+        1,
+        "L-1: explicit harness_override=native without model_override must hit default native slot model rather than resolving external profile.model"
+    );
+
+    // Same check on `wake_shared_agent_outcome` with `required_harness=Some("native")`, `required_model=None`!
+    let wake_out = org2
+        .wake_shared_agent_outcome(
+            anvil_categorizer::AgentWakeRequest {
+                wake_id: "w-l1-native".into(),
+                source_kind: "agent".into(),
+                source_id: "ext-spec".into(),
+                source_label: "Ext Spec".into(),
+                project_id: pid,
+                profile_id: "ext-spec".into(),
+                trigger_reason: "operator_manual_run".into(),
+                context_prompt: "Run natively".into(),
+                completed_work_ids: vec![],
+                required_harness: Some("native".into()),
+                required_model: None,
+                skills: vec![],
+                target_url: None,
+                launch_hint: None,
+                target_node: None,
+            },
+            &registry,
+            &ev_tx2,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(wake_out, anvil_categorizer::WakeOutcome::Packet(_)));
+    assert_eq!(
+        native_hits.load(Ordering::SeqCst),
+        2,
+        "L-1: wake_shared_agent_outcome with required_harness=native must use default native slot model"
+    );
+    while let Ok(ev) = ev_rx2.try_recv() {
+        if let CategorizerEvent::SpecialistAgentUpdated { model, .. } = ev {
+            assert!(
+                model.as_deref().is_none_or(|m| !m.contains("claude-opus-5-5")),
+                "L-1: native specialist must not inherit external claude-opus-5-5 model, got {model:?}"
+            );
+        }
+    }
 }

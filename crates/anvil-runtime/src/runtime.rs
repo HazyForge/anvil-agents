@@ -6900,28 +6900,32 @@ impl AnvilRuntime {
         profile_id: String,
         reason: String,
         directive: Option<String>,
-    ) {
+    ) -> std::result::Result<(), String> {
         let wake_id = format!(
             "wake-iam-{}",
             &uuid::Uuid::new_v4().simple().to_string()[..8]
         );
-        let _ = self.agent_wake_tx().send(AgentWakeRequest {
-            wake_id,
-            source_kind: "inter_agent_router".to_string(),
-            source_id: profile_id.clone(),
-            source_label: format!("Agent Hall · {profile_id}"),
-            project_id,
-            profile_id,
-            trigger_reason: reason,
-            context_prompt: directive.unwrap_or_default(),
-            completed_work_ids: Vec::new(),
-            required_harness: None,
-            required_model: None,
-            skills: Vec::new(),
-            target_url: None,
-            launch_hint: None,
-            target_node: None,
-        });
+        self.agent_wake_tx()
+            .send(AgentWakeRequest {
+                wake_id,
+                source_kind: "inter_agent_router".to_string(),
+                source_id: profile_id.clone(),
+                source_label: format!("Agent Hall · {profile_id}"),
+                project_id,
+                profile_id: profile_id.clone(),
+                trigger_reason: reason,
+                context_prompt: directive.unwrap_or_default(),
+                completed_work_ids: Vec::new(),
+                required_harness: None,
+                required_model: None,
+                skills: Vec::new(),
+                target_url: None,
+                launch_hint: None,
+                target_node: None,
+            })
+            .map_err(|err| {
+                format!("failed enqueuing wake for Agent Hall profile `{profile_id}`: {err}")
+            })
     }
 
     /// Admit a structured operator question/approval prompt into the Execution Inbox and emit live update events.

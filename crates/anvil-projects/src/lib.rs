@@ -55,7 +55,8 @@ pub use types::{
     ProviderBackoffState, ResolvedAgentInvocation, SYSTEM_OPS_SCHEDULE_SCOPE, ScheduleKind,
     ScheduleTarget, ScheduledTask,
     ScoredNodeCandidate, SpecialistAgentReport, SpecialistCommandOutcome, StackLease, SteeringNote,
-    TemporaryModelOverride, ThreadOwnership, ThreadStatus, TrackedThread, WorkDeliveryKind,
+    TemporaryModelOverride, ThreadOwnership, ThreadStatus, TrackedThread, VALID_SPECIALIST_TOOLS,
+    WorkDeliveryKind,
     WorkItem, WorkItemId,
     WorkItemStatus, WorkLifecycleEntry, WorkReviewStatus, WorkVerificationEvidence, WorkerId,
     WorkloadSizeClass, WorkspaceBinding, WorkspaceReplica, builtin_agent_hall_profiles,
@@ -67,4 +68,5 @@ pub use types::{
     normalize_worktree_path,
     resolve_node_placement, resolve_node_placement_detailed,
     resolve_project_agent_tuning, sanitize_profile_id, split_model_and_effort,
+    validate_and_sanitize_profile_id,
 };

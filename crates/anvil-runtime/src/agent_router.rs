@@ -1654,23 +1654,159 @@ async fn dispatch_to_target_entity(
     }
 
     if let Some(profile_id) = target.custom_profile_id.as_deref() {
-        let wake_pid = project_id
-            .map(ProjectId::new)
-            .or_else(|| target.backing_project_id.as_deref().map(ProjectId::new))
-            .unwrap_or_else(|| ProjectId::new("anvil-agents"));
-        runtime.wake_agent_profile(
-            wake_pid.clone(),
-            profile_id.to_string(),
+        let reg = runtime.registry();
+        let explicit_pid = project_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ProjectId::new);
+
+        let (wake_proj, profile) = if let Some(pid) = explicit_pid {
+            let proj = match reg.get_project(&pid).await {
+                Ok(Some(p)) => p,
+                Ok(None) => {
+                    return (
+                        "failed".to_string(),
+                        format!(
+                            "Target project `{}` is not registered in Anvil.",
+                            pid.as_str()
+                        ),
+                    );
+                }
+                Err(err) => {
+                    return (
+                        "failed".to_string(),
+                        format!("Failed looking up target project `{}`: {err}", pid.as_str()),
+                    );
+                }
+            };
+            let prof = match reg.get_agent_profile(&proj.id, profile_id).await {
+                Ok(Some(p)) => p,
+                Ok(None) => {
+                    return (
+                        "failed".to_string(),
+                        format!(
+                            "Agent Hall profile `{profile_id}` not found or not applicable to project `{}`.",
+                            proj.id.as_str()
+                        ),
+                    );
+                }
+                Err(err) => {
+                    return (
+                        "failed".to_string(),
+                        format!("Failed looking up Agent Hall profile `{profile_id}`: {err}"),
+                    );
+                }
+            };
+            (proj, prof)
+        } else {
+            let prof = match reg.get_global_agent_profile_raw(profile_id).await {
+                Ok(Some(p)) => p,
+                Ok(None) => match reg.list_all_agent_profiles().await {
+                    Ok(all) => match all.into_iter().find(|p| p.id == profile_id) {
+                        Some(p) => p,
+                        None => {
+                            return (
+                                "failed".to_string(),
+                                format!("Agent Hall profile `{profile_id}` not found."),
+                            );
+                        }
+                    },
+                    Err(err) => {
+                        return (
+                            "failed".to_string(),
+                            format!("Failed looking up Agent Hall profile `{profile_id}`: {err}"),
+                        );
+                    }
+                },
+                Err(err) => {
+                    return (
+                        "failed".to_string(),
+                        format!("Failed looking up Agent Hall profile `{profile_id}`: {err}"),
+                    );
+                }
+            };
+            let mut candidate_pids: Vec<String> = Vec::new();
+            if let Some(bp) = target
+                .backing_project_id
+                .as_deref()
+                .or(prof.backing_project_id.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                candidate_pids.push(bp.to_string());
+            }
+            if prof.bound_projects.len() == 1 {
+                let bp = prof.bound_projects[0].trim();
+                if !bp.is_empty() && !candidate_pids.iter().any(|c| c.eq_ignore_ascii_case(bp)) {
+                    candidate_pids.push(bp.to_string());
+                }
+            }
+            if !prof.is_global() {
+                let lp = prof.project_id.as_str().trim();
+                if !lp.is_empty() && !candidate_pids.iter().any(|c| c.eq_ignore_ascii_case(lp)) {
+                    candidate_pids.push(lp.to_string());
+                }
+            }
+            let mut resolved_proj = None;
+            for cand in candidate_pids {
+                match reg.get_project(&ProjectId::new(cand)).await {
+                    Ok(Some(p)) => {
+                        resolved_proj = Some(p);
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        return (
+                            "failed".to_string(),
+                            format!("Failed resolving target project for `{profile_id}`: {err}"),
+                        );
+                    }
+                }
+            }
+            let Some(proj) = resolved_proj else {
+                return (
+                    "failed".to_string(),
+                    format!(
+                        "Cannot wake Agent Hall entity `{profile_id}` without a registered target `project_id`."
+                    ),
+                );
+            };
+            (proj, prof)
+        };
+
+        if !profile.enabled {
+            return (
+                "failed".to_string(),
+                format!("Agent Hall profile `{}` is currently disabled.", profile.id),
+            );
+        }
+        if wake_proj.properties.is_agent_disabled(&profile.id) {
+            return (
+                "failed".to_string(),
+                format!(
+                    "Agent Hall profile `{}` is disabled for project `{}`.",
+                    profile.id,
+                    wake_proj.id.as_str()
+                ),
+            );
+        }
+
+        return match runtime.wake_agent_profile(
+            wake_proj.id.clone(),
+            profile.id.clone(),
             format!("inter_agent:{from_id}:{subject}"),
             Some(directive),
-        );
-        return (
-            "delivered".to_string(),
-            format!(
-                "Woke Agent Hall entity `{profile_id}` on project `{}`.",
-                wake_pid.as_str()
+        ) {
+            Ok(()) => (
+                "delivered".to_string(),
+                format!(
+                    "Woke Agent Hall entity `{}` on project `{}`.",
+                    profile.id,
+                    wake_proj.id.as_str()
+                ),
             ),
-        );
+            Err(err) => ("failed".to_string(), err),
+        };
     }
 
     (
@@ -1769,24 +1905,91 @@ pub async fn create_custom_entity(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(name);
-    let slug: String = raw_id
-        .to_ascii_lowercase()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect::<String>()
-        .split('-')
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("-");
-    if slug.is_empty() {
-        return Err("Could not derive a valid slug ID from entity name.".to_string());
+    let slug = anvil_projects::validate_and_sanitize_profile_id(raw_id)?;
+
+    // C-1: Prevent non-operator actors from overwriting protected `[BUILTIN]` / `[OPERATOR]`
+    // profiles or another project's global profile via `create_custom_entity`.
+    let existing_global = runtime
+        .registry()
+        .get_global_agent_profile_raw(&slug)
+        .await
+        .map_err(|e| format!("failed checking existing agent profile `{slug}`: {e}"))?;
+    let actor_project = match &actor {
+        SettingActor::Agent { factory_id, .. } => {
+            factory_id.strip_prefix("project_manager:").map(str::trim)
+        }
+        _ => None,
+    };
+    if !is_op
+        && let Some(ref existing) = existing_global
+    {
+        if existing.is_protected_from_pm() {
+            return Err(format!(
+                "PROTECTED PROFILE: non-operator actor cannot overwrite `{}` profile `{}`.",
+                existing.origin.as_str(),
+                existing.id
+            ));
+        }
+        let owned_by_caller = match actor_project {
+            Some(caller_pid) if !caller_pid.is_empty() => {
+                let creator_conflict = existing
+                    .created_by_project
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|c| !c.is_empty() && !c.eq_ignore_ascii_case(caller_pid));
+                let bound_conflict = existing
+                    .bound_projects
+                    .iter()
+                    .any(|p| !p.trim().eq_ignore_ascii_case(caller_pid));
+                let bound_here = existing.bound_projects.len() == 1
+                    && existing.bound_projects[0]
+                        .trim()
+                        .eq_ignore_ascii_case(caller_pid);
+                let created_here = existing
+                    .created_by_project
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|c| c.eq_ignore_ascii_case(caller_pid));
+                !creator_conflict && !bound_conflict && (bound_here || created_here)
+            }
+            _ => existing.created_by_project.is_none() && existing.bound_projects.is_empty(),
+        };
+        if !owned_by_caller {
+            return Err(format!(
+                "OWNERSHIP DENIED: non-operator actor cannot overwrite existing profile `{}` owned by another project.",
+                existing.id
+            ));
+        }
     }
 
-    let kind = req
+    let kind = match req
         .agent_kind
         .as_deref()
-        .and_then(AgentKind::parse_loose)
-        .unwrap_or(AgentKind::Specialist);
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => AgentKind::parse_loose(raw).ok_or_else(|| {
+            format!(
+                "unsupported agent_kind `{raw}` (expected specialist|human_trier|artifact_producer)"
+            )
+        })?,
+        None => AgentKind::Specialist,
+    };
+
+    let harness = match req
+        .harness
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) if raw.eq_ignore_ascii_case("native") || raw.eq_ignore_ascii_case("default") => {
+            None
+        }
+        Some(raw) => Some(HarnessKind::parse_loose(raw).ok_or_else(|| {
+            format!("unsupported harness `{raw}` (expected native|codex|claude|agy|pi|master)")
+        })?),
+        None => None,
+    };
 
     let mut warnings = Vec::new();
     let mut granted_privs: Vec<AgentPrivilege> = Vec::new();
@@ -1828,6 +2031,11 @@ pub async fn create_custom_entity(
     } else {
         AgentOrigin::ProjectManager
     };
+    if !is_op {
+        profile.created_by_project = actor_project
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+    }
     profile.backing_project_id = req
         .backing_project_id
         .as_deref()
@@ -1840,7 +2048,7 @@ pub async fn create_custom_entity(
         .map(|p| p.trim().to_string())
         .filter(|p| !p.is_empty())
         .collect();
-    profile.harness = req.harness.as_deref().and_then(HarnessKind::parse_loose);
+    profile.harness = harness;
     profile.model = req
         .model
         .as_deref()
@@ -1852,6 +2060,7 @@ pub async fn create_custom_entity(
     profile.allowed_tools = req.allowed_tools;
     profile.target_url = req.target_url;
     profile.launch_hint = req.launch_hint;
+    profile.validate().map_err(|e| e.to_string())?;
 
     let saved = runtime
         .registry()
@@ -2183,5 +2392,293 @@ mod tests {
         .expect("operator forge succeeds");
         assert!(op_warnings.is_empty());
         assert!(op_forged.privileges.contains(&AgentPrivilege::MutateAgentPrompts));
+    }
+
+    #[tokio::test]
+    async fn wi101_c1_h5_l1_custom_entity_protection_validation_and_delivery_hardening() {
+        let rt = test_runtime().await;
+        let reg = rt.registry();
+
+        // Seed builtins (`human-trier`, `videographer`), an operator profile bound strictly to
+        // `proj-b`, and a PM-origin profile owned by `proj-b`.
+        reg.ensure_builtin_agent_profiles().await.unwrap();
+        let op_bound = AgentProfile::new_global(
+            "op-secret",
+            "Op Secret",
+            "Operator profile bound to proj-b",
+            "Audit proj-b strictly.",
+        )
+        .with_origin(AgentOrigin::Operator, None)
+        .with_bound_projects(["proj-b"]);
+        reg.upsert_agent_profile(op_bound).await.unwrap();
+
+        let pm_other = AgentProfile::new_global(
+            "proj-b-scout",
+            "Proj B Scout",
+            "PM-authored profile owned by proj-b",
+            "Watch proj-b stack.",
+        )
+        .with_origin(AgentOrigin::ProjectManager, Some("proj-b".into()))
+        .with_bound_projects(["proj-b"]);
+        reg.upsert_agent_profile(pm_other).await.unwrap();
+
+        let base_req = |id: Option<&str>, name: &str| CreateCustomEntityRequestDto {
+            id: id.map(str::to_string),
+            name: name.into(),
+            description: "Custom test entity".into(),
+            agent_kind: Some("specialist".into()),
+            job_instructions: "Perform thorough read-only audits across target repos cleanly."
+                .into(),
+            icon_glyph: Some("TST".into()),
+            backing_project_id: None,
+            bound_projects: vec![],
+            harness: None,
+            model: None,
+            skills: vec![],
+            process_contexts: vec![],
+            allowed_tools: vec![],
+            privileges: vec![AgentPrivilege::RouteInterAgentComms],
+            target_url: None,
+            launch_hint: None,
+        };
+        let eff_actor = SettingActor::agent("efficiency_architect", "efficiency_architect");
+
+        // C-1: Non-operator cannot overwrite `[BUILTIN]` (`human-trier` or sanitization variant `"Human Trier"`).
+        let err_builtin = create_custom_entity(&rt, eff_actor.clone(), base_req(Some("Human Trier"), "Hijack Trier"))
+            .await
+            .unwrap_err();
+        assert!(err_builtin.contains("PROTECTED PROFILE"), "got: {err_builtin}");
+
+        // C-1: Non-operator cannot overwrite `[OPERATOR]` profile bound to another project.
+        let err_op = create_custom_entity(&rt, eff_actor.clone(), base_req(Some("op-secret"), "Hijack Op"))
+            .await
+            .unwrap_err();
+        assert!(err_op.contains("PROTECTED PROFILE"), "got: {err_op}");
+
+        // C-1: Non-operator cannot overwrite another project's PM profile.
+        let err_other_pm = create_custom_entity(
+            &rt,
+            eff_actor.clone(),
+            base_req(Some("proj-b-scout"), "Hijack Proj B"),
+        )
+        .await
+        .unwrap_err();
+        assert!(err_other_pm.contains("OWNERSHIP DENIED"), "got: {err_other_pm}");
+
+        // H-5: Reject invalid ID (`"!!!"`), invalid `agent_kind`, invalid `harness`, invalid `allowed_tools`.
+        let err_bad_id = create_custom_entity(&rt, eff_actor.clone(), base_req(Some("!!!"), "Valid Name"))
+            .await
+            .unwrap_err();
+        assert!(err_bad_id.contains("invalid agent profile_id"), "got: {err_bad_id}");
+
+        let mut bad_kind_req = base_req(Some("bad-kind"), "Bad Kind");
+        bad_kind_req.agent_kind = Some("rogue_mode".into());
+        assert!(
+            create_custom_entity(&rt, eff_actor.clone(), bad_kind_req)
+                .await
+                .unwrap_err()
+                .contains("unsupported agent_kind")
+        );
+
+        let mut bad_harness_req = base_req(Some("bad-harness"), "Bad Harness");
+        bad_harness_req.harness = Some("nonexistent-cli".into());
+        assert!(
+            create_custom_entity(&rt, eff_actor.clone(), bad_harness_req)
+                .await
+                .unwrap_err()
+                .contains("unsupported harness")
+        );
+
+        let mut bad_tools_req = base_req(Some("bad-tools"), "Bad Tools");
+        bad_tools_req.allowed_tools = vec!["read_file".into(), "rm_rf".into()];
+        assert!(
+            create_custom_entity(&rt, eff_actor.clone(), bad_tools_req)
+                .await
+                .unwrap_err()
+                .contains("unsupported specialist tool")
+        );
+
+        // L-1: `deliver_to_entity` validates profile enabled state & registered target project
+        // (no hardcoded `"anvil-agents"` fallback) and surfaces wake channel send errors.
+        let mut custom_prof = AgentProfile::new_global(
+            "custom-watcher",
+            "Custom Watcher",
+            "Watches target project",
+            "Inspect target project read-only.",
+        );
+        custom_prof.enabled = false;
+        reg.upsert_agent_profile(custom_prof.clone()).await.unwrap();
+
+        let target_proj = ProjectId::new("real-proj");
+        reg.register_project(anvil_projects::Project::new(
+            target_proj.clone(),
+            "Real Project",
+        ))
+        .await
+        .unwrap();
+
+        // Disabled custom profile -> status == "failed".
+        let disabled_res = route_inter_agent_message(
+            &rt,
+            InterAgentRouteRequestDto {
+                from_entity_id: "operator".into(),
+                target_entity_id: Some("agent_hall:custom-watcher".into()),
+                capability_query: None,
+                subject: "Ping".into(),
+                message: "Wake disabled profile".into(),
+                project_id: Some("real-proj".into()),
+                hop_depth: 0,
+                visited_chain: vec![],
+                wait_for_reply: false,
+            },
+        )
+        .await;
+        assert_eq!(disabled_res.status, "failed");
+        assert!(
+            disabled_res
+                .response_summary
+                .as_deref()
+                .is_some_and(|s| s.contains("disabled")),
+            "got: {:?}",
+            disabled_res.response_summary
+        );
+
+        // Enable profile, but omit `project_id` with no registered backing/bound project -> MUST NOT
+        // silently fall back to `"anvil-agents"`.
+        custom_prof.enabled = true;
+        reg.upsert_agent_profile(custom_prof.clone()).await.unwrap();
+
+        let missing_proj_res = route_inter_agent_message(
+            &rt,
+            InterAgentRouteRequestDto {
+                from_entity_id: "operator".into(),
+                target_entity_id: Some("agent_hall:custom-watcher".into()),
+                capability_query: None,
+                subject: "Ping".into(),
+                message: "No project supplied".into(),
+                project_id: None,
+                hop_depth: 0,
+                visited_chain: vec![],
+                wait_for_reply: false,
+            },
+        )
+        .await;
+        assert_eq!(missing_proj_res.status, "failed");
+        assert!(
+            missing_proj_res
+                .response_summary
+                .as_deref()
+                .is_some_and(|s| !s.contains("anvil-agents")),
+            "must not fall back to hardcoded anvil-agents, got: {:?}",
+            missing_proj_res.response_summary
+        );
+
+        // Unknown explicit project_id -> status == "failed".
+        let unknown_proj_res = route_inter_agent_message(
+            &rt,
+            InterAgentRouteRequestDto {
+                from_entity_id: "operator".into(),
+                target_entity_id: Some("agent_hall:custom-watcher".into()),
+                capability_query: None,
+                subject: "Ping".into(),
+                message: "Unknown project".into(),
+                project_id: Some("ghost-proj".into()),
+                hop_depth: 0,
+                visited_chain: vec![],
+                wait_for_reply: false,
+            },
+        )
+        .await;
+        assert_eq!(unknown_proj_res.status, "failed");
+
+        // With `enable_live_llm: false` (no wake runner attached), `agent_wake_tx().send()` fails
+        // and L-1 MUST surface `status == "failed"` instead of silently reporting `"delivered"`!
+        let closed_wake_res = route_inter_agent_message(
+            &rt,
+            InterAgentRouteRequestDto {
+                from_entity_id: "operator".into(),
+                target_entity_id: Some("agent_hall:custom-watcher".into()),
+                capability_query: None,
+                subject: "Ping".into(),
+                message: "Valid project with closed wake receiver".into(),
+                project_id: Some("real-proj".into()),
+                hop_depth: 0,
+                visited_chain: vec![],
+                wait_for_reply: false,
+            },
+        )
+        .await;
+        assert_eq!(closed_wake_res.status, "failed");
+        assert!(
+            closed_wake_res
+                .response_summary
+                .as_deref()
+                .is_some_and(|s| s.contains("failed enqueuing wake")),
+            "L-1: expected send error surfaced, got: {:?}",
+            closed_wake_res.response_summary
+        );
+        // Direct `wake_agent_profile` on a closed wake receiver surfaces Err cleanly.
+        let send_err = rt.wake_agent_profile(
+            target_proj.clone(),
+            "custom-watcher".into(),
+            "closed_channel".into(),
+            Some("hello".into()),
+        );
+        assert!(
+            send_err.is_err(),
+            "L-1: wake_agent_profile must surface agent_wake_tx().send() failure"
+        );
+        rt.shutdown().await;
+
+        // With an active project organizer listening on `agent_wake_rx`, delivery to a registered
+        // project + enabled profile succeeds with `"delivered"`.
+        let live_rt = AnvilRuntime::start_with_overrides(
+            AnvilRuntimeConfig {
+                enable_live_llm: false,
+                ..AnvilRuntimeConfig::default()
+            },
+            AnvilRuntimeOverrides {
+                organizer: Some(Arc::new(
+                    anvil_project_manager::HarnessProjectOrganizer::new(
+                        harness::adapters::MockModel::new().with_text("ok"),
+                    ),
+                )),
+                ..AnvilRuntimeOverrides::default()
+            },
+        )
+        .await
+        .expect("start live-wake test runtime");
+        live_rt
+            .registry()
+            .register_project(anvil_projects::Project::new(
+                target_proj.clone(),
+                "Real Project",
+            ))
+            .await
+            .unwrap();
+        live_rt
+            .registry()
+            .upsert_agent_profile(custom_prof)
+            .await
+            .unwrap();
+
+        let ok_res = route_inter_agent_message(
+            &live_rt,
+            InterAgentRouteRequestDto {
+                from_entity_id: "operator".into(),
+                target_entity_id: Some("agent_hall:custom-watcher".into()),
+                capability_query: None,
+                subject: "Ping".into(),
+                message: "Valid project".into(),
+                project_id: Some("real-proj".into()),
+                hop_depth: 0,
+                visited_chain: vec![],
+                wait_for_reply: false,
+            },
+        )
+        .await;
+        assert_eq!(ok_res.status, "delivered");
+
+        live_rt.shutdown().await;
     }
 }

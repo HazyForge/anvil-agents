@@ -14,8 +14,8 @@ pub use agent_profile::{
     BUILTIN_VIDEOGRAPHER_PROFILE_ID, GLOBAL_AGENT_SCOPE, GLOBAL_SCHEDULE_SCOPE,
     ProjectSignalPacket, ProjectSignalSourceKind, ProposedWorkItem, SYSTEM_OPS_SCHEDULE_SCOPE,
     ScheduleKind, ScheduleTarget, ScheduledTask, SpecialistAgentReport, SpecialistCommandOutcome,
-    builtin_agent_hall_profiles, default_specialist_model_for_harness,
-    infer_specialist_harness_from_model, sanitize_profile_id,
+    VALID_SPECIALIST_TOOLS, builtin_agent_hall_profiles, default_specialist_model_for_harness,
+    infer_specialist_harness_from_model, sanitize_profile_id, validate_and_sanitize_profile_id,
 };
 pub use artifact::{
     ArtifactKind, ArtifactPurgeSummary, ArtifactRetentionPolicy, ArtifactSourceKind,

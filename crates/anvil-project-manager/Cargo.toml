@@ -19,6 +19,7 @@ harness = { workspace = true, features = ["memory", "openai"] }
 reqwest.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

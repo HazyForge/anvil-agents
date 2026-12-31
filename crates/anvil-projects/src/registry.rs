@@ -662,10 +662,9 @@ impl ProjectRegistry {
         if let Some(tunings) = agent_tunings {
             let mut clean = std::collections::BTreeMap::new();
             for (raw_pid, tuning) in tunings {
-                let key = crate::sanitize_profile_id(&raw_pid);
-                if key.is_empty() {
+                let Ok(key) = crate::validate_and_sanitize_profile_id(&raw_pid) else {
                     continue;
-                }
+                };
                 let norm = tuning.normalized();
                 if !norm.is_empty() {
                     clean.insert(key, norm);
@@ -853,13 +852,43 @@ impl ProjectRegistry {
     }
 
     /// Upsert a shared global (or legacy project-scoped) Agent Hall [`AgentProfile`] and broadcast `AgentProfileChanged`.
-    pub async fn upsert_agent_profile(&self, profile: AgentProfile) -> Result<AgentProfile> {
+    pub async fn upsert_agent_profile(&self, mut profile: AgentProfile) -> Result<AgentProfile> {
+        profile.validate()?;
+        let mut normalized_tools = Vec::with_capacity(profile.allowed_tools.len());
+        for raw in profile.allowed_tools {
+            let lower = raw.trim().to_ascii_lowercase();
+            if !normalized_tools.contains(&lower) {
+                normalized_tools.push(lower);
+            }
+        }
+        profile.allowed_tools = normalized_tools;
         self.store.upsert_agent_profile(&profile).await?;
         let _ = self.events.send(ProjectEvent::AgentProfileChanged {
             profile: profile.clone(),
             action: "upserted".to_string(),
         });
         Ok(profile)
+    }
+
+    /// Fetch a single [`AgentProfile`] directly from global scope (`"*"`) WITHOUT `bound_projects`
+    /// visibility filtering, propagating store errors cleanly.
+    pub async fn get_global_agent_profile_raw(
+        &self,
+        profile_id: &str,
+    ) -> Result<Option<AgentProfile>> {
+        self.store
+            .get_agent_profile(&ProjectId::new(GLOBAL_AGENT_SCOPE), profile_id)
+            .await
+    }
+
+    /// Fetch a single [`AgentProfile`] directly from one exact scope (`project_id` or `"*"`)
+    /// WITHOUT fallback or `bound_projects` visibility filtering, propagating store errors cleanly.
+    pub async fn get_agent_profile_exact(
+        &self,
+        scope: &ProjectId,
+        profile_id: &str,
+    ) -> Result<Option<AgentProfile>> {
+        self.store.get_agent_profile(scope, profile_id).await
     }
 
     /// Idempotently seed built-in Shared Agent Hall profiles (`human-trier`, `videographer`)

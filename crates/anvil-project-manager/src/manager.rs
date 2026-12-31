@@ -2683,6 +2683,17 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .map(ToString::to_string);
+                        let parsed_call_harness = match call_harness_override.as_deref() {
+                            Some(raw) => match crate::specialist::SpecialistHarnessOverride::parse_loose(raw) {
+                                Some(parsed) => Some(parsed),
+                                None => {
+                                    return Ok(ToolOutput::error(format!(
+                                        "unsupported harness_override `{raw}` (expected native|codex|claude|agy|pi|master)"
+                                    )));
+                                }
+                            },
+                            None => None,
+                        };
                         let call_model_override = args["model_override"]
                             .as_str()
                             .map(str::trim)
@@ -2819,12 +2830,6 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                         // Human Trier profiles on the Shared Agent Hall (built-in `human-trier` or
                         // custom user personas) route straight into the black-box Human Trier engine!
                         if profile.is_human_trier() {
-                            let prior = trier_count.fetch_add(1, Ordering::SeqCst);
-                            if prior >= MAX_HUMAN_TRIER_DISPATCHES_PER_RUN {
-                                return Ok(ToolOutput::error(format!(
-                                    "Human Trier dispatch limit ({MAX_HUMAN_TRIER_DISPATCHES_PER_RUN} per PM run) reached"
-                                )));
-                            }
                             let Some(port) = trier_port_for_invoke else {
                                 return Ok(ToolOutput::error(format!(
                                     "agent profile `{profile_id}` is a Human Trier profile, but the Human Trier bridge is not attached"
@@ -2837,6 +2842,12 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                     "dispatched_async": false,
                                     "summary": reason,
                                 }).to_string()));
+                            }
+                            let prior = trier_count.fetch_add(1, Ordering::SeqCst);
+                            if prior >= MAX_HUMAN_TRIER_DISPATCHES_PER_RUN {
+                                return Ok(ToolOutput::error(format!(
+                                    "Human Trier dispatch limit ({MAX_HUMAN_TRIER_DISPATCHES_PER_RUN} per PM run) reached"
+                                )));
                             }
                             let mut newly_activated: Vec<WorkItemId> = Vec::new();
                             for wid in &linked_work_ids {
@@ -2937,12 +2948,21 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                         // mutating `profile.harness`/`profile.model` so `run_specialist_agent`
                         // strictly enforces `call override > project tuning > profile default` and
                         // supports explicit `"native"` overrides (H1).
-                        let parsed_call_harness = call_harness_override
-                            .as_deref()
-                            .and_then(crate::specialist::SpecialistHarnessOverride::parse_loose);
-                        let target_harness = args["target_harness"]
+                        let target_harness = match args["target_harness"]
                             .as_str()
-                            .and_then(HarnessKind::parse_loose);
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            Some(raw) => match HarnessKind::parse_loose(raw) {
+                                Some(h) => Some(h),
+                                None => {
+                                    return Ok(ToolOutput::error(format!(
+                                        "unsupported target_harness `{raw}` (expected codex|claude|agy|pi|master)"
+                                    )));
+                                }
+                            },
+                            None => None,
+                        };
                         let mut ws_path: Option<String> = None;
                         if let Some(h) = target_harness
                             && let Ok(Some(lease)) = reg.get_active_lease_for_harness(&pid, h).await
@@ -2959,14 +2979,27 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 .as_acquired()
                                 .map(|b| b.path.clone());
                         }
-                        let native_model_hint = call_model_override
-                            .as_deref()
-                            .or_else(|| {
-                                agent_tuning
-                                    .as_ref()
-                                    .and_then(|t| t.model_override.as_deref())
-                            })
-                            .or(profile.model.as_deref());
+                        let tuning_forces_native = agent_tuning
+                            .as_ref()
+                            .and_then(|t| t.harness_override.as_deref())
+                            .and_then(crate::specialist::SpecialistHarnessOverride::parse_loose)
+                            == Some(crate::specialist::SpecialistHarnessOverride::Native);
+                        let native_model_hint = if call_model_override.is_some() {
+                            call_model_override.as_deref()
+                        } else if parsed_call_harness
+                            == Some(crate::specialist::SpecialistHarnessOverride::Native)
+                        {
+                            None
+                        } else if let Some(tm) = agent_tuning
+                            .as_ref()
+                            .and_then(|t| t.model_override.as_deref())
+                        {
+                            Some(tm)
+                        } else if tuning_forces_native {
+                            None
+                        } else {
+                            profile.model.as_deref()
+                        };
                         let spec_model = match &spec_building_models {
                             Some(bm) => DynamicModel::from_model(bm.resolve_model_for_override(
                                 native_model_hint,
@@ -3118,16 +3151,34 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                     let reg = reg.clone();
                     let pid = pid.clone();
                     async move {
-                        const VALID_SPECIALIST_TOOLS: [&str; 8] = [
-                            "git_diff",
-                            "read_file",
-                            "list_files",
-                            "grep",
-                            "run_check_command",
-                            "web_search",
-                            "web_fetch",
-                            "browseros",
-                        ];
+                        let pm_owns_global_profile = |profile: &AgentProfile| -> bool {
+                            if profile.is_protected_from_pm() {
+                                return false;
+                            }
+                            if let Some(ref creator) = profile.created_by_project
+                                && !creator.trim().is_empty()
+                                && !creator.trim().eq_ignore_ascii_case(pid.as_str())
+                            {
+                                return false;
+                            }
+                            if profile
+                                .bound_projects
+                                .iter()
+                                .any(|p| !p.trim().eq_ignore_ascii_case(pid.as_str()))
+                            {
+                                return false;
+                            }
+                            let bound_exclusively_here = profile.bound_projects.len() == 1
+                                && profile.bound_projects[0]
+                                    .trim()
+                                    .eq_ignore_ascii_case(pid.as_str());
+                            let created_here = profile
+                                .created_by_project
+                                .as_deref()
+                                .map(str::trim)
+                                .is_some_and(|c| c.eq_ignore_ascii_case(pid.as_str()));
+                            bound_exclusively_here || created_here
+                        };
                         let action = args["action"]
                             .as_str()
                             .unwrap_or("")
@@ -3173,29 +3224,67 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 }
                             }
                             "pause" | "resume" => {
-                                let profile_id =
-                                    args["profile_id"].as_str().unwrap_or("").trim().to_string();
-                                if profile_id.is_empty() {
+                                let raw_profile_id =
+                                    args["profile_id"].as_str().unwrap_or("").trim();
+                                if raw_profile_id.is_empty() {
                                     return Ok(ToolOutput::error(format!(
                                         "manage_agent_profile(action='{action}') requires `profile_id`"
                                     )));
                                 }
-                                let Some(mut existing) = reg
-                                    .get_agent_profile(&pid, &profile_id)
+                                let canonical_id = match anvil_projects::validate_and_sanitize_profile_id(
+                                    raw_profile_id,
+                                ) {
+                                    Ok(id) => id,
+                                    Err(err) => return Ok(ToolOutput::error(err)),
+                                };
+                                let existing_local = match reg
+                                    .get_agent_profile_exact(&pid, &canonical_id)
                                     .await
-                                    .ok()
-                                    .flatten()
-                                else {
+                                {
+                                    Ok(p) => p,
+                                    Err(e) => {
+                                        return Ok(ToolOutput::error(format!(
+                                            "manage_agent_profile {action} failed querying project profile `{canonical_id}`: {e}"
+                                        )));
+                                    }
+                                };
+                                let existing_global = match reg
+                                    .get_global_agent_profile_raw(&canonical_id)
+                                    .await
+                                {
+                                    Ok(p) => p,
+                                    Err(e) => {
+                                        return Ok(ToolOutput::error(format!(
+                                            "manage_agent_profile {action} failed querying global profile `{canonical_id}`: {e}"
+                                        )));
+                                    }
+                                };
+                                let mut existing = if let Some(local) = existing_local {
+                                    if local.is_protected_from_pm() {
+                                        return Ok(ToolOutput::error(format!(
+                                            "agent profile `{canonical_id}` is protected (`origin={}`) and cannot be {action}d by a Project Manager LLM — invoke or schedule it read-only, or create your own PM-authored profile under a distinct ID.",
+                                            local.origin.as_str()
+                                        )));
+                                    }
+                                    local
+                                } else if let Some(global) = existing_global {
+                                    if global.is_protected_from_pm() {
+                                        return Ok(ToolOutput::error(format!(
+                                            "agent profile `{canonical_id}` is protected (`origin={}`) and cannot be {action}d by a Project Manager LLM — invoke or schedule it read-only, or create your own PM-authored profile under a distinct ID.",
+                                            global.origin.as_str()
+                                        )));
+                                    }
+                                    if !pm_owns_global_profile(&global) {
+                                        return Ok(ToolOutput::error(format!(
+                                            "agent profile `{canonical_id}` is owned by another project or fleet-wide and cannot be {action}d by Project Manager `{pid}`."
+                                        )));
+                                    }
+                                    global
+                                } else {
                                     return Ok(ToolOutput::error(format!(
-                                        "agent profile `{profile_id}` not found on `{pid}`"
+                                        "agent profile `{raw_profile_id}` not found on `{pid}`"
                                     )));
                                 };
-                                if existing.is_protected_from_pm() {
-                                    return Ok(ToolOutput::error(format!(
-                                        "agent profile `{profile_id}` is protected (`origin={}`) and cannot be {action}d by a Project Manager LLM — invoke or schedule it read-only, or create your own PM-authored profile under a distinct ID.",
-                                        existing.origin.as_str()
-                                    )));
-                                }
                                 existing.enabled = action == "resume";
                                 existing.updated_at = chrono::Utc::now();
                                 match reg.upsert_agent_profile(existing).await {
@@ -3212,85 +3301,164 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 }
                             }
                             "delete" => {
-                                let profile_id =
-                                    args["profile_id"].as_str().unwrap_or("").trim().to_string();
-                                if profile_id.is_empty() {
+                                let raw_profile_id =
+                                    args["profile_id"].as_str().unwrap_or("").trim();
+                                if raw_profile_id.is_empty() {
                                     return Ok(ToolOutput::error(
                                         "manage_agent_profile(action='delete') requires `profile_id`",
                                     ));
                                 }
-                                if let Some(existing_del) = reg
-                                    .get_agent_profile(&pid, &profile_id)
+                                let canonical_id = match anvil_projects::validate_and_sanitize_profile_id(
+                                    raw_profile_id,
+                                ) {
+                                    Ok(id) => id,
+                                    Err(err) => return Ok(ToolOutput::error(err)),
+                                };
+                                let existing_local = match reg
+                                    .get_agent_profile_exact(&pid, &canonical_id)
                                     .await
-                                    .ok()
-                                    .flatten()
-                                    && existing_del.is_protected_from_pm()
                                 {
-                                    return Ok(ToolOutput::error(format!(
-                                        "agent profile `{profile_id}` is protected (`origin={}`) and cannot be deleted by a Project Manager LLM.",
-                                        existing_del.origin.as_str()
-                                    )));
-                                }
-                                let mut deleted = reg
-                                    .delete_agent_profile(&pid, &profile_id)
-                                    .await
-                                    .unwrap_or(false);
-                                if !deleted {
-                                    let global_pid = ProjectId::new(GLOBAL_AGENT_SCOPE);
-                                    let bound_here = reg
-                                        .get_agent_profile(&pid, &profile_id)
-                                        .await
-                                        .ok()
-                                        .flatten()
-                                        .is_some_and(|p| p.project_id == global_pid);
-                                    if bound_here {
-                                        deleted = reg
-                                            .delete_agent_profile(&global_pid, &profile_id)
-                                            .await
-                                            .unwrap_or(false);
+                                    Ok(p) => p,
+                                    Err(e) => {
+                                        return Ok(ToolOutput::error(format!(
+                                            "manage_agent_profile delete failed querying project profile `{canonical_id}`: {e}"
+                                        )));
                                     }
-                                }
+                                };
+                                let existing_global = match reg
+                                    .get_global_agent_profile_raw(&canonical_id)
+                                    .await
+                                {
+                                    Ok(p) => p,
+                                    Err(e) => {
+                                        return Ok(ToolOutput::error(format!(
+                                            "manage_agent_profile delete failed querying global profile `{canonical_id}`: {e}"
+                                        )));
+                                    }
+                                };
+                                let deleted = if let Some(local) = existing_local {
+                                    if local.is_protected_from_pm() {
+                                        return Ok(ToolOutput::error(format!(
+                                            "agent profile `{canonical_id}` is protected (`origin={}`) and cannot be deleted by a Project Manager LLM.",
+                                            local.origin.as_str()
+                                        )));
+                                    }
+                                    match reg.delete_agent_profile(&pid, &canonical_id).await {
+                                        Ok(ok) => ok,
+                                        Err(e) => {
+                                            return Ok(ToolOutput::error(format!(
+                                                "manage_agent_profile delete failed: {e}"
+                                            )));
+                                        }
+                                    }
+                                } else if let Some(global) = existing_global {
+                                    if global.is_protected_from_pm() {
+                                        return Ok(ToolOutput::error(format!(
+                                            "agent profile `{canonical_id}` is protected (`origin={}`) and cannot be deleted by a Project Manager LLM.",
+                                            global.origin.as_str()
+                                        )));
+                                    }
+                                    if !pm_owns_global_profile(&global) {
+                                        return Ok(ToolOutput::error(format!(
+                                            "agent profile `{canonical_id}` is owned by another project or fleet-wide and cannot be deleted by Project Manager `{pid}`."
+                                        )));
+                                    }
+                                    match reg
+                                        .delete_agent_profile(
+                                            &ProjectId::new(GLOBAL_AGENT_SCOPE),
+                                            &canonical_id,
+                                        )
+                                        .await
+                                    {
+                                        Ok(ok) => ok,
+                                        Err(e) => {
+                                            return Ok(ToolOutput::error(format!(
+                                                "manage_agent_profile delete failed: {e}"
+                                            )));
+                                        }
+                                    }
+                                } else {
+                                    false
+                                };
                                 if deleted {
                                     Ok(ToolOutput::text(format!(
-                                        "Deleted agent profile `{profile_id}`"
+                                        "Deleted agent profile `{canonical_id}`"
                                     )))
                                 } else {
                                     Ok(ToolOutput::error(format!(
-                                        "agent profile `{profile_id}` not found on `{pid}`"
+                                        "agent profile `{raw_profile_id}` not found on `{pid}`"
                                     )))
                                 }
                             }
                             "upsert" => {
                                 let raw_id = args["profile_id"].as_str().unwrap_or("").trim();
                                 let raw_name = args["name"].as_str().unwrap_or("").trim();
-                                let effective_id = if !raw_id.is_empty() {
-                                    raw_id.to_string()
+                                let effective_raw_id = if !raw_id.is_empty() {
+                                    raw_id
                                 } else if !raw_name.is_empty() {
-                                    raw_name.to_string()
+                                    raw_name
                                 } else {
                                     return Ok(ToolOutput::error(
                                         "manage_agent_profile(action='upsert') requires `profile_id` (or `name`)",
                                     ));
                                 };
+                                let canonical_id = match anvil_projects::validate_and_sanitize_profile_id(
+                                    effective_raw_id,
+                                ) {
+                                    Ok(id) => id,
+                                    Err(err) => return Ok(ToolOutput::error(err)),
+                                };
 
-                                let existing = reg
-                                    .get_agent_profile(&pid, &effective_id)
+                                let existing_local = match reg
+                                    .get_agent_profile_exact(&pid, &canonical_id)
                                     .await
-                                    .ok()
-                                    .flatten();
+                                {
+                                    Ok(p) => p,
+                                    Err(e) => {
+                                        return Ok(ToolOutput::error(format!(
+                                            "manage_agent_profile upsert failed querying project profile `{canonical_id}`: {e}"
+                                        )));
+                                    }
+                                };
+                                let existing_global = match reg
+                                    .get_global_agent_profile_raw(&canonical_id)
+                                    .await
+                                {
+                                    Ok(p) => p,
+                                    Err(e) => {
+                                        return Ok(ToolOutput::error(format!(
+                                            "manage_agent_profile upsert failed querying global profile `{canonical_id}`: {e}"
+                                        )));
+                                    }
+                                };
 
-                                if let Some(ref ex) = existing
-                                    && ex.is_protected_from_pm()
+                                if let Some(ref g) = existing_global {
+                                    if g.is_protected_from_pm() {
+                                        return Ok(ToolOutput::error(format!(
+                                            "agent profile `{canonical_id}` is protected (`origin={}`) from Project Manager modification — you may invoke or schedule it as-is, or create a new PM-authored profile under a distinct `profile_id`.",
+                                            g.origin.as_str()
+                                        )));
+                                    }
+                                    if !pm_owns_global_profile(g) {
+                                        return Ok(ToolOutput::error(format!(
+                                            "agent profile `{canonical_id}` is owned by another project or fleet-wide and cannot be modified by Project Manager `{pid}` — choose a distinct `profile_id`."
+                                        )));
+                                    }
+                                }
+                                if let Some(ref l) = existing_local
+                                    && l.is_protected_from_pm()
                                 {
                                     return Ok(ToolOutput::error(format!(
-                                        "agent profile `{effective_id}` is protected (`origin={}`) from Project Manager modification — you may invoke or schedule it as-is, or create a new PM-authored profile under a distinct `profile_id`.",
-                                        ex.origin.as_str()
+                                        "agent profile `{canonical_id}` is protected (`origin={}`) from Project Manager modification — you may invoke or schedule it as-is, or create a new PM-authored profile under a distinct `profile_id`.",
+                                        l.origin.as_str()
                                     )));
                                 }
 
+                                let existing = existing_local.as_ref().or(existing_global.as_ref());
+
                                 let name = if !raw_name.is_empty() {
                                     raw_name.to_string()
-                                } else if let Some(ref ex) = existing {
+                                } else if let Some(ex) = existing {
                                     ex.name.clone()
                                 } else {
                                     return Ok(ToolOutput::error(
@@ -3300,7 +3468,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 let raw_desc = args["description"].as_str().unwrap_or("").trim();
                                 let description = if !raw_desc.is_empty() {
                                     raw_desc.to_string()
-                                } else if let Some(ref ex) = existing {
+                                } else if let Some(ex) = existing {
                                     ex.description.clone()
                                 } else {
                                     name.clone()
@@ -3309,7 +3477,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                     args["job_instructions"].as_str().unwrap_or("").trim();
                                 let job_instructions = if !raw_instr.is_empty() {
                                     raw_instr.to_string()
-                                } else if let Some(ref ex) = existing {
+                                } else if let Some(ex) = existing {
                                     ex.job_instructions.clone()
                                 } else {
                                     return Ok(ToolOutput::error(
@@ -3317,19 +3485,29 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                     ));
                                 };
 
-                                let scope = args["scope"]
-                                    .as_str()
-                                    .unwrap_or("project")
-                                    .trim()
-                                    .to_ascii_lowercase();
+                                let scope = match args.get("scope").and_then(|v| v.as_str()) {
+                                    Some(raw) => {
+                                        let norm = raw.trim().to_ascii_lowercase();
+                                        if norm.is_empty() || norm == "project" {
+                                            "project".to_string()
+                                        } else if norm == "global" {
+                                            "global".to_string()
+                                        } else {
+                                            return Ok(ToolOutput::error(format!(
+                                                "unsupported manage_agent_profile scope `{raw}` (expected project|global)"
+                                            )));
+                                        }
+                                    }
+                                    None => "project".to_string(),
+                                };
                                 let mut profile = AgentProfile::new_global(
-                                    &effective_id,
+                                    &canonical_id,
                                     name,
                                     description,
                                     job_instructions,
                                 )
                                 .with_origin(AgentOrigin::ProjectManager, Some(pid.to_string()));
-                                if let Some(ref ex) = existing {
+                                if let Some(ex) = existing {
                                     profile.created_at = ex.created_at;
                                     profile.origin = ex.origin;
                                     profile.created_by_project = ex
@@ -3407,7 +3585,10 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
 
                                 if scope == "global" {
                                     profile.bound_projects.clear();
-                                } else if existing.is_none() || args.get("scope").and_then(|v| v.as_str()).is_some() {
+                                } else if existing.is_none()
+                                    || args.get("scope").and_then(|v| v.as_str()).is_some()
+                                    || existing_local.is_some()
+                                {
                                     profile.bound_projects = vec![pid.to_string()];
                                 }
 
@@ -3417,16 +3598,24 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                     let mut validated = Vec::new();
                                     for item in tools_arr {
                                         let Some(t) = item.as_str().map(str::trim) else {
-                                            continue;
+                                            return Ok(ToolOutput::error(format!(
+                                                "unsupported specialist tool `{item}` (allowed read-only tools: [{}])",
+                                                anvil_projects::VALID_SPECIALIST_TOOLS.join(", ")
+                                            )));
                                         };
                                         if t.is_empty() {
-                                            continue;
+                                            return Ok(ToolOutput::error(format!(
+                                                "unsupported empty specialist tool (allowed read-only tools: [{}])",
+                                                anvil_projects::VALID_SPECIALIST_TOOLS.join(", ")
+                                            )));
                                         }
                                         let lower = t.to_ascii_lowercase();
-                                        if !VALID_SPECIALIST_TOOLS.contains(&lower.as_str()) {
+                                        if !anvil_projects::VALID_SPECIALIST_TOOLS
+                                            .contains(&lower.as_str())
+                                        {
                                             return Ok(ToolOutput::error(format!(
                                                 "unsupported specialist tool `{t}` (allowed read-only tools: [{}])",
-                                                VALID_SPECIALIST_TOOLS.join(", ")
+                                                anvil_projects::VALID_SPECIALIST_TOOLS.join(", ")
                                             )));
                                         }
                                         if !validated.contains(&lower) {
@@ -3474,7 +3663,12 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                 {
                                     let mut parsed_triggers = Vec::new();
                                     for t in trig_arr {
-                                        match t.as_str().unwrap_or("").trim().to_ascii_lowercase().as_str() {
+                                        let Some(raw) = t.as_str() else {
+                                            return Ok(ToolOutput::error(format!(
+                                                "unsupported agent trigger `{t}` (expected manual|on_stack_drained|on_stack_drained_all|on_agent_settled)"
+                                            )));
+                                        };
+                                        match raw.trim().to_ascii_lowercase().as_str() {
                                             "manual" => parsed_triggers.push(AgentTrigger::Manual),
                                             "on_stack_drained" => {
                                                 parsed_triggers.push(AgentTrigger::OnStackDrained {
@@ -3492,7 +3686,11 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                                     path_globs: Vec::new(),
                                                 });
                                             }
-                                            _ => {}
+                                            _ => {
+                                                return Ok(ToolOutput::error(format!(
+                                                    "unsupported agent trigger `{raw}` (expected manual|on_stack_drained|on_stack_drained_all|on_agent_settled)"
+                                                )));
+                                            }
                                         }
                                     }
                                     if !parsed_triggers.is_empty() {
@@ -3537,6 +3735,16 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
 
                                 match reg.upsert_agent_profile(profile).await {
                                     Ok(saved) => {
+                                        if existing_local.is_some()
+                                            && pid.as_str() != GLOBAL_AGENT_SCOPE
+                                            && let Err(e) = reg
+                                                .delete_agent_profile(&pid, &canonical_id)
+                                                .await
+                                        {
+                                            return Ok(ToolOutput::error(format!(
+                                                "manage_agent_profile upsert saved global profile `{canonical_id}` but failed removing legacy project-local copy on `{pid}`: {e}"
+                                            )));
+                                        }
                                         let tools_label = if saved.allowed_tools.is_empty() {
                                             "default local read-only".to_string()
                                         } else {
@@ -3768,6 +3976,16 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                     .map(str::trim)
                                     .map(str::to_ascii_lowercase)
                                     .unwrap_or_default();
+                                if !target_kind.is_empty()
+                                    && !matches!(
+                                        target_kind.as_str(),
+                                        "ping_project" | "run_agent" | "ask_question"
+                                    )
+                                {
+                                    return Ok(ToolOutput::error(format!(
+                                        "unsupported schedule_task target_kind `{target_kind}` (expected ping_project|run_agent|ask_question)"
+                                    )));
+                                }
                                 let is_ask_question = action == "ask_question"
                                     || target_kind == "ask_question";
 
@@ -3867,8 +4085,35 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                             } else {
                                                 raw_aid.to_string()
                                             };
+                                            let profile = match reg.get_agent_profile(&pid, &profile_id).await {
+                                                Ok(Some(p)) => p,
+                                                Ok(None) => {
+                                                    return Ok(ToolOutput::error(format!(
+                                                        "schedule_task(target_kind='run_agent'): agent profile `{profile_id}` not found on `{pid}`"
+                                                    )));
+                                                }
+                                                Err(err) => {
+                                                    return Ok(ToolOutput::error(format!(
+                                                        "schedule_task failed looking up agent profile `{profile_id}`: {err}"
+                                                    )));
+                                                }
+                                            };
+                                            if !profile.enabled {
+                                                return Ok(ToolOutput::error(format!(
+                                                    "schedule_task(target_kind='run_agent'): agent profile `{}` is currently disabled",
+                                                    profile.id
+                                                )));
+                                            }
+                                            if let Ok(Some(proj)) = reg.get_project(&pid).await
+                                                && proj.properties.is_agent_disabled(&profile.id)
+                                            {
+                                                return Ok(ToolOutput::error(format!(
+                                                    "schedule_task(target_kind='run_agent'): agent profile `{}` is disabled for project `{pid}` in per-project tuning",
+                                                    profile.id
+                                                )));
+                                            }
                                             ScheduleTarget::RunAgent {
-                                                profile_id,
+                                                profile_id: profile.id,
                                                 target_url,
                                                 launch_hint,
                                                 target_node,
@@ -3881,6 +4126,50 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                         }
                                         None => ScheduleTarget::PingProject,
                                     }
+                                };
+
+                                let parsed_required_harness = match args["required_harness"]
+                                    .as_str()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    Some(raw) => {
+                                        if matches!(target, ScheduleTarget::RunAgent { .. }) {
+                                            match crate::specialist::SpecialistHarnessOverride::parse_loose(raw) {
+                                                Some(parsed) => Some(parsed.as_str().to_string()),
+                                                None => {
+                                                    return Ok(ToolOutput::error(format!(
+                                                        "unsupported schedule_task required_harness `{raw}` (expected native|pi|codex|claude|agy|master)"
+                                                    )));
+                                                }
+                                            }
+                                        } else {
+                                            match HarnessKind::parse_loose(raw) {
+                                                Some(parsed) => Some(parsed.as_str().to_string()),
+                                                None => {
+                                                    return Ok(ToolOutput::error(format!(
+                                                        "unsupported schedule_task required_harness `{raw}` (expected pi|codex|claude|agy|master)"
+                                                    )));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    None => None,
+                                };
+                                let parsed_access = match args["access"]
+                                    .as_str()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    Some(raw) => match LeaseAccess::parse_loose(raw) {
+                                        Some(acc) => Some(acc),
+                                        None => {
+                                            return Ok(ToolOutput::error(format!(
+                                                "unsupported schedule_task access `{raw}` (expected read_write|read_only)"
+                                            )));
+                                        }
+                                    },
+                                    None => None,
                                 };
 
                                 let mut task = if let Some(secs) = effective_after {
@@ -3900,11 +4189,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                         target,
                                     )
                                 };
-                                task.required_harness = args["required_harness"]
-                                    .as_str()
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .map(|s| s.to_ascii_lowercase());
+                                task.required_harness = parsed_required_harness;
                                 task.required_model = args["required_model"]
                                     .as_str()
                                     .map(str::trim)
@@ -3920,9 +4205,7 @@ impl<M: Model + Clone + 'static> HarnessProjectOrganizer<M> {
                                             .collect()
                                     })
                                     .unwrap_or_default();
-                                task.access = args["access"]
-                                    .as_str()
-                                    .and_then(LeaseAccess::parse_loose);
+                                task.access = parsed_access;
 
                                 match reg.upsert_scheduled_task(task).await {
                                     Ok(saved) => Ok(ToolOutput::text(format!(
@@ -8034,6 +8317,7 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                         .unwrap_or_default();
                     let has_settled_triggers = profiles.iter().any(|p| {
                         p.enabled
+                            && p.agent_kind == AgentKind::Specialist
                             && p.triggers
                                 .iter()
                                 .any(|t| matches!(t, AgentTrigger::OnAgentSettled { .. }))
@@ -8073,6 +8357,9 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                         };
                         let harness_str = checkpoint_harness.to_string();
                         for profile in profiles {
+                            if profile.agent_kind != AgentKind::Specialist {
+                                continue;
+                            }
                             if proj.properties.is_agent_disabled(&profile.id) {
                                 continue;
                             }
@@ -8471,8 +8758,11 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                         launch_hint: None,
                         target_node: None,
                     };
-                    match self.wake_shared_agent(wake_req, registry, events).await? {
-                        Some(mut agent_pkt) => {
+                    match self
+                        .wake_shared_agent_outcome(wake_req, registry, events)
+                        .await?
+                    {
+                        anvil_categorizer::WakeOutcome::Packet(mut agent_pkt) => {
                             if !signal.proposed_work_items.is_empty() {
                                 agent_pkt
                                     .proposed_work_items
@@ -8480,7 +8770,19 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                             }
                             agent_pkt
                         }
-                        None => *signal,
+                        anvil_categorizer::WakeOutcome::QuietNoop => {
+                            return Ok(None);
+                        }
+                        anvil_categorizer::WakeOutcome::Skipped(reason) => {
+                            tracing::info!(
+                                project_id = %project_id,
+                                profile_id = %prof_id,
+                                signal_id = %signal.signal_id,
+                                reason = %reason,
+                                "skipping PM InternalSignal turn after wake_shared_agent_outcome returned Skipped"
+                            );
+                            return Ok(None);
+                        }
                     }
                 } else {
                     *signal
@@ -9240,14 +9542,24 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
 
         // 2. Run the read-only Specialist Agent on the Shared Agent Hall (honoring explicit
         //    per-wake overrides > per-project tuning > profile default).
-        let effective_model_hint = wake_model_override
-            .as_deref()
-            .or_else(|| {
-                proj.properties
-                    .tuning_for_agent(&profile.id)
-                    .and_then(|t| t.model_override.as_deref())
-            })
-            .or(profile.model.as_deref());
+        let wake_tuning = proj.properties.tuning_for_agent(&profile.id);
+        let tuning_forces_native = wake_tuning
+            .and_then(|t| t.harness_override.as_deref())
+            .and_then(crate::specialist::SpecialistHarnessOverride::parse_loose)
+            == Some(crate::specialist::SpecialistHarnessOverride::Native);
+        let effective_model_hint = if wake_model_override.is_some() {
+            wake_model_override.as_deref()
+        } else if wake_harness_override
+            == Some(crate::specialist::SpecialistHarnessOverride::Native)
+        {
+            None
+        } else if let Some(tm) = wake_tuning.and_then(|t| t.model_override.as_deref()) {
+            Some(tm)
+        } else if tuning_forces_native {
+            None
+        } else {
+            profile.model.as_deref()
+        };
         let report = run_specialist_agent(
             self.active_specialist_model(&req.project_id, effective_model_hint),
             &req.project_id,

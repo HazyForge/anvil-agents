@@ -12,6 +12,18 @@ use super::worker::{
 /// Canonical `project_id` sentinel for shared reusable agents hosted on the Global Agent Hall.
 pub const GLOBAL_AGENT_SCOPE: &str = "*";
 
+/// Canonical allowlist of strictly read-only tools permitted in `AgentProfile::allowed_tools`.
+pub const VALID_SPECIALIST_TOOLS: [&str; 8] = [
+    "git_diff",
+    "read_file",
+    "list_files",
+    "grep",
+    "run_check_command",
+    "web_search",
+    "web_fetch",
+    "browseros",
+];
+
 /// Canonical built-in Agent Hall profile ID for the default black-box Human Trier QA agent.
 pub const BUILTIN_HUMAN_TRIER_PROFILE_ID: &str = "human-trier";
 
@@ -927,6 +939,49 @@ impl AgentProfile {
         self
     }
 
+    /// Validate canonical profile invariants before persistence or execution:
+    /// - `id` must be non-empty, contain sluggable ASCII alphanumeric/`_` characters, and already
+    ///   match its canonical slug from [`validate_and_sanitize_profile_id`].
+    /// - Every entry in `allowed_tools` must be a valid read-only tool in [`VALID_SPECIALIST_TOOLS`].
+    /// - Non-`Specialist` profiles (`HumanTrier`, `ArtifactProducer`) must not carry
+    ///   `AgentTrigger::OnAgentSettled` triggers, which are reserved for inline read-only specialists.
+    pub fn validate(&self) -> crate::Result<()> {
+        let canonical = validate_and_sanitize_profile_id(&self.id)
+            .map_err(crate::ProjectError::InvalidInput)?;
+        if self.id != canonical {
+            return Err(crate::ProjectError::InvalidInput(format!(
+                "agent profile id `{}` is not canonical (expected `{canonical}`)",
+                self.id
+            )));
+        }
+        for raw_tool in &self.allowed_tools {
+            let tool = raw_tool.trim();
+            if tool.is_empty()
+                || !VALID_SPECIALIST_TOOLS
+                    .iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(tool))
+            {
+                return Err(crate::ProjectError::InvalidInput(format!(
+                    "unsupported specialist tool `{raw_tool}` (allowed read-only tools: [{}])",
+                    VALID_SPECIALIST_TOOLS.join(", ")
+                )));
+            }
+        }
+        if self.agent_kind != AgentKind::Specialist
+            && self
+                .triggers
+                .iter()
+                .any(|t| matches!(t, AgentTrigger::OnAgentSettled { .. }))
+        {
+            return Err(crate::ProjectError::InvalidInput(format!(
+                "agent profile `{}` (`agent_kind={}`) cannot use `on_agent_settled` trigger (supported only for `specialist` profiles)",
+                self.id,
+                self.agent_kind.as_str()
+            )));
+        }
+        Ok(())
+    }
+
     pub fn is_operator_authored(&self) -> bool {
         self.origin == AgentOrigin::Operator
     }
@@ -1051,8 +1106,11 @@ impl AgentProfile {
     }
 }
 
-/// Sanitize a profile ID into a clean lowercase slug (`a-z0-9-_`).
-pub fn sanitize_profile_id(raw: &str) -> String {
+/// Strictly validate and sanitize a raw profile ID into a clean lowercase slug (`a-z0-9-_`).
+///
+/// Rejects raw inputs containing no ASCII alphanumeric or `_` characters (e.g. `""`, `"   "`,
+/// `"!!!"`, `"---"`) instead of silently coercing them to `"agent"`.
+pub fn validate_and_sanitize_profile_id(raw: &str) -> std::result::Result<String, String> {
     let mut out = String::new();
     let mut last_dash = false;
     for ch in raw.trim().to_ascii_lowercase().chars() {
@@ -1066,10 +1124,17 @@ pub fn sanitize_profile_id(raw: &str) -> String {
     }
     let trimmed = out.trim_matches('-').to_string();
     if trimmed.is_empty() {
-        "agent".to_string()
-    } else {
-        trimmed
+        return Err(format!(
+            "invalid agent profile_id `{raw}`: must contain at least one ASCII letter, digit, or `_`"
+        ));
     }
+    Ok(trimmed)
+}
+
+/// Sanitize a profile ID into a clean lowercase slug (`a-z0-9-_`), falling back to `"agent"`
+/// for non-profile filesystem/slug callers that cannot fail.
+pub fn sanitize_profile_id(raw: &str) -> String {
+    validate_and_sanitize_profile_id(raw).unwrap_or_else(|_| "agent".to_string())
 }
 
 /// Outcome of one deterministic command executed by a Specialist Agent via `run_check_command`.
@@ -1183,7 +1248,7 @@ impl SpecialistAgentReport {
 pub fn default_specialist_model_for_harness(harness: HarnessKind) -> &'static str {
     match harness {
         HarnessKind::Claude => "claude-haiku-5-5",
-        HarnessKind::Agy => "claude-sonnet-5-5-low",
+        HarnessKind::Agy => "gemini-4-hydrogen-low",
         HarnessKind::Pi | HarnessKind::OpenCode => "google-ai-ultra/gemini-3.5-flash-lite",
         HarnessKind::Codex => "gpt-6-luna",
         HarnessKind::Master => DEFAULT_MASTER_PAIR_SPEC,
@@ -1467,5 +1532,71 @@ mod tests {
         assert_eq!(prefixed_pair.master_model, "claude-opus-5-5:high");
         assert_eq!(prefixed_pair.subordinate_harness, HarnessKind::Codex);
         assert_eq!(prefixed_pair.subordinate_model, "astra-xhigh");
+    }
+
+    #[test]
+    fn wi101_profile_id_validation_agent_validate_and_non_claude_agy_default() {
+        // H-3: Agy specialist default must be policy-compliant (non-Claude).
+        let agy_default = default_specialist_model_for_harness(HarnessKind::Agy);
+        assert_eq!(agy_default, "gemini-4-hydrogen-low");
+        assert!(
+            !crate::model_routing::is_claude(agy_default),
+            "default_specialist_model_for_harness(Agy) must not be Claude"
+        );
+
+        // C-1 / H-5: Strict canonical ID validation rejects empty/symbol-only inputs.
+        for bad in ["", "   ", "!!!", "---", "@#$%^&*()"] {
+            assert!(
+                validate_and_sanitize_profile_id(bad).is_err(),
+                "expected invalid profile_id `{bad}` to be rejected"
+            );
+        }
+        assert_eq!(
+            validate_and_sanitize_profile_id("Human Trier").unwrap(),
+            "human-trier"
+        );
+        assert_eq!(
+            validate_and_sanitize_profile_id("  human--TRIER  ").unwrap(),
+            "human-trier"
+        );
+        assert_eq!(
+            validate_and_sanitize_profile_id("qa_auditor_1").unwrap(),
+            "qa_auditor_1"
+        );
+
+        // AgentProfile::validate() enforces canonical ID, VALID_SPECIALIST_TOOLS, and trigger/kind rules.
+        let mut bad_id = AgentProfile::new_global("ok", "Ok", "Desc", "Instr");
+        bad_id.id = "Human Trier".into();
+        assert!(bad_id.validate().is_err());
+
+        let mut empty_id = AgentProfile::new_global("ok", "Ok", "Desc", "Instr");
+        empty_id.id = "!!!".into();
+        assert!(empty_id.validate().is_err());
+
+        let bad_tool = AgentProfile::new_global("scout", "Scout", "Desc", "Instr")
+            .with_allowed_tools(["read_file", "bash_exec"]);
+        assert!(bad_tool.validate().is_err());
+
+        let good_tools = AgentProfile::new_global("scout", "Scout", "Desc", "Instr")
+            .with_allowed_tools(VALID_SPECIALIST_TOOLS);
+        assert!(good_tools.validate().is_ok());
+
+        // M-2: HumanTrier & ArtifactProducer cannot carry OnAgentSettled triggers.
+        let bad_trier = AgentProfile::new_global("trier-settled", "Trier", "Desc", "Instr")
+            .with_agent_kind(AgentKind::HumanTrier)
+            .with_triggers(vec![AgentTrigger::OnAgentSettled {
+                harnesses: vec![],
+                path_globs: vec![],
+            }]);
+        assert!(bad_trier.validate().is_err());
+
+        let bad_producer =
+            AgentProfile::new_global("prod-settled", "Producer", "Desc", "Instr")
+                .with_agent_kind(AgentKind::ArtifactProducer)
+                .with_triggers(vec![AgentTrigger::OnAgentSettled {
+                    harnesses: vec![],
+                    path_globs: vec![],
+                }]);
+        assert!(bad_producer.validate().is_err());
     }
 }

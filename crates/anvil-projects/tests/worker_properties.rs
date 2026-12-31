@@ -1648,3 +1648,56 @@ async fn phase_b_c4_path_normalization_globs_worktree_canonicalization_and_trans
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn wi101_registry_raw_global_lookup_bypasses_bound_projects_and_validates_upsert() {
+    use anvil_projects::AgentProfile;
+    let mem: Arc<dyn anvil_projects::ProjectStore> = Arc::new(InMemoryProjectStore::new());
+    let sql: Arc<dyn anvil_projects::ProjectStore> =
+        Arc::new(SqliteProjectStore::in_memory().unwrap());
+
+    for store in [mem, sql] {
+        let reg = ProjectRegistry::new(
+            store,
+            Arc::new(InMemoryKnowledgeBase::new()),
+            Arc::new(NoopGitLogReader),
+        );
+        let proj_a = ProjectId::new("proj-a");
+        let proj_b = ProjectId::new("proj-b");
+        reg.register_project(Project::new(proj_a.clone(), "Proj A"))
+            .await
+            .unwrap();
+        reg.register_project(Project::new(proj_b.clone(), "Proj B"))
+            .await
+            .unwrap();
+
+        // Operator global profile bound strictly to `proj-b`.
+        let op_prof = AgentProfile::new_global("secret-audit", "Secret Audit", "Desc", "Instr")
+            .with_bound_projects(["proj-b"]);
+        reg.upsert_agent_profile(op_prof).await.unwrap();
+
+        // Visibility-filtered lookup from `proj-a` hides it, while raw global lookup finds it!
+        assert!(
+            reg.get_agent_profile(&proj_a, "secret-audit")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let raw = reg
+            .get_global_agent_profile_raw("secret-audit")
+            .await
+            .unwrap()
+            .expect("raw global lookup must ignore bound_projects filter");
+        assert_eq!(raw.id, "secret-audit");
+        assert_eq!(raw.bound_projects, vec!["proj-b".to_string()]);
+
+        // Invalid allowed_tools / non-canonical ID are rejected by upsert_agent_profile.
+        let invalid_tools = AgentProfile::new_global("bad-tools", "Bad", "Desc", "Instr")
+            .with_allowed_tools(["shell_exec"]);
+        assert!(reg.upsert_agent_profile(invalid_tools).await.is_err());
+
+        let mut invalid_id = AgentProfile::new_global("valid", "Bad ID", "Desc", "Instr");
+        invalid_id.id = "!!!".into();
+        assert!(reg.upsert_agent_profile(invalid_id).await.is_err());
+    }
+}

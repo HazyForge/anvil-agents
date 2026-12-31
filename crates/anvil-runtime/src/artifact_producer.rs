@@ -90,6 +90,57 @@ Core Principles:
      - `friction_and_improvements`: concrete friction, selector traps, or reusable recipe/CLI upgrades the backing capability project should incorporate next.
      - `escalate_to_backing_pm`: `true` if the backing project PM should schedule a dedicated multi-scene production or reusable tooling upgrade on its own stack."#;
 
+/// Safely revert linked work items back to `Queued` ONLY when still `Active` with no assigned
+/// coding builder thread (`assigned_thread_id.is_none()`), so terminal (`Completed`/`Failed`/
+/// `Cancelled`) items and builder-owned items are never mutated or resurrected (H-1).
+pub(crate) async fn revert_unassigned_active_work_items(
+    runtime: &AnvilRuntime,
+    project_id: &ProjectId,
+    work_ids: &[String],
+    note: &str,
+) {
+    if work_ids.is_empty() {
+        return;
+    }
+    let reg = runtime.registry();
+    for wid in work_ids {
+        let trimmed = wid.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let item_id = WorkItemId::new(trimmed.to_string());
+        let Ok(Some(item)) = reg.get_work_item(project_id, &item_id).await else {
+            continue;
+        };
+        if item.status == WorkItemStatus::Active && item.assigned_thread_id.is_none() {
+            let _ = reg
+                .sync_work_status(
+                    project_id,
+                    &item_id,
+                    WorkItemStatus::Queued,
+                    Some(note.to_string()),
+                )
+                .await;
+        }
+    }
+}
+
+/// Artifact Producer executes strictly natively in-process; explicitly reject any non-native
+/// external `harness_override` (H-5) instead of silently ignoring it.
+fn validate_artifact_producer_harness(
+    profile_id: &str,
+    effective_harness: Option<&str>,
+) -> std::result::Result<(), String> {
+    if let Some(raw) = effective_harness.map(str::trim).filter(|s| !s.is_empty())
+        && !raw.eq_ignore_ascii_case("native")
+    {
+        return Err(format!(
+            "artifact producer `{profile_id}` only supports native in-process execution (`harness_override=null|native`), not external harness `{raw}`"
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 struct SubmittedProductionState {
     status: String,
@@ -187,6 +238,20 @@ impl ProjectArtifactProducerPort for RuntimeProjectArtifactProducerBridge {
                 profile.id, req.project_id
             ));
         }
+        let effective_harness_override = req
+            .harness_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                client_proj
+                    .properties
+                    .tuning_for_agent(&profile.id)
+                    .and_then(|t| t.harness_override.clone())
+            })
+            .or_else(|| profile.harness.map(|h| h.as_str().to_string()));
+        validate_artifact_producer_harness(&profile.id, effective_harness_override.as_deref())?;
 
         let admission = self.runtime.admit_agent_hall()?;
         if !is_sync {
@@ -198,6 +263,7 @@ impl ProjectArtifactProducerPort for RuntimeProjectArtifactProducerBridge {
             let pkt_id = packet_id.clone();
             let prof = profile.clone();
             let backing_label = backing_pid.clone();
+            let linked_work_ids = req.work_ids.clone();
             let model_hint = req
                 .model_override
                 .as_deref()
@@ -227,6 +293,17 @@ impl ProjectArtifactProducerPort for RuntimeProjectArtifactProducerBridge {
                 )
                 .await;
                 if let Err(err) = outcome {
+                    revert_unassigned_active_work_items(
+                        &runtime,
+                        &pid,
+                        &linked_work_ids,
+                        &format!(
+                            "returned to queue (artifact_producer `{}` failed: {})",
+                            prof.id,
+                            truncate_chars(&err, 220)
+                        ),
+                    )
+                    .await;
                     let mut sig = ProjectSignalPacket::new(
                         pkt_id.clone(),
                         pid.clone(),
@@ -409,11 +486,6 @@ pub async fn run_artifact_producer_once(
     };
     let client_project = Some(client_project);
 
-    let staging_dir = runtime
-        .artifact_store()
-        .create_staging_dir(&client_pid, &packet_id)
-        .await?;
-
     let effective_harness_override = req
         .harness_override
         .as_deref()
@@ -422,6 +494,12 @@ pub async fn run_artifact_producer_once(
         .map(ToString::to_string)
         .or_else(|| client_tuning.as_ref().and_then(|t| t.harness_override.clone()))
         .or_else(|| profile.harness.map(|h| h.as_str().to_string()));
+    validate_artifact_producer_harness(&profile.id, effective_harness_override.as_deref())?;
+
+    let staging_dir = runtime
+        .artifact_store()
+        .create_staging_dir(&client_pid, &packet_id)
+        .await?;
     let effective_model_override = req
         .model_override
         .as_deref()
@@ -626,7 +704,7 @@ pub async fn run_artifact_producer_once(
             runtime.artifact_store().cleanup_staging_dir(&staging_dir).await;
             let err_msg = format!("failed building Artifact Producer harness: {err}");
             let _ = events.send(CategorizerEvent::ResponderFailed {
-                call_id,
+                call_id: call_id.clone(),
                 burst_id,
                 lane: "artifact_producer".to_string(),
                 project_id: Some(client_pid.to_string()),
@@ -636,15 +714,15 @@ pub async fn run_artifact_producer_once(
                 message_ids: Vec::new(),
             });
             let _ = events.send(CategorizerEvent::SpecialistAgentUpdated {
-                call_id: None,
-                requested_model: None,
+                call_id: Some(call_id),
+                requested_model: effective_model_override,
                 project_id: client_pid.to_string(),
                 profile_id: profile.id.clone(),
                 profile_name: profile.name.clone(),
                 trigger: "artifact_producer".to_string(),
                 access: "read_only".to_string(),
                 status: "error".to_string(),
-                target_harness: req.harness_override.clone(),
+                target_harness: None,
                 skills: profile.skills.clone(),
                 summary: err_msg.clone(),
                 findings: Vec::new(),
@@ -688,7 +766,7 @@ pub async fn run_artifact_producer_once(
             if artifacts_snap.is_empty() && submitted.is_none() {
                 let err_msg = format!("Artifact Producer `{}` failed: {err}", profile.id);
                 let _ = events.send(CategorizerEvent::ResponderFailed {
-                    call_id,
+                    call_id: call_id.clone(),
                     burst_id,
                     lane: "artifact_producer".to_string(),
                     project_id: Some(client_pid.to_string()),
@@ -698,15 +776,15 @@ pub async fn run_artifact_producer_once(
                     message_ids: Vec::new(),
                 });
                 let _ = events.send(CategorizerEvent::SpecialistAgentUpdated {
-                    call_id: None,
-                    requested_model: None,
+                    call_id: Some(call_id),
+                    requested_model: effective_model_override,
                     project_id: client_pid.to_string(),
                     profile_id: profile.id.clone(),
                     profile_name: profile.name.clone(),
                     trigger: "artifact_producer".to_string(),
                     access: "read_only".to_string(),
                     status: "error".to_string(),
-                    target_harness: req.harness_override.clone(),
+                    target_harness: None,
                     skills: profile.skills.clone(),
                     summary: err_msg.clone(),
                     findings: Vec::new(),
@@ -752,6 +830,17 @@ pub async fn run_artifact_producer_once(
                     truncate_chars(trimmed, 900)
                 }
             };
+            revert_unassigned_active_work_items(
+                &runtime,
+                &client_pid,
+                &req.work_ids,
+                &format!(
+                    "{} [{inferred_status}]: {}",
+                    profile.name,
+                    truncate_chars(&fallback_summary, 220)
+                ),
+            )
+            .await;
             let caveats: Vec<String> = run_err_caveat.into_iter().collect();
             let mut debrief_ok = false;
             if auto_dock_client_signal && !client_docked.load(Ordering::SeqCst) {
@@ -1984,19 +2073,21 @@ fn build_producer_tools(
                             ev.recorded_by = Some(prof.id.clone());
                             let item_id = WorkItemId::new(wid.clone());
                             let _ = reg.record_verification_evidence(&cpid, &item_id, ev).await;
-                            if status == "blocked_env" || status == "failed" {
-                                let _ = reg
-                                    .sync_work_status(
-                                        &cpid,
-                                        &item_id,
-                                        WorkItemStatus::Queued,
-                                        Some(format!(
-                                            "{} [{status}]: {}",
-                                            prof.name,
-                                            truncate_chars(&summary, 220)
-                                        )),
-                                    )
-                                    .await;
+                            if matches!(
+                                status.as_str(),
+                                "blocked_env" | "failed" | "escalated_to_backing_project"
+                            ) {
+                                revert_unassigned_active_work_items(
+                                    &rt,
+                                    &cpid,
+                                    std::slice::from_ref(wid),
+                                    &format!(
+                                        "{} [{status}]: {}",
+                                        prof.name,
+                                        truncate_chars(&summary, 220)
+                                    ),
+                                )
+                                .await;
                             }
                         }
                     }
@@ -3284,8 +3375,6 @@ mod tests {
         )
         .with_origin(AgentOrigin::Builtin, None)
         .with_agent_kind(AgentKind::ArtifactProducer);
-        // Even if profile.harness or req.harness_override is populated, native Artifact Producer
-        // runs in-process and MUST stamp `target_harness: None` on SpecialistAgentUpdated (L1).
         producer.harness = Some(HarnessKind::Claude);
 
         let fallback =
@@ -3293,6 +3382,66 @@ mod tests {
         let model_reg = BuildingModelRegistry::new(fallback, "mock-model");
         let (ev_tx, mut ev_rx) = broadcast::channel(64);
 
+        // H-5: External harness_override (`codex`) or un-overridden external profile.harness (`claude`)
+        // MUST be explicitly rejected instead of silently running natively.
+        let ext_override_err = run_artifact_producer_once(
+            runtime.clone(),
+            Some(model_reg.clone()),
+            producer.clone(),
+            ProjectArtifactProducerRequest {
+                project_id: pid.clone(),
+                profile_id: "videographer".into(),
+                directive: "Record demo.".into(),
+                target_url: None,
+                launch_hint: None,
+                target_node: None,
+                work_ids: Vec::new(),
+                requested_by_user: true,
+                harness_override: Some("codex".into()),
+                model_override: None,
+                delivery_mode: "sync".into(),
+            },
+            "pkt-ext-harness".into(),
+            false,
+            ev_tx.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            ext_override_err.contains("only supports native") && ext_override_err.contains("codex"),
+            "unexpected error: {ext_override_err}"
+        );
+
+        let profile_ext_err = run_artifact_producer_once(
+            runtime.clone(),
+            Some(model_reg.clone()),
+            producer.clone(),
+            ProjectArtifactProducerRequest {
+                project_id: pid.clone(),
+                profile_id: "videographer".into(),
+                directive: "Record demo.".into(),
+                target_url: None,
+                launch_hint: None,
+                target_node: None,
+                work_ids: Vec::new(),
+                requested_by_user: true,
+                harness_override: None,
+                model_override: None,
+                delivery_mode: "sync".into(),
+            },
+            "pkt-prof-ext-harness".into(),
+            false,
+            ev_tx.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            profile_ext_err.contains("only supports native") && profile_ext_err.contains("claude"),
+            "unexpected error: {profile_ext_err}"
+        );
+
+        // Explicit `harness_override: Some("native")` overrides external profile.harness and runs
+        // natively in-process with `target_harness: None` and `call_id: Some(...)`.
         let report = run_artifact_producer_once(
             runtime.clone(),
             Some(model_reg),
@@ -3306,7 +3455,7 @@ mod tests {
                 target_node: None,
                 work_ids: Vec::new(),
                 requested_by_user: true,
-                harness_override: Some("codex".into()),
+                harness_override: Some("native".into()),
                 model_override: None,
                 delivery_mode: "sync".into(),
             },
@@ -3335,6 +3484,327 @@ mod tests {
             }
         }
         assert!(saw_updates >= 2, "expected running + terminal SpecialistAgentUpdated events");
+
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn wi101_h1_m4_artifact_producer_work_item_rollback_and_error_span_closure() {
+        use anvil_categorizer::CategorizerEvent;
+        use anvil_projects::{AgentKind, AgentOrigin, NewWorkItem, Project, WorkspaceBinding};
+        use harness::types::{ModelRequest, ModelResponse, Role, ToolCall};
+        use harness::Model;
+
+        struct FailingModel;
+        #[async_trait]
+        impl Model for FailingModel {
+            fn name(&self) -> &str {
+                "failing-producer-model"
+            }
+            async fn complete(
+                &self,
+                _req: ModelRequest,
+                _ctx: &RunContext,
+            ) -> harness::Result<ModelResponse> {
+                Err(harness::HarnessError::custom(std::io::Error::other(
+                    "simulated model outage",
+                )))
+            }
+        }
+
+        struct NoSubmitModel;
+        #[async_trait]
+        impl Model for NoSubmitModel {
+            fn name(&self) -> &str {
+                "nosubmit-producer-model"
+            }
+            async fn complete(
+                &self,
+                _req: ModelRequest,
+                _ctx: &RunContext,
+            ) -> harness::Result<ModelResponse> {
+                Ok(ModelResponse::text("Finished without calling submit_production_result."))
+            }
+        }
+
+        struct StatusSubmitModel {
+            status: String,
+        }
+        #[async_trait]
+        impl Model for StatusSubmitModel {
+            fn name(&self) -> &str {
+                "status-submit-model"
+            }
+            async fn complete(
+                &self,
+                req: ModelRequest,
+                _ctx: &RunContext,
+            ) -> harness::Result<ModelResponse> {
+                let already_called = req.messages.iter().any(|m| m.role == Role::Tool);
+                if !already_called {
+                    Ok(ModelResponse::tool_calls(
+                        "",
+                        vec![ToolCall {
+                            id: "tc_sub".into(),
+                            name: "submit_production_result".into(),
+                            arguments: json!({
+                                "status": self.status,
+                                "summary": format!("Producer finished with status {}", self.status),
+                                "technique_used": "native",
+                                "what_worked_well": [],
+                                "friction_and_improvements": []
+                            }),
+                        }],
+                    ))
+                } else {
+                    Ok(ModelResponse::text("Done."))
+                }
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "anvil-wi101-ap-rollback-{}",
+            Uuid::new_v4().simple()
+        ));
+        let ws = tmp.join("client-ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let runtime = AnvilRuntime::start_with_overrides(
+            crate::runtime::AnvilRuntimeConfig {
+                data_dir: Some(tmp.join("data")),
+                enable_live_llm: false,
+                ..crate::runtime::AnvilRuntimeConfig::default()
+            },
+            crate::runtime::AnvilRuntimeOverrides::default(),
+        )
+        .await
+        .unwrap();
+        let pid = ProjectId::new("ap-rollback-proj");
+        let reg = runtime.registry();
+        reg.register_project(
+            Project::new(pid.clone(), "AP Rollback").with_workspace(
+                WorkspaceBinding::local(ws.to_string_lossy().to_string()).with_git_verified(true),
+            ),
+        )
+        .await
+        .unwrap();
+
+        let producer = AgentProfile::new_global(
+            "videographer",
+            "Videographer",
+            "Artifact producer",
+            "Record demo.",
+        )
+        .with_origin(AgentOrigin::Builtin, None)
+        .with_agent_kind(AgentKind::ArtifactProducer);
+        reg.upsert_agent_profile(producer.clone()).await.unwrap();
+
+        // Helper to seed an Active unassigned item + a Completed terminal item + a Failed terminal item
+        // + an Active item with assigned_thread_id (owned by a builder).
+        let seed_items = |tag: &str| {
+            let reg = reg.clone();
+            let pid = pid.clone();
+            let tag = tag.to_string();
+            async move {
+                let unassigned = reg
+                    .enqueue(&pid, NewWorkItem::new(format!("Unassigned {tag}"), "Record video"))
+                    .await
+                    .unwrap();
+                reg.sync_work_status(&pid, &unassigned.id, WorkItemStatus::Active, None)
+                    .await
+                    .unwrap();
+
+                let completed = reg
+                    .enqueue(&pid, NewWorkItem::new(format!("Completed {tag}"), "Already done"))
+                    .await
+                    .unwrap();
+                reg.sync_work_status(
+                    &pid,
+                    &completed.id,
+                    WorkItemStatus::Completed,
+                    Some("Done".into()),
+                )
+                .await
+                .unwrap();
+
+                let failed = reg
+                    .enqueue(&pid, NewWorkItem::new(format!("Failed {tag}"), "Already failed"))
+                    .await
+                    .unwrap();
+                reg.sync_work_status(
+                    &pid,
+                    &failed.id,
+                    WorkItemStatus::Failed,
+                    Some("Failed earlier".into()),
+                )
+                .await
+                .unwrap();
+
+                let mut assigned = reg
+                    .enqueue(&pid, NewWorkItem::new(format!("Assigned {tag}"), "Builder active"))
+                    .await
+                    .unwrap();
+                assigned.status = WorkItemStatus::Active;
+                assigned.assigned_thread_id = Some("thr-builder-1".into());
+                reg.store().upsert_work_item(&assigned).await.unwrap();
+
+                (unassigned.id, completed.id, failed.id, assigned.id)
+            }
+        };
+
+        // 1. Async `dispatch_artifact_producer` Err rolls back unassigned Active item & preserves
+        //    terminal + builder-assigned items, AND M-4 error SpecialistAgentUpdated has matching call_id & target_harness: None!
+        let (u1, c1, f1, a1) = seed_items("async-err").await;
+        let fail_fb =
+            FallbackModel::new(vec![FallbackTier::new("fail", Arc::new(FailingModel))]).unwrap();
+        let fail_reg = BuildingModelRegistry::new(fail_fb, "failing-producer-model");
+        let bridge = RuntimeProjectArtifactProducerBridge::new(runtime.clone(), Some(fail_reg));
+        let (ev_tx, mut ev_rx) = broadcast::channel(64);
+        let disp = bridge
+            .dispatch_artifact_producer(
+                ProjectArtifactProducerRequest {
+                    project_id: pid.clone(),
+                    profile_id: "videographer".into(),
+                    directive: "Record demo.".into(),
+                    target_url: None,
+                    launch_hint: None,
+                    target_node: None,
+                    work_ids: vec![u1.to_string(), c1.to_string(), f1.to_string(), a1.to_string()],
+                    requested_by_user: true,
+                    harness_override: None,
+                    model_override: None,
+                    delivery_mode: "async_packet".into(),
+                },
+                &ev_tx,
+            )
+            .await
+            .expect("async dispatch accepted");
+        assert!(disp.dispatched_async);
+
+        // Wait for async task to fail and revert `u1`.
+        let mut reverted = false;
+        for _ in 0..40 {
+            if reg.get_work_item(&pid, &u1).await.unwrap().unwrap().status == WorkItemStatus::Queued {
+                reverted = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(reverted, "H-1: async Err must revert unassigned Active work item to Queued");
+        assert_eq!(reg.get_work_item(&pid, &c1).await.unwrap().unwrap().status, WorkItemStatus::Completed);
+        assert_eq!(reg.get_work_item(&pid, &f1).await.unwrap().unwrap().status, WorkItemStatus::Failed);
+        assert_eq!(reg.get_work_item(&pid, &a1).await.unwrap().unwrap().status, WorkItemStatus::Active);
+
+        let mut running_cid: Option<String> = None;
+        let mut error_cid: Option<String> = None;
+        let mut saw_error_event = false;
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let CategorizerEvent::SpecialistAgentUpdated {
+                call_id,
+                status,
+                target_harness,
+                ..
+            } = ev
+            {
+                assert!(
+                    target_harness.is_none(),
+                    "M-4: Artifact Producer event `{status}` must stamp target_harness=None, got {target_harness:?}"
+                );
+                if status == "running" {
+                    running_cid = call_id;
+                } else if status == "error" {
+                    saw_error_event = true;
+                    error_cid = call_id;
+                }
+            }
+        }
+        assert!(saw_error_event, "expected error SpecialistAgentUpdated");
+        assert!(running_cid.is_some());
+        assert_eq!(
+            error_cid, running_cid,
+            "M-4: error SpecialistAgentUpdated must carry matching call_id to close Studio span"
+        );
+
+        // 2. `submitted == None` (no `submit_production_result`) reverts unassigned Active item!
+        let (u2, c2, f2, a2) = seed_items("no-submit").await;
+        let nosub_fb =
+            FallbackModel::new(vec![FallbackTier::new("nosub", Arc::new(NoSubmitModel))]).unwrap();
+        let nosub_reg = BuildingModelRegistry::new(nosub_fb, "nosubmit-producer-model");
+        let rep2 = run_artifact_producer_once(
+            runtime.clone(),
+            Some(nosub_reg),
+            producer.clone(),
+            ProjectArtifactProducerRequest {
+                project_id: pid.clone(),
+                profile_id: "videographer".into(),
+                directive: "Record demo.".into(),
+                target_url: None,
+                launch_hint: None,
+                target_node: None,
+                work_ids: vec![u2.to_string(), c2.to_string(), f2.to_string(), a2.to_string()],
+                requested_by_user: true,
+                harness_override: None,
+                model_override: None,
+                delivery_mode: "sync".into(),
+            },
+            "pkt-nosub".into(),
+            false,
+            ev_tx.clone(),
+        )
+        .await
+        .expect("run finishes");
+        assert_eq!(rep2.status, "failed");
+        assert_eq!(reg.get_work_item(&pid, &u2).await.unwrap().unwrap().status, WorkItemStatus::Queued);
+        assert_eq!(reg.get_work_item(&pid, &c2).await.unwrap().unwrap().status, WorkItemStatus::Completed);
+        assert_eq!(reg.get_work_item(&pid, &f2).await.unwrap().unwrap().status, WorkItemStatus::Failed);
+        assert_eq!(reg.get_work_item(&pid, &a2).await.unwrap().unwrap().status, WorkItemStatus::Active);
+
+        // 3. `escalated_to_backing_project`, `blocked_env`, and `failed` all revert unassigned
+        //    Active items while preserving terminal and builder-assigned items!
+        for status_case in ["escalated_to_backing_project", "blocked_env", "failed"] {
+            let (u3, c3, f3, a3) = seed_items(status_case).await;
+            let fb = FallbackModel::new(vec![FallbackTier::new(
+                "st",
+                Arc::new(StatusSubmitModel {
+                    status: status_case.to_string(),
+                }),
+            )])
+            .unwrap();
+            let mreg = BuildingModelRegistry::new(fb, "status-submit-model");
+            let rep = run_artifact_producer_once(
+                runtime.clone(),
+                Some(mreg),
+                producer.clone(),
+                ProjectArtifactProducerRequest {
+                    project_id: pid.clone(),
+                    profile_id: "videographer".into(),
+                    directive: "Record demo.".into(),
+                    target_url: None,
+                    launch_hint: None,
+                    target_node: None,
+                    work_ids: vec![u3.to_string(), c3.to_string(), f3.to_string(), a3.to_string()],
+                    requested_by_user: true,
+                    harness_override: None,
+                    model_override: None,
+                    delivery_mode: "sync".into(),
+                },
+                format!("pkt-{status_case}"),
+                false,
+                ev_tx.clone(),
+            )
+            .await
+            .expect("submit run succeeds");
+            assert_eq!(rep.status, status_case);
+            assert_eq!(
+                reg.get_work_item(&pid, &u3).await.unwrap().unwrap().status,
+                WorkItemStatus::Queued,
+                "H-1: `{status_case}` must revert unassigned Active work item to Queued"
+            );
+            assert_eq!(reg.get_work_item(&pid, &c3).await.unwrap().unwrap().status, WorkItemStatus::Completed);
+            assert_eq!(reg.get_work_item(&pid, &f3).await.unwrap().unwrap().status, WorkItemStatus::Failed);
+            assert_eq!(reg.get_work_item(&pid, &a3).await.unwrap().unwrap().status, WorkItemStatus::Active);
+        }
 
         runtime.shutdown().await;
         let _ = std::fs::remove_dir_all(&tmp);

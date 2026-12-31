@@ -3532,6 +3532,13 @@ impl ProjectHumanTrierPort for RuntimeProjectHumanTrierBridge {
                 if let Err(err) = outcome {
                     if err.starts_with(QA_SKIPPED) {
                         tracing::info!("{err}");
+                        crate::artifact_producer::revert_unassigned_active_work_items(
+                            &runtime,
+                            &pid,
+                            &linked_work_ids,
+                            &format!("returned to queue (human_trier skipped: {err})"),
+                        )
+                        .await;
                         return;
                     }
                     let _ = record_trier_outcome_on_linked_work_items(
@@ -7561,6 +7568,173 @@ elif "SCENARIO=max_turns" in prompt:
         }
         assert!(master_prompt.contains("Active worker harness (`master`)"));
 
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn wi101_h1_async_human_trier_qa_skipped_reverts_unassigned_active_work_items() {
+        use anvil_categorizer::HumanTrierOutput;
+        use anvil_project_manager::{ProjectHumanTrierPort, ProjectHumanTrierRequest};
+        use anvil_projects::{NewWorkItem, Project, ProjectId, WorkItemStatus};
+        use crate::runtime::{AnvilRuntimeConfig, AnvilRuntimeOverrides};
+
+        #[derive(Clone)]
+        struct UnusedModel;
+        #[async_trait]
+        impl harness::Model for UnusedModel {
+            fn name(&self) -> &str {
+                "unused"
+            }
+            async fn complete(
+                &self,
+                _req: ModelRequest,
+                _ctx: &harness::RunContext,
+            ) -> harness::Result<ModelResponse> {
+                Ok(ModelResponse::text("unused"))
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "anvil-wi101-ht-qaskip-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let runtime = AnvilRuntime::start_with_overrides(
+            AnvilRuntimeConfig {
+                data_dir: Some(tmp.join("data")),
+                enable_live_llm: false,
+                ..AnvilRuntimeConfig::default()
+            },
+            AnvilRuntimeOverrides::default(),
+        )
+        .await
+        .expect("start runtime");
+
+        let pid = ProjectId::new("ht-skip-proj");
+        let reg = runtime.registry();
+        reg.register_project(Project::new(pid.clone(), "HT Skip"))
+            .await
+            .unwrap();
+
+        // Seed unassigned Active QA item + Completed terminal item + builder-assigned Active item.
+        let qa_item = reg
+            .enqueue(&pid, NewWorkItem::human_trier_review("QA pass", "Verify UI"))
+            .await
+            .unwrap();
+        reg.sync_work_status(&pid, &qa_item.id, WorkItemStatus::Active, None)
+            .await
+            .unwrap();
+
+        let done_item = reg
+            .enqueue(&pid, NewWorkItem::new("Done item", "Already finished"))
+            .await
+            .unwrap();
+        reg.sync_work_status(
+            &pid,
+            &done_item.id,
+            WorkItemStatus::Completed,
+            Some("Completed".into()),
+        )
+        .await
+        .unwrap();
+
+        let mut assigned_item = reg
+            .enqueue(&pid, NewWorkItem::new("Builder item", "Active builder"))
+            .await
+            .unwrap();
+        assigned_item.status = WorkItemStatus::Active;
+        assigned_item.assigned_thread_id = Some("thr-codex-1".into());
+        reg.store().upsert_work_item(&assigned_item).await.unwrap();
+
+        // Set a Claude-only model override while activating `claude-ui-only-qa-model-policy` AFTER
+        // dispatch starts? Even simpler: `qa_skip_reason` checks active policy or an in-flight
+        // builder/policy skip inside `handle()`! Let's check: with active `claude-ui-only-qa-model-policy`
+        // AND no healthy Gemini/Codex fallback, `handle()` returns `Err(QA_SKIPPED: ...)`, while
+        // `runtime.qa_skip_reason` returns `None` when the policy isn't blocking pre-flight — OR
+        // better yet, use a mock HumanTrierAgent that returns `Err(format!("{QA_SKIPPED}: simulated skip"))`!
+        struct SkippingTrierAgent;
+        #[async_trait]
+        impl HumanTrierAgent for SkippingTrierAgent {
+            async fn handle(
+                &self,
+                _req: HumanTrierRequest,
+                _events: Option<&broadcast::Sender<CategorizerEvent>>,
+            ) -> anvil_categorizer::Result<HumanTrierOutput> {
+                Err(anvil_categorizer::CategorizerError::Other(format!(
+                    "{QA_SKIPPED}: simulated race skip"
+                )))
+            }
+            fn resolved_model_name(&self) -> Option<String> {
+                Some("mock-trier".into())
+            }
+        }
+
+        let bridge = RuntimeProjectHumanTrierBridge::new(
+            runtime.clone(),
+            Arc::new(SkippingTrierAgent),
+        );
+        let (ev_tx, _) = broadcast::channel(32);
+        let rep = bridge
+            .dispatch_human_trier(
+                ProjectHumanTrierRequest {
+                    project_id: pid.clone(),
+                    goal: "Verify UI".into(),
+                    target_url: None,
+                    launch_hint: None,
+                    target_node: None,
+                    focus_areas: vec![],
+                    question: None,
+                    work_ids: vec![
+                        qa_item.id.to_string(),
+                        done_item.id.to_string(),
+                        assigned_item.id.to_string(),
+                    ],
+                    harness_override: None,
+                    model_override: None,
+                    profile_id: Some("human-trier".into()),
+                    persona_name: None,
+                    persona_instructions: None,
+                    origin: None,
+                    delivery_mode: "async_packet".into(),
+                },
+                &ev_tx,
+            )
+            .await
+            .expect("async dispatch accepted");
+        assert!(rep.dispatched_async);
+
+        let mut reverted = false;
+        for _ in 0..40 {
+            if reg.get_work_item(&pid, &qa_item.id).await.unwrap().unwrap().status
+                == WorkItemStatus::Queued
+            {
+                reverted = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            reverted,
+            "H-1: async QA_SKIPPED must revert unassigned Active linked work item back to Queued"
+        );
+        assert_eq!(
+            reg.get_work_item(&pid, &done_item.id).await.unwrap().unwrap().status,
+            WorkItemStatus::Completed,
+            "terminal Completed item must not be resurrected"
+        );
+        assert_eq!(
+            reg.get_work_item(&pid, &assigned_item.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            WorkItemStatus::Active,
+            "builder-assigned Active item must not be reverted"
+        );
+
+        let _ = UnusedModel;
         runtime.shutdown().await;
         let _ = std::fs::remove_dir_all(&tmp);
     }

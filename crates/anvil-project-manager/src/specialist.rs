@@ -1346,11 +1346,13 @@ fn parse_ephemeral_specialist_verdict(raw: &str) -> ParsedEphemeralVerdict {
 
 /// Dynamically pick a healthy online harness for a specialist when the preferred harness's
 /// quota pool carries an active `AuthError` or `HardQuota` latch. Never hardcodes a single
-/// replacement provider: inspects only the harnesses actually online on the executing host(s).
+/// replacement provider: inspects only the harnesses actually online on the executing host(s)
+/// and respects the active [`anvil_projects::model_routing::ModelRoutingPolicy`].
 fn resolve_healthy_specialist_harness(
     preferred: HarnessKind,
     requested_model: &str,
     available_harnesses: &[HarnessKind],
+    policy: Option<&anvil_projects::model_routing::ModelRoutingPolicy>,
     pool_blocked: impl Fn(&str) -> Option<String>,
 ) -> (HarnessKind, String, Option<String>) {
     let pref_pool = pool_for_harness_and_model(preferred.as_str(), Some(requested_model));
@@ -1362,6 +1364,9 @@ fn resolve_healthy_specialist_harness(
             continue;
         }
         let alt_model = default_specialist_model_for_harness(alt);
+        if policy.is_some_and(|p| p.blocks(alt.as_str(), alt_model)) {
+            continue;
+        }
         let alt_pool = pool_for_harness_and_model(alt.as_str(), Some(alt_model));
         if alt_pool.is_some_and(|p| pool_blocked(p).is_some()) {
             continue;
@@ -1410,10 +1415,14 @@ async fn run_specialist_via_worker_harness(
                 }
             }
         }
+        let routing_policy = runtime_deps
+            .filter(|d| !d.operator_claude_request)
+            .map(|d| d.registry.model_routing());
         let (next_h, next_m, note) = resolve_healthy_specialist_harness(
             exec_harness,
             &requested_model,
             &online_harnesses,
+            routing_policy,
             |pool| {
                 get_provider_quota_exhausted(pool).and_then(|rec| {
                     matches!(
@@ -3248,33 +3257,70 @@ where
                             cached_input_tokens: used_cached,
                         }
                     }
-                    None => SpecialistAgentReport {
-                        profile_id: profile.id.clone(),
-                        profile_name: profile.name.clone(),
-                        project_id: target_project_id.clone(),
-                        trigger: trigger.to_string(),
-                        access: effective_access,
-                        target_harness: target_harness.clone(),
-                        outcome: if any_cmd_failed || !proposed.is_empty() {
-                            "findings".to_string()
+                    None => {
+                        let trimmed_content = run_out.final_message.content.trim();
+                        if trimmed_content.is_empty() && cmds.is_empty() && proposed.is_empty() {
+                            SpecialistAgentReport {
+                                profile_id: profile.id.clone(),
+                                profile_name: profile.name.clone(),
+                                project_id: target_project_id.clone(),
+                                trigger: trigger.to_string(),
+                                access: effective_access,
+                                target_harness: target_harness.clone(),
+                                outcome: "error".to_string(),
+                                summary: "Specialist produced empty output without a structured verdict."
+                                    .to_string(),
+                                findings: vec![
+                                    "empty specialist output (missing structured verdict)"
+                                        .to_string(),
+                                ],
+                                suggested_next_step: Some(
+                                    "Inspect specialist logs or re-run this specialist."
+                                        .to_string(),
+                                ),
+                                commands_run: cmds,
+                                skills_loaded: loaded_skill_names.clone(),
+                                proposed_work_items: proposed,
+                                model: resolved_model,
+                                input_tokens: used_in,
+                                output_tokens: used_out,
+                                cached_input_tokens: used_cached,
+                            }
                         } else {
-                            "pass".to_string()
-                        },
-                        summary: truncate_chars(run_out.final_message.content.trim(), 600),
-                        findings: cmds
-                            .iter()
-                            .filter(|c| !c.passed)
-                            .map(|c| format!("Command `{}` failed (exit {})", c.command, c.exit_code))
-                            .collect(),
-                        suggested_next_step: None,
-                        commands_run: cmds,
-                        skills_loaded: loaded_skill_names.clone(),
-                        proposed_work_items: proposed,
-                        model: resolved_model,
-                        input_tokens: used_in,
-                        output_tokens: used_out,
-                        cached_input_tokens: used_cached,
-                    },
+                            SpecialistAgentReport {
+                                profile_id: profile.id.clone(),
+                                profile_name: profile.name.clone(),
+                                project_id: target_project_id.clone(),
+                                trigger: trigger.to_string(),
+                                access: effective_access,
+                                target_harness: target_harness.clone(),
+                                outcome: if any_cmd_failed || !proposed.is_empty() {
+                                    "findings".to_string()
+                                } else {
+                                    "pass".to_string()
+                                },
+                                summary: truncate_chars(trimmed_content, 600),
+                                findings: cmds
+                                    .iter()
+                                    .filter(|c| !c.passed)
+                                    .map(|c| {
+                                        format!(
+                                            "Command `{}` failed (exit {})",
+                                            c.command, c.exit_code
+                                        )
+                                    })
+                                    .collect(),
+                                suggested_next_step: None,
+                                commands_run: cmds,
+                                skills_loaded: loaded_skill_names.clone(),
+                                proposed_work_items: proposed,
+                                model: resolved_model,
+                                input_tokens: used_in,
+                                output_tokens: used_out,
+                                cached_input_tokens: used_cached,
+                            }
+                        }
+                    }
                 }
             }
             Err(err) => {
@@ -3702,6 +3748,7 @@ mod tests {
             HarnessKind::Pi,
             "google-ai-ultra/gemini-4-neon",
             &[HarnessKind::Pi, HarnessKind::Codex, HarnessKind::Agy],
+            None,
             |_| None,
         );
         assert_eq!(h, HarnessKind::Pi);
@@ -3713,17 +3760,19 @@ mod tests {
             HarnessKind::Pi,
             "google-ai-ultra/gemini-4-neon",
             &[HarnessKind::Master, HarnessKind::Pi, HarnessKind::Codex],
+            None,
             |pool| (pool == "google-ai-ultra-external").then(|| "OAuth expired".to_string()),
         );
         assert_eq!(h2, HarnessKind::Codex);
         assert_eq!(m2, default_specialist_model_for_harness(HarnessKind::Codex));
         assert!(note2.as_deref().is_some_and(|n| n.contains("dynamically failed over")));
 
-        // Blocked Pi with only Claude healthy picks Claude (never hardcoded to Agy).
+        // Blocked Pi with only Claude healthy picks Claude when policy is inactive.
         let (h3, m3, _) = resolve_healthy_specialist_harness(
             HarnessKind::Pi,
             "google-ai-ultra/gemini-4-neon",
             &[HarnessKind::Pi, HarnessKind::Codex, HarnessKind::Claude],
+            None,
             |pool| {
                 matches!(pool, "google-ai-ultra-external" | "openai-codex")
                     .then(|| "unavailable".to_string())
@@ -3732,15 +3781,76 @@ mod tests {
         assert_eq!(h3, HarnessKind::Claude);
         assert_eq!(m3, default_specialist_model_for_harness(HarnessKind::Claude));
 
+        // H-3: With active `claude-ui-only-qa-model-policy`, failover MUST skip Claude and pick
+        // policy-compliant Agy (`gemini-4-hydrogen-low`) instead!
+        let active_policy = anvil_projects::model_routing::ModelRoutingPolicy::default();
+        let policy_ctx = anvil_tools::ComposableContext::new(
+            anvil_projects::model_routing::POLICY_ID,
+            "Claude UI Only",
+            anvil_tools::ContextKind::Guardrail,
+            "Restrict Claude to frontend UI only",
+        );
+        active_policy.observe(Some(&policy_ctx));
+        assert!(active_policy.active());
+
+        let (h_pol, m_pol, note_pol) = resolve_healthy_specialist_harness(
+            HarnessKind::Pi,
+            "google-ai-ultra/gemini-4-neon",
+            &[HarnessKind::Pi, HarnessKind::Claude, HarnessKind::Agy],
+            Some(&active_policy),
+            |pool| (pool == "google-ai-ultra-external").then(|| "quota exhausted".to_string()),
+        );
+        assert_eq!(h_pol, HarnessKind::Agy);
+        assert_eq!(m_pol, "gemini-4-hydrogen-low");
+        assert!(!anvil_projects::model_routing::is_claude(&m_pol));
+        assert!(note_pol.is_some());
+
+        // When only Claude is online under active policy, failover refuses to select Claude.
+        let (h_only_claude, _, note_only_claude) = resolve_healthy_specialist_harness(
+            HarnessKind::Pi,
+            "google-ai-ultra/gemini-4-neon",
+            &[HarnessKind::Pi, HarnessKind::Claude],
+            Some(&active_policy),
+            |pool| (pool == "google-ai-ultra-external").then(|| "quota exhausted".to_string()),
+        );
+        assert_eq!(h_only_claude, HarnessKind::Pi);
+        assert!(note_only_claude.is_none());
+
         // All alternates blocked -> keeps preferred cleanly.
         let (h4, m4, note4) = resolve_healthy_specialist_harness(
             HarnessKind::Pi,
             "google-ai-ultra/gemini-4-neon",
             &[HarnessKind::Pi, HarnessKind::Codex],
+            None,
             |_| Some("auth error".to_string()),
         );
         assert_eq!(h4, HarnessKind::Pi);
         assert_eq!(m4, "google-ai-ultra/gemini-4-neon");
         assert!(note4.is_none());
+    }
+
+    #[tokio::test]
+    async fn wi101_m4_native_specialist_empty_output_without_verdict_returns_error() {
+        let profile = AgentProfile::new_global("empty-spec", "Empty Spec", "Audit", "Audit code.");
+        let empty_model = harness::adapters::MockModel::new().with_text("   \n\t  ");
+        let (ev_tx, _) = broadcast::channel(32);
+        let report = run_specialist_agent(
+            empty_model,
+            &ProjectId::new("empty-proj"),
+            &profile,
+            None,
+            "pm_invoke",
+            "Check codebase",
+            None,
+            None,
+            &ev_tx,
+        )
+        .await;
+        assert_eq!(
+            report.outcome, "error",
+            "empty native specialist output with no verdict/commands/proposals must return outcome=error"
+        );
+        assert!(report.summary.contains("empty output"));
+        assert!(!report.findings.is_empty());
     }
 }
