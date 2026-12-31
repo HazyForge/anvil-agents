@@ -517,6 +517,61 @@ fn record_pair_ip_outcome(state: &HttpState, ip: IpAddr, ok: bool) {
     }
 }
 
+fn map_pairing_claim_result(
+    state: &HttpState,
+    remote_ip: IpAddr,
+    res: anvil_runtime::Result<anvil_protocol::ClaimedDeviceTokenDto>,
+) -> (StatusCode, Json<Value>) {
+    match res {
+        Ok(claimed) => {
+            record_pair_ip_outcome(state, remote_ip, true);
+            (
+                StatusCode::OK,
+                Json(serde_json::to_value(claimed).unwrap_or_else(|_| json!({}))),
+            )
+        }
+        Err(anvil_runtime::RuntimeError::RateLimited(msg)) => {
+            record_pair_ip_outcome(state, remote_ip, false);
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({ "error": msg, "code": WireErrorCode::RateLimited })),
+            )
+        }
+        Err(
+            err @ (anvil_runtime::RuntimeError::Storage(_)
+            | anvil_runtime::RuntimeError::Internal(_)
+            | anvil_runtime::RuntimeError::Io(_)
+            | anvil_runtime::RuntimeError::Serde(_)),
+        ) => {
+            // H-6: Storage/internal failures must return 500 WITHOUT applying a brute-force IP penalty.
+            tracing::error!(
+                remote = %remote_ip,
+                error = %err,
+                "pairing code claim failed due to internal/storage error"
+            );
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": err.to_string(), "code": WireErrorCode::Internal })),
+            )
+        }
+        Err(anvil_runtime::RuntimeError::NotLeader(msg)) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error": msg,
+                "code": WireErrorCode::NotLeader,
+                "leader_addr": state.mesh.runtime().leadership().leader_addr(),
+            })),
+        ),
+        Err(err) => {
+            record_pair_ip_outcome(state, remote_ip, false);
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": err.to_string(), "code": WireErrorCode::Unauthorized })),
+            )
+        }
+    }
+}
+
 async fn claim_pairing_code(
     State(state): State<Arc<HttpState>>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
@@ -526,7 +581,10 @@ async fn claim_pairing_code(
     if !check_pair_ip_rate_limit(&state, remote.ip()) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
-            Json(json!({ "error": "too many failed pairing attempts; try again later" })),
+            Json(json!({
+                "error": "too many failed pairing attempts; try again later",
+                "code": WireErrorCode::RateLimited
+            })),
         );
     }
 
@@ -540,28 +598,17 @@ async fn claim_pairing_code(
     })
     .await;
     match claim_res {
-        Ok(Ok(claimed)) => {
-            record_pair_ip_outcome(&state, remote.ip(), true);
+        Ok(res) => map_pairing_claim_result(&state, remote.ip(), res),
+        Err(_) => {
+            tracing::error!(remote = %remote.ip(), "pairing claim blocking worker aborted");
             (
-                StatusCode::OK,
-                Json(serde_json::to_value(claimed).unwrap_or_else(|_| json!({}))),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "error": "pairing claim worker aborted",
+                    "code": WireErrorCode::Internal
+                })),
             )
         }
-        Ok(Err(anvil_runtime::RuntimeError::RateLimited(msg))) => {
-            record_pair_ip_outcome(&state, remote.ip(), false);
-            (StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": msg })))
-        }
-        Ok(Err(err)) => {
-            record_pair_ip_outcome(&state, remote.ip(), false);
-            (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({ "error": err.to_string() })),
-            )
-        }
-        Err(_) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "pairing claim worker aborted" })),
-        ),
     }
 }
 
@@ -597,6 +644,24 @@ fn wire_error_to_http_status(code: &WireErrorCode) -> StatusCode {
     }
 }
 
+fn runtime_error_to_http_status_and_code(
+    err: &anvil_runtime::RuntimeError,
+) -> (StatusCode, WireErrorCode) {
+    let code = match err {
+        anvil_runtime::RuntimeError::InvalidArgument(_) => WireErrorCode::InvalidRequest,
+        anvil_runtime::RuntimeError::Unauthorized(_) => WireErrorCode::Unauthorized,
+        anvil_runtime::RuntimeError::RateLimited(_) => WireErrorCode::RateLimited,
+        anvil_runtime::RuntimeError::NotFound(_) => WireErrorCode::NotFound,
+        anvil_runtime::RuntimeError::NotLeader(_) => WireErrorCode::NotLeader,
+        anvil_runtime::RuntimeError::Conflict(_) => WireErrorCode::Conflict,
+        anvil_runtime::RuntimeError::Storage(_)
+        | anvil_runtime::RuntimeError::Io(_)
+        | anvil_runtime::RuntimeError::Serde(_)
+        | anvil_runtime::RuntimeError::Internal(_) => WireErrorCode::Internal,
+    };
+    (wire_error_to_http_status(&code), code)
+}
+
 async fn dispatch_http_rpc(
     state: &Arc<HttpState>,
     remote: SocketAddr,
@@ -613,7 +678,10 @@ async fn dispatch_http_rpc(
             } else {
                 "unauthorized"
             };
-            return (code, Json(json!({ "error": msg })));
+            return (
+                code,
+                Json(json!({ "error": msg, "code": WireErrorCode::Unauthorized })),
+            );
         }
     };
     let frame = ClientRequestFrame {
@@ -632,21 +700,60 @@ async fn dispatch_http_rpc(
             ..
         } => match map_payload(payload) {
             Some(val) => (StatusCode::OK, Json(val)),
-            None => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("unexpected {req_id} response") })),
-            ),
+            None => {
+                tracing::error!(
+                    request_id = %req_id,
+                    remote = %remote.ip(),
+                    "HTTP RPC received unexpected daemon response payload variant"
+                );
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({
+                        "error": format!("unexpected {req_id} response"),
+                        "code": WireErrorCode::Internal
+                    })),
+                )
+            }
         },
         DaemonWireFrame::Response {
             error: Some(err), ..
-        } => (
-            wire_error_to_http_status(&err.code),
-            Json(json!({ "error": err.message })),
-        ),
-        _ => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("unexpected {req_id} response") })),
-        ),
+        } => {
+            let status = wire_error_to_http_status(&err.code);
+            if status.is_server_error() {
+                tracing::error!(
+                    request_id = %req_id,
+                    remote = %remote.ip(),
+                    code = ?err.code,
+                    status = status.as_u16(),
+                    leader_addr = ?err.leader_addr,
+                    error = %err.message,
+                    "HTTP RPC failed with 5xx response"
+                );
+            }
+            let mut body = json!({
+                "error": err.message,
+                "code": err.code,
+            });
+            if let Some(leader_addr) = err.leader_addr {
+                body["leader_addr"] = Value::String(leader_addr);
+            }
+            (status, Json(body))
+        }
+        other => {
+            tracing::error!(
+                request_id = %req_id,
+                remote = %remote.ip(),
+                frame = ?other,
+                "HTTP RPC received unexpected non-response daemon wire frame"
+            );
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "error": format!("unexpected {req_id} response"),
+                    "code": WireErrorCode::Internal
+                })),
+            )
+        }
     }
 }
 
@@ -1402,10 +1509,23 @@ async fn voice_webhook_http(
         .await
     {
         Ok(res) => (StatusCode::OK, Json(json!({ "ok": res.ok, "result": res }))),
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": err.to_string() })),
-        ),
+        Err(err) => {
+            let (status, code) = runtime_error_to_http_status_and_code(&err);
+            if status.is_server_error() {
+                tracing::error!(
+                    call_id = %call_id,
+                    tool = %tool_name,
+                    code = ?code,
+                    status = status.as_u16(),
+                    error = %err,
+                    "voice webhook tool execution failed with 5xx"
+                );
+            }
+            (
+                status,
+                Json(json!({ "ok": false, "error": err.to_string(), "code": code })),
+            )
+        }
     }
 }
 
@@ -5395,6 +5515,181 @@ mod tests {
         assert_eq!(after_status, StatusCode::OK);
         assert_eq!(after_list["unread_count"], 0);
         assert_eq!(after_list["artifacts"].as_array().unwrap().len(), 0);
+
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wi102_h6_http_error_mapping_structured_code_pairing_500_and_voice_webhook() {
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-wi102-http-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let rt = anvil_runtime::AnvilRuntime::start(anvil_runtime::AnvilRuntimeConfig {
+            data_dir: Some(dir.clone()),
+            enable_live_llm: false,
+            ..anvil_runtime::AnvilRuntimeConfig::default()
+        })
+        .await
+        .expect("start runtime");
+        let updater = crate::peer_update::PeerUpdateManager::new(
+            rt.clone(),
+            Some("cluster-tok".into()),
+            None,
+            None,
+            true,
+        );
+        let mesh = PeerMeshManager::new(
+            rt.clone(),
+            updater,
+            Some("cluster-tok".into()),
+            Duration::from_secs(1),
+            Duration::from_secs(5),
+            Duration::from_secs(1),
+            Duration::from_secs(60),
+        );
+        let state = Arc::new(HttpState {
+            mesh,
+            admin_token: Some("adm-secret".to_string()),
+            auth_mode: DaemonAuthMode::Strict,
+            allow_unauthenticated_loopback: true,
+            pair_failures: Arc::new(Mutex::new(HashMap::new())),
+            artifact_stream_tokens: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+        });
+        let remote_lan: SocketAddr = "10.20.30.40:5555".parse().unwrap();
+        let mut admin_headers = HeaderMap::new();
+        admin_headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer adm-secret"),
+        );
+
+        // 1. `dispatch_http_rpc` includes structured `code` and maps 404/409/500 accurately.
+        let (st_nf, Json(body_nf)) = dispatch_http_rpc(
+            &state,
+            remote_lan,
+            &admin_headers,
+            "test-handoff-404",
+            ClientRequest::CaptureBrowserHandoffFrame {
+                session_id: "brw-unknown".into(),
+            },
+            |_| Some(json!({ "ok": true })),
+        )
+        .await;
+        assert_eq!(st_nf, StatusCode::NOT_FOUND);
+        assert_eq!(body_nf["code"], "not_found");
+        assert!(body_nf["error"].as_str().unwrap_or("").contains("brw-unknown"));
+
+        // 2. `map_pairing_claim_result`: Storage/Internal -> 500 with ZERO IP brute-force penalty;
+        //    Unauthorized/bad code -> 401 WITH IP penalty!
+        let (st_500, Json(body_500)) = map_pairing_claim_result(
+            &state,
+            remote_lan.ip(),
+            Err(anvil_runtime::RuntimeError::Storage("sqlite disk full".into())),
+        );
+        assert_eq!(st_500, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body_500["code"], "internal");
+        assert!(
+            !state.pair_failures.lock().unwrap().contains_key(&remote_lan.ip()),
+            "H-6: storage 500 on pairing claim must NOT penalize client IP"
+        );
+
+        let (st_401, Json(body_401)) = map_pairing_claim_result(
+            &state,
+            remote_lan.ip(),
+            Err(anvil_runtime::RuntimeError::Unauthorized("invalid pairing code".into())),
+        );
+        assert_eq!(st_401, StatusCode::UNAUTHORIZED);
+        assert_eq!(body_401["code"], "unauthorized");
+        assert_eq!(
+            state.pair_failures.lock().unwrap().get(&remote_lan.ip()).map(|e| e.0),
+            Some(1),
+            "invalid pairing code must still increment IP failure count"
+        );
+
+        // 3. `runtime_error_to_http_status_and_code` maps every RuntimeError cleanly (used by voice_webhook_http).
+        assert_eq!(
+            runtime_error_to_http_status_and_code(&anvil_runtime::RuntimeError::NotFound("x".into())),
+            (StatusCode::NOT_FOUND, WireErrorCode::NotFound)
+        );
+        assert_eq!(
+            runtime_error_to_http_status_and_code(&anvil_runtime::RuntimeError::Conflict("x".into())),
+            (StatusCode::CONFLICT, WireErrorCode::Conflict)
+        );
+        assert_eq!(
+            runtime_error_to_http_status_and_code(&anvil_runtime::RuntimeError::Storage("x".into())),
+            (StatusCode::INTERNAL_SERVER_ERROR, WireErrorCode::Internal)
+        );
+        assert_eq!(
+            runtime_error_to_http_status_and_code(&anvil_runtime::RuntimeError::NotLeader("x".into())),
+            (StatusCode::SERVICE_UNAVAILABLE, WireErrorCode::NotLeader)
+        );
+        assert_eq!(
+            runtime_error_to_http_status_and_code(&anvil_runtime::RuntimeError::InvalidArgument("x".into())),
+            (StatusCode::BAD_REQUEST, WireErrorCode::InvalidRequest)
+        );
+
+        // End-to-end signed `voice_webhook_http` with unknown `prompt_id` returns 404 (not hardcoded 400)!
+        let webhook_secret = "wi102-voice-secret";
+        rt.update_voice_config(VoiceConfigUpdateDto {
+            webhook_secret: Some(webhook_secret.to_string()),
+            ..VoiceConfigUpdateDto::default()
+        })
+        .expect("configure voice webhook secret");
+        let webhook_body = axum::body::Bytes::from_static(
+            br#"{"tool_name":"answer_question_card","arguments":{"prompt_id":"missing-prompt","answer_text":"yes"}}"#,
+        );
+        // Compute RFC 2104 HMAC-SHA256 hex signature using `sha2`.
+        let hmac_sha256_hex = |key: &[u8], msg: &[u8]| -> String {
+            use sha2::{Digest, Sha256};
+            let mut key_block = [0u8; 64];
+            if key.len() > 64 {
+                let hashed = Sha256::digest(key);
+                key_block[..32].copy_from_slice(&hashed);
+            } else {
+                key_block[..key.len()].copy_from_slice(key);
+            }
+            let mut ipad = [0x36u8; 64];
+            let mut opad = [0x5cu8; 64];
+            for i in 0..64 {
+                ipad[i] ^= key_block[i];
+                opad[i] ^= key_block[i];
+            }
+            let mut inner = Sha256::new();
+            inner.update(ipad);
+            inner.update(msg);
+            let inner_hash = inner.finalize();
+            let mut outer = Sha256::new();
+            outer.update(opad);
+            outer.update(inner_hash);
+            outer
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        };
+        let sig_hex = hmac_sha256_hex(webhook_secret.as_bytes(), &webhook_body);
+        let mut wh_headers = HeaderMap::new();
+        wh_headers.insert(
+            "elevenlabs-signature",
+            HeaderValue::from_str(&format!("v0={sig_hex}")).unwrap(),
+        );
+        let wh_resp = voice_webhook_http(
+            State(Arc::clone(&state)),
+            Path("voice-call-1".to_string()),
+            wh_headers,
+            webhook_body,
+        )
+        .await
+        .into_response();
+        assert_eq!(
+            wh_resp.status(),
+            StatusCode::NOT_FOUND,
+            "H-6: voice_webhook_http must map NotFound to 404 instead of 400"
+        );
+        let wh_bytes = axum::body::to_bytes(wh_resp.into_body(), 4096).await.unwrap();
+        let wh_json: Value = serde_json::from_slice(&wh_bytes).unwrap();
+        assert_eq!(wh_json["code"], "not_found");
 
         rt.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);

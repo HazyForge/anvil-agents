@@ -9308,7 +9308,9 @@ impl<M: Model + Clone + 'static> ProjectStackOrganizer for HarnessProjectOrganiz
                 req.project_id
             )));
         };
-        if proj.properties.builder_paused {
+        let is_manual_operator_wake = req.source_kind == ProjectSignalSourceKind::Agent.as_str()
+            && req.trigger_reason == "operator_manual_run";
+        if proj.properties.builder_paused && !is_manual_operator_wake {
             return Ok(anvil_categorizer::WakeOutcome::Skipped(format!(
                 "project `{}` is paused",
                 req.project_id

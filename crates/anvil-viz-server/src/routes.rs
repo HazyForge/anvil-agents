@@ -175,8 +175,13 @@ pub(crate) fn daemon_error_to_http_status(err: &str) -> (StatusCode, String) {
 }
 
 fn daemon_err_resp(err: String) -> (StatusCode, Json<Value>) {
+    let (wire_code, _) = anvil_agentd::client::parse_wire_error(&err);
     let (status, msg) = daemon_error_to_http_status(&err);
-    (status, Json(json!({ "ok": false, "error": msg })))
+    let mut body = json!({ "ok": false, "error": msg });
+    if let Some(code) = wire_code {
+        body["code"] = json!(code);
+    }
+    (status, Json(body))
 }
 
 async fn studio_remote_auth_guard(
@@ -2316,7 +2321,7 @@ async fn list_available_skills(
             StatusCode::OK,
             Json(json!({ "ok": true, "skills": skills })),
         ),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -2329,7 +2334,7 @@ async fn list_project_agents(
             StatusCode::OK,
             Json(json!({ "ok": true, "profiles": profiles })),
         ),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -2342,7 +2347,7 @@ async fn upsert_project_agent(
             StatusCode::OK,
             Json(json!({ "ok": true, "profile": profile })),
         ),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -2364,7 +2369,7 @@ async fn delete_project_agent(
             StatusCode::OK,
             Json(json!({ "ok": true, "deleted": deleted })),
         ),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -2404,7 +2409,7 @@ async fn invoke_project_agent(
         .await
     {
         Ok(val) => (StatusCode::OK, Json(json!({ "ok": true, "result": val }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -2439,7 +2444,7 @@ async fn fire_project_signal(
         .await
     {
         Ok(res) => (StatusCode::OK, Json(json!({ "ok": true, "signal": res }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -2455,7 +2460,7 @@ async fn list_schedules(
 ) -> impl IntoResponse {
     match bridge.list_scheduled_tasks(q.project_id).await {
         Ok(tasks) => (StatusCode::OK, Json(json!({ "ok": true, "tasks": tasks }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -2465,7 +2470,7 @@ async fn upsert_schedule(
 ) -> impl IntoResponse {
     match bridge.upsert_scheduled_task(body).await {
         Ok(task) => (StatusCode::OK, Json(json!({ "ok": true, "task": task }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -2483,7 +2488,7 @@ async fn delete_schedule(
             StatusCode::OK,
             Json(json!({ "ok": true, "deleted": deleted })),
         ),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -2493,7 +2498,7 @@ async fn fire_schedule(
 ) -> impl IntoResponse {
     match bridge.fire_scheduled_task(req.task_id).await {
         Ok(res) => (StatusCode::OK, Json(json!({ "ok": true, "result": res }))),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+        Err(err) => daemon_err_resp(err),
     }
 }
 
@@ -5586,5 +5591,83 @@ mod anv04_studio_auth_tests {
         assert!(full.get("daemon_attached").is_some());
         assert!(full.get("llm_status").is_some());
         assert!(full.get("runtime_mode").is_some());
+    }
+
+    #[tokio::test]
+    async fn wi102_h6_viz_server_preserves_wire_error_code_and_agent_hall_statuses() {
+        // 1. `daemon_err_resp` preserves structured `code` and maps exact HTTP status codes.
+        let (st_nf, Json(j_nf)) = daemon_err_resp("NotFound: profile 'ghost' not found".into());
+        assert_eq!(st_nf, StatusCode::NOT_FOUND);
+        assert_eq!(j_nf["code"], "not_found");
+        assert_eq!(j_nf["error"], "profile 'ghost' not found");
+
+        let (st_cf, Json(j_cf)) = daemon_err_resp("Conflict: built-in profile protected".into());
+        assert_eq!(st_cf, StatusCode::CONFLICT);
+        assert_eq!(j_cf["code"], "conflict");
+
+        let (st_in, Json(j_in)) = daemon_err_resp("Internal: storage failure".into());
+        assert_eq!(st_in, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(j_in["code"], "internal");
+
+        let (st_nl, Json(j_nl)) = daemon_err_resp("NotLeader: follower cannot write".into());
+        assert_eq!(st_nl, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(j_nl["code"], "not_leader");
+
+        // 2. Agent Hall routes map errors through `daemon_err_resp` (404 / 400 / 503) instead of
+        //    hardcoding `400 BAD_REQUEST`.
+        let bridge = LiveBridge::start(None, BurstConfigDto::default())
+            .await
+            .expect("start standalone bridge");
+
+        // `upsert_project_agent` rejects punctuation-only ID `"!!!"` with 400 + code `invalid_request`.
+        let bad_upsert = upsert_project_agent(
+            State(bridge.clone()),
+            Json(json!({
+                "id": "!!!",
+                "project_id": "*",
+                "name": "Bad",
+                "description": "Desc",
+                "job_instructions": "Instr"
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(bad_upsert.status(), StatusCode::BAD_REQUEST);
+        let up_bytes = axum::body::to_bytes(bad_upsert.into_body(), 4096)
+            .await
+            .unwrap();
+        let up_json: Value = serde_json::from_slice(&up_bytes).unwrap();
+        assert_eq!(up_json["code"], "invalid_request");
+
+        // `fire_project_signal` on unregistered project returns 404 + code `not_found` (NOT 400!).
+        let nf_sig = fire_project_signal(
+            State(bridge.clone()),
+            Json(FireProjectSignalReq {
+                project_id: "unregistered-proj".into(),
+                source_kind: "listener".into(),
+                source_id: "sig-1".into(),
+                summary: None,
+                profile_id: None,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(nf_sig.status(), StatusCode::NOT_FOUND);
+        let sig_bytes = axum::body::to_bytes(nf_sig.into_body(), 4096)
+            .await
+            .unwrap();
+        let sig_json: Value = serde_json::from_slice(&sig_bytes).unwrap();
+        assert_eq!(sig_json["code"], "not_found");
+
+        // `fire_schedule` on missing task returns 404 (NOT hardcoded 400!).
+        let nf_sched = fire_schedule(
+            State(bridge),
+            Json(TaskIdReq {
+                task_id: "sched-missing".into(),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(nf_sched.status(), StatusCode::NOT_FOUND);
     }
 }

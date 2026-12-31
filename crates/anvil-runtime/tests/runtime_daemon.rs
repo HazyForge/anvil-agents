@@ -1747,7 +1747,7 @@ async fn wi70_closed_schedule_queue_preserves_one_shot_for_recovery() {
         .fire_scheduled_task_now(&saved.id, "unavailable")
         .await
         .unwrap_err();
-    assert!(err.contains("queue closed"), "{err}");
+    assert!(err.to_string().contains("queue closed"), "{err}");
     let pending = rt
         .registry()
         .get_scheduled_task(&saved.id)
@@ -7322,4 +7322,754 @@ async fn fenced_work_rejects_operator_mutations_until_confirmed_resume() {
         WorkItemStatus::Cancelled
     );
     rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn wi102_h2_h4_h5_h6_m3_l1_agent_hall_dispatch_delete_validation_wire_errors_and_oneshot_skip() {
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::broadcast;
+    use anvil_categorizer::ProjectFloorTrigger;
+    use anvil_projects::{
+        AgentKind, AgentOrigin, AgentProfile, AgentTrigger, Project, ProjectAgentTuning, ProjectId,
+        ProjectRegistry, ProjectSignalPacket, ScheduleTarget, ScheduledTask,
+    };
+    use anvil_protocol::{
+        BrowserBackendKind, BrowserHandoffInput, BrowserHandoffSessionDto, BrowserHandoffStatus,
+        DaemonEvent, WireErrorCode,
+    };
+
+    // --- Part A (H-2): Closed `agent_wake_tx` (`project_organizer == None`) MUST fail closed
+    //     on `InvokeAgentProfile` instead of returning `ok: true { dispatched: true }`. ---
+    let dir_closed = temp_dir("wi102-h2-closed-wake");
+    let rt_closed = AnvilRuntime::start_with_overrides(
+        test_config(Some(dir_closed.clone()), "node-closed"),
+        anvil_runtime::AnvilRuntimeOverrides::default(),
+    )
+    .await
+    .expect("start closed-wake runtime");
+    let pid_c = ProjectId::new("closed-proj");
+    rt_closed
+        .registry()
+        .register_project(Project::new(pid_c.clone(), "Closed Proj"))
+        .await
+        .unwrap();
+    rt_closed
+        .registry()
+        .upsert_agent_profile(AgentProfile::new_global(
+            "scout",
+            "Scout",
+            "Read-only scout",
+            "Inspect codebase.",
+        ))
+        .await
+        .unwrap();
+
+    let closed_resp = rt_closed
+        .execute_request(
+            ClientRequestFrame {
+                request_id: "inv-closed".into(),
+                idempotency_key: None,
+                request: ClientRequest::InvokeAgentProfile {
+                    project_id: pid_c.to_string(),
+                    profile_id: "scout".into(),
+                    directive: Some("Run check".into()),
+                    harness_override: None,
+                    model_override: None,
+                    target_url: None,
+                    launch_hint: None,
+                    target_node: None,
+                },
+            },
+            true,
+        )
+        .await;
+    match closed_resp {
+        DaemonWireFrame::Response {
+            ok: false,
+            error: Some(err),
+            ..
+        } => {
+            assert_eq!(err.code, WireErrorCode::Internal);
+            assert!(
+                err.message.contains("agent wake runner is unavailable"),
+                "unexpected message: {}",
+                err.message
+            );
+        }
+        other => panic!("H-2: closed agent_wake_tx must fail closed, got {other:?}"),
+    }
+    rt_closed.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir_closed);
+
+    // --- Part B (H-2, H-4, H-5, H-6, M-3, L-1): Runtime with active organizer ---
+    #[derive(Clone)]
+    struct Wi102TestOrganizer {
+        ran_wakes: Arc<Mutex<Vec<String>>>,
+        force_skip_profile: Arc<Mutex<Option<String>>>,
+    }
+    #[async_trait::async_trait]
+    impl anvil_categorizer::ProjectStackOrganizer for Wi102TestOrganizer {
+        async fn organize(
+            &self,
+            _req: anvil_categorizer::ProjectOrganizeRequest,
+            _registry: &ProjectRegistry,
+            _events: &broadcast::Sender<anvil_categorizer::CategorizerEvent>,
+        ) -> anvil_categorizer::Result<anvil_categorizer::ProjectOrganizerOutput> {
+            Ok(anvil_categorizer::ProjectOrganizerOutput {
+                summary: "ok".into(),
+                model: None,
+                input_tokens: 0,
+                output_tokens: 0,
+                cached_input_tokens: 0,
+                uncached_input_tokens: 0,
+                tool_calls_executed: 0,
+                mutated_stack: false,
+                published_to_outbound: false,
+                accepted_receipt_hint: None,
+                context_report_json: None,
+            })
+        }
+        async fn handle_trigger(
+            &self,
+            _trigger: ProjectFloorTrigger,
+            _registry: &ProjectRegistry,
+            _events: &broadcast::Sender<anvil_categorizer::CategorizerEvent>,
+        ) -> anvil_categorizer::Result<Option<anvil_categorizer::ProjectOrganizerOutput>> {
+            Ok(None)
+        }
+        async fn wake_shared_agent(
+            &self,
+            req: anvil_categorizer::AgentWakeRequest,
+            registry: &ProjectRegistry,
+            events: &broadcast::Sender<anvil_categorizer::CategorizerEvent>,
+        ) -> anvil_categorizer::Result<Option<ProjectSignalPacket>> {
+            self.wake_shared_agent_outcome(req, registry, events)
+                .await
+                .map(anvil_categorizer::WakeOutcome::into_packet)
+        }
+        async fn wake_shared_agent_outcome(
+            &self,
+            req: anvil_categorizer::AgentWakeRequest,
+            _registry: &ProjectRegistry,
+            _events: &broadcast::Sender<anvil_categorizer::CategorizerEvent>,
+        ) -> anvil_categorizer::Result<anvil_categorizer::WakeOutcome> {
+            if self
+                .force_skip_profile
+                .lock()
+                .unwrap()
+                .as_deref()
+                == Some(req.profile_id.as_str())
+            {
+                return Ok(anvil_categorizer::WakeOutcome::Skipped(format!(
+                    "forced skip for `{}`",
+                    req.profile_id
+                )));
+            }
+            self.ran_wakes
+                .lock()
+                .unwrap()
+                .push(format!("{}:{}:{}", req.project_id, req.profile_id, req.trigger_reason));
+            Ok(anvil_categorizer::WakeOutcome::QuietNoop)
+        }
+    }
+
+    let dir = temp_dir("wi102-full-phase2");
+    let ran_wakes = Arc::new(Mutex::new(Vec::new()));
+    let force_skip_profile = Arc::new(Mutex::new(None));
+    let rt = AnvilRuntime::start_with_overrides(
+        test_config(Some(dir.clone()), "node-wi102"),
+        anvil_runtime::AnvilRuntimeOverrides {
+            organizer: Some(Arc::new(Wi102TestOrganizer {
+                ran_wakes: Arc::clone(&ran_wakes),
+                force_skip_profile: Arc::clone(&force_skip_profile),
+            })),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("start wi102 runtime");
+    let mut ev_rx = rt.subscribe();
+
+    let proj_a = ProjectId::new("proj-a");
+    let proj_b = ProjectId::new("proj-b");
+    rt.registry()
+        .register_project(Project::new(proj_a.clone(), "Proj A"))
+        .await
+        .unwrap();
+    rt.registry()
+        .register_project(Project::new(proj_b.clone(), "Proj B"))
+        .await
+        .unwrap();
+    rt.registry().ensure_builtin_agent_profiles().await.unwrap();
+
+    // --- H-4: Project-scoped DeleteAgentProfile guards ---
+    let op_bound_a = AgentProfile::new_global("op-bound-a", "Op A", "Desc", "Instr")
+        .with_origin(AgentOrigin::Operator, None)
+        .with_bound_projects(["proj-a"]);
+    rt.registry().upsert_agent_profile(op_bound_a).await.unwrap();
+
+    let pm_fleet = AgentProfile::new_global("pm-fleet", "PM Fleet", "Desc", "Instr")
+        .with_origin(AgentOrigin::ProjectManager, None);
+    rt.registry().upsert_agent_profile(pm_fleet).await.unwrap();
+
+    let pm_other = AgentProfile::new_global("pm-only-b", "PM B", "Desc", "Instr")
+        .with_origin(AgentOrigin::ProjectManager, Some("proj-b".into()))
+        .with_bound_projects(["proj-b"]);
+    rt.registry().upsert_agent_profile(pm_other).await.unwrap();
+
+    let pm_multi = AgentProfile::new_global("pm-multi", "PM Multi", "Desc", "Instr")
+        .with_origin(AgentOrigin::ProjectManager, Some("proj-a".into()))
+        .with_bound_projects(["proj-a", "proj-b"]);
+    rt.registry().upsert_agent_profile(pm_multi).await.unwrap();
+
+    let pm_solo_a = AgentProfile::new_global("pm-solo-a", "PM Solo A", "Desc", "Instr")
+        .with_origin(AgentOrigin::ProjectManager, Some("proj-a".into()))
+        .with_bound_projects(["proj-a"]);
+    rt.registry().upsert_agent_profile(pm_solo_a).await.unwrap();
+
+    let exec = |req: ClientRequest| {
+        let rt = rt.clone();
+        async move {
+            rt.execute_request(
+                ClientRequestFrame {
+                    request_id: Uuid::new_v4().to_string(),
+                    idempotency_key: None,
+                    request: req,
+                },
+                true,
+            )
+            .await
+        }
+    };
+
+    // 1. Project-scoped delete rejects `[BUILTIN]` (even via sanitization variant), `[OPERATOR]`,
+    //    fleet-wide PM, and other-project PM with `Conflict`.
+    for (pid_str, prof_str) in [
+        ("proj-a", "human-trier"),
+        ("proj-a", "Human Trier"),
+        ("*", "human-trier"),
+        ("proj-a", "op-bound-a"),
+        ("proj-a", "pm-fleet"),
+        ("proj-a", "pm-only-b"),
+    ] {
+        let resp = exec(ClientRequest::DeleteAgentProfile {
+            project_id: pid_str.into(),
+            profile_id: prof_str.into(),
+        })
+        .await;
+        match resp {
+            DaemonWireFrame::Response {
+                ok: false,
+                error: Some(err),
+                ..
+            } => assert_eq!(
+                err.code,
+                WireErrorCode::Conflict,
+                "H-4 expected Conflict deleting ({pid_str}, {prof_str}), got {err:?}"
+            ),
+            other => panic!("H-4 expected error deleting ({pid_str}, {prof_str}), got {other:?}"),
+        }
+    }
+    assert!(rt.registry().get_global_agent_profile_raw("human-trier").await.unwrap().is_some());
+    assert!(rt.registry().get_global_agent_profile_raw("op-bound-a").await.unwrap().is_some());
+    assert!(rt.registry().get_global_agent_profile_raw("pm-fleet").await.unwrap().is_some());
+    assert!(rt.registry().get_global_agent_profile_raw("pm-only-b").await.unwrap().is_some());
+
+    // 2. Multi-project PM profile: deleting from `proj-a` unbinds `proj-a` and preserves `proj-b`!
+    let multi_del = exec(ClientRequest::DeleteAgentProfile {
+        project_id: "proj-a".into(),
+        profile_id: "pm-multi".into(),
+    })
+    .await;
+    match multi_del {
+        DaemonWireFrame::Response {
+            ok: true,
+            payload: Some(ClientResponsePayload::Json(val)),
+            ..
+        } => {
+            assert_eq!(val["deleted"], true);
+            assert_eq!(val["unbound"], true);
+        }
+        other => panic!("expected unbind response, got {other:?}"),
+    }
+    let multi_after = rt
+        .registry()
+        .get_global_agent_profile_raw("pm-multi")
+        .await
+        .unwrap()
+        .expect("multi-project global profile must NOT be deleted cluster-wide");
+    assert_eq!(multi_after.bound_projects, vec!["proj-b".to_string()]);
+
+    // 3. Exclusively bound single-project PM profile deletes cleanly from `"*"`.
+    let solo_del = exec(ClientRequest::DeleteAgentProfile {
+        project_id: "proj-a".into(),
+        profile_id: "pm-solo-a".into(),
+    })
+    .await;
+    assert!(matches!(solo_del, DaemonWireFrame::Response { ok: true, .. }));
+    assert!(rt.registry().get_global_agent_profile_raw("pm-solo-a").await.unwrap().is_none());
+
+    // 4. Operator global delete (`project_id == "*"`) deletes `[OPERATOR]` profile cleanly.
+    let op_global_del = exec(ClientRequest::DeleteAgentProfile {
+        project_id: "*".into(),
+        profile_id: "op-bound-a".into(),
+    })
+    .await;
+    assert!(matches!(op_global_del, DaemonWireFrame::Response { ok: true, .. }));
+    assert!(rt.registry().get_global_agent_profile_raw("op-bound-a").await.unwrap().is_none());
+
+    // --- H-5 & L-1: UpsertAgentProfile, InvokeAgentProfile, FireProjectSignal, UpsertScheduledTask ---
+    for bad_id in ["", "!!!"] {
+        let mut p = AgentProfile::new_global("placeholder", "Bad", "Desc", "Instr");
+        p.id = bad_id.into();
+        let resp = exec(ClientRequest::UpsertAgentProfile {
+            profile: serde_json::to_value(&p).unwrap(),
+        })
+        .await;
+        assert!(
+            matches!(
+                resp,
+                DaemonWireFrame::Response {
+                    ok: false,
+                    error: Some(ref e),
+                    ..
+                } if e.code == WireErrorCode::InvalidRequest
+            ),
+            "H-5: UpsertAgentProfile with id `{bad_id}` must return InvalidRequest, got {resp:?}"
+        );
+    }
+    assert!(rt.registry().get_global_agent_profile_raw("agent").await.unwrap().is_none());
+
+    let bad_tools = AgentProfile::new_global("bad-tools-rpc", "Bad Tools", "Desc", "Instr")
+        .with_allowed_tools(["shell_exec"]);
+    let bad_tools_resp = exec(ClientRequest::UpsertAgentProfile {
+        profile: serde_json::to_value(&bad_tools).unwrap(),
+    })
+    .await;
+    assert!(matches!(
+        bad_tools_resp,
+        DaemonWireFrame::Response {
+            ok: false,
+            error: Some(ref e),
+            ..
+        } if e.code == WireErrorCode::InvalidRequest
+    ));
+
+    // L-1 ordering: even while globally paused, empty project_id/profile_id & bogus harness_override
+    // return `InvalidRequest` (400) rather than `Conflict` (409) from `admit_agent_hall()`.
+    rt.pause_all(Some("test pause".into()), Some("test".into()), false)
+        .await
+        .unwrap();
+    let empty_id_paused = exec(ClientRequest::InvokeAgentProfile {
+        project_id: "".into(),
+        profile_id: "".into(),
+        directive: None,
+        harness_override: None,
+        model_override: None,
+        target_url: None,
+        launch_hint: None,
+        target_node: None,
+    })
+    .await;
+    assert!(
+        matches!(
+            empty_id_paused,
+            DaemonWireFrame::Response {
+                ok: false,
+                error: Some(ref e),
+                ..
+            } if e.code == WireErrorCode::InvalidRequest
+        ),
+        "L-1: empty IDs must return InvalidRequest BEFORE admit_agent_hall() pause check, got {empty_id_paused:?}"
+    );
+    let bogus_harness_paused = exec(ClientRequest::InvokeAgentProfile {
+        project_id: "proj-a".into(),
+        profile_id: "pm-fleet".into(),
+        directive: None,
+        harness_override: Some("bogus-cli".into()),
+        model_override: None,
+        target_url: None,
+        launch_hint: None,
+        target_node: None,
+    })
+    .await;
+    assert!(matches!(
+        bogus_harness_paused,
+        DaemonWireFrame::Response {
+            ok: false,
+            error: Some(ref e),
+            ..
+        } if e.code == WireErrorCode::InvalidRequest
+    ));
+    let ext_prod_resp = exec(ClientRequest::InvokeAgentProfile {
+        project_id: "proj-a".into(),
+        profile_id: "videographer".into(),
+        directive: None,
+        harness_override: Some("codex".into()),
+        model_override: None,
+        target_url: None,
+        launch_hint: None,
+        target_node: None,
+    })
+    .await;
+    assert!(
+        matches!(
+            ext_prod_resp,
+            DaemonWireFrame::Response {
+                ok: false,
+                error: Some(ref e),
+                ..
+            } if e.code == WireErrorCode::InvalidRequest
+                && e.message.contains("only supports native")
+        ),
+        "H-5: external harness on ArtifactProducer must return InvalidRequest, got {ext_prod_resp:?}"
+    );
+
+    rt.resume_all().await.unwrap();
+
+    // H-2: Manual `InvokeAgentProfile` for Specialist executes on `builder_paused == true` project!
+    rt.registry().set_builder_paused(&proj_a, true).await.unwrap();
+    let paused_manual_resp = exec(ClientRequest::InvokeAgentProfile {
+        project_id: "proj-a".into(),
+        profile_id: "pm-fleet".into(),
+        directive: Some("Run while paused".into()),
+        harness_override: None,
+        model_override: None,
+        target_url: None,
+        launch_hint: None,
+        target_node: None,
+    })
+    .await;
+    assert!(matches!(paused_manual_resp, DaemonWireFrame::Response { ok: true, .. }));
+    let mut saw_manual_wake = false;
+    for _ in 0..40 {
+        if ran_wakes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s == "proj-a:pm-fleet:operator_manual_run")
+        {
+            saw_manual_wake = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        saw_manual_wake,
+        "H-2: manual InvokeAgentProfile specialist must run on builder_paused project"
+    );
+    rt.registry().set_builder_paused(&proj_a, false).await.unwrap();
+
+    // H-5: FireProjectSignal validation
+    assert!(matches!(
+        exec(ClientRequest::FireProjectSignal {
+            project_id: "ghost-proj".into(),
+            source_kind: "listener".into(),
+            source_id: "s1".into(),
+            summary: None,
+            profile_id: None,
+        })
+        .await,
+        DaemonWireFrame::Response {
+            ok: false,
+            error: Some(ref e),
+            ..
+        } if e.code == WireErrorCode::NotFound
+    ));
+    assert!(matches!(
+        exec(ClientRequest::FireProjectSignal {
+            project_id: "proj-a".into(),
+            source_kind: "listener".into(),
+            source_id: "   ".into(),
+            summary: None,
+            profile_id: None,
+        })
+        .await,
+        DaemonWireFrame::Response {
+            ok: false,
+            error: Some(ref e),
+            ..
+        } if e.code == WireErrorCode::InvalidRequest
+    ));
+    assert!(matches!(
+        exec(ClientRequest::FireProjectSignal {
+            project_id: "proj-a".into(),
+            source_kind: "bogus_kind".into(),
+            source_id: "s1".into(),
+            summary: None,
+            profile_id: None,
+        })
+        .await,
+        DaemonWireFrame::Response {
+            ok: false,
+            error: Some(ref e),
+            ..
+        } if e.code == WireErrorCode::InvalidRequest
+    ));
+    assert!(matches!(
+        exec(ClientRequest::FireProjectSignal {
+            project_id: "proj-a".into(),
+            source_kind: "agent".into(),
+            source_id: "s1".into(),
+            summary: None,
+            profile_id: Some("missing-profile".into()),
+        })
+        .await,
+        DaemonWireFrame::Response {
+            ok: false,
+            error: Some(ref e),
+            ..
+        } if e.code == WireErrorCode::NotFound
+    ));
+
+    // H-5: UpsertScheduledTask validates unknown project, unknown RunAgent profile, invalid harness.
+    let bad_proj_sched = ScheduledTask::new_one_shot(
+        "ghost-proj",
+        "Bad Proj",
+        "Ping",
+        60,
+        ScheduleTarget::PingProject,
+    );
+    assert!(matches!(
+        exec(ClientRequest::UpsertScheduledTask {
+            task: serde_json::to_value(&bad_proj_sched).unwrap(),
+        })
+        .await,
+        DaemonWireFrame::Response {
+            ok: false,
+            error: Some(ref e),
+            ..
+        } if e.code == WireErrorCode::NotFound
+    ));
+    let bad_prof_sched = ScheduledTask::new_one_shot(
+        "proj-a",
+        "Bad Prof",
+        "Run",
+        60,
+        ScheduleTarget::RunAgent {
+            profile_id: "nonexistent-prof".into(),
+            target_url: None,
+            launch_hint: None,
+            target_node: None,
+        },
+    );
+    assert!(matches!(
+        exec(ClientRequest::UpsertScheduledTask {
+            task: serde_json::to_value(&bad_prof_sched).unwrap(),
+        })
+        .await,
+        DaemonWireFrame::Response {
+            ok: false,
+            error: Some(ref e),
+            ..
+        } if e.code == WireErrorCode::NotFound
+    ));
+    let mut bad_h_sched = ScheduledTask::new_one_shot(
+        "proj-a",
+        "Bad H",
+        "Ping",
+        60,
+        ScheduleTarget::PingProject,
+    );
+    bad_h_sched.required_harness = Some("bogus-cli".into());
+    assert!(matches!(
+        exec(ClientRequest::UpsertScheduledTask {
+            task: serde_json::to_value(&bad_h_sched).unwrap(),
+        })
+        .await,
+        DaemonWireFrame::Response {
+            ok: false,
+            error: Some(ref e),
+            ..
+        } if e.code == WireErrorCode::InvalidRequest
+    ));
+
+    // --- H-6: Browser handoff 404/409, FireScheduledTask 404/409, ProjectError 404 ---
+    assert!(matches!(
+        exec(ClientRequest::CaptureBrowserHandoffFrame {
+            session_id: "brw-missing".into(),
+        })
+        .await,
+        DaemonWireFrame::Response {
+            ok: false,
+            error: Some(ref e),
+            ..
+        } if e.code == WireErrorCode::NotFound
+    ));
+    assert!(matches!(
+        exec(ClientRequest::DispatchBrowserHandoffInput {
+            session_id: "brw-missing".into(),
+            input: BrowserHandoffInput::Click { x: 10.0, y: 10.0 },
+        })
+        .await,
+        DaemonWireFrame::Response {
+            ok: false,
+            error: Some(ref e),
+            ..
+        } if e.code == WireErrorCode::NotFound
+    ));
+    // Insert a closed handoff session -> Capture/Dispatch must return Conflict (409), NOT Internal (500)!
+    let closed_session = BrowserHandoffSessionDto {
+        session_id: "brw-closed-1".into(),
+        node_id: rt.identity().node_id.clone(),
+        node_label: rt.identity().label.clone(),
+        project_id: Some("proj-a".into()),
+        backend: BrowserBackendKind::BrowserOsNeo,
+        title: "Closed login".into(),
+        reason: "Already closed".into(),
+        target_url: None,
+        current_url: None,
+        page_title: None,
+        oauth_url: None,
+        callback_port: None,
+        profile: "default".into(),
+        cdp_port: None,
+        interactive_stream: false,
+        status: BrowserHandoffStatus::Closed,
+        completion_note: None,
+        harness: None,
+        auth_provider: None,
+        auth_status: None,
+        device_code: None,
+        auth_error: None,
+        verified_at: None,
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+    };
+    rt.browser().upsert_handoff(closed_session).await;
+    assert!(matches!(
+        exec(ClientRequest::CaptureBrowserHandoffFrame {
+            session_id: "brw-closed-1".into(),
+        })
+        .await,
+        DaemonWireFrame::Response {
+            ok: false,
+            error: Some(ref e),
+            ..
+        } if e.code == WireErrorCode::Conflict
+    ));
+    assert!(matches!(
+        exec(ClientRequest::DispatchBrowserHandoffInput {
+            session_id: "brw-closed-1".into(),
+            input: BrowserHandoffInput::Click { x: 10.0, y: 10.0 },
+        })
+        .await,
+        DaemonWireFrame::Response {
+            ok: false,
+            error: Some(ref e),
+            ..
+        } if e.code == WireErrorCode::Conflict
+    ));
+
+    // FireScheduledTask on missing task -> NotFound; on paused project -> Conflict.
+    assert!(matches!(
+        exec(ClientRequest::FireScheduledTask {
+            task_id: "sched-does-not-exist".into(),
+        })
+        .await,
+        DaemonWireFrame::Response {
+            ok: false,
+            error: Some(ref e),
+            ..
+        } if e.code == WireErrorCode::NotFound
+    ));
+    // ProjectError -> NotFound via project_err_to_wire on CompleteWork & UpdateProjectContextConfig.
+    assert!(matches!(
+        exec(ClientRequest::CompleteWork {
+            project_id: "proj-a".into(),
+            work_item_id: Some("wi-999".into()),
+            summary: "Done".into(),
+        })
+        .await,
+        DaemonWireFrame::Response {
+            ok: false,
+            error: Some(ref e),
+            ..
+        } if e.code == WireErrorCode::NotFound
+    ));
+    assert!(matches!(
+        exec(ClientRequest::UpdateProjectContextConfig {
+            project_id: "ghost-proj".into(),
+            default_context_policy: None,
+            attached_contexts: None,
+            disabled_contexts: None,
+            default_skills: None,
+            preview_url: None,
+            launch_hint: None,
+            agent_tunings: None,
+        })
+        .await,
+        DaemonWireFrame::Response {
+            ok: false,
+            error: Some(ref e),
+            ..
+        } if e.code == WireErrorCode::NotFound
+    ));
+
+    // --- M-3: OneShot RunAgent returning WakeOutcome::Skipped MUST NOT mark OneShot executed ---
+    *force_skip_profile.lock().unwrap() = Some("pm-fleet".into());
+    let oneshot_task = ScheduledTask::new_one_shot(
+        "proj-a",
+        "Skipped OneShot",
+        "Run skipped agent",
+        600,
+        ScheduleTarget::RunAgent {
+            profile_id: "pm-fleet".into(),
+            target_url: None,
+            launch_hint: None,
+            target_node: None,
+        },
+    );
+    let saved_oneshot = rt
+        .registry()
+        .upsert_scheduled_task(oneshot_task)
+        .await
+        .unwrap();
+    rt.fire_scheduled_task_now(&saved_oneshot.id, "manual_test")
+        .await
+        .expect("fire oneshot task");
+
+    let mut saw_skip_event = false;
+    for _ in 0..40 {
+        while let Ok(env) = ev_rx.try_recv() {
+            if let DaemonEvent::SpecialistAgentUpdated {
+                profile_id,
+                status,
+                summary,
+                ..
+            } = env.event
+                && profile_id == "pm-fleet"
+                && status == "skipped"
+                && summary.contains("forced skip")
+            {
+                saw_skip_event = true;
+            }
+        }
+        if saw_skip_event {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        saw_skip_event,
+        "M-3: WakeOutcome::Skipped must emit SpecialistAgentUpdated with status='skipped'"
+    );
+    // Allow any asynchronous `Drop` completion task a moment to settle if it were erroneously spawned.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let oneshot_after = rt
+        .registry()
+        .get_scheduled_task(&saved_oneshot.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        oneshot_after.in_flight_since.is_some(),
+        "M-3: OneShot RunAgent returning WakeOutcome::Skipped must preserve in_flight_since instead of falsely marking executed"
+    );
+
+    // Silence unused imports if any variant check changes.
+    let _ = (AgentKind::Specialist, AgentTrigger::Manual, ProjectAgentTuning::default());
+
+    rt.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

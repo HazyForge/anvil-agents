@@ -11794,3 +11794,127 @@ async fn wi101_l1_trier_skip_does_not_burn_dispatch_budget_and_native_override_c
         }
     }
 }
+
+#[tokio::test]
+async fn wi102_h2_operator_manual_run_exempt_from_builder_paused_but_respects_agent_disable() {
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(LocalGitLogReader::new()),
+    );
+    let pid = ProjectId::new("paused-proj");
+    registry
+        .register_project(Project::new(pid.clone(), "Paused Project"))
+        .await
+        .unwrap();
+    registry.set_builder_paused(&pid, true).await.unwrap();
+
+    let mut spec = AgentProfile::new_global("paused-spec", "Paused Spec", "Audit", "Audit code.");
+    registry.upsert_agent_profile(spec.clone()).await.unwrap();
+
+    let org = HarnessProjectOrganizer::new(MockModel::new().with_text("Specialist ran."));
+    let (ev_tx, _) = broadcast::channel(32);
+
+    // 1. Automated scheduler wake on a `builder_paused` project is skipped.
+    let sched_out = org
+        .wake_shared_agent_outcome(
+            anvil_categorizer::AgentWakeRequest {
+                wake_id: "w-sched-paused".into(),
+                source_kind: "scheduler".into(),
+                source_id: "sched-1".into(),
+                source_label: "Sched".into(),
+                project_id: pid.clone(),
+                profile_id: "paused-spec".into(),
+                trigger_reason: "scheduled_interval".into(),
+                context_prompt: "Check".into(),
+                completed_work_ids: vec![],
+                required_harness: None,
+                required_model: None,
+                skills: vec![],
+                target_url: None,
+                launch_hint: None,
+                target_node: None,
+            },
+            &registry,
+            &ev_tx,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(sched_out, anvil_categorizer::WakeOutcome::Skipped(ref r) if r.contains("paused")),
+        "expected Skipped for automated wake on paused project, got {sched_out:?}"
+    );
+
+    // 2. Explicit manual `operator_manual_run` wake executes even when `builder_paused == true`.
+    let manual_req = || anvil_categorizer::AgentWakeRequest {
+        wake_id: "w-manual-paused".into(),
+        source_kind: "agent".into(),
+        source_id: "paused-spec".into(),
+        source_label: "Paused Spec".into(),
+        project_id: pid.clone(),
+        profile_id: "paused-spec".into(),
+        trigger_reason: "operator_manual_run".into(),
+        context_prompt: "Run manually while paused".into(),
+        completed_work_ids: vec![],
+        required_harness: None,
+        required_model: None,
+        skills: vec![],
+        target_url: None,
+        launch_hint: None,
+        target_node: None,
+    };
+    let manual_out = org
+        .wake_shared_agent_outcome(manual_req(), &registry, &ev_tx)
+        .await
+        .unwrap();
+    assert!(
+        matches!(manual_out, anvil_categorizer::WakeOutcome::Packet(_)),
+        "H-2: explicit operator_manual_run must execute on builder_paused project, got {manual_out:?}"
+    );
+
+    // 3. Per-project disabled tuning STILL skips manual runs.
+    let mut tunings = std::collections::BTreeMap::new();
+    tunings.insert(
+        "paused-spec".to_string(),
+        anvil_projects::ProjectAgentTuning {
+            disabled: true,
+            ..Default::default()
+        },
+    );
+    registry
+        .update_project_context_config(&pid, None, None, None, None, None, None, Some(tunings))
+        .await
+        .unwrap();
+    let disabled_tuning_out = org
+        .wake_shared_agent_outcome(manual_req(), &registry, &ev_tx)
+        .await
+        .unwrap();
+    assert!(
+        matches!(disabled_tuning_out, anvil_categorizer::WakeOutcome::Skipped(ref r) if r.contains("disabled")),
+        "per-project disabled tuning must still skip manual run, got {disabled_tuning_out:?}"
+    );
+
+    // Re-enable tuning, then disable profile globally -> STILL skips manual runs.
+    let mut tunings_on = std::collections::BTreeMap::new();
+    tunings_on.insert(
+        "paused-spec".to_string(),
+        anvil_projects::ProjectAgentTuning {
+            disabled: false,
+            ..Default::default()
+        },
+    );
+    registry
+        .update_project_context_config(&pid, None, None, None, None, None, None, Some(tunings_on))
+        .await
+        .unwrap();
+    spec.enabled = false;
+    registry.upsert_agent_profile(spec).await.unwrap();
+    let disabled_prof_out = org
+        .wake_shared_agent_outcome(manual_req(), &registry, &ev_tx)
+        .await
+        .unwrap();
+    assert!(
+        matches!(disabled_prof_out, anvil_categorizer::WakeOutcome::Skipped(ref r) if r.contains("disabled")),
+        "globally disabled profile must still skip manual run, got {disabled_prof_out:?}"
+    );
+}

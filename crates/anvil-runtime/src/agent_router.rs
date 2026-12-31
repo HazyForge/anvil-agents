@@ -2632,6 +2632,21 @@ mod tests {
 
         // With an active project organizer listening on `agent_wake_rx`, delivery to a registered
         // project + enabled profile succeeds with `"delivered"`.
+        #[derive(Clone)]
+        struct OkStubModel;
+        #[async_trait::async_trait]
+        impl harness::Model for OkStubModel {
+            fn name(&self) -> &str {
+                "ok-stub"
+            }
+            async fn complete(
+                &self,
+                _req: harness::types::ModelRequest,
+                _ctx: &harness::RunContext,
+            ) -> harness::Result<harness::types::ModelResponse> {
+                Ok(harness::types::ModelResponse::text("ok"))
+            }
+        }
         let live_rt = AnvilRuntime::start_with_overrides(
             AnvilRuntimeConfig {
                 enable_live_llm: false,
@@ -2639,9 +2654,7 @@ mod tests {
             },
             AnvilRuntimeOverrides {
                 organizer: Some(Arc::new(
-                    anvil_project_manager::HarnessProjectOrganizer::new(
-                        harness::adapters::MockModel::new().with_text("ok"),
-                    ),
+                    anvil_project_manager::HarnessProjectOrganizer::new(OkStubModel),
                 )),
                 ..AnvilRuntimeOverrides::default()
             },

@@ -32,7 +32,7 @@ use anvil_projects::{
     HarnessKind, InMemoryKnowledgeBase, InMemoryProjectStore, KnowledgeBase, LeaseState,
     LocalGitLogReader, MarkdownKb, NewHarnessEvent, NewWorkItem, Project, ProjectEvent, ProjectId,
     ProjectProperties, ProjectRegistry, ProjectStore, SqliteProjectStore, StackLease, ThreadStatus,
-    TrackedThread, WorkItemId, WorkerId, WorkspaceBinding, sanitize_profile_id,
+    TrackedThread, WorkItemId, WorkerId, WorkspaceBinding, validate_and_sanitize_profile_id,
 };
 use anvil_workers::{
     AvailableSkillInfo, CanonicalThreadEvent, HarnessCapabilities, ThreadSnapshot, WorkerRegistry,
@@ -768,7 +768,7 @@ fn parse_daemon_response_json(
             ok: false,
             error: Some(err),
             ..
-        } => Err(err.message),
+        } => Err(anvil_agentd::client::format_wire_error(&err)),
         anvil_protocol::DaemonWireFrame::Response {
             ok: false,
             error: None,
@@ -6496,7 +6496,7 @@ impl LiveBridge {
                 ok: false,
                 error: Some(err),
                 ..
-            } => Err(err.message),
+            } => Err(anvil_agentd::client::format_wire_error(&err)),
             other => Err(format!("unexpected connect_peer response: {other:?}")),
         }
     }
@@ -7108,7 +7108,7 @@ impl LiveBridge {
                 ..
             } = resp
             {
-                return Err(err.message);
+                return Err(anvil_agentd::client::format_wire_error(&err));
             }
             return Ok(());
         }
@@ -7149,7 +7149,7 @@ impl LiveBridge {
                 ..
             } = resp
             {
-                return Err(err.message);
+                return Err(anvil_agentd::client::format_wire_error(&err));
             }
             if let Ok(Some(proj)) = self.get_project_live(&ProjectId::new(&project_id)).await
                 && let Some(b) = proj.properties.git_repo.as_acquired()
@@ -7251,7 +7251,7 @@ impl LiveBridge {
                 ..
             } = resp
             {
-                return Err(err.message);
+                return Err(anvil_agentd::client::format_wire_error(&err));
             }
             if let Ok(Some(proj)) = self.get_project_live(&ProjectId::new(&project_id)).await
                 && let Some(b) = proj.properties.git_repo.as_acquired()
@@ -7614,7 +7614,7 @@ impl LiveBridge {
                 ..
             } = resp
             {
-                return Err(err.message);
+                return Err(anvil_agentd::client::format_wire_error(&err));
             }
             return Ok(());
         }
@@ -7669,7 +7669,7 @@ impl LiveBridge {
                 ..
             } = resp
             {
-                return Err(err.message);
+                return Err(anvil_agentd::client::format_wire_error(&err));
             }
             return Ok(());
         }
@@ -7750,7 +7750,7 @@ impl LiveBridge {
                     ok: false,
                     error: Some(err),
                     ..
-                } => return Err(err.message),
+                } => return Err(anvil_agentd::client::format_wire_error(&err)),
                 _ => {}
             }
             return Ok(self.list_harnesses().await);
@@ -8184,7 +8184,7 @@ impl LiveBridge {
                 anvil_protocol::DaemonWireFrame::Response {
                     error: Some(err), ..
                 } => {
-                    return Err(err.message);
+                    return Err(anvil_agentd::client::format_wire_error(&err));
                 }
                 _ => {
                     return Err("unexpected response payload from UpsertAgentProfile".into());
@@ -8192,14 +8192,21 @@ impl LiveBridge {
             }
         }
         let mut parsed: AgentProfile = serde_json::from_value(profile_json)
-            .map_err(|e| format!("invalid agent profile JSON: {e}"))?;
-        parsed.id = sanitize_profile_id(&parsed.id);
+            .map_err(|e| format!("InvalidRequest: invalid agent profile JSON: {e}"))?;
+        parsed.id = validate_and_sanitize_profile_id(&parsed.id)
+            .map_err(|e| format!("InvalidRequest: {e}"))?;
         parsed.name = parsed.name.trim().to_string();
         parsed.description = parsed.description.trim().to_string();
         parsed.job_instructions = parsed.job_instructions.trim().to_string();
         if parsed.name.is_empty() || parsed.job_instructions.is_empty() {
-            return Err("agent profile requires non-empty `name` and `job_instructions`".into());
+            return Err(
+                "InvalidRequest: agent profile requires non-empty `name` and `job_instructions`"
+                    .into(),
+            );
         }
+        parsed
+            .validate()
+            .map_err(|e| format!("InvalidRequest: {e}"))?;
         let reg = self.registry().await;
         reg.upsert_agent_profile(parsed)
             .await
@@ -8586,7 +8593,7 @@ impl LiveBridge {
                 }
                 anvil_protocol::DaemonWireFrame::Response {
                     error: Some(err), ..
-                } => return Err(err.message),
+                } => return Err(anvil_agentd::client::format_wire_error(&err)),
                 _ => return Err("unexpected response from UpsertComposableContext".into()),
             }
         }
@@ -8827,7 +8834,7 @@ impl LiveBridge {
                 }
                 anvil_protocol::DaemonWireFrame::Response {
                     error: Some(err), ..
-                } => return Err(err.message),
+                } => return Err(anvil_agentd::client::format_wire_error(&err)),
                 _ => return Err("unexpected response from UpdateProjectContextConfig".into()),
             }
         }
@@ -8923,16 +8930,25 @@ impl LiveBridge {
                 .await?;
             return parse_daemon_response_json(frame, "FireProjectSignal");
         }
-        let pid = ProjectId::new(&project_id);
+        let raw_pid = project_id.trim();
+        if raw_pid.is_empty() {
+            return Err("InvalidRequest: FireProjectSignal requires non-empty `project_id`".into());
+        }
+        let clean_source_id = source_id.trim().to_string();
+        if clean_source_id.is_empty() {
+            return Err("InvalidRequest: FireProjectSignal requires non-empty `source_id`".into());
+        }
+        let pid = ProjectId::new(raw_pid);
         let reg = self.registry().await;
-        let completed_ids: Vec<String> = reg
-            .completed_work_history(&pid, 10)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|w| w.id.to_string())
-            .collect();
+        match reg.get_project(&pid).await {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return Err(format!("NotFound: project `{pid}` is not registered in Anvil"));
+            }
+            Err(err) => return Err(format!("Internal: {err}")),
+        }
         let kind = match source_kind.trim().to_ascii_lowercase().as_str() {
+            "listener" => anvil_projects::ProjectSignalSourceKind::Listener,
             "timer" => anvil_projects::ProjectSignalSourceKind::Timer,
             "scheduler" => anvil_projects::ProjectSignalSourceKind::Scheduler,
             "agent" => anvil_projects::ProjectSignalSourceKind::Agent,
@@ -8941,18 +8957,45 @@ impl LiveBridge {
             "quota_strategist" => anvil_projects::ProjectSignalSourceKind::QuotaStrategist,
             "human_trier" => anvil_projects::ProjectSignalSourceKind::HumanTrier,
             "artifact_producer" => anvil_projects::ProjectSignalSourceKind::ArtifactProducer,
-            _ => anvil_projects::ProjectSignalSourceKind::Listener,
+            other => {
+                return Err(format!(
+                    "InvalidRequest: unsupported FireProjectSignal source_kind `{other}`"
+                ));
+            }
         };
-        let resolved_profile = profile_id
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| Some(source_id.clone()));
+        let (resolved_profile, profile_label) = if let Some(explicit_prof) =
+            profile_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
+            match reg.get_agent_profile(&pid, explicit_prof).await {
+                Ok(Some(p)) => (Some(p.id), p.name),
+                Ok(None) => {
+                    return Err(format!(
+                        "NotFound: agent profile `{explicit_prof}` not found on project `{pid}`"
+                    ));
+                }
+                Err(err) => return Err(format!("Internal: {err}")),
+            }
+        } else {
+            match reg.get_agent_profile(&pid, &clean_source_id).await {
+                Ok(Some(p)) => (Some(p.id), p.name),
+                Ok(None) => (None, clean_source_id.clone()),
+                Err(err) => return Err(format!("Internal: {err}")),
+            }
+        };
+        let completed_ids: Vec<String> = reg
+            .completed_work_history(&pid, 10)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|w| w.id.to_string())
+            .collect();
         let signal_id = format!("sig-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
         let mut packet = anvil_projects::ProjectSignalPacket::new(
             signal_id.clone(),
             pid.clone(),
             kind,
-            source_id.clone(),
-            source_id.clone(),
+            clean_source_id.clone(),
+            profile_label,
             if kind == anvil_projects::ProjectSignalSourceKind::Timer {
                 "timer_manual_fire"
             } else {
@@ -8969,9 +9012,9 @@ impl LiveBridge {
         });
         Ok(serde_json::json!({
             "signal_id": signal_id,
-            "project_id": project_id,
+            "project_id": raw_pid,
             "source_kind": kind.as_str(),
-            "source_id": source_id,
+            "source_id": clean_source_id,
         }))
     }
 
@@ -8987,16 +9030,10 @@ impl LiveBridge {
                     None,
                 )
                 .await?;
-            if let anvil_protocol::DaemonWireFrame::Response {
-                payload: Some(anvil_protocol::ClientResponsePayload::Json(val)),
-                ..
-            } = frame
-            {
-                let tasks: Vec<anvil_projects::ScheduledTask> =
-                    serde_json::from_value(val["tasks"].clone()).unwrap_or_default();
-                return Ok(tasks);
-            }
-            return Ok(Vec::new());
+            let val = parse_daemon_response_json(frame, "ListScheduledTasks")?;
+            let tasks: Vec<anvil_projects::ScheduledTask> =
+                serde_json::from_value(val["tasks"].clone()).unwrap_or_default();
+            return Ok(tasks);
         }
         let pid = project_id.map(ProjectId::new);
         self.registry()
@@ -13035,15 +13072,15 @@ mod tests {
 
         // Case 2: scheduled_tick stopped IN BETWEEN (marked wi-1 completed, lease still active)
         // -> STILL NOT reconciled (agent_settled MUST run to settle the lease!).
-        registry
-            .sync_work_status(
-                &pid,
-                &wi1.id,
-                anvil_projects::WorkItemStatus::Completed,
-                Some("Scaffold passed tests".into()),
-            )
+        // Seed the partial-crash state directly in the store (bypassing `sync_work_status`'s
+        // `wi-89` active-lease transition guard, which rejects live un-settled mutations).
+        let mut wi1_done = registry
+            .get_work_item(&pid, &wi1.id)
             .await
+            .unwrap()
             .unwrap();
+        wi1_done.status = anvil_projects::WorkItemStatus::Completed;
+        registry.store().upsert_work_item(&wi1_done).await.unwrap();
         assert!(
             !is_settled_checkpoint_already_reconciled(&registry, &workers, &pid).await,
             "unsettled lease after partial scheduled_tick must NOT be skipped"
@@ -13530,5 +13567,25 @@ mod tests {
             extract_claimed_work_id(&serde_json::json!({ "claimed_work_id": "   " })),
             None
         );
+    }
+
+    #[test]
+    fn wi102_h6_parse_daemon_response_json_preserves_wire_error_code() {
+        use anvil_protocol::{DaemonWireFrame, WireError, WireErrorCode};
+
+        for (code, expected_prefix) in [
+            (WireErrorCode::NotFound, "NotFound: "),
+            (WireErrorCode::Conflict, "Conflict: "),
+            (WireErrorCode::InvalidRequest, "InvalidRequest: "),
+            (WireErrorCode::NotLeader, "NotLeader: "),
+            (WireErrorCode::Internal, "Internal: "),
+        ] {
+            let frame = DaemonWireFrame::err("req-1", WireError::new(code, "boom"));
+            let err = parse_daemon_response_json(frame, "TestOp").unwrap_err();
+            assert_eq!(err, format!("{expected_prefix}boom"));
+            let (parsed_code, clean) = anvil_agentd::client::parse_wire_error(&err);
+            assert_eq!(parsed_code, Some(code));
+            assert_eq!(clean, "boom");
+        }
     }
 }

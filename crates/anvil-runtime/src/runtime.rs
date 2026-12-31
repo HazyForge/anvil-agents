@@ -46,17 +46,17 @@ use anvil_project_manager::{
     sync_all_projects_stack_contracts,
 };
 use anvil_projects::{
-    AgentProfile, AgentTrigger, ArtifactPurgeSummary, ArtifactRetentionPolicy, ArtifactSourceKind,
-    BUILTIN_HUMAN_TRIER_PROFILE_ID, BUILTIN_MASTER_PAIR_PRESETS, ClusterNodeSummary,
-    ComposableContext, ContextPolicy,
-    GLOBAL_AGENT_SCOPE, HarnessEventRecord, HarnessKind, InMemoryKnowledgeBase,
+    AgentOrigin, AgentProfile, AgentTrigger, ArtifactPurgeSummary, ArtifactRetentionPolicy,
+    ArtifactSourceKind, BUILTIN_HUMAN_TRIER_PROFILE_ID, BUILTIN_MASTER_PAIR_PRESETS,
+    ClusterNodeSummary, ComposableContext, ContextPolicy, GLOBAL_AGENT_SCOPE,
+    GLOBAL_SCHEDULE_SCOPE, HarnessEventRecord, HarnessKind, InMemoryKnowledgeBase,
     InMemoryProjectStore, KnowledgeBase, LeaseAccess, LeaseState, LocalGitLogReader, MarkdownKb,
     MasterHarnessSpec, NewHarnessEvent, NewWorkItem, Project, ProjectArtifact, ProjectEvent,
     ProjectId, ProjectRegistry, ProjectSignalPacket, ProjectSignalSourceKind, ProjectStore,
     PostgresProjectStore, ProviderBackoffState, SYSTEM_OPS_SCHEDULE_SCOPE, ScheduleKind,
     ScheduleTarget, ScheduledTask, SqliteProjectStore, StackLease, ThreadStatus, TrackedThread,
     WorkItem, WorkItemId, WorkItemStatus, WorkerId, WorkspaceBinding, WorkspaceReplica,
-    sanitize_profile_id,
+    validate_and_sanitize_profile_id,
 };
 use anvil_protocol::{
     ActiveSessionDto, ArtifactGalleryDto, ArtifactGalleryItemDto, AuthScope, BrowserBackendKind,
@@ -11687,6 +11687,15 @@ impl AnvilRuntime {
         Ok(session)
     }
 
+    fn wire_err_from_runtime(&self, err: RuntimeError) -> WireError {
+        match err {
+            RuntimeError::NotLeader(msg) => {
+                WireError::not_leader(self.leadership.leader_addr(), msg)
+            }
+            other => runtime_err_to_wire(other),
+        }
+    }
+
     pub async fn list_browser_handoffs(&self) -> Vec<BrowserHandoffSessionDto> {
         self.browser.list_handoffs().await
     }
@@ -11694,16 +11703,18 @@ impl AnvilRuntime {
     pub async fn capture_browser_handoff_frame(
         &self,
         session_id: &str,
-    ) -> std::result::Result<BrowserHandoffFrameDto, String> {
+    ) -> crate::Result<BrowserHandoffFrameDto> {
         let session = self
             .browser
             .get_handoff(session_id)
             .await
-            .ok_or_else(|| format!("unknown browser handoff session '{session_id}'"))?;
+            .ok_or_else(|| {
+                RuntimeError::NotFound(format!("unknown browser handoff session '{session_id}'"))
+            })?;
         if session.status == BrowserHandoffStatus::Closed {
-            return Err(format!(
+            return Err(RuntimeError::Conflict(format!(
                 "browser handoff session '{session_id}' is closed and no longer serves frames"
-            ));
+            )));
         }
         let (_, _, resp) = self
             .call_browser_rpc_on_node(
@@ -11713,7 +11724,8 @@ impl AnvilRuntime {
                     session_id: session.session_id.clone(),
                 },
             )
-            .await?;
+            .await
+            .map_err(RuntimeError::Internal)?;
         match resp {
             PeerBrowserRpcResponse::Frame(mut frame) => {
                 frame.current_url = frame.current_url.map(|u| redact_sensitive_url(&u));
@@ -11745,8 +11757,10 @@ impl AnvilRuntime {
                 }
                 Ok(frame)
             }
-            PeerBrowserRpcResponse::Error { message } => Err(message),
-            other => Err(format!("unexpected capture frame response: {other:?}")),
+            PeerBrowserRpcResponse::Error { message } => Err(RuntimeError::Internal(message)),
+            other => Err(RuntimeError::Internal(format!(
+                "unexpected capture frame response: {other:?}"
+            ))),
         }
     }
 
@@ -11754,16 +11768,18 @@ impl AnvilRuntime {
         &self,
         session_id: &str,
         input: BrowserHandoffInput,
-    ) -> std::result::Result<BrowserHandoffFrameDto, String> {
+    ) -> crate::Result<BrowserHandoffFrameDto> {
         let session = self
             .browser
             .get_handoff(session_id)
             .await
-            .ok_or_else(|| format!("unknown browser handoff session '{session_id}'"))?;
+            .ok_or_else(|| {
+                RuntimeError::NotFound(format!("unknown browser handoff session '{session_id}'"))
+            })?;
         if session.status == BrowserHandoffStatus::Closed {
-            return Err(format!(
+            return Err(RuntimeError::Conflict(format!(
                 "browser handoff session '{session_id}' is closed and does not accept input"
-            ));
+            )));
         }
         let (_, _, resp) = self
             .call_browser_rpc_on_node(
@@ -11774,7 +11790,8 @@ impl AnvilRuntime {
                     input,
                 },
             )
-            .await?;
+            .await
+            .map_err(RuntimeError::Internal)?;
         match resp {
             PeerBrowserRpcResponse::Frame(mut frame) => {
                 frame.current_url = frame.current_url.map(|u| redact_sensitive_url(&u));
@@ -11787,8 +11804,10 @@ impl AnvilRuntime {
                 self.browser.upsert_handoff(sanitize_handoff_session(updated)).await;
                 Ok(frame)
             }
-            PeerBrowserRpcResponse::Error { message } => Err(message),
-            other => Err(format!("unexpected dispatch input response: {other:?}")),
+            PeerBrowserRpcResponse::Error { message } => Err(RuntimeError::Internal(message)),
+            other => Err(RuntimeError::Internal(format!(
+                "unexpected dispatch input response: {other:?}"
+            ))),
         }
     }
 
@@ -11796,16 +11815,18 @@ impl AnvilRuntime {
         &self,
         session_id: &str,
         callback_url: &str,
-    ) -> std::result::Result<String, String> {
+    ) -> crate::Result<String> {
         let session = self
             .browser
             .get_handoff(session_id)
             .await
-            .ok_or_else(|| format!("unknown browser handoff session '{session_id}'"))?;
+            .ok_or_else(|| {
+                RuntimeError::NotFound(format!("unknown browser handoff session '{session_id}'"))
+            })?;
         if session.status == BrowserHandoffStatus::Closed {
-            return Err(format!(
+            return Err(RuntimeError::Conflict(format!(
                 "browser handoff session '{session_id}' is closed and cannot relay OAuth callbacks"
-            ));
+            )));
         }
         let raw_trimmed = callback_url.trim();
         let resolved_res = crate::browser::resolve_oauth_callback_input(
@@ -11836,16 +11857,19 @@ impl AnvilRuntime {
                                 text: raw_trimmed.to_string(),
                             },
                         )
-                        .await?;
+                        .await
+                        .map_err(RuntimeError::Internal)?;
                     match resp {
                         PeerBrowserRpcResponse::Ack { .. } => {
                             format!("Delivered pasted authorization code to active login session on '{node_label}'.")
                         }
-                        PeerBrowserRpcResponse::Error { .. } => return Err(relay_err),
-                        _ => return Err(relay_err),
+                        PeerBrowserRpcResponse::Error { .. } => {
+                            return Err(RuntimeError::Internal(relay_err));
+                        }
+                        _ => return Err(RuntimeError::Internal(relay_err)),
                     }
                 }
-                Err(relay_err) => return Err(relay_err),
+                Err(relay_err) => return Err(RuntimeError::Internal(relay_err)),
             },
             Err(parse_err)
                 if session.harness.is_some()
@@ -11862,18 +11886,21 @@ impl AnvilRuntime {
                             text: raw_trimmed.to_string(),
                         },
                     )
-                    .await?;
+                    .await
+                    .map_err(RuntimeError::Internal)?;
                 match resp {
                     PeerBrowserRpcResponse::Ack { .. } => {
                         format!("Delivered pasted authorization code to active login session on '{node_label}'.")
                     }
                     PeerBrowserRpcResponse::Error { message } => {
-                        return Err(redact_auth_secrets(&message));
+                        return Err(RuntimeError::Internal(redact_auth_secrets(&message)));
                     }
-                    _ => return Err(redact_auth_secrets(&parse_err)),
+                    _ => return Err(RuntimeError::InvalidArgument(redact_auth_secrets(&parse_err))),
                 }
             }
-            Err(parse_err) => return Err(redact_auth_secrets(&parse_err)),
+            Err(parse_err) => {
+                return Err(RuntimeError::InvalidArgument(redact_auth_secrets(&parse_err)));
+            }
         };
         if session.harness.is_some() {
             let rt_verify = self.clone();
@@ -11953,12 +11980,14 @@ impl AnvilRuntime {
         &self,
         session_id: &str,
         note: Option<String>,
-    ) -> std::result::Result<BrowserHandoffSessionDto, String> {
+    ) -> crate::Result<BrowserHandoffSessionDto> {
         let mut session = self
             .browser
             .get_handoff(session_id)
             .await
-            .ok_or_else(|| format!("unknown browser handoff session '{session_id}'"))?;
+            .ok_or_else(|| {
+                RuntimeError::NotFound(format!("unknown browser handoff session '{session_id}'"))
+            })?;
         if session.harness.is_some()
             && let Ok(verified) = self.verify_browser_handoff_auth(session_id).await
             && verified.status == BrowserHandoffStatus::Completed
@@ -11982,12 +12011,14 @@ impl AnvilRuntime {
     pub async fn close_browser_handoff(
         &self,
         session_id: &str,
-    ) -> std::result::Result<BrowserHandoffSessionDto, String> {
+    ) -> crate::Result<BrowserHandoffSessionDto> {
         let mut session = self
             .browser
             .get_handoff(session_id)
             .await
-            .ok_or_else(|| format!("unknown browser handoff session '{session_id}'"))?;
+            .ok_or_else(|| {
+                RuntimeError::NotFound(format!("unknown browser handoff session '{session_id}'"))
+            })?;
         if session.harness.is_some() {
             let _ = self
                 .call_browser_rpc_on_node(
@@ -15349,7 +15380,7 @@ impl AnvilRuntime {
         let saved = reg
             .bind_workspace(pid, binding.clone())
             .await
-            .map_err(|err| WireError::new(WireErrorCode::InvalidRequest, err.to_string()))?;
+            .map_err(project_err_to_wire)?;
         let mut props = saved.properties.clone();
         if let Some(rep) = props
             .workspace_replicas
@@ -16156,10 +16187,7 @@ impl AnvilRuntime {
                         req_id,
                         ClientResponsePayload::BrowserHandoffFrame(frame),
                     ),
-                    Err(err) => DaemonWireFrame::err(
-                        req_id,
-                        WireError::new(WireErrorCode::Internal, err),
-                    ),
+                    Err(err) => DaemonWireFrame::err(req_id, self.wire_err_from_runtime(err)),
                 }
             }
             ClientRequest::DispatchBrowserHandoffInput { session_id, input } => {
@@ -16168,10 +16196,7 @@ impl AnvilRuntime {
                         req_id,
                         ClientResponsePayload::BrowserHandoffFrame(frame),
                     ),
-                    Err(err) => DaemonWireFrame::err(
-                        req_id,
-                        WireError::new(WireErrorCode::Internal, err),
-                    ),
+                    Err(err) => DaemonWireFrame::err(req_id, self.wire_err_from_runtime(err)),
                 }
             }
             ClientRequest::RelayBrowserOAuthCallback {
@@ -16182,10 +16207,7 @@ impl AnvilRuntime {
                 .await
             {
                 Ok(message) => DaemonWireFrame::ok(req_id, ClientResponsePayload::Ack { message }),
-                Err(err) => DaemonWireFrame::err(
-                    req_id,
-                    WireError::new(WireErrorCode::InvalidRequest, err),
-                ),
+                Err(err) => DaemonWireFrame::err(req_id, self.wire_err_from_runtime(err)),
             },
             ClientRequest::CompleteBrowserHandoff { session_id, note } => {
                 match self.complete_browser_handoff(&session_id, note).await {
@@ -16193,10 +16215,7 @@ impl AnvilRuntime {
                         req_id,
                         ClientResponsePayload::BrowserHandoff(session),
                     ),
-                    Err(err) => DaemonWireFrame::err(
-                        req_id,
-                        WireError::new(WireErrorCode::NotFound, err),
-                    ),
+                    Err(err) => DaemonWireFrame::err(req_id, self.wire_err_from_runtime(err)),
                 }
             }
             ClientRequest::CloseBrowserHandoff { session_id } => {
@@ -16205,10 +16224,7 @@ impl AnvilRuntime {
                         req_id,
                         ClientResponsePayload::BrowserHandoff(session),
                     ),
-                    Err(err) => DaemonWireFrame::err(
-                        req_id,
-                        WireError::new(WireErrorCode::NotFound, err),
-                    ),
+                    Err(err) => DaemonWireFrame::err(req_id, self.wire_err_from_runtime(err)),
                 }
             }
             ClientRequest::StartHarnessLogin { request } => {
@@ -16967,10 +16983,7 @@ impl AnvilRuntime {
                         let overview = self.project_overview(&saved).await;
                         DaemonWireFrame::ok(req_id, ClientResponsePayload::Project(overview))
                     }
-                    Err(err) => DaemonWireFrame::err(
-                        req_id,
-                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
-                    ),
+                    Err(err) => DaemonWireFrame::err(req_id, project_err_to_wire(err)),
                 }
             }
             ClientRequest::BindWorkspace {
@@ -17041,10 +17054,7 @@ impl AnvilRuntime {
                         let overview = self.project_overview(&saved).await;
                         DaemonWireFrame::ok(req_id, ClientResponsePayload::Project(overview))
                     }
-                    Err(err) => DaemonWireFrame::err(
-                        req_id,
-                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
-                    ),
+                    Err(err) => DaemonWireFrame::err(req_id, project_err_to_wire(err)),
                 }
             }
             ClientRequest::InitScratchWorkspace {
@@ -17465,10 +17475,7 @@ impl AnvilRuntime {
                             ),
                         )
                     }
-                    Err(err) => DaemonWireFrame::err(
-                        req_id,
-                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
-                    ),
+                    Err(err) => DaemonWireFrame::err(req_id, project_err_to_wire(err)),
                 }
             }
             ClientRequest::ClaimNextWork { project_id } => {
@@ -17481,10 +17488,7 @@ impl AnvilRuntime {
                             "work_item": claimed,
                         })),
                     ),
-                    Err(err) => DaemonWireFrame::err(
-                        req_id,
-                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
-                    ),
+                    Err(err) => DaemonWireFrame::err(req_id, project_err_to_wire(err)),
                 }
             }
             ClientRequest::UpdateWorkProgress {
@@ -17519,10 +17523,7 @@ impl AnvilRuntime {
                             serde_json::to_value(wi).unwrap_or_else(|_| json!({})),
                         ),
                     ),
-                    Err(err) => DaemonWireFrame::err(
-                        req_id,
-                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
-                    ),
+                    Err(err) => DaemonWireFrame::err(req_id, project_err_to_wire(err)),
                 }
             }
             ClientRequest::SteerWork {
@@ -17547,10 +17548,7 @@ impl AnvilRuntime {
                             serde_json::to_value(wi).unwrap_or_else(|_| json!({})),
                         ),
                     ),
-                    Err(err) => DaemonWireFrame::err(
-                        req_id,
-                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
-                    ),
+                    Err(err) => DaemonWireFrame::err(req_id, project_err_to_wire(err)),
                 }
             }
             ClientRequest::CompleteWork {
@@ -17627,10 +17625,7 @@ impl AnvilRuntime {
                             serde_json::to_value(wi).unwrap_or_else(|_| json!({})),
                         ),
                     ),
-                    Err(err) => DaemonWireFrame::err(
-                        req_id,
-                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
-                    ),
+                    Err(err) => DaemonWireFrame::err(req_id, project_err_to_wire(err)),
                 }
             }
             ClientRequest::FailWork {
@@ -17665,10 +17660,7 @@ impl AnvilRuntime {
                             serde_json::to_value(wi).unwrap_or_else(|_| json!({})),
                         ),
                     ),
-                    Err(err) => DaemonWireFrame::err(
-                        req_id,
-                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
-                    ),
+                    Err(err) => DaemonWireFrame::err(req_id, project_err_to_wire(err)),
                 }
             }
             ClientRequest::CancelWork {
@@ -17687,7 +17679,7 @@ impl AnvilRuntime {
                 };
                 let stack = match self.registry().project_stack(&pid).await {
                     Ok(stack) => stack,
-                    Err(e) => return conflict(e.to_string()),
+                    Err(e) => return DaemonWireFrame::err(req_id, project_err_to_wire(e)),
                 };
                 let Some(target) = wid.or_else(|| stack.top().map(|item| item.id.clone())) else {
                     return conflict(format!("no open work on {pid}"));
@@ -17695,7 +17687,7 @@ impl AnvilRuntime {
                 let active = stack.all_active().iter().any(|a| a.id == target);
                 let leases = match self.registry().list_active_leases(&pid).await {
                     Ok(leases) => leases,
-                    Err(e) => return conflict(e.to_string()),
+                    Err(e) => return DaemonWireFrame::err(req_id, project_err_to_wire(e)),
                 };
                 let mut slots = Vec::new();
                 for lease in &leases {
@@ -17713,7 +17705,7 @@ impl AnvilRuntime {
                 if active {
                     let threads = match self.registry().list_threads(&pid).await {
                         Ok(threads) => threads,
-                        Err(e) => return conflict(e.to_string()),
+                        Err(e) => return DaemonWireFrame::err(req_id, project_err_to_wire(e)),
                     };
                     for t in threads {
                         if t.status.is_active_turn()
@@ -17749,10 +17741,7 @@ impl AnvilRuntime {
                             ),
                         )
                     }
-                    Err(err) => DaemonWireFrame::err(
-                        req_id,
-                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
-                    ),
+                    Err(err) => DaemonWireFrame::err(req_id, project_err_to_wire(err)),
                 }
             }
             ClientRequest::RerouteWork {
@@ -17804,10 +17793,7 @@ impl AnvilRuntime {
                     .cancel(&from_pid, Some(&item.id), cancel_reason)
                     .await
                 {
-                    return DaemonWireFrame::err(
-                        req_id,
-                        WireError::new(WireErrorCode::Conflict, e.to_string()),
-                    );
+                    return DaemonWireFrame::err(req_id, project_err_to_wire(e));
                 }
                 match self
                     .registry()
@@ -17831,18 +17817,16 @@ impl AnvilRuntime {
                         )
                     }
                     Err(err) => {
+                        let wire_code = project_err_to_wire(err).code;
                         let recovery = self
                             .registry()
                             .reopen(&from_pid, &item.id, "Destination enqueue failed", "reroute")
                             .await;
                         let detail = match recovery {
-                            Ok(_) => format!("{err}; restored source to queue"),
-                            Err(e) => format!("{err}; source rollback failed: {e}"),
+                            Ok(_) => format!("destination enqueue failed on '{to_pid}'; restored source to queue"),
+                            Err(e) => format!("destination enqueue failed on '{to_pid}'; source rollback failed: {e}"),
                         };
-                        DaemonWireFrame::err(
-                            req_id,
-                            WireError::new(WireErrorCode::InvalidRequest, detail),
-                        )
+                        DaemonWireFrame::err(req_id, WireError::new(wire_code, detail))
                     }
                 }
             }
@@ -17853,10 +17837,7 @@ impl AnvilRuntime {
                         req_id,
                         ClientResponsePayload::Project(self.project_overview(&saved).await),
                     ),
-                    Err(err) => DaemonWireFrame::err(
-                        req_id,
-                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
-                    ),
+                    Err(err) => DaemonWireFrame::err(req_id, project_err_to_wire(err)),
                 }
             }
             ClientRequest::GetProjectThreads { project_id } => {
@@ -17866,10 +17847,7 @@ impl AnvilRuntime {
                         req_id,
                         ClientResponsePayload::Json(json!({ "threads": threads })),
                     ),
-                    Err(err) => DaemonWireFrame::err(
-                        req_id,
-                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
-                    ),
+                    Err(err) => DaemonWireFrame::err(req_id, project_err_to_wire(err)),
                 }
             }
             ClientRequest::GetProjectHarnessEvents { project_id, limit } => {
@@ -17884,10 +17862,7 @@ impl AnvilRuntime {
                         req_id,
                         ClientResponsePayload::Json(json!({ "events": events, "total": total })),
                     ),
-                    Err(err) => DaemonWireFrame::err(
-                        req_id,
-                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
-                    ),
+                    Err(err) => DaemonWireFrame::err(req_id, project_err_to_wire(err)),
                 }
             }
             ClientRequest::GetProjectEvidence { project_id } => {
@@ -17974,10 +17949,7 @@ impl AnvilRuntime {
                         req_id,
                         ClientResponsePayload::Json(json!({ "leases": leases })),
                     ),
-                    Err(err) => DaemonWireFrame::err(
-                        req_id,
-                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
-                    ),
+                    Err(err) => DaemonWireFrame::err(req_id, project_err_to_wire(err)),
                 }
             }
             ClientRequest::WriteKbDoc {
@@ -18010,10 +17982,7 @@ impl AnvilRuntime {
                             ),
                         )
                     }
-                    Err(err) => DaemonWireFrame::err(
-                        req_id,
-                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
-                    ),
+                    Err(err) => DaemonWireFrame::err(req_id, project_err_to_wire(err)),
                 }
             }
             ClientRequest::SetBuilderPaused { project_id, paused } => {
@@ -18442,7 +18411,15 @@ impl AnvilRuntime {
                         );
                     }
                 };
-                parsed.id = sanitize_profile_id(&parsed.id);
+                parsed.id = match validate_and_sanitize_profile_id(&parsed.id) {
+                    Ok(canonical) => canonical,
+                    Err(msg) => {
+                        return DaemonWireFrame::err(
+                            req_id,
+                            WireError::new(WireErrorCode::InvalidRequest, msg),
+                        );
+                    }
+                };
                 // Shared read-only agents live on the Global Agent Hall (`project_id = "*"`).
                 // Project-private agents are intentionally disabled for now so agents stay reusable
                 // across projects while each execution stays strictly single-project read-only.
@@ -18476,6 +18453,9 @@ impl AnvilRuntime {
                         ),
                     );
                 }
+                if let Err(err) = parsed.validate() {
+                    return DaemonWireFrame::err(req_id, project_err_to_wire(err));
+                }
                 parsed.updated_at = Utc::now();
                 match self.registry().upsert_agent_profile(parsed).await {
                     Ok(saved) => {
@@ -18494,58 +18474,222 @@ impl AnvilRuntime {
                             ClientResponsePayload::Json(json!({ "profile": saved })),
                         )
                     }
-                    Err(err) => DaemonWireFrame::err(
-                        req_id,
-                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
-                    ),
+                    Err(err) => DaemonWireFrame::err(req_id, project_err_to_wire(err)),
                 }
             }
             ClientRequest::DeleteAgentProfile {
                 project_id,
                 profile_id,
             } => {
-                let mut effective_pid = ProjectId::new(project_id);
-                let delete_res = match self
-                    .registry()
-                    .delete_agent_profile(&effective_pid, &profile_id)
-                    .await
-                {
-                    Ok(false) if effective_pid.as_str() != "*" => {
-                        // Custom profiles created via `/api/projects/agents/upsert` are normalized
-                        // under canonical `project_id = "*"` with `bound_projects = [pid]`.
-                        let global_pid = ProjectId::new("*");
-                        let matches_bound = self
+                let raw_pid = project_id.trim();
+                if raw_pid.is_empty() {
+                    return DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(
+                            WireErrorCode::InvalidRequest,
+                            "project_id is required for DeleteAgentProfile",
+                        ),
+                    );
+                }
+                let canonical_id = match validate_and_sanitize_profile_id(&profile_id) {
+                    Ok(id) => id,
+                    Err(msg) => {
+                        return DaemonWireFrame::err(
+                            req_id,
+                            WireError::new(WireErrorCode::InvalidRequest, msg),
+                        );
+                    }
+                };
+                let effective_pid = ProjectId::new(raw_pid);
+                if raw_pid == GLOBAL_AGENT_SCOPE {
+                    let global_existing = match self
+                        .registry()
+                        .get_global_agent_profile_raw(&canonical_id)
+                        .await
+                    {
+                        Ok(p) => p,
+                        Err(err) => {
+                            return DaemonWireFrame::err(req_id, project_err_to_wire(err));
+                        }
+                    };
+                    if let Some(ref existing) = global_existing
+                        && existing.origin == AgentOrigin::Builtin
+                    {
+                        return DaemonWireFrame::err(
+                            req_id,
+                            WireError::new(
+                                WireErrorCode::Conflict,
+                                format!(
+                                    "built-in Agent Hall profile `{canonical_id}` cannot be deleted"
+                                ),
+                            ),
+                        );
+                    }
+                    match self
+                        .registry()
+                        .delete_agent_profile(&effective_pid, &canonical_id)
+                        .await
+                    {
+                        Ok(deleted) => DaemonWireFrame::ok(
+                            req_id,
+                            ClientResponsePayload::Json(json!({
+                                "deleted": deleted,
+                                "project_id": GLOBAL_AGENT_SCOPE,
+                                "profile_id": canonical_id,
+                            })),
+                        ),
+                        Err(err) => DaemonWireFrame::err(req_id, project_err_to_wire(err)),
+                    }
+                } else {
+                    // H-4: Project-scoped DeleteAgentProfile MUST inspect exact local and raw global
+                    // rows propagating store errors, NEVER delete `[BUILTIN]`, `[OPERATOR]`,
+                    // fleet-wide, or multi-project global profiles from `"*"`, and unbind `project_id`
+                    // when removing a project from a multi-project PM profile.
+                    let local_existing = match self
+                        .registry()
+                        .get_agent_profile_exact(&effective_pid, &canonical_id)
+                        .await
+                    {
+                        Ok(p) => p,
+                        Err(err) => {
+                            return DaemonWireFrame::err(req_id, project_err_to_wire(err));
+                        }
+                    };
+                    if let Some(local) = local_existing {
+                        if local.is_protected_from_pm() {
+                            return DaemonWireFrame::err(
+                                req_id,
+                                WireError::new(
+                                    WireErrorCode::Conflict,
+                                    format!(
+                                        "protected `{}` profile `{canonical_id}` cannot be deleted from project scope `{effective_pid}`",
+                                        local.origin.as_str()
+                                    ),
+                                ),
+                            );
+                        }
+                        return match self
                             .registry()
-                            .list_agent_profiles(&effective_pid)
+                            .delete_agent_profile(&effective_pid, &canonical_id)
                             .await
-                            .ok()
-                            .is_some_and(|list| {
-                                list.iter().any(|p| p.id == profile_id && p.project_id == global_pid)
-                            });
-                        if matches_bound {
-                            effective_pid = global_pid;
-                            self.registry()
-                                .delete_agent_profile(&effective_pid, &profile_id)
-                                .await
-                        } else {
-                            Ok(false)
+                        {
+                            Ok(deleted) => DaemonWireFrame::ok(
+                                req_id,
+                                ClientResponsePayload::Json(json!({
+                                    "deleted": deleted,
+                                    "project_id": effective_pid.as_str(),
+                                    "profile_id": canonical_id,
+                                })),
+                            ),
+                            Err(err) => DaemonWireFrame::err(req_id, project_err_to_wire(err)),
+                        };
+                    }
+
+                    let global_existing = match self
+                        .registry()
+                        .get_global_agent_profile_raw(&canonical_id)
+                        .await
+                    {
+                        Ok(p) => p,
+                        Err(err) => {
+                            return DaemonWireFrame::err(req_id, project_err_to_wire(err));
+                        }
+                    };
+                    let Some(mut global) = global_existing else {
+                        return DaemonWireFrame::ok(
+                            req_id,
+                            ClientResponsePayload::Json(json!({
+                                "deleted": false,
+                                "project_id": effective_pid.as_str(),
+                                "profile_id": canonical_id,
+                            })),
+                        );
+                    };
+                    if global.origin == AgentOrigin::Builtin {
+                        return DaemonWireFrame::err(
+                            req_id,
+                            WireError::new(
+                                WireErrorCode::Conflict,
+                                format!(
+                                    "built-in Agent Hall profile `{canonical_id}` cannot be deleted"
+                                ),
+                            ),
+                        );
+                    }
+                    if global.origin == AgentOrigin::Operator {
+                        return DaemonWireFrame::err(
+                            req_id,
+                            WireError::new(
+                                WireErrorCode::Conflict,
+                                format!(
+                                    "operator-authored global profile `{canonical_id}` cannot be deleted from project scope `{effective_pid}`; delete with project_id=\"*\""
+                                ),
+                            ),
+                        );
+                    }
+                    if global.bound_projects.is_empty() {
+                        return DaemonWireFrame::err(
+                            req_id,
+                            WireError::new(
+                                WireErrorCode::Conflict,
+                                format!(
+                                    "fleet-wide global profile `{canonical_id}` cannot be deleted from project scope `{effective_pid}`; delete with project_id=\"*\" or disable it in project tuning"
+                                ),
+                            ),
+                        );
+                    }
+                    let bound_matches_here = global
+                        .bound_projects
+                        .iter()
+                        .any(|p| p.trim().eq_ignore_ascii_case(raw_pid));
+                    if !bound_matches_here {
+                        return DaemonWireFrame::err(
+                            req_id,
+                            WireError::new(
+                                WireErrorCode::Conflict,
+                                format!(
+                                    "global profile `{canonical_id}` is bound to other project(s) and cannot be deleted from `{effective_pid}`"
+                                ),
+                            ),
+                        );
+                    }
+                    if global.bound_projects.len() == 1 {
+                        let global_pid = ProjectId::new(GLOBAL_AGENT_SCOPE);
+                        match self
+                            .registry()
+                            .delete_agent_profile(&global_pid, &canonical_id)
+                            .await
+                        {
+                            Ok(deleted) => DaemonWireFrame::ok(
+                                req_id,
+                                ClientResponsePayload::Json(json!({
+                                    "deleted": deleted,
+                                    "project_id": GLOBAL_AGENT_SCOPE,
+                                    "profile_id": canonical_id,
+                                })),
+                            ),
+                            Err(err) => DaemonWireFrame::err(req_id, project_err_to_wire(err)),
+                        }
+                    } else {
+                        // Multi-project global profile: unbind only `effective_pid` instead of
+                        // deleting cluster-wide!
+                        global
+                            .bound_projects
+                            .retain(|p| !p.trim().eq_ignore_ascii_case(raw_pid));
+                        global.updated_at = Utc::now();
+                        match self.registry().upsert_agent_profile(global).await {
+                            Ok(_) => DaemonWireFrame::ok(
+                                req_id,
+                                ClientResponsePayload::Json(json!({
+                                    "deleted": true,
+                                    "unbound": true,
+                                    "project_id": effective_pid.as_str(),
+                                    "profile_id": canonical_id,
+                                })),
+                            ),
+                            Err(err) => DaemonWireFrame::err(req_id, project_err_to_wire(err)),
                         }
                     }
-                    other => other,
-                };
-                match delete_res {
-                    Ok(deleted) => DaemonWireFrame::ok(
-                        req_id,
-                        ClientResponsePayload::Json(json!({
-                            "deleted": deleted,
-                            "project_id": effective_pid.as_str(),
-                            "profile_id": profile_id,
-                        })),
-                    ),
-                    Err(err) => DaemonWireFrame::err(
-                        req_id,
-                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
-                    ),
                 }
             }
             ClientRequest::InvokeAgentProfile {
@@ -18558,11 +18702,9 @@ impl AnvilRuntime {
                 launch_hint,
                 target_node,
             } => {
+                // L-1 / H-5: Validate required IDs and override syntax BEFORE `admit_agent_hall()`
+                // so invalid inputs always return 400 InvalidRequest even during pause/drain.
                 let pid = ProjectId::new(project_id.trim());
-                let admission = match self.admit_agent_hall() {
-                    Ok(guard) => guard,
-                    Err(err) => return DaemonWireFrame::err(req_id, WireError::new(WireErrorCode::Conflict, err)),
-                };
                 let clean_profile_id = profile_id.trim().to_string();
                 if pid.as_str().is_empty() || clean_profile_id.is_empty() {
                     return DaemonWireFrame::err(
@@ -18573,20 +18715,43 @@ impl AnvilRuntime {
                         ),
                     );
                 }
-                let Some(profile) = self
+                let explicit_harness = match harness_override
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(raw) => match anvil_project_manager::SpecialistHarnessOverride::parse_loose(raw) {
+                        Some(parsed) => Some(parsed.as_str().to_string()),
+                        None => {
+                            return DaemonWireFrame::err(
+                                req_id,
+                                WireError::new(
+                                    WireErrorCode::InvalidRequest,
+                                    format!(
+                                        "unsupported harness_override `{raw}` (expected native|codex|claude|agy|pi|master)"
+                                    ),
+                                ),
+                            );
+                        }
+                    },
+                    None => None,
+                };
+                let profile = match self
                     .registry()
                     .get_agent_profile(&pid, &clean_profile_id)
                     .await
-                    .ok()
-                    .flatten()
-                else {
-                    return DaemonWireFrame::err(
-                        req_id,
-                        WireError::new(
-                            WireErrorCode::NotFound,
-                            format!("agent profile `{clean_profile_id}` not found on `{pid}`"),
-                        ),
-                    );
+                {
+                    Ok(Some(p)) => p,
+                    Ok(None) => {
+                        return DaemonWireFrame::err(
+                            req_id,
+                            WireError::new(
+                                WireErrorCode::NotFound,
+                                format!("agent profile `{clean_profile_id}` not found on `{pid}`"),
+                            ),
+                        );
+                    }
+                    Err(err) => return DaemonWireFrame::err(req_id, project_err_to_wire(err)),
                 };
                 if !profile.enabled {
                     return DaemonWireFrame::err(
@@ -18620,11 +18785,6 @@ impl AnvilRuntime {
                     });
                 // Preserve explicit per-call overrides ONLY (never pre-fill `profile.*` defaults
                 // here, which would shadow per-project tuning in execution layers — H1).
-                let explicit_harness = harness_override
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string);
                 let explicit_model = model_override
                     .as_deref()
                     .map(str::trim)
@@ -18657,15 +18817,7 @@ impl AnvilRuntime {
                             ),
                         );
                     }
-                    Err(err) => {
-                        return DaemonWireFrame::err(
-                            req_id,
-                            WireError::new(
-                                WireErrorCode::Internal,
-                                format!("failed loading project `{pid}`: {err}"),
-                            ),
-                        );
-                    }
+                    Err(err) => return DaemonWireFrame::err(req_id, project_err_to_wire(err)),
                 };
                 if target_project_record.properties.is_agent_disabled(&profile.id) {
                     return DaemonWireFrame::err(
@@ -18702,6 +18854,52 @@ impl AnvilRuntime {
                     proj_tuning
                         .and_then(|t| t.model_override.clone())
                         .or_else(|| profile.model.clone())
+                };
+
+                if profile.is_artifact_producer() {
+                    // H-5: Reject unsupported external harness overrides on ArtifactProducer upfront.
+                    if !display_harness.eq_ignore_ascii_case("native")
+                        && !display_harness.eq_ignore_ascii_case("default")
+                    {
+                        return DaemonWireFrame::err(
+                            req_id,
+                            WireError::new(
+                                WireErrorCode::InvalidRequest,
+                                format!(
+                                    "artifact producer `{}` only supports native in-process execution (`harness_override=null|native`), not external harness `{display_harness}`",
+                                    profile.id
+                                ),
+                            ),
+                        );
+                    }
+                    if let Some(ref backing) = profile
+                        .backing_project_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        && backing.eq_ignore_ascii_case(pid.as_str())
+                    {
+                        return DaemonWireFrame::err(
+                            req_id,
+                            WireError::new(
+                                WireErrorCode::InvalidRequest,
+                                format!(
+                                    "`{pid}` is the backing capability suite for `{}` — backing suites supply tools/style and receive improvement notes from client runs rather than filming themselves",
+                                    profile.id
+                                ),
+                            ),
+                        );
+                    }
+                }
+
+                let admission = match self.admit_agent_hall() {
+                    Ok(guard) => guard,
+                    Err(err) => {
+                        return DaemonWireFrame::err(
+                            req_id,
+                            WireError::new(WireErrorCode::Conflict, err),
+                        );
+                    }
                 };
 
                 if profile.is_human_trier() {
@@ -18810,24 +19008,6 @@ impl AnvilRuntime {
                         })),
                     )
                 } else if profile.is_artifact_producer() {
-                    if let Some(ref backing) = profile
-                        .backing_project_id
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        && backing.eq_ignore_ascii_case(pid.as_str())
-                    {
-                        return DaemonWireFrame::err(
-                            req_id,
-                            WireError::new(
-                                WireErrorCode::InvalidRequest,
-                                format!(
-                                    "`{pid}` is the backing capability suite for `{}` — backing suites supply tools/style and receive improvement notes from client runs rather than filming themselves",
-                                    profile.id
-                                ),
-                            ),
-                        );
-                    }
                     let run_id = format!(
                         "prod-run-{}",
                         &uuid::Uuid::new_v4().simple().to_string()[..8]
@@ -18922,7 +19102,7 @@ impl AnvilRuntime {
                         "wake-ui-{}",
                         &uuid::Uuid::new_v4().simple().to_string()[..8]
                     );
-                    let _ = self.agent_wake_tx().send(AgentWakeRequest {
+                    if let Err(err) = self.agent_wake_tx().send(AgentWakeRequest {
                         wake_id: wake_id.clone(),
                         source_kind: "agent".to_string(),
                         source_id: profile.id.clone(),
@@ -18942,7 +19122,18 @@ impl AnvilRuntime {
                         target_url: explicit_url,
                         launch_hint: explicit_hint,
                         target_node: explicit_node,
-                    });
+                    }) {
+                        return DaemonWireFrame::err(
+                            req_id,
+                            WireError::new(
+                                WireErrorCode::Internal,
+                                format!(
+                                    "agent wake runner is unavailable for specialist `{}` (project organizer is not running: {err})",
+                                    profile.id
+                                ),
+                            ),
+                        );
+                    }
                     DaemonWireFrame::ok(
                         req_id,
                         ClientResponsePayload::Json(json!({
@@ -19256,8 +19447,28 @@ impl AnvilRuntime {
                 summary,
                 profile_id,
             } => {
-                let pid = ProjectId::new(project_id);
+                let raw_pid = project_id.trim();
+                if raw_pid.is_empty() {
+                    return DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(
+                            WireErrorCode::InvalidRequest,
+                            "FireProjectSignal requires non-empty `project_id`",
+                        ),
+                    );
+                }
+                let clean_source_id = source_id.trim().to_string();
+                if clean_source_id.is_empty() {
+                    return DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(
+                            WireErrorCode::InvalidRequest,
+                            "FireProjectSignal requires non-empty `source_id`",
+                        ),
+                    );
+                }
                 let kind = match source_kind.trim().to_ascii_lowercase().as_str() {
+                    "listener" => ProjectSignalSourceKind::Listener,
                     "timer" => ProjectSignalSourceKind::Timer,
                     "scheduler" => ProjectSignalSourceKind::Scheduler,
                     "agent" => ProjectSignalSourceKind::Agent,
@@ -19266,24 +19477,60 @@ impl AnvilRuntime {
                     "quota_strategist" => ProjectSignalSourceKind::QuotaStrategist,
                     "human_trier" => ProjectSignalSourceKind::HumanTrier,
                     "artifact_producer" => ProjectSignalSourceKind::ArtifactProducer,
-                    _ => ProjectSignalSourceKind::Listener,
+                    other => {
+                        return DaemonWireFrame::err(
+                            req_id,
+                            WireError::new(
+                                WireErrorCode::InvalidRequest,
+                                format!(
+                                    "unsupported FireProjectSignal source_kind `{other}` (expected listener|timer|scheduler|agent|system_ops|goal_director|quota_strategist|human_trier|artifact_producer)"
+                                ),
+                            ),
+                        );
+                    }
                 };
-                let resolved_profile_id = profile_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .or_else(|| Some(source_id.clone()));
-                let profile_label = if let Some(ref prof_id) = resolved_profile_id {
-                    self.registry()
-                        .get_agent_profile(&pid, prof_id)
-                        .await
-                        .ok()
-                        .flatten()
-                        .map(|p| p.name)
-                        .unwrap_or_else(|| source_id.clone())
+                let pid = ProjectId::new(raw_pid);
+                match self.registry().get_project(&pid).await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        return DaemonWireFrame::err(
+                            req_id,
+                            WireError::new(
+                                WireErrorCode::NotFound,
+                                format!("project `{pid}` is not registered in Anvil"),
+                            ),
+                        );
+                    }
+                    Err(err) => return DaemonWireFrame::err(req_id, project_err_to_wire(err)),
+                }
+                let (resolved_profile_id, profile_label) = if let Some(explicit_prof_id) =
+                    profile_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    match self.registry().get_agent_profile(&pid, explicit_prof_id).await {
+                        Ok(Some(p)) => (Some(p.id), p.name),
+                        Ok(None) => {
+                            return DaemonWireFrame::err(
+                                req_id,
+                                WireError::new(
+                                    WireErrorCode::NotFound,
+                                    format!(
+                                        "agent profile `{explicit_prof_id}` not found on project `{pid}`"
+                                    ),
+                                ),
+                            );
+                        }
+                        Err(err) => return DaemonWireFrame::err(req_id, project_err_to_wire(err)),
+                    }
                 } else {
-                    source_id.clone()
+                    match self
+                        .registry()
+                        .get_agent_profile(&pid, &clean_source_id)
+                        .await
+                    {
+                        Ok(Some(p)) => (Some(p.id), p.name),
+                        Ok(None) => (None, clean_source_id.clone()),
+                        Err(err) => return DaemonWireFrame::err(req_id, project_err_to_wire(err)),
+                    }
                 };
                 let completed_ids: Vec<String> = self
                     .registry()
@@ -19298,7 +19545,7 @@ impl AnvilRuntime {
                     signal_id: signal_id.clone(),
                     project_id: pid.clone(),
                     source_kind: kind,
-                    source_id: source_id.clone(),
+                    source_id: clean_source_id.clone(),
                     source_label: profile_label,
                     trigger_reason: if kind == ProjectSignalSourceKind::Timer {
                         "timer_manual_fire".to_string()
@@ -19307,7 +19554,9 @@ impl AnvilRuntime {
                     },
                     summary: summary
                         .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| format!("Manual {} trigger for `{source_id}`", kind.as_str())),
+                        .unwrap_or_else(|| {
+                            format!("Manual {} trigger for `{clean_source_id}`", kind.as_str())
+                        }),
                     completed_work_ids: completed_ids,
                     profile_id: resolved_profile_id,
                     required_harness: None,
@@ -19325,7 +19574,7 @@ impl AnvilRuntime {
                         "signal_id": signal_id,
                         "project_id": pid.as_str(),
                         "source_kind": kind.as_str(),
-                        "source_id": source_id,
+                        "source_id": clean_source_id,
                     })),
                 )
             }
@@ -19336,10 +19585,7 @@ impl AnvilRuntime {
                         req_id,
                         ClientResponsePayload::Json(json!({ "tasks": tasks })),
                     ),
-                    Err(err) => DaemonWireFrame::err(
-                        req_id,
-                        WireError::new(WireErrorCode::Internal, err.to_string()),
-                    ),
+                    Err(err) => DaemonWireFrame::err(req_id, project_err_to_wire(err)),
                 }
             }
             ClientRequest::UpsertScheduledTask { task } => {
@@ -19355,15 +19601,95 @@ impl AnvilRuntime {
                         );
                     }
                 };
+                let task_pid = parsed.project_id.as_str().trim();
+                if task_pid.is_empty() {
+                    return DaemonWireFrame::err(
+                        req_id,
+                        WireError::new(
+                            WireErrorCode::InvalidRequest,
+                            "scheduled task requires non-empty `project_id`",
+                        ),
+                    );
+                }
+                if task_pid != GLOBAL_SCHEDULE_SCOPE && task_pid != SYSTEM_OPS_SCHEDULE_SCOPE {
+                    match self.registry().get_project(&parsed.project_id).await {
+                        Ok(Some(_)) => {}
+                        Ok(None) => {
+                            return DaemonWireFrame::err(
+                                req_id,
+                                WireError::new(
+                                    WireErrorCode::NotFound,
+                                    format!(
+                                        "scheduled task target project `{task_pid}` is not registered in Anvil"
+                                    ),
+                                ),
+                            );
+                        }
+                        Err(err) => return DaemonWireFrame::err(req_id, project_err_to_wire(err)),
+                    }
+                }
+                if let ScheduleTarget::RunAgent { ref profile_id, .. } = parsed.target {
+                    let clean_aid = profile_id.trim();
+                    if clean_aid.is_empty() {
+                        return DaemonWireFrame::err(
+                            req_id,
+                            WireError::new(
+                                WireErrorCode::InvalidRequest,
+                                "scheduled RunAgent task requires non-empty `profile_id`",
+                            ),
+                        );
+                    }
+                    let lookup = if task_pid == GLOBAL_SCHEDULE_SCOPE {
+                        self.registry().get_global_agent_profile_raw(clean_aid).await
+                    } else {
+                        self.registry()
+                            .get_agent_profile(&parsed.project_id, clean_aid)
+                            .await
+                    };
+                    match lookup {
+                        Ok(Some(_)) => {}
+                        Ok(None) => {
+                            return DaemonWireFrame::err(
+                                req_id,
+                                WireError::new(
+                                    WireErrorCode::NotFound,
+                                    format!(
+                                        "scheduled RunAgent target profile `{clean_aid}` not found for `{task_pid}`"
+                                    ),
+                                ),
+                            );
+                        }
+                        Err(err) => return DaemonWireFrame::err(req_id, project_err_to_wire(err)),
+                    }
+                }
+                if let Some(raw_h) = parsed
+                    .required_harness
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let valid = if matches!(parsed.target, ScheduleTarget::RunAgent { .. }) {
+                        anvil_project_manager::SpecialistHarnessOverride::parse_loose(raw_h)
+                            .is_some()
+                    } else {
+                        HarnessKind::parse_loose(raw_h).is_some()
+                    };
+                    if !valid {
+                        return DaemonWireFrame::err(
+                            req_id,
+                            WireError::new(
+                                WireErrorCode::InvalidRequest,
+                                format!("unsupported scheduled task required_harness `{raw_h}`"),
+                            ),
+                        );
+                    }
+                }
                 match self.registry().upsert_scheduled_task(parsed).await {
                     Ok(saved) => DaemonWireFrame::ok(
                         req_id,
                         ClientResponsePayload::Json(json!({ "task": saved })),
                     ),
-                    Err(err) => DaemonWireFrame::err(
-                        req_id,
-                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
-                    ),
+                    Err(err) => DaemonWireFrame::err(req_id, project_err_to_wire(err)),
                 }
             }
             ClientRequest::DeleteScheduledTask { task_id } => {
@@ -19372,10 +19698,7 @@ impl AnvilRuntime {
                         req_id,
                         ClientResponsePayload::Json(json!({ "deleted": deleted, "task_id": task_id })),
                     ),
-                    Err(err) => DaemonWireFrame::err(
-                        req_id,
-                        WireError::new(WireErrorCode::Internal, err.to_string()),
-                    ),
+                    Err(err) => DaemonWireFrame::err(req_id, project_err_to_wire(err)),
                 }
             }
             ClientRequest::FireScheduledTask { task_id } => {
@@ -19391,10 +19714,7 @@ impl AnvilRuntime {
                             "dispatched_projects": dispatched_projects,
                         })),
                     ),
-                    Err(msg) => DaemonWireFrame::err(
-                        req_id,
-                        WireError::new(WireErrorCode::InvalidRequest, msg),
-                    ),
+                    Err(err) => DaemonWireFrame::err(req_id, self.wire_err_from_runtime(err)),
                 }
             }
             ClientRequest::ListComposableContexts => {
@@ -19435,10 +19755,7 @@ impl AnvilRuntime {
                             ClientResponsePayload::Json(json!({ "context": saved })),
                         )
                     }
-                    Err(err) => DaemonWireFrame::err(
-                        req_id,
-                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
-                    ),
+                    Err(err) => DaemonWireFrame::err(req_id, project_err_to_wire(err)),
                 }
             }
             ClientRequest::DeleteComposableContext { context_id } => {
@@ -19456,10 +19773,7 @@ impl AnvilRuntime {
                             })),
                         )
                     }
-                    Err(err) => DaemonWireFrame::err(
-                        req_id,
-                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
-                    ),
+                    Err(err) => DaemonWireFrame::err(req_id, project_err_to_wire(err)),
                 }
             }
             ClientRequest::PreviewComposedContexts {
@@ -19643,10 +19957,7 @@ impl AnvilRuntime {
                             ClientResponsePayload::Json(json!({ "project": updated })),
                         )
                     }
-                    Err(err) => DaemonWireFrame::err(
-                        req_id,
-                        WireError::new(WireErrorCode::InvalidRequest, err.to_string()),
-                    ),
+                    Err(err) => DaemonWireFrame::err(req_id, project_err_to_wire(err)),
                 }
             }
             ClientRequest::ListAvailableSkills { project_id } => {
@@ -23571,17 +23882,48 @@ if context_id == anvil_projects::model_routing::POLICY_ID
                     } else { None };
                     let wake_fence = ticket.map(|t| t.fence);
                     if wake_fence.is_some_and(|f| !f.admits_schedule(&rt)) { continue; }
-                    let _goal_dispatch_guard = (wake_req.source_kind
+                    let quota_dispatch_id = (wake_req.source_kind
                         == ProjectSignalSourceKind::QuotaStrategist.as_str())
-                    .then(|| rt.adopt_local_goal_dispatch_in_flight(wake_req.source_id.clone()));
+                    .then(|| wake_req.source_id.clone());
+                    let _goal_dispatch_guard = quota_dispatch_id
+                        .as_ref()
+                        .map(|did| rt.adopt_local_goal_dispatch_in_flight(did.clone()));
                     if !rt.leadership.is_writable_leader()
                         || rt.is_globally_paused()
                         || rt.is_draining_for_update()
                     {
+                        if let Some(ref did) = quota_dispatch_id {
+                            let reason = if !rt.leadership.is_writable_leader() {
+                                "agent wake dropped: node is no longer writable leader"
+                            } else if rt.is_globally_paused() {
+                                "agent wake dropped: daemon is globally paused"
+                            } else {
+                                "agent wake dropped: daemon is draining for update"
+                            };
+                            rt.reconcile_goal_dispatch_from_agent_wake(
+                                did,
+                                false,
+                                "agent_wake_skipped",
+                                reason,
+                            )
+                            .await;
+                        }
                         continue;
                     }
-                    let Ok(admission) = rt.admit_agent_hall() else {
-                        continue;
+                    let admission = match rt.admit_agent_hall() {
+                        Ok(guard) => guard,
+                        Err(err) => {
+                            if let Some(ref did) = quota_dispatch_id {
+                                rt.reconcile_goal_dispatch_from_agent_wake(
+                                    did,
+                                    false,
+                                    "agent_wake_skipped",
+                                    &format!("agent wake dropped before admission: {err}"),
+                                )
+                                .await;
+                            }
+                            continue;
+                        }
                     };
                     let org = org.clone();
                     let rt_track = rt.clone();
@@ -23593,13 +23935,6 @@ if context_id == anvil_projects::model_routing::POLICY_ID
                         let mut _sched_guard = _sched_guard;
                         let _goal_dispatch_guard = _goal_dispatch_guard;
                         let pid = wake_req.project_id.clone();
-                        let quota_dispatch_id = if wake_req.source_kind
-                            == ProjectSignalSourceKind::QuotaStrategist.as_str()
-                        {
-                            Some(wake_req.source_id.clone())
-                        } else {
-                            None
-                        };
                         let proj_opt = rt
                             .registry()
                             .get_project(&pid)
@@ -23612,8 +23947,11 @@ if context_id == anvil_projects::model_routing::POLICY_ID
                             .await
                             .ok()
                             .flatten();
+                        let is_manual_operator_wake = wake_req.source_kind
+                            == ProjectSignalSourceKind::Agent.as_str()
+                            && wake_req.trigger_reason == "operator_manual_run";
                         let can_run_on_project = proj_opt.as_ref().is_some_and(|proj| {
-                            !proj.properties.builder_paused
+                            (!proj.properties.builder_paused || is_manual_operator_wake)
                                 && !proj.properties.is_agent_disabled(&wake_req.profile_id)
                         });
 
@@ -23956,11 +24294,19 @@ if context_id == anvil_projects::model_routing::POLICY_ID
                         let wake_id_for_err = wake_req.wake_id.clone();
                         let profile_id_for_err = wake_req.profile_id.clone();
                         let source_label_for_err = wake_req.source_label.clone();
+                        let trigger_reason_for_skip = wake_req.trigger_reason.clone();
                         if wake_fence.is_some_and(|f| !f.admits_schedule(&rt)) { return; }
                         let outcome = org
                             .wake_shared_agent_outcome(wake_req, &rt.registry(), &ev_tx)
                             .await;
-                        let succeeded = outcome.is_ok();
+                        // M-3: Only Packet and QuietNoop count as executed for `OneShot` completion.
+                        // `WakeOutcome::Skipped` (e.g. project paused / profile disabled) MUST NOT
+                        // mark a `OneShot` schedule as executed so it is preserved for recovery.
+                        let executed = matches!(
+                            outcome,
+                            Ok(anvil_categorizer::WakeOutcome::Packet(_)
+                                | anvil_categorizer::WakeOutcome::QuietNoop)
+                        );
                         match outcome {
                             Ok(anvil_categorizer::WakeOutcome::Packet(mut agent_msg)) => {
                                 agent_msg.signal_id = agent_msg.signal_id.trim().to_owned();
@@ -24020,6 +24366,26 @@ if context_id == anvil_projects::model_routing::POLICY_ID
                                     reason = %reason,
                                     "shared agent wake skipped"
                                 );
+                                let _ = ev_tx.send(CategorizerEvent::SpecialistAgentUpdated {
+                                    call_id: Some(wake_id_for_err.clone()),
+                                    requested_model: None,
+                                    project_id: pid.to_string(),
+                                    profile_id: profile_id_for_err.clone(),
+                                    profile_name: profile_opt
+                                        .as_ref()
+                                        .map(|p| p.name.clone())
+                                        .unwrap_or_else(|| source_label_for_err.clone()),
+                                    trigger: trigger_reason_for_skip,
+                                    access: LeaseAccess::ReadOnly.as_str().to_string(),
+                                    status: "skipped".to_string(),
+                                    target_harness: None,
+                                    skills: Vec::new(),
+                                    summary: reason.clone(),
+                                    findings: Vec::new(),
+                                    model: None,
+                                    input_tokens: 0,
+                                    output_tokens: 0,
+                                });
                                 if let Some(ref did) = quota_dispatch_id {
                                     rt.reconcile_goal_dispatch_from_agent_wake(
                                         did,
@@ -24061,7 +24427,7 @@ if context_id == anvil_projects::model_routing::POLICY_ID
                         }
                         if rt.leadership.is_writable_leader()
                             && rt.leadership.current_term() == wake_term
-                            && succeeded
+                            && executed
                             && let Some(guard) = _sched_guard.as_mut()
                         {
                             guard.mark_executed();
@@ -25985,6 +26351,10 @@ if context_id == anvil_projects::model_routing::POLICY_ID
                                 continue;
                             };
                             saw_any_timer = true;
+                            // M-3: Do NOT advance `timer_last_fired` for profiles disabled on this project.
+                            if proj.properties.is_agent_disabled(&profile.id) {
+                                continue;
+                            }
                             let key = (proj.id.clone(), profile.id.clone());
                             let mut map = rt.timer_last_fired.lock().await;
                             let previous = map.get(&key).copied();
@@ -28006,33 +28376,45 @@ if context_id == anvil_projects::model_routing::POLICY_ID
         &self,
         task_id: &str,
         trigger_reason: &str,
-    ) -> std::result::Result<(ScheduledTask, Vec<String>, Vec<String>), String> {
+    ) -> crate::Result<(ScheduledTask, Vec<String>, Vec<String>)> {
         if self.is_globally_paused() {
-            return Err(
+            return Err(RuntimeError::Conflict(
                 "daemon is globally paused; resume all before firing scheduled tasks".to_string(),
-            );
+            ));
         }
-        let fence = BackgroundFence::capture(self).ok_or("scheduler needs a writable leader")?;
+        let Some(fence) = BackgroundFence::capture(self) else {
+            return Err(if !self.leadership.is_writable_leader() {
+                RuntimeError::NotLeader("scheduler needs a writable leader".to_string())
+            } else {
+                RuntimeError::Storage(
+                    "failed capturing durable state epoch for scheduler".to_string(),
+                )
+            });
+        };
         let _admission = self
             .workers()
             .try_admit_local_workload(anvil_workers::AdmittedWorkloadCategory::ScheduledTask)
-            .map_err(|err| err.to_string())?;
+            .map_err(|err| RuntimeError::Conflict(err.to_string()))?;
         let Some(mut task) = self
             .registry()
             .get_scheduled_task(task_id)
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(|e| RuntimeError::Storage(e.to_string()))?
         else {
-            return Err(format!("scheduled task `{task_id}` not found"));
+            return Err(RuntimeError::NotFound(format!(
+                "scheduled task `{task_id}` not found"
+            )));
         };
         let expected = task.clone();
         if task.is_system_ops() {
             self.fire_schedule(&expected, &mut task, Utc::now(), fence)
-                .await?;
+                .await
+                .map_err(RuntimeError::Conflict)?;
             let saved = task;
             let run_id = self
                 .dispatch_scheduled_system_ops_task(&saved, trigger_reason, fence)
-                .await?;
+                .await
+                .map_err(RuntimeError::Internal)?;
             let target_label = match &saved.target {
                 ScheduleTarget::RunSystemOps {
                     target_node: Some(n),
@@ -28043,17 +28425,31 @@ if context_id == anvil_projects::model_routing::POLICY_ID
         }
         let target_projects = self.resolve_schedule_target_projects(&task).await;
         if target_projects.is_empty() {
-            return Err(if task.is_global() {
-                "no active non-paused tracked projects match this global (*) schedule".to_string()
-            } else {
-                format!("target project `{}` is paused or not found", task.project_id)
-            });
+            if task.is_global() {
+                return Err(RuntimeError::Conflict(
+                    "no active non-paused tracked projects match this global (*) schedule"
+                        .to_string(),
+                ));
+            }
+            return match self.registry().get_project(&task.project_id).await {
+                Ok(None) => Err(RuntimeError::NotFound(format!(
+                    "target project `{}` not found",
+                    task.project_id
+                ))),
+                Ok(Some(_)) => Err(RuntimeError::Conflict(format!(
+                    "target project `{}` is paused",
+                    task.project_id
+                ))),
+                Err(err) => Err(RuntimeError::Storage(err.to_string())),
+            };
         }
         self.fire_schedule(&expected, &mut task, Utc::now(), fence)
-            .await?;
+            .await
+            .map_err(RuntimeError::Conflict)?;
         let signals = self
             .dispatch_scheduled_projects(&task, &target_projects, trigger_reason, fence)
-            .await?;
+            .await
+            .map_err(RuntimeError::Internal)?;
         Ok((
             task,
             target_projects.iter().map(ToString::to_string).collect(),
@@ -28640,6 +29036,8 @@ if context_id == anvil_projects::model_routing::POLICY_ID
         };
         let matching: Vec<(AgentProfile, bool)> = profiles
             .into_iter()
+            // M-3: Never claim `OnStackDrained` watermark for profiles disabled on this project.
+            .filter(|p| !proj.properties.is_agent_disabled(&p.id))
             .filter_map(|p| p.stack_drained_trigger().map(|ignore_int| (p, ignore_int)))
             .collect();
         if matching.is_empty() {
@@ -29398,6 +29796,30 @@ fn runtime_err_to_wire(err: RuntimeError) -> WireError {
         RuntimeError::NotLeader(msg) => WireError::new(WireErrorCode::NotLeader, msg),
         RuntimeError::Conflict(msg) => WireError::new(WireErrorCode::Conflict, msg),
         other => WireError::new(WireErrorCode::Internal, other.to_string()),
+    }
+}
+
+/// Canonical mapping from [`anvil_projects::ProjectError`] into structured [`WireError`] codes so
+/// missing entities map to `NotFound` (404), transition/lease conflicts map to `Conflict` (409),
+/// validation issues map to `InvalidRequest` (400), and storage/IO/git/serialization failures map
+/// to `Internal` (500) (`H-6`).
+pub(crate) fn project_err_to_wire(err: anvil_projects::ProjectError) -> WireError {
+    use anvil_projects::ProjectError;
+    match err {
+        ProjectError::ProjectNotFound(_) | ProjectError::WorkItemNotFound { .. } => {
+            WireError::new(WireErrorCode::NotFound, err.to_string())
+        }
+        ProjectError::InvalidTransition(_) => {
+            WireError::new(WireErrorCode::Conflict, err.to_string())
+        }
+        ProjectError::InvalidInput(_) => {
+            WireError::new(WireErrorCode::InvalidRequest, err.to_string())
+        }
+        ProjectError::Store(_)
+        | ProjectError::KnowledgeBase(_)
+        | ProjectError::Git(_)
+        | ProjectError::Serialization(_)
+        | ProjectError::Io(_) => WireError::new(WireErrorCode::Internal, err.to_string()),
     }
 }
 
@@ -38631,6 +39053,7 @@ mod builder_error_tests {
             rt.fire_scheduled_task_now(&sched.id, "test")
                 .await
                 .unwrap_err()
+                .to_string()
                 .contains("globally paused")
         );
         let sweep_val = rt.trigger_goal_director_sweep("test", true, None).await.unwrap();
@@ -39610,7 +40033,7 @@ mod builder_error_tests {
         // Scheduled tasks blocked during drain.
         assert!(rt.resolve_schedule_target_projects(&sched).await.is_empty());
         let sched_err = rt.fire_scheduled_task_now(&sched.id, "test").await.unwrap_err();
-        assert!(sched_err.contains("draining"), "got: {sched_err}");
+        assert!(sched_err.to_string().contains("draining"), "got: {sched_err}");
 
         // Local ops execution blocked during drain.
         let ops_batch = rt
@@ -39656,6 +40079,330 @@ mod builder_error_tests {
             })
             .await;
         assert!(ops_after.all_ok, "ops should succeed after drain released: {ops_after:?}");
+
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wi102_h6_project_err_to_wire_maps_all_variants() {
+        use anvil_projects::ProjectError;
+        assert_eq!(
+            project_err_to_wire(ProjectError::ProjectNotFound("p1".into())).code,
+            WireErrorCode::NotFound
+        );
+        assert_eq!(
+            project_err_to_wire(ProjectError::WorkItemNotFound {
+                project_id: "p1".into(),
+                work_item_id: "wi-99".into(),
+            })
+            .code,
+            WireErrorCode::NotFound
+        );
+        assert_eq!(
+            project_err_to_wire(ProjectError::InvalidTransition("already active".into())).code,
+            WireErrorCode::Conflict
+        );
+        assert_eq!(
+            project_err_to_wire(ProjectError::InvalidInput("bad slug".into())).code,
+            WireErrorCode::InvalidRequest
+        );
+        assert_eq!(
+            project_err_to_wire(ProjectError::Store("sqlite busy".into())).code,
+            WireErrorCode::Internal
+        );
+        assert_eq!(
+            project_err_to_wire(ProjectError::KnowledgeBase("kb write failed".into())).code,
+            WireErrorCode::Internal
+        );
+        assert_eq!(
+            project_err_to_wire(ProjectError::Git("git error".into())).code,
+            WireErrorCode::Internal
+        );
+        assert_eq!(
+            project_err_to_wire(ProjectError::Io(std::io::Error::other("disk full"))).code,
+            WireErrorCode::Internal
+        );
+    }
+
+    #[tokio::test]
+    async fn wi102_m3_disabled_profile_preserves_stack_drain_and_timer_watermarks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-wi102-m3-wm-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let wakes = Arc::new(AtomicUsize::new(0));
+        struct WakeCounterOrg {
+            wakes: Arc<AtomicUsize>,
+        }
+        #[async_trait::async_trait]
+        impl anvil_categorizer::ProjectStackOrganizer for WakeCounterOrg {
+            async fn organize(
+                &self,
+                _req: anvil_categorizer::ProjectOrganizeRequest,
+                _registry: &ProjectRegistry,
+                _events: &broadcast::Sender<CategorizerEvent>,
+            ) -> anvil_categorizer::Result<anvil_categorizer::ProjectOrganizerOutput> {
+                Ok(anvil_categorizer::ProjectOrganizerOutput {
+                    summary: "ok".into(),
+                    model: None,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cached_input_tokens: 0,
+                    uncached_input_tokens: 0,
+                    tool_calls_executed: 0,
+                    mutated_stack: false,
+                    published_to_outbound: false,
+                    accepted_receipt_hint: None,
+                    context_report_json: None,
+                })
+            }
+            async fn handle_trigger(
+                &self,
+                _trigger: ProjectFloorTrigger,
+                _registry: &ProjectRegistry,
+                _events: &broadcast::Sender<CategorizerEvent>,
+            ) -> anvil_categorizer::Result<Option<anvil_categorizer::ProjectOrganizerOutput>> {
+                Ok(None)
+            }
+            async fn wake_shared_agent(
+                &self,
+                _req: AgentWakeRequest,
+                _registry: &ProjectRegistry,
+                _events: &broadcast::Sender<CategorizerEvent>,
+            ) -> anvil_categorizer::Result<Option<ProjectSignalPacket>> {
+                self.wakes.fetch_add(1, Ordering::SeqCst);
+                Ok(None)
+            }
+        }
+
+        let rt = AnvilRuntime::start_with_overrides(
+            AnvilRuntimeConfig {
+                data_dir: Some(dir.clone()),
+                enable_live_llm: false,
+                ..AnvilRuntimeConfig::default()
+            },
+            AnvilRuntimeOverrides {
+                organizer: Some(Arc::new(WakeCounterOrg {
+                    wakes: Arc::clone(&wakes),
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("start runtime");
+
+        let pid = ProjectId::new("m3-wm-proj");
+        rt.registry()
+            .register_project(Project::new(pid.clone(), "M3 Watermark"))
+            .await
+            .unwrap();
+
+        // Disable BOTH profiles in per-project tuning BEFORE registering the profiles or completing
+        // work so async `WorkStatusChanged` listeners cannot race ahead of the disable toggle.
+        let mut tunings = std::collections::BTreeMap::new();
+        tunings.insert(
+            "drain-watch".to_string(),
+            anvil_projects::ProjectAgentTuning {
+                disabled: true,
+                ..Default::default()
+            },
+        );
+        tunings.insert(
+            "timer-watch".to_string(),
+            anvil_projects::ProjectAgentTuning {
+                disabled: true,
+                ..Default::default()
+            },
+        );
+        rt.registry()
+            .update_project_context_config(
+                &pid,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(tunings),
+            )
+            .await
+            .unwrap();
+
+        let drain_prof = AgentProfile::new_global(
+            "drain-watch",
+            "Drain Watch",
+            "Runs on stack drained",
+            "Inspect completed work.",
+        )
+        .with_triggers(vec![AgentTrigger::OnStackDrained {
+            ignore_internal_work: true,
+        }]);
+        rt.registry().upsert_agent_profile(drain_prof).await.unwrap();
+
+        let timer_prof = AgentProfile::new_global(
+            "timer-watch",
+            "Timer Watch",
+            "Runs on timer",
+            "Periodic check.",
+        )
+        .with_triggers(vec![AgentTrigger::Timer {
+            interval_secs: 1,
+            prompt: Some("Check timer".into()),
+        }]);
+        rt.registry().upsert_agent_profile(timer_prof).await.unwrap();
+        rt.has_timer_profiles
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+
+        let wi = rt
+            .registry()
+            .enqueue(&pid, NewWorkItem::new("Ship feature", "Implement X"))
+            .await
+            .unwrap();
+        rt.registry()
+            .sync_work_status(&pid, &wi.id, WorkItemStatus::Completed, Some("Done".into()))
+            .await
+            .unwrap();
+
+        // Trigger stack-drained listener AND wait for >=1 scheduler/timer tick while disabled.
+        rt.check_stack_drained_listeners(&pid).await;
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+
+        assert_eq!(
+            wakes.load(Ordering::SeqCst),
+            0,
+            "M-3: project-disabled profiles must not wake"
+        );
+        assert!(
+            rt.registry()
+                .store()
+                .get_stack_drain_watermark(&pid)
+                .await
+                .unwrap()
+                .is_none(),
+            "M-3: disabled OnStackDrained profile must NOT consume stack-drain watermark"
+        );
+        assert!(
+            !rt.timer_last_fired
+                .lock()
+                .await
+                .contains_key(&(pid.clone(), "timer-watch".to_string())),
+            "M-3: disabled Timer profile must NOT advance timer_last_fired watermark"
+        );
+
+        // Re-enable `drain-watch`: because watermark was NOT consumed while disabled, it MUST fire!
+        let mut tunings_re = std::collections::BTreeMap::new();
+        tunings_re.insert(
+            "drain-watch".to_string(),
+            anvil_projects::ProjectAgentTuning {
+                disabled: false,
+                ..Default::default()
+            },
+        );
+        tunings_re.insert(
+            "timer-watch".to_string(),
+            anvil_projects::ProjectAgentTuning {
+                disabled: true,
+                ..Default::default()
+            },
+        );
+        rt.registry()
+            .update_project_context_config(
+                &pid,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(tunings_re),
+            )
+            .await
+            .unwrap();
+
+        rt.check_stack_drained_listeners(&pid).await;
+        let mut woke = false;
+        for _ in 0..40 {
+            if wakes.load(Ordering::SeqCst) >= 1 {
+                woke = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            woke,
+            "M-3: re-enabling OnStackDrained profile must fire cleanly since watermark was preserved"
+        );
+
+        // H-2: QuotaStrategist wake dropped in `agent_wake_rx` due to global pause MUST reconcile
+        // `GoalDispatch` from `Dispatched` -> `Skipped` instead of stranding!
+        let drain = rt
+            .ingest_quota_reset_notice(QuotaResetNoticeIngestRequestDto {
+                notice_text: Some("Codex resets in 2h".into()),
+                target_projects: vec![pid.to_string()],
+                source: Some(QuotaDrainSource::ExternalWatcher),
+                ..Default::default()
+            })
+            .await
+            .expect("ingest reset notice");
+        let staged = rt
+            .stage_quota_dispatch_with_drain(
+                None,
+                pid.to_string(),
+                "Paused drop check".into(),
+                "Check drop reconciliation.".into(),
+                "openai-codex".into(),
+                None,
+                "codex".into(),
+                None,
+                "Test pause drop".into(),
+                None,
+                QuotaDispatchMode::PmReviewBrief,
+                None,
+                None,
+                Some(drain.id.clone()),
+            )
+            .await
+            .expect("stage quota dispatch");
+        assert_eq!(staged.status, GoalDispatchStatus::Dispatched);
+        rt.pause_all(Some("test pause".into()), Some("test".into()), false)
+            .await
+            .unwrap();
+        rt.agent_wake_tx()
+            .send(AgentWakeRequest {
+                wake_id: "wake-qs-drop".into(),
+                source_kind: ProjectSignalSourceKind::QuotaStrategist.as_str().to_string(),
+                source_id: staged.id.clone(),
+                source_label: "Quota Strategist".into(),
+                project_id: pid.clone(),
+                profile_id: "drain-watch".into(),
+                trigger_reason: "quota_cram".into(),
+                context_prompt: "Run audit".into(),
+                completed_work_ids: vec![],
+                required_harness: None,
+                required_model: None,
+                skills: vec![],
+                target_url: None,
+                launch_hint: None,
+                target_node: None,
+            })
+            .unwrap();
+        let mut reconciled = false;
+        for _ in 0..40 {
+            if let Ok(Some(d)) = rt.store().get_goal_dispatch(&staged.id)
+                && d.status == GoalDispatchStatus::Skipped
+            {
+                reconciled = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            reconciled,
+            "H-2: QuotaStrategist wake dropped while globally paused must reconcile GoalDispatch to Skipped"
+        );
 
         rt.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);

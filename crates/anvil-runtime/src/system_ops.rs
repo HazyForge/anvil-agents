@@ -1704,7 +1704,9 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                                     ));
                                 }
                                 let res = if !sid.is_empty() {
-                                    rt.relay_browser_oauth_callback(sid, cb).await
+                                    rt.relay_browser_oauth_callback(sid, cb)
+                                        .await
+                                        .map_err(|e| e.to_string())
                                 } else {
                                     let target_node = args
                                         .get("target_node")
@@ -1747,7 +1749,7 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                                         serde_json::to_string_pretty(&session)
                                             .unwrap_or_else(|_| "{}".into()),
                                     )),
-                                    Err(err) => Ok(ToolOutput::error(err)),
+                                    Err(err) => Ok(ToolOutput::error(err.to_string())),
                                 }
                             }
                             "close" => {
@@ -1766,7 +1768,7 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                                         serde_json::to_string_pretty(&session)
                                             .unwrap_or_else(|_| "{}".into()),
                                     )),
-                                    Err(err) => Ok(ToolOutput::error(err)),
+                                    Err(err) => Ok(ToolOutput::error(err.to_string())),
                                 }
                             }
                             other => Ok(ToolOutput::error(format!(
@@ -2901,7 +2903,7 @@ impl<M: Model + Clone + 'static> HarnessSystemOpsAgent<M> {
                                             .unwrap_or_else(|_| "{}".into()),
                                         ))
                                     }
-                                    Err(err) => Ok(ToolOutput::error(err)),
+                                    Err(err) => Ok(ToolOutput::error(err.to_string())),
                                 }
                             }
                             "delete" => {
