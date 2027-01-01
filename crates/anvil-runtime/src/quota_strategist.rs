@@ -3550,7 +3550,8 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                             "model_id": { "type": "string", "description": "Exact candidate model spec to test directly with zero fallback (e.g. 'agy/claude-sonnet-5-5-high', 'pi/google-ai-ultra/gemini-4-neon', 'decisions/gemini-decision-2', 'decisions/gemini-decision-1', 'jev/jev-latest')." },
                             "target_role": { "type": "string", "description": "Target role/slot class: 'categorizer', 'inbox_steward', 'outbound_composer', 'quota_strategist', 'goal_director', 'project_manager', 'system_ops', 'human_trier', 'lane_q', 'lane_unsure', 'project_builder', or 'agent_profile'." },
                             "compare_against_model": { "type": "string", "description": "Optional incumbent model spec to run side-by-side on the exact same probe fixture for shadow comparison proof." },
-                            "custom_test_prompt": { "type": "string", "description": "Optional custom probe prompt." }
+                            "custom_test_prompt": { "type": "string", "description": "Optional custom probe prompt." },
+                            "force": { "type": "boolean", "description": "Set true to bypass a fresh (<24h) passing cached proof and execute a brand-new live probe." }
                         },
                         "required": ["model_id", "target_role"],
                         "additionalProperties": false
@@ -3581,8 +3582,47 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
                             return Ok(ToolOutput::error("Claude is excluded from automatic role probes by model policy"));
                         }
                         let custom_prompt = str_arg("custom_test_prompt");
+                        let force_probe = args.get("force").and_then(Value::as_bool).unwrap_or(false);
 
                         let now = Utc::now();
+                        if !force_probe && custom_prompt.is_none() {
+                            let cmp_norm = compare_against.as_deref().map(str::to_ascii_lowercase);
+                            let fresh_cutoff = now - ChronoDuration::hours(24);
+                            let cached_proof = rt
+                                .model_expertise_kb()
+                                .proofs
+                                .into_iter()
+                                .filter(|p| {
+                                    p.passed
+                                        && matches!(
+                                            p.proof_kind,
+                                            ModelProofKind::LiveProbe
+                                                | ModelProofKind::ShadowComparison
+                                        )
+                                        && p.verified_at >= fresh_cutoff
+                                        && p.expires_at.is_none_or(|exp| exp > now)
+                                        && p.model_id.eq_ignore_ascii_case(&model_id)
+                                        && normalize_proof_role(&p.target_role) == target_role
+                                        && p.compared_against_model
+                                            .as_deref()
+                                            .map(str::to_ascii_lowercase)
+                                            == cmp_norm
+                                })
+                                .max_by_key(|p| p.verified_at);
+                            if let Some(proof) = cached_proof {
+                                let mut val = serde_json::to_value(&proof).unwrap_or_else(|_| json!({}));
+                                if let Some(obj) = val.as_object_mut() {
+                                    obj.insert("reused_cached_proof".into(), json!(true));
+                                    obj.insert(
+                                        "note".into(),
+                                        json!("Reused fresh passing proof (<24h old) from Model Expertise KB (0 live probe calls). Pass force=true to re-run."),
+                                    );
+                                }
+                                return Ok(ToolOutput::text(
+                                    serde_json::to_string(&val).unwrap_or_else(|_| "{}".into()),
+                                ));
+                            }
+                        }
                         let (cand, (proof_kind, final_passed, evidence_summary)) =
                             if let Some(ref incumbent_id) = compare_against {
                                 let (cand, inc) = tokio::join!(
@@ -5186,7 +5226,7 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
              For goals with a review_rule, only use projects listing the goal in eligible_review_goals from inspect_projects_and_agents. Check qa_eligible for every qa_pass. Mention the deciding rule in the decision summary.\n\
              Actions:\n\
              0. **ACTIVE QUOTA DRAIN CAMPAIGNS FIRST (HIGHEST PRIORITY):** If `Active Quota Drain Campaigns` is non-empty, pour open parallel slots ({} open of {}) into the draining pool(s) immediately via `stage_quota_dispatch(..., drain_campaign_id=drain.id)` using flagship frontier models on that pool (`codex` + `gpt-6.3-astra:xhigh`, `claude` + `claude-opus-5-6`, `agy` + `gemini-4-neon-xhigh`, etc.) across distinct eligible tracks (`pm_review_brief`, `qa_pass`, `specialist_run`). Honor `mode`: for `directed`, strictly follow `target_projects`, `target_agent_profiles`, `dispatch_modes`, and `focus_directive`; for `priorities`, focus on top `focus_rank` projects, projects with queued/pending needs, and high-value audits/QA/research. NEVER modify project coding builder assignments (`update_project_builder_model`) to execute a drain!\n\
-             1. **Continuous Multi-Pool Fleet Rotation & Proof Hygiene:** Review `Fleet Quota Pool Health & Slot Distribution` on EVERY sweep! If `fleet_rotation_attention == true`, `overburn_conserve_alert == true`, any pool is `auth_error`/`exhausted`/`burst_limited`/`conserve`, OR any healthy expiring `hot_sprint` (`maximum`/`heavy`, non-drain) pool still has under-utilized slot capacity: call `inspect_fleet_models`, `read_model_expertise_kb`, and `harvest_production_model_proofs`. Remember **PROVE BEFORE PROMOTE**: NEVER assign any unproved model without running `prove_model_for_role` first, NEVER assign onto an `auth_error`/`exhausted`/`conserve`/`burst_limited` pool, keep frontier intelligence (`frontier_high`/`frontier_xhigh`) on `project_manager`/`system_ops`/`project_builder`, and record any newly discovered exhaustion/auth/reliability lessons into your KB via `update_model_expertise_kb`.\n\
+             1. **Continuous Multi-Pool Fleet Rotation & Proof Hygiene:** Review `Fleet Quota Pool Health & Slot Distribution` on EVERY sweep! If `fleet_rotation_attention == true`, `overburn_conserve_alert == true`, any pool is `auth_error`/`exhausted`/`burst_limited`/`conserve`, OR any healthy expiring `hot_sprint` (`maximum`/`heavy`, non-drain) pool still has under-utilized slot capacity: call `inspect_fleet_models`, `read_model_expertise_kb`, and `harvest_production_model_proofs`. Remember **PROVE BEFORE PROMOTE**: NEVER assign any unproved model without running `prove_model_for_role` first, NEVER re-probe pairs that already have a fresh passing proof in the KB, NEVER repeatedly attempt to rotate a protected profile that already has a pending operator question, NEVER assign onto an `auth_error`/`exhausted`/`conserve`/`burst_limited` pool, keep frontier intelligence (`frontier_high`/`frontier_xhigh`) on `project_manager`/`system_ops`/`project_builder`, and record any newly discovered exhaustion/auth/reliability lessons into your KB via `update_model_expertise_kb`.\n\
              2. **Smart Ramp & Burn Config Tuning:** If live telemetry proves the ramp is too hot/spiky (repeated `throttle`/5h-guard pressure or over-burn velocity) OR chronically lagging behind target landing, you may autonomously adjust `ramp_speed_multiplier`, `cram_window_hours`, reserve floors, `entropy_ceiling`, or `max_concurrent_goal_runs` via `update_quota_strategy` within Tier-1 bounded steps (passing concrete `evidence` + `rationale`) WITHOUT blocking on confirmation. Only call `ask_operator_model_decision` for Tier-2 structural changes (pausing autopilot, changing `pacing_mode`, going outside Tier-1 bands, or downgrading an `unlimited` project).\n\
              3. **Parallel Multi-Pool Expiring Quota Dispatch:** For ALL healthy expiring weekly pools (`intensity` in `maximum`/`heavy`/`moderate` with healthy 5h guard — e.g. BOTH `google-ai-ultra` AND `anthropic-claude` when both are in `final_sprint`/`cram`): call `inspect_projects_and_agents` and fill open parallel slots ({} open of {}) across distinct eligible tracks (`specialist_run`, `qa_pass`, `pm_review_brief`), escalating to flagship heavyweight models (`gemini-4-neon-xhigh`, `claude-opus-5-6`, `claude-opus-5-5-high`) on `maximum`/`heavy`! Never stage burn work onto `auth_error`, `exhausted`, `conserve`, or `brake` pools.\n\
              4. If no dispatch or fleet model move is warranted, call `update_quota_strategy(defer_next_check_secs=..., decision_summary=...)`.\n\
@@ -5237,6 +5277,125 @@ impl<M: Model + Clone + 'static> HarnessQuotaStrategistAgent<M> {
 /// - Every 30s on the Leader in [`FleetRescueMode::EmergencyOnly`] (so `system_ops`,
 ///   `quota_strategist`, other control-plane buildings, Agent Hall profiles, and idle unlocked
 ///   builders evacuate off `auth_error` / `unconfigured` / `exhausted` / `burst_limited` pools
+/// Returns true when the active global model routing policy excludes automatic dispatch/rotation
+/// onto `pool` (e.g. `claude-ui-only-qa-model-policy` blocking `anthropic-claude` / `antigravity-3p`).
+pub(crate) fn is_pool_blocked_by_policy(
+    pool: &str,
+    policy: &anvil_projects::model_routing::ModelRoutingPolicy,
+) -> bool {
+    canonical_builder_for_pool(pool).is_some_and(|(h, m)| policy.blocks(h, m))
+}
+
+fn has_pending_operator_question_for_slot(
+    pending: &[anvil_protocol::QuestionPromptDto],
+    slot_id: &str,
+    pool: &str,
+) -> bool {
+    let slot_low = slot_id.to_ascii_lowercase();
+    let pool_low = pool.to_ascii_lowercase();
+    pending.iter().any(|q| {
+        let is_qs_prompt = q.prompt_id.starts_with("qp-qs-")
+            || q.topic_key
+                .as_deref()
+                .is_some_and(|t| t.to_ascii_lowercase().contains("model") || t.to_ascii_lowercase().contains("quota"));
+        let title_low = q.title.to_ascii_lowercase();
+        let body_matches = q.questions.iter().any(|item| {
+            let p = item.question.to_ascii_lowercase();
+            p.contains(&slot_low) || (is_qs_prompt && p.contains(&pool_low))
+        });
+        title_low.contains(&slot_low) || body_matches
+    })
+}
+
+/// Zero-LLM read-only assessment of whether the fleet currently has any actionable rotation work
+/// requiring the Quota Strategist LLM (ignoring policy-excluded pools and protected profiles that
+/// already have a pending operator question).
+pub(crate) async fn fleet_rotation_needs_llm_attention(
+    runtime: &AnvilRuntime,
+    quotas: &SubscriptionQuotasSnapshot,
+    analytics: &DailyUsageAnalyticsDto,
+    cfg: &GoalDirectorConfigDto,
+) -> bool {
+    let providers = detect_available_building_providers();
+    let exhausted_latches = list_exhausted_provider_pools();
+    let table = build_pool_rotation_table(quotas, analytics, cfg, &providers, &exhausted_latches);
+    let pool_health_map: BTreeMap<&'static str, &PoolRotationEntry> =
+        table.iter().map(|e| (e.pool, e)).collect();
+    let policy = runtime.registry().model_routing().clone();
+    let pending_prompts = runtime
+        .store()
+        .list_question_prompts(None, false)
+        .unwrap_or_default();
+
+    let overrides = runtime.building_models_snapshot();
+    let mut building_pool_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for &slot in CANONICAL_BUILDING_SLOTS {
+        let eff = overrides
+            .get(slot)
+            .cloned()
+            .or_else(|| runtime.effective_building_model_name(slot))
+            .unwrap_or_default();
+        if let Some(pool) = pool_for_model_spec(&eff) {
+            *building_pool_counts.entry(pool.to_string()).or_default() += 1;
+        }
+    }
+
+    let profiles = runtime
+        .registry()
+        .list_all_agent_profiles()
+        .await
+        .unwrap_or_default();
+    let mut actionable_agent_pool_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for a in &profiles {
+        if !a.enabled {
+            continue;
+        }
+        if let Some(h) = a.harness
+            && let Some(pool) = pool_for_harness_and_model(h.as_str(), a.model.as_deref())
+        {
+            let protected_already_asked = policy.active()
+                && a.is_protected_from_pm()
+                && has_pending_operator_question_for_slot(&pending_prompts, &a.id, pool);
+            if !protected_already_asked {
+                *actionable_agent_pool_counts
+                    .entry(pool.to_string())
+                    .or_default() += 1;
+            }
+        }
+    }
+
+    let projects = runtime.list_project_overviews().await.unwrap_or_default();
+    let mut builder_pool_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for p in &projects {
+        if let Some(pool) = pool_for_harness_and_model(
+            &p.preferred_harness,
+            (!p.preferred_model.trim().is_empty()).then_some(p.preferred_model.as_str()),
+        ) {
+            *builder_pool_counts.entry(pool.to_string()).or_default() += 1;
+        }
+    }
+
+    table.iter().any(|e| {
+        let stranded_actionable = e.health.must_evacuate()
+            && (building_pool_counts.get(e.pool).copied().unwrap_or(0) > 0
+                || builder_pool_counts.get(e.pool).copied().unwrap_or(0) > 0
+                || actionable_agent_pool_counts
+                    .get(e.pool)
+                    .copied()
+                    .unwrap_or(0)
+                    > 0);
+        let unserved_eligible_hot = !is_pool_blocked_by_policy(e.pool, &policy)
+            && e.configured
+            && e.health == PoolRotationHealth::HotSprint
+            && matches!(e.intensity.as_str(), "maximum" | "heavy")
+            && e.remaining_percent.unwrap_or(0.0) > 25.0
+            && building_pool_counts.get(e.pool).copied().unwrap_or(0) == 0
+            && builder_pool_counts.get(e.pool).copied().unwrap_or(0) == 0;
+        let _ = &pool_health_map;
+        stranded_actionable || unserved_eligible_hot
+    })
+}
+
 ///   within seconds even when no Global Goal sweep is due or autopilot is paused),
 /// - Before every interactive Quota Strategist chat turn in [`FleetRescueMode::RescueAll`], and
 /// - Before every autonomous Quota Strategist sweep in [`FleetRescueMode::FullRebalance`].
@@ -5485,12 +5644,17 @@ async fn reconcile_fleet_quota_rotation_with_inputs(
     }
 
     // Phase 1b: Evacuate enabled Agent Hall profiles off unusable/conserving pools.
+    let pending_prompts = runtime
+        .store()
+        .list_question_prompts(None, false)
+        .unwrap_or_default();
     let profiles = runtime
         .registry()
         .list_all_agent_profiles()
         .await
         .unwrap_or_default();
     let mut agent_pool_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut actionable_agent_pool_counts: BTreeMap<String, usize> = BTreeMap::new();
     for a in &profiles {
         if !a.enabled {
             continue;
@@ -5499,6 +5663,14 @@ async fn reconcile_fleet_quota_rotation_with_inputs(
             && let Some(pool) = pool_for_harness_and_model(h.as_str(), a.model.as_deref())
         {
             *agent_pool_counts.entry(pool.to_string()).or_default() += 1;
+            let protected_already_asked = policy.active()
+                && a.is_protected_from_pm()
+                && has_pending_operator_question_for_slot(&pending_prompts, &a.id, pool);
+            if !protected_already_asked {
+                *actionable_agent_pool_counts
+                    .entry(pool.to_string())
+                    .or_default() += 1;
+            }
         }
     }
     for mut prof in profiles {
@@ -5542,7 +5714,13 @@ async fn reconcile_fleet_quota_rotation_with_inputs(
                 if let Some(cnt) = agent_pool_counts.get_mut(cur_pool) {
                     *cnt = cnt.saturating_sub(1);
                 }
+                if let Some(cnt) = actionable_agent_pool_counts.get_mut(cur_pool) {
+                    *cnt = cnt.saturating_sub(1);
+                }
                 *agent_pool_counts.entry(cand.pool.to_string()).or_default() += 1;
+                *actionable_agent_pool_counts
+                    .entry(cand.pool.to_string())
+                    .or_default() += 1;
                 let rationale = format!(
                     "Auto-evacuated Agent Hall profile `{}` off {} pool `{cur_pool}` onto `{}` ({}/{})",
                     saved.id,
@@ -5929,8 +6107,14 @@ async fn reconcile_fleet_quota_rotation_with_inputs(
             (e.health.must_evacuate()
                 && (building_pool_counts.get(e.pool).copied().unwrap_or(0) > 0
                     || builder_pool_counts.get(e.pool).copied().unwrap_or(0) > 0
-                    || agent_pool_counts.get(e.pool).copied().unwrap_or(0) > 0))
-                || (e.health == PoolRotationHealth::HotSprint
+                    || actionable_agent_pool_counts
+                        .get(e.pool)
+                        .copied()
+                        .unwrap_or(0)
+                        > 0))
+                || (!is_pool_blocked_by_policy(e.pool, &policy)
+                    && e.configured
+                    && e.health == PoolRotationHealth::HotSprint
                     && matches!(e.intensity.as_str(), "maximum" | "heavy")
                     && e.remaining_percent.unwrap_or(0.0) > 25.0
                     && building_pool_counts.get(e.pool).copied().unwrap_or(0) == 0
@@ -8565,6 +8749,202 @@ mod tests {
         assert_eq!(after.properties.preferred_harness, HarnessKind::Agy);
         assert_eq!(after.properties.preferred_model, "gemini-4-neon-high");
         assert!(after.properties.active_temporary_override(now).is_none());
+
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn stalled_auth_error_drain_keeps_base_eval_delay_and_no_false_fleet_attention() {
+        let tmp = std::env::temp_dir().join(format!(
+            "anvil-qs-stalled-drain-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let rt = AnvilRuntime::start(crate::AnvilRuntimeConfig {
+            data_dir: Some(tmp.clone()),
+            enable_live_llm: false,
+            checkpoint_interval_secs: 0,
+            ..Default::default()
+        })
+        .await
+        .expect("start runtime");
+
+        let now = Utc::now();
+        // Arm an active Codex drain whose pool is in auth_error (missing from healthy pace_insights).
+        let drain = QuotaDrainCampaignDto {
+            id: "qd-stalled".into(),
+            provider: "openai-codex".into(),
+            reset_at: now + ChronoDuration::hours(2),
+            status: anvil_protocol::QuotaDrainStatus::Active,
+            mode: anvil_protocol::QuotaDrainMode::Priorities,
+            title: "Codex Reset Drain".into(),
+            focus_directive: String::new(),
+            target_projects: Vec::new(),
+            excluded_projects: Vec::new(),
+            target_goal_ids: Vec::new(),
+            target_agent_profiles: Vec::new(),
+            dispatch_modes: Vec::new(),
+            target_floor_percent: 2.0,
+            burst_floor_percent: 5.0,
+            max_concurrent_runs: 5,
+            allow_busy_projects: true,
+            source: anvil_protocol::QuotaDrainSource::OperatorUi,
+            source_label: None,
+            dedupe_key: None,
+            raw_notice: None,
+            initial_remaining_percent: Some(78.0),
+            last_remaining_percent: Some(78.0),
+            dispatches_staged: 0,
+            resolution_note: None,
+            created_at: now,
+            updated_at: now,
+            completed_at: None,
+        };
+        rt.upsert_quota_drain(drain).await.expect("upsert drain");
+
+        let quotas = SubscriptionQuotasSnapshot {
+            fetched_at: now.to_rfc3339(),
+            cached: false,
+            subscriptions: vec![
+                anvil_protocol::SubscriptionQuotaDto {
+                    provider: "google-ai-ultra".into(),
+                    display_name: "Antigravity · Gemini Models".into(),
+                    harnesses: vec!["agy".into()],
+                    plan: Some("Google AI Ultra".into()),
+                    account: None,
+                    source_node: "local".into(),
+                    status: "ok".into(),
+                    windows: vec![anvil_protocol::QuotaWindowDto {
+                        id: "gemini-weekly".into(),
+                        label: "Gemini Models (Weekly)".into(),
+                        window: "weekly".into(),
+                        used_percent: 5.0,
+                        remaining_percent: 95.0,
+                        reset_after_secs: Some(6 * 86_400),
+                        resets_at: None,
+                        metered: true,
+                        used_dollars: None,
+                        limit_dollars: None,
+                        remaining_dollars: None,
+                        note: None,
+                    }],
+                    credits_balance: None,
+                    model_availability: BTreeMap::new(),
+                    pool_note: None,
+                    error: None,
+                    fetched_at: now.to_rfc3339(),
+                },
+                anvil_protocol::SubscriptionQuotaDto {
+                    provider: "openai-codex".into(),
+                    display_name: "OpenAI Codex".into(),
+                    harnesses: vec!["codex".into()],
+                    plan: None,
+                    account: None,
+                    source_node: "local".into(),
+                    status: "error".into(),
+                    windows: Vec::new(),
+                    credits_balance: None,
+                    model_availability: BTreeMap::new(),
+                    pool_note: None,
+                    error: Some("Your access token could not be refreshed".into()),
+                    fetched_at: now.to_rfc3339(),
+                },
+            ],
+        };
+
+        let calm_analytics = rt.daily_usage_analytics(7, Some(&quotas)).await;
+        let cfg = rt.goal_director_config();
+        let delay = rt.adaptive_next_evaluation_delay_secs(&calm_analytics, &cfg);
+        assert_eq!(
+            delay,
+            cfg.evaluation_interval_secs.clamp(60, 14_400),
+            "stalled auth_error drain must NOT shorten eval cadence to 60-120s"
+        );
+        assert!(
+            !fleet_rotation_needs_llm_attention(&rt, &quotas, &calm_analytics, &cfg).await,
+            "calm fleet with no stranded slots should not need LLM attention"
+        );
+
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn prove_model_for_role_reuses_fresh_passing_proof_without_live_probe() {
+        let tmp = std::env::temp_dir().join(format!(
+            "anvil-qs-proof-cache-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let rt = AnvilRuntime::start(crate::AnvilRuntimeConfig {
+            data_dir: Some(tmp.clone()),
+            enable_live_llm: false,
+            checkpoint_interval_secs: 0,
+            ..Default::default()
+        })
+        .await
+        .expect("start runtime");
+
+        let now = Utc::now();
+        rt.record_model_proof(ModelProofRecordDto {
+            id: "prf-fresh-cached".into(),
+            model_id: "agy/gemini-4-hydrogen".into(),
+            target_role: "human_trier".into(),
+            proof_kind: ModelProofKind::LiveProbe,
+            passed: true,
+            score_percent: 100,
+            checks_passed: 3,
+            checks_total: 3,
+            latency_ms: 900,
+            input_tokens: 400,
+            output_tokens: 80,
+            cached_input_tokens: 0,
+            compared_against_model: None,
+            evidence_summary: "3/3 passed".into(),
+            verified_at: now - ChronoDuration::minutes(10),
+            expires_at: Some(now + ChronoDuration::days(14)),
+        });
+
+        #[derive(Clone)]
+        struct TestNoopModel;
+        #[async_trait]
+        impl Model for TestNoopModel {
+            fn name(&self) -> &str {
+                "noop-test-model"
+            }
+            async fn complete(
+                &self,
+                _request: ModelRequest,
+                _ctx: &RunContext,
+            ) -> harness::Result<ModelResponse> {
+                Err(harness::HarnessError::custom(std::io::Error::other(
+                    "noop model",
+                )))
+            }
+        }
+
+        let strategist = HarnessQuotaStrategistAgent::new(TestNoopModel, rt.clone());
+        let prove_tool = strategist
+            .build_tools()
+            .into_iter()
+            .find(|t| t.spec().name == QuotaStrategistTool::ProveModelForRole.name())
+            .expect("prove_model_for_role tool");
+        let run_ctx = harness::RunContext::new("qs-proof-cache-test", harness::State::new());
+        let out = prove_tool
+            .execute(
+                json!({
+                    "model_id": "agy/gemini-4-hydrogen",
+                    "target_role": "human_trier"
+                }),
+                &run_ctx,
+            )
+            .await
+            .expect("execute prove tool");
+        let parsed: Value = serde_json::from_str(&out.content).expect("json proof");
+        assert_eq!(parsed["id"], "prf-fresh-cached");
+        assert_eq!(parsed["reused_cached_proof"], json!(true));
+        assert_eq!(parsed["passed"], json!(true));
 
         rt.shutdown().await;
         let _ = std::fs::remove_dir_all(&tmp);

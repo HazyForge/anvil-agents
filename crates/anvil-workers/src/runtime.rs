@@ -601,12 +601,16 @@ async fn handle_persistent_stderr_line(
     trimmed: &str,
 ) {
     tracing::debug!(project = %pid_str, "{harness} stderr: {trimmed}");
-    let cur_model = state.read().await.model.clone();
-    if let Some(backoff) = parse_and_latch_provider_backoff_stderr_line(
+    let (cur_model, spawn_stamp) = {
+        let st = state.read().await;
+        (st.model.clone(), st.spawn_credential_stamp.clone())
+    };
+    if let Some(backoff) = parse_and_latch_provider_backoff_stderr_line_with_spawn_stamp(
         harness,
         (!cur_model.trim().is_empty()).then_some(cur_model.as_str()),
         trimmed,
         Utc::now(),
+        spawn_stamp.as_deref(),
     ) {
         let tid = {
             let mut st = state.write().await;
@@ -667,6 +671,7 @@ pub(crate) async fn collect_persistent_eof_diagnostics(
     pgid_guard: &std::sync::Mutex<anvil_cli_runtime::ProcessGroupKillGuard>,
     stderr: Option<&PersistentStderrHandle>,
     stdout_read_err: Option<&str>,
+    spawn_credential_stamp: Option<&str>,
 ) -> String {
     let stderr_text = match stderr {
         Some(handle) => {
@@ -713,12 +718,13 @@ pub(crate) async fn collect_persistent_eof_diagnostics(
 
     let full_signal = combine_diagnostic_signal_text(&[&stderr_text, &msg]);
     if !full_signal.is_empty() {
-        let _ = anvil_cli_runtime::record_builder_quota_signal(
+        let _ = anvil_cli_runtime::record_builder_quota_signal_with_spawn_stamp(
             harness,
             (!model.trim().is_empty()).then_some(model),
             &full_signal,
             Some(1),
             Some(1),
+            spawn_credential_stamp,
         );
     }
 
@@ -1217,6 +1223,10 @@ pub struct ManagedRuntimeState {
     pub last_reasoning_summary: Option<String>,
     pub last_assistant_text: Option<String>,
     pub last_injected_contract: Option<String>,
+    /// Credential file stamp captured when this persistent subprocess was spawned, used to
+    /// prevent a stale pre-login subprocess from poisoning fresh credentials after re-auth
+    /// and to recycle idle processes once credentials change on disk.
+    pub spawn_credential_stamp: Option<String>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -1228,6 +1238,10 @@ impl ManagedRuntimeState {
         model: String,
         workspace_path: String,
     ) -> Self {
+        let spawn_credential_stamp = anvil_cli_runtime::credential_stamp_for_harness_model(
+            harness_kind.as_str(),
+            (!model.trim().is_empty()).then_some(model.as_str()),
+        );
         Self {
             harness_kind,
             thread_id,
@@ -1256,6 +1270,7 @@ impl ManagedRuntimeState {
             last_reasoning_summary: None,
             last_assistant_text: None,
             last_injected_contract: None,
+            spawn_credential_stamp,
             updated_at: Utc::now(),
         }
     }
@@ -1450,17 +1465,28 @@ pub fn parse_and_latch_provider_backoff_stderr_line(
     line: &str,
     now: DateTime<Utc>,
 ) -> Option<anvil_projects::ProviderBackoffState> {
+    parse_and_latch_provider_backoff_stderr_line_with_spawn_stamp(harness, model, line, now, None)
+}
+
+pub fn parse_and_latch_provider_backoff_stderr_line_with_spawn_stamp(
+    harness: &str,
+    model: Option<&str>,
+    line: &str,
+    now: DateTime<Utc>,
+    spawn_credential_stamp: Option<&str>,
+) -> Option<anvil_projects::ProviderBackoffState> {
     let backoff = parse_provider_backoff_stderr_line(line, now);
     let (attempt, max_attempts) = backoff
         .as_ref()
         .map(|b| (b.attempt, b.max_attempts))
         .unwrap_or((None, None));
-    let _ = anvil_cli_runtime::record_builder_quota_signal(
+    let _ = anvil_cli_runtime::record_builder_quota_signal_with_spawn_stamp(
         harness,
         model,
         line,
         attempt,
         max_attempts,
+        spawn_credential_stamp,
     );
     backoff
 }

@@ -1667,6 +1667,44 @@ async fn run_steward_pass(
         return Ok(coordinator.status(active_count, resolved_model_name));
     }
 
+    // 0-LLM pre-gate #3: if every open entry inside the current inspection window already has an
+    // active, non-restored curation matching its current fingerprint (so `inspect_open_inbox`
+    // would hand the LLM zero uncurated entries), skip both System One pre-triage and the LLM.
+    if !force && !urgent_answer {
+        let window = InspectionWindow::new(raw_entries.len(), cfg.max_entries_per_pass);
+        let all_curations = runtime
+            .store()
+            .list_all_inbox_curations()
+            .unwrap_or_default();
+        let uncurated_in_window = raw_entries[..window.inspected]
+            .iter()
+            .filter(|entry| {
+                !all_curations.iter().any(|c| {
+                    c.entry_id == entry.id
+                        && !c.user_restored
+                        && c.expires_at.is_none_or(|exp| exp > now)
+                        && (c.fingerprint.is_empty()
+                            || entry
+                                .fingerprint
+                                .as_deref()
+                                .is_none_or(|live_fp| live_fp == c.fingerprint))
+                })
+            })
+            .count();
+        if uncurated_in_window == 0 {
+            coordinator.record_zero_llm_skip(
+                state_fp,
+                raw_entries.len(),
+                "All open entries in the current inspection window are already curated — skipped LLM pass (0 tokens).",
+            );
+            let active_count = all_curations
+                .iter()
+                .filter(|c| !c.user_restored && c.expires_at.is_none_or(|exp| exp > now))
+                .count();
+            return Ok(coordinator.status(active_count, resolved_model_name));
+        }
+    }
+
     let use_system_one_pre_triage = model_override.is_none();
     let model: DynamicModel = if let Some(m) = model_override {
         DynamicModel::from_arc(m)

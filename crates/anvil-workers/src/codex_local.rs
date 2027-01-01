@@ -790,7 +790,16 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
 
         let existing = self.processes.read().await.get(project_id).cloned();
         if let Some(existing) = existing {
-            let (same_ws, model_compatible, is_busy, current_model, current_requested) = {
+            let current_cred_stamp =
+                anvil_cli_runtime::credential_stamp_for_harness_model("codex", Some(&codex_model));
+            let (
+                same_ws,
+                model_compatible,
+                is_busy,
+                current_model,
+                current_requested,
+                credentials_fresh,
+            ) = {
                 let st = existing.state.read().await;
                 let same_ws = st.workspace_path == binding.path;
                 let existing_req = st
@@ -799,19 +808,25 @@ impl WorkerHarnessAdapter for CodexLocalAdapter {
                     .map(normalize_codex_model)
                     .unwrap_or_else(|| normalize_codex_model(&st.model));
                 let model_compatible = existing_req == codex_model;
+                let credentials_fresh = match (&st.spawn_credential_stamp, &current_cred_stamp) {
+                    (Some(spawned), Some(curr)) => spawned == curr,
+                    (None, Some(_)) => false,
+                    _ => true,
+                };
                 (
                     same_ws,
                     model_compatible,
                     st.is_busy,
                     st.model.clone(),
                     st.requested_model.clone(),
+                    credentials_fresh,
                 )
             };
             let scope_compatible = !existing
                 .launch_scope
                 .requires_respawn_compared_to(&desired_scope);
             let alive = existing.is_alive().await;
-            if same_ws && scope_compatible && model_compatible && alive {
+            if same_ws && scope_compatible && model_compatible && credentials_fresh && alive {
                 let st = existing.state.read().await;
                 let mut t = TrackedThread::new_managed(
                     st.thread_id.clone(),
@@ -2847,7 +2862,7 @@ fn spawn_codex_stdout_reader(
                 Option<crate::registry::AdmittedWorkloadGuard>,
             )> = None;
             let mut deferred_record_to_persist: Option<DeferredFollowUpRecoveryRecord> = None;
-            let mut error_signal_to_classify: Option<(String, String)> = None;
+            let mut error_signal_to_classify: Option<(String, String, Option<String>)> = None;
             let mut cleared_backoff = false;
             {
                 let mut st = ctx.state.write().await;
@@ -2994,12 +3009,16 @@ fn spawn_codex_stdout_reader(
                         st.active_turn_id = None;
                         st.active_tool = None;
                         st.push_note(format!("codex error: {message}"));
-                        error_signal_to_classify = Some((st.model.clone(), message.clone()));
+                        error_signal_to_classify = Some((
+                            st.model.clone(),
+                            message.clone(),
+                            st.spawn_credential_stamp.clone(),
+                        ));
                     }
                     _ => {}
                 }
             }
-            if let Some((cur_model, err_msg)) = error_signal_to_classify {
+            if let Some((cur_model, err_msg, spawn_stamp)) = error_signal_to_classify {
                 let stderr_snap = ctx
                     .stderr
                     .as_ref()
@@ -3007,12 +3026,13 @@ fn spawn_codex_stdout_reader(
                     .unwrap_or_default();
                 let signal = combine_diagnostic_signal_text(&[&err_msg, &stderr_snap]);
                 if !signal.is_empty() {
-                    let _ = anvil_cli_runtime::record_builder_quota_signal(
+                    let _ = anvil_cli_runtime::record_builder_quota_signal_with_spawn_stamp(
                         "codex",
                         Some(&cur_model),
                         &signal,
                         Some(1),
                         Some(1),
+                        spawn_stamp.as_deref(),
                     );
                 }
             }
@@ -3111,14 +3131,19 @@ fn spawn_codex_stdout_reader(
             }
         }
 
-        let (was_busy, tid, model) = {
+        let (was_busy, tid, model, spawn_stamp) = {
             let mut st = ctx.state.write().await;
             let b = st.is_busy;
             st.is_busy = false;
             st.active_turn_id = None;
             st.provider_backoff = None;
             st.active_tool = None;
-            (b, st.thread_id.clone(), st.model.clone())
+            (
+                b,
+                st.thread_id.clone(),
+                st.model.clone(),
+                st.spawn_credential_stamp.clone(),
+            )
         };
         ctx.pending_rpc.lock().await.clear();
         ctx.pending_user_input.lock().await.clear();
@@ -3130,6 +3155,7 @@ fn spawn_codex_stdout_reader(
                 &ctx.pgid_guard,
                 ctx.stderr.as_ref(),
                 stdout_read_err.as_deref(),
+                spawn_stamp.as_deref(),
             )
             .await;
             let _ = ctx.events_tx.send(CanonicalThreadEvent::Error {

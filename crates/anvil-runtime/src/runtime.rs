@@ -8177,8 +8177,19 @@ impl AnvilRuntime {
         let base = cfg.evaluation_interval_secs.clamp(60, 14_400);
         let now = Utc::now();
         let active_drains = self.active_quota_drains();
+        let policy = self.registry().model_routing().clone();
+        // Only accelerate sweep cadence for active drains whose target pool is actually usable
+        // (present in live pace insights above floor, not policy-blocked, and not hard-latched as
+        // auth_error / hard_quota / burst_limit). Stalled drains stay at `base` until recovery.
         let drain_delay = active_drains
             .iter()
+            .filter(|d| {
+                !crate::quota_strategist::is_pool_blocked_by_policy(&d.provider, &policy)
+                    && analytics.pace_insights.iter().any(|p| {
+                        p.active_drain_id.as_deref() == Some(d.id.as_str())
+                            && p.above_reserve_floor
+                    })
+            })
             .map(|d| {
                 let rem = d.seconds_remaining_at(now);
                 if rem <= 2 * 3600 {
@@ -8245,15 +8256,22 @@ impl AnvilRuntime {
             return;
         }
         let analytics = self.daily_usage_analytics(7, None).await;
+        let policy = self.registry().model_routing().clone();
+        let has_usable_active_drain = analytics.pace_insights.iter().any(|p| {
+            p.active_drain_id.is_some()
+                && p.above_reserve_floor
+                && !crate::quota_strategist::is_pool_blocked_by_policy(&p.provider, &policy)
+        });
         let needs_fast_refill = analytics.pace_insights.iter().any(|p| {
             p.above_reserve_floor
+                && !crate::quota_strategist::is_pool_blocked_by_policy(&p.provider, &policy)
                 && matches!(p.recommended_intensity.as_str(), "maximum" | "heavy")
                 && (p.active_drain_id.is_some() || (p.metered && p.is_weekly_reset_window()))
         });
         if !needs_fast_refill {
             return;
         }
-        let refill_secs = if has_active_drain { 30 } else { 45 };
+        let refill_secs = if has_usable_active_drain { 30 } else { 45 };
         let refill_at = Utc::now() + chrono::Duration::seconds(refill_secs);
         if cfg.next_evaluation_at.is_none_or(|t| t > refill_at) {
             cfg.next_evaluation_at = Some(refill_at);
@@ -10482,6 +10500,96 @@ impl AnvilRuntime {
                 "ran": false,
                 "reason": "No provider currently has consumable weekly/pool headroom above reserve floor",
             }));
+        }
+
+        // Zero-LLM stalled/calm pre-gate: never wake the Quota Strategist LLM just to spin when
+        // every active drain is stalled (e.g. `auth_error`/exhausted), all eligible healthy pools
+        // are `calm`/`idle`, no `OnStackDrained` review is due, and no unasked fleet rotation work
+        // exists. The background 30s loop wakes immediately once a stalled drain pool recovers.
+        if !force {
+            let policy = self.registry().model_routing().clone();
+            let has_usable_active_drain = active_drains.iter().any(|d| {
+                !crate::quota_strategist::is_pool_blocked_by_policy(&d.provider, &policy)
+                    && quotas.subscriptions.iter().any(|sub| {
+                        sub.provider.eq_ignore_ascii_case(&d.provider)
+                            && Self::sub_has_consumable_headroom_for_config_with_drain(
+                                sub,
+                                &cfg,
+                                Some(d),
+                            )
+                    })
+            });
+            let has_non_calm_eligible_pool = analytics.pace_insights.iter().any(|p| {
+                !crate::quota_strategist::is_pool_blocked_by_policy(&p.provider, &policy)
+                    && p.above_reserve_floor
+                    && (!matches!(p.recommended_intensity.as_str(), "idle" | "calm")
+                        || p.urgency_score >= 0.35)
+            });
+            let has_usable_unmetered_pool = quotas.subscriptions.iter().any(|sub| {
+                sub.status == "ok"
+                    && !crate::quota_strategist::is_pool_blocked_by_policy(&sub.provider, &policy)
+                    && sub
+                        .windows
+                        .iter()
+                        .any(|w| !w.metered && w.remaining_percent > 0.0)
+            });
+            let has_due_idle_review = !active_goals.is_empty()
+                && self.any_idle_review_due(&active_goals).await.unwrap_or(false)
+                && quotas.subscriptions.iter().any(|sub| {
+                    sub.status == "ok"
+                        && !crate::quota_strategist::is_pool_blocked_by_policy(
+                            &sub.provider,
+                            &policy,
+                        )
+                        && Self::sub_has_consumable_headroom_for_config_with_drain(sub, &cfg, None)
+                });
+            let fleet_needs_llm = crate::quota_strategist::fleet_rotation_needs_llm_attention(
+                self, &quotas, &analytics, &cfg,
+            )
+            .await;
+
+            if !has_usable_active_drain
+                && !has_non_calm_eligible_pool
+                && !has_usable_unmetered_pool
+                && !has_due_idle_review
+                && !fleet_needs_llm
+            {
+                let stalled_notes: Vec<String> = active_drains
+                    .iter()
+                    .map(|d| {
+                        let st = quotas
+                            .subscriptions
+                            .iter()
+                            .find(|s| s.provider.eq_ignore_ascii_case(&d.provider))
+                            .map(|s| s.status.as_str())
+                            .unwrap_or("unavailable");
+                        format!("{} ({}: {st})", d.id, d.provider)
+                    })
+                    .collect();
+                let summary = if stalled_notes.is_empty() {
+                    "Skipped Quota Strategist LLM sweep (0 tokens): all eligible healthy pools are calm/idle with no due reviews or actionable fleet rotations.".to_string()
+                } else {
+                    format!(
+                        "Skipped Quota Strategist LLM sweep (0 tokens): active drain(s) stalled [{}]; eligible healthy pools are calm/idle with no actionable fleet rotations. Will resume automatically on auth/quota recovery.",
+                        stalled_notes.join(", ")
+                    )
+                };
+                let now = Utc::now();
+                let mut next_cfg = self.goal_director_config();
+                next_cfg.last_evaluation_at = Some(now);
+                next_cfg.next_evaluation_at = Some(
+                    now + chrono::Duration::seconds(
+                        next_cfg.evaluation_interval_secs.clamp(300, 14_400) as i64,
+                    ),
+                );
+                next_cfg.last_decision_summary = Some(summary.clone());
+                let _ = self.update_goal_director_config(next_cfg);
+                return Ok(json!({
+                    "ran": false,
+                    "skipped_zero_llm": true,
+                    "reason": summary,
+                }));
+            }
         }
 
         let Some(qs_harness) = self.resolve_live_quota_strategist_harness() else {
@@ -26798,7 +26906,7 @@ if context_id == anvil_projects::model_routing::POLICY_ID
                         continue;
                     }
                     let now = Utc::now();
-                    let due = match cfg.next_evaluation_at {
+                    let mut due = match cfg.next_evaluation_at {
                         Some(next_at) => now >= next_at,
                         None => match cfg.last_evaluation_at {
                             Some(last_at) => {
@@ -26808,6 +26916,32 @@ if context_id == anvil_projects::model_routing::POLICY_ID
                             None => true,
                         },
                     };
+                    // Instant zero-LLM wake-up when a previously stalled active quota drain
+                    // recovers (e.g. operator re-authenticated Codex while backed off to 20m):
+                    if !due
+                        && has_active_drains
+                        && cfg.last_decision_summary.as_deref().is_some_and(|s| {
+                            let low = s.to_ascii_lowercase();
+                            low.contains("stalled")
+                                || low.contains("auth_error")
+                                || low.contains("blocked")
+                        })
+                    {
+                        let quotas_now = rt.inspect_subscription_quotas(false).await;
+                        let drain_recovered = active_drains.iter().any(|d| {
+                            quotas_now.subscriptions.iter().any(|sub| {
+                                sub.provider.eq_ignore_ascii_case(&d.provider)
+                                    && AnvilRuntime::sub_has_consumable_headroom_for_config_with_drain(
+                                        sub,
+                                        &cfg,
+                                        Some(d),
+                                    )
+                            })
+                        });
+                        if drain_recovered {
+                            due = true;
+                        }
+                    }
                     if !due && !(drained && cfg.enabled) {
                         continue;
                     }

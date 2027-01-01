@@ -1074,3 +1074,73 @@ async fn wi63_inspection_scope_is_reported_for_partial_and_full_passes() {
     rt.shutdown().await;
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn inbox_steward_zero_llm_skips_when_window_already_curated() {
+    use anvil_protocol::{InboxCurationDecisionKind, InboxCurationRecordDto, InboxSeverity};
+
+    let dir = temp_dir("window-curated");
+    let rt = AnvilRuntime::start(test_config(dir.clone(), "window-curated"))
+        .await
+        .unwrap();
+    rt.registry()
+        .register_project(Project::new("alpha", "Alpha"))
+        .await
+        .unwrap();
+    let now = Utc::now();
+
+    // Seed two open prompts (so pre-gate #2 len<=1 does not fire).
+    for i in 1..=2 {
+        let id = format!("q-curated-{i}");
+        let q = make_prompt(&id, "alpha", &id, &format!("Prompt {i}?"), Some(&id));
+        rt.store().upsert_question_prompt(&q, None).unwrap();
+    }
+
+    // Mark every open raw entry as already curated with matching fingerprint.
+    let raw = rt.collect_raw_inbox_entries().await.unwrap();
+    assert!(raw.len() >= 2, "expected at least 2 open entries");
+    for entry in &raw {
+        rt.store()
+            .upsert_inbox_curation(&InboxCurationRecordDto {
+                entry_id: entry.id.clone(),
+                decision_kind: InboxCurationDecisionKind::Bundle,
+                group_key: Some("review_batch:alpha".into()),
+                canonical_entry_id: None,
+                law_id: None,
+                override_title: Some("Alpha updates".into()),
+                override_summary: Some("Curated".into()),
+                override_severity: Some(InboxSeverity::Normal),
+                reason: "Already curated".into(),
+                fingerprint: entry.fingerprint.clone().unwrap_or_default(),
+                curated_by: "test".into(),
+                expires_at: None,
+                user_restored: false,
+                created_at: now,
+                updated_at: now,
+                original_title: Some(entry.title.clone()),
+                original_category: Some(entry.category),
+                project_id: entry.project_id.clone(),
+                operator_brief: None,
+            })
+            .unwrap();
+    }
+
+    // MockModel with zero queued responses: if the Steward tries to invoke the LLM, it will fail!
+    let mock = MockModel::new();
+    let status = run_inbox_steward_pass(&rt, "new_unrelated_event", false, false, Some(Arc::new(mock)))
+        .await
+        .expect("pre-gate #3 must skip LLM with 0 tokens");
+    assert_eq!(status.total_zero_llm_skips, 1);
+    assert!(
+        status
+            .last_summary
+            .as_deref()
+            .unwrap_or_default()
+            .contains("already curated"),
+        "unexpected summary: {:?}",
+        status.last_summary
+    );
+
+    rt.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}

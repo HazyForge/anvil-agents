@@ -446,9 +446,16 @@ pub fn credential_stamp_for_path(path: &Path) -> Option<String> {
     Some(format!("{secs}:{nanos}:{}", meta.len()))
 }
 
-fn credential_stamp_for_pool(pool: &str) -> Option<String> {
+pub fn credential_stamp_for_pool(pool: &str) -> Option<String> {
     let path = credential_watch_path_for_pool(pool)?;
     credential_stamp_for_path(&path)
+}
+
+/// Resolve the current on-disk credential stamp for `(harness, model)`, if the mapped quota pool
+/// has a watched local credential file (e.g. `~/.codex/auth.json`, `~/.pi/agent/auth.json`).
+pub fn credential_stamp_for_harness_model(harness: &str, model: Option<&str>) -> Option<String> {
+    let pool = quota_pool_for_harness_and_model(harness, model)?;
+    credential_stamp_for_pool(pool)
 }
 
 fn evict_credential_recovered_auth_latches<F>(
@@ -572,17 +579,62 @@ fn sync_exhaustion_state_from_disk(state: &mut ExhaustionStoreState, target_path
 
 /// Record an observed quota exhaustion, rate limit, or auth failure for `pool` (persisted across restarts).
 pub fn record_provider_quota_exhausted(pool: &str, reason: &str, severity: ExhaustionSeverity) {
-    let cred_stamp = (severity == ExhaustionSeverity::AuthError)
+    let _ = record_provider_quota_exhausted_with_spawn_stamp(pool, reason, severity, None);
+}
+
+/// Like [`record_provider_quota_exhausted`], but when a long-lived subprocess captured
+/// `spawn_credential_stamp` at launch time, ignores stale `AuthError` signals once the local
+/// credential file on disk has already changed (preventing a pre-login subprocess from poisoning
+/// fresh post-login credentials with a 6-hour latch). Returns `true` when recorded.
+pub fn record_provider_quota_exhausted_with_spawn_stamp(
+    pool: &str,
+    reason: &str,
+    severity: ExhaustionSeverity,
+    spawn_credential_stamp: Option<&str>,
+) -> bool {
+    let current_stamp = (severity == ExhaustionSeverity::AuthError)
         .then(|| credential_stamp_for_pool(pool))
         .flatten();
-    let _ = record_provider_quota_exhausted_inner(
+    record_provider_quota_exhausted_with_spawn_stamp_at(
         default_provider_exhaustion_path().as_deref(),
         pool,
         reason,
         severity,
         now_epoch_secs(),
-        cred_stamp,
+        spawn_credential_stamp,
+        current_stamp,
+    )
+}
+
+pub fn record_provider_quota_exhausted_with_spawn_stamp_at(
+    path: Option<&Path>,
+    pool: &str,
+    reason: &str,
+    severity: ExhaustionSeverity,
+    now_secs: u64,
+    spawn_credential_stamp: Option<&str>,
+    current_credential_stamp: Option<String>,
+) -> bool {
+    if severity == ExhaustionSeverity::AuthError
+        && let (Some(spawn_stamp), Some(curr_stamp)) =
+            (spawn_credential_stamp, current_credential_stamp.as_deref())
+        && spawn_stamp != curr_stamp
+    {
+        tracing::info!(
+            pool = %pool,
+            "ignoring stale-subprocess auth_error latch because credentials on disk changed after subprocess spawn"
+        );
+        return false;
+    }
+    let _ = record_provider_quota_exhausted_inner(
+        path,
+        pool,
+        reason,
+        severity,
+        now_secs,
+        current_credential_stamp,
     );
+    true
 }
 
 pub fn record_provider_quota_exhausted_at(
@@ -675,6 +727,20 @@ pub fn record_builder_quota_signal(
     attempt: Option<u32>,
     max_attempts: Option<u32>,
 ) -> Option<(&'static str, ExhaustionSeverity)> {
+    record_builder_quota_signal_with_spawn_stamp(harness, model, raw_line, attempt, max_attempts, None)
+}
+
+/// Like [`record_builder_quota_signal`], but suppresses stale `AuthError` latches emitted by a
+/// long-lived subprocess spawned under an older `spawn_credential_stamp` after credentials on disk
+/// have already been refreshed/re-authenticated.
+pub fn record_builder_quota_signal_with_spawn_stamp(
+    harness: &str,
+    model: Option<&str>,
+    raw_line: &str,
+    attempt: Option<u32>,
+    max_attempts: Option<u32>,
+    spawn_credential_stamp: Option<&str>,
+) -> Option<(&'static str, ExhaustionSeverity)> {
     let pool = quota_pool_for_harness_and_model(harness, model)?;
     let sev = classify_quota_exhaustion_error(raw_line)?;
     let is_final_retry = matches!((attempt, max_attempts), (Some(a), Some(m)) if m > 0 && a >= m);
@@ -687,7 +753,10 @@ pub fn record_builder_quota_signal(
     if !should_latch {
         return None;
     }
-    record_provider_quota_exhausted(pool, raw_line, sev);
+    if !record_provider_quota_exhausted_with_spawn_stamp(pool, raw_line, sev, spawn_credential_stamp)
+    {
+        return None;
+    }
     Some((pool, sev))
 }
 
@@ -1465,6 +1534,76 @@ mod tests {
         assert!(on_disk.contains_key("openai-codex"), "concurrent writer entry must not be clobbered");
         assert!(!on_disk.contains_key("google-ai-ultra"), "recovered AuthError must be evicted on disk");
         assert!(!on_disk.contains_key("expired-pool"), "expired record must be pruned on disk");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_subprocess_auth_error_never_poisons_refreshed_credentials() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "anvil-exhaustion-stale-spawn-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("provider-exhaustion.json");
+        let now = 1_800_000_000u64;
+
+        // Subprocess spawned with old-stamp emits 401 after operator already re-logged in (new-stamp).
+        let latched = record_provider_quota_exhausted_with_spawn_stamp_at(
+            Some(&target),
+            "openai-codex",
+            "401 Unauthorized: Encountered invalidated oauth token for user",
+            ExhaustionSeverity::AuthError,
+            now,
+            Some("1798222779:0:4379"),
+            Some("1798764738:0:4425".to_string()),
+        );
+        assert!(
+            !latched,
+            "stale pre-login subprocess must NOT latch fresh post-login credentials"
+        );
+        assert!(
+            get_provider_quota_exhausted_at(Some(&target), "openai-codex", now).is_none(),
+            "provider must remain unlatched after stale-process 401"
+        );
+
+        // Subprocess spawned with the current stamp emitting 401 MUST still latch.
+        let latched_curr = record_provider_quota_exhausted_with_spawn_stamp_at(
+            Some(&target),
+            "openai-codex",
+            "401 Unauthorized: invalid token",
+            ExhaustionSeverity::AuthError,
+            now,
+            Some("1798764738:0:4425"),
+            Some("1798764738:0:4425".to_string()),
+        );
+        assert!(latched_curr);
+        let rec = get_provider_quota_exhausted_at(Some(&target), "openai-codex", now)
+            .expect("current-stamp auth error must latch");
+        assert_eq!(rec.severity, ExhaustionSeverity::AuthError);
+        assert_eq!(rec.credential_stamp.as_deref(), Some("1798764738:0:4425"));
+
+        // Non-auth HardQuota from an older subprocess still latches normally.
+        let latched_quota = record_provider_quota_exhausted_with_spawn_stamp_at(
+            Some(&target),
+            "google-ai-ultra",
+            "weekly limit reached",
+            ExhaustionSeverity::HardQuota,
+            now,
+            Some("old-stamp"),
+            Some("new-stamp".to_string()),
+        );
+        assert!(latched_quota);
+        assert_eq!(
+            get_provider_quota_exhausted_at(Some(&target), "google-ai-ultra", now)
+                .expect("hard quota must still latch")
+                .severity,
+            ExhaustionSeverity::HardQuota
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

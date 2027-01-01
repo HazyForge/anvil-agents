@@ -2030,12 +2030,13 @@ fn spawn_pi_stdout_reader(
                         st.updated_at = Utc::now();
                     }
                     CanonicalThreadEvent::ProviderBackoff { backoff, .. } => {
-                        let _ = anvil_cli_runtime::record_builder_quota_signal(
+                        let _ = anvil_cli_runtime::record_builder_quota_signal_with_spawn_stamp(
                             "pi",
                             Some(&st.model),
                             &backoff.reason,
                             backoff.attempt,
                             backoff.max_attempts,
+                            st.spawn_credential_stamp.as_deref(),
                         );
                         st.is_busy = true;
                         st.provider_backoff = Some(backoff.clone());
@@ -2068,12 +2069,13 @@ fn spawn_pi_stdout_reader(
                             .unwrap_or_default();
                         let signal = combine_diagnostic_signal_text(&[message, &stderr_snap]);
                         if !signal.is_empty() {
-                            let _ = anvil_cli_runtime::record_builder_quota_signal(
+                            let _ = anvil_cli_runtime::record_builder_quota_signal_with_spawn_stamp(
                                 "pi",
                                 Some(&st.model),
                                 &signal,
                                 Some(1),
                                 Some(1),
+                                st.spawn_credential_stamp.as_deref(),
                             );
                         }
                         st.is_busy = false;
@@ -2092,13 +2094,18 @@ fn spawn_pi_stdout_reader(
         }
 
         // Process exited: mark not busy, clear dangling RPC/UI waiters, and report crash if mid-turn.
-        let (was_busy, tid, model) = {
+        let (was_busy, tid, model, spawn_stamp) = {
             let mut st = state.write().await;
             let b = st.is_busy;
             st.is_busy = false;
             st.provider_backoff = None;
             st.active_tool = None;
-            (b, st.thread_id.clone(), st.model.clone())
+            (
+                b,
+                st.thread_id.clone(),
+                st.model.clone(),
+                st.spawn_credential_stamp.clone(),
+            )
         };
         pending_rpc.lock().await.clear();
         pending_user_input.lock().await.clear();
@@ -2110,6 +2117,7 @@ fn spawn_pi_stdout_reader(
                 &pgid_guard,
                 stderr.as_ref(),
                 stdout_read_err.as_deref(),
+                spawn_stamp.as_deref(),
             )
             .await;
             let _ = events_tx.send(CanonicalThreadEvent::Error {

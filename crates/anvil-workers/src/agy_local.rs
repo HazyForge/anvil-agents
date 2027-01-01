@@ -1826,7 +1826,7 @@ fn spawn_agy_stdout_reader(
                         let _ = ctx.events_tx.send(ev);
                     }
                     CanonicalThreadEvent::Error { message, .. } => {
-                        let cur_model = {
+                        let (cur_model, spawn_stamp) = {
                             let mut st = ctx.state.write().await;
                             st.is_busy = false;
                             st.active_turn_id = None;
@@ -1834,7 +1834,7 @@ fn spawn_agy_stdout_reader(
                             st.pending_steering = 0;
                             st.provider_backoff = None;
                             st.push_note(format!("agy error: {}", truncate_line(message, 160)));
-                            st.model.clone()
+                            (st.model.clone(), st.spawn_credential_stamp.clone())
                         };
                         let stderr_snap = ctx
                             .stderr
@@ -1843,12 +1843,13 @@ fn spawn_agy_stdout_reader(
                             .unwrap_or_default();
                         let signal = combine_diagnostic_signal_text(&[message, &stderr_snap]);
                         if !signal.is_empty() {
-                            let _ = anvil_cli_runtime::record_builder_quota_signal(
+                            let _ = anvil_cli_runtime::record_builder_quota_signal_with_spawn_stamp(
                                 "agy",
                                 Some(&cur_model),
                                 &signal,
                                 Some(1),
                                 Some(1),
+                                spawn_stamp.as_deref(),
                             );
                         }
                         let _ = ctx.events_tx.send(ev);
@@ -2073,7 +2074,7 @@ fn spawn_agy_stdout_reader(
         }
 
         // Subprocess EOF: mark idle so caller isn't left stuck busy
-        let (was_busy, tid, last_text, model) = {
+        let (was_busy, tid, last_text, model, spawn_stamp) = {
             let mut st = ctx.state.write().await;
             let b = st.is_busy;
             st.is_busy = false;
@@ -2085,6 +2086,7 @@ fn spawn_agy_stdout_reader(
                 st.thread_id.clone(),
                 st.last_assistant_text.clone(),
                 st.model.clone(),
+                st.spawn_credential_stamp.clone(),
             )
         };
         let _ = ctx.pending_turn_start.cancel();
@@ -2104,6 +2106,7 @@ fn spawn_agy_stdout_reader(
                     &ctx.pgid_guard,
                     ctx.stderr.as_ref(),
                     stdout_read_err.as_deref(),
+                    spawn_stamp.as_deref(),
                 )
                 .await;
                 let _ = ctx.events_tx.send(CanonicalThreadEvent::Error {
