@@ -13,6 +13,7 @@
     escapeHtml,
     renderMarkdown,
     renderQuestionPromptNode,
+    updateChatNoticesBarVisibility,
     apiPostJson,
     openHandoffModal,
     hydrateAndConnect,
@@ -41,6 +42,7 @@
   }
 
   function openMobileAside(anchor) {
+    $("pending-backdrop")?.classList.remove("show");
     const nextAnchor = anchor || { kind: "chat" };
     state.asideAnchor = nextAnchor;
     const matched = state.asideThreads.find((t) => {
@@ -404,8 +406,11 @@
     }
     const banner = $("chat-inbox-banner");
     if (banner) {
-      $("chat-inbox-banner-text").textContent = `${total} Inbox item${total === 1 ? "" : "s"} waiting`;
+      $("chat-inbox-banner-text").textContent = `${total} Inbox`;
       banner.classList.toggle("show", total > 0);
+    }
+    if (typeof updateChatNoticesBarVisibility === "function") {
+      updateChatNoticesBarVisibility();
     }
 
     // Optional browser notification fallback for newly arrived action-needed items

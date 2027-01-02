@@ -70,11 +70,16 @@
   </section>
 
   <section id="chat-view">
-    <div id="chat-inbox-banner" role="button" tabindex="0">
-      <span id="chat-inbox-banner-text">0 Inbox items waiting</span>
-      <span class="cta">Swipe Reels ›</span>
+    <div id="chat-notices-bar" aria-label="Chat notices">
+      <button id="chat-pending-pill" class="notice-pill prominent" type="button">
+        <span id="chat-pending-pill-text">0 Questions</span>
+        <span class="pill-cta">›</span>
+      </button>
+      <button id="chat-inbox-banner" class="notice-pill" type="button">
+        <span id="chat-inbox-banner-text">0 Inbox</span>
+        <span class="pill-cta">›</span>
+      </button>
     </div>
-    <div id="pending-bar"></div>
     <div id="timeline">
       <button id="load-older" type="button">Load earlier messages</button>
       <div id="empty-state" class="empty-state">Connected. Send a message below to chat with your Anvil leader daemon.</div>
@@ -305,6 +310,19 @@
       <a id="hm-oauth-link" class="handoff-btn ghost" target="_blank" rel="noreferrer" style="display:none;">Open OAuth URL ↗</a>
       <button id="hm-done" class="handoff-btn" type="button">I'm Done — Resume</button>
     </div>
+  </div>
+</div>
+
+<div id="pending-backdrop">
+  <div class="pending-sheet" role="dialog" aria-label="Questions Waiting for Reply">
+    <div class="pending-sheet-head">
+      <strong id="pending-sheet-title">Questions Waiting</strong>
+      <div style="display:flex;gap:6px;align-items:center;">
+        <button id="pending-inbox-btn" class="icon-btn" type="button" style="padding:5px 9px;font-size:12px;">Inbox Reels</button>
+        <button id="pending-close-btn" class="icon-btn" type="button" style="padding:5px 9px;font-size:12px;">Done</button>
+      </div>
+    </div>
+    <div id="pending-bar"></div>
   </div>
 </div>
 

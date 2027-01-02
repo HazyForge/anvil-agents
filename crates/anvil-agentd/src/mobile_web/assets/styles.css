@@ -92,24 +92,67 @@ input:focus { border-color: var(--accent); }
 #chat-view { display: none; flex: 1; flex-direction: column; min-height: 0; }
 #chat-view.active { display: flex; }
 
+/* Unified single-row chat notices pill bar (auto-hidden when composer focused) */
+#chat-notices-bar {
+  display: none; align-items: center; gap: 7px;
+  padding: 6px 10px;
+  background: rgba(15, 20, 30, 0.94);
+  border-bottom: 1px solid var(--border);
+  overflow-x: auto; scrollbar-width: none; flex-shrink: 0;
+  -webkit-overflow-scrolling: touch;
+}
+#chat-notices-bar::-webkit-scrollbar { display: none; }
+#chat-notices-bar.show { display: flex; }
+#chat-view.composer-focused #chat-notices-bar { display: none; }
+.notice-pill {
+  display: none; align-items: center; gap: 5px;
+  padding: 5px 10px; border-radius: 999px;
+  background: rgba(255, 122, 47, 0.11);
+  border: 1px solid rgba(255, 122, 47, 0.28);
+  color: var(--text); font-size: 12px; font-weight: 600;
+  white-space: nowrap; cursor: pointer; flex-shrink: 0;
+}
+.notice-pill.show { display: inline-flex; }
+.notice-pill.prominent {
+  background: rgba(255, 122, 47, 0.2);
+  border-color: rgba(255, 122, 47, 0.5);
+  color: #ffbe94;
+}
+.notice-pill .pill-cta { color: #ffad7a; font-weight: 800; }
+
+/* Slide-up sheet for pending reply prompts */
+#pending-backdrop {
+  position: fixed; inset: 0; background: rgba(0, 0, 0, 0.62);
+  display: none; align-items: flex-end; justify-content: center; z-index: 42;
+}
+#pending-backdrop.show { display: flex; }
+.pending-sheet {
+  width: 100%; max-width: 780px; max-height: 82dvh;
+  background: var(--surface); border-top: 1px solid var(--border);
+  border-radius: 20px 20px 0 0;
+  padding: 14px 14px calc(16px + env(safe-area-inset-bottom));
+  display: flex; flex-direction: column; gap: 10px;
+}
+.pending-sheet-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  flex-shrink: 0;
+}
 #pending-bar {
-  display: none; flex-direction: column; gap: 8px;
-  padding: 10px 12px; background: rgba(245, 158, 11, 0.1);
-  border-bottom: 1px solid rgba(245, 158, 11, 0.28); flex-shrink: 0;
-  max-height: 32vh; overflow-y: auto;
+  display: flex; flex-direction: column; gap: 10px;
+  overflow-y: auto; flex: 1; min-height: 0;
 }
-#pending-bar.show { display: flex; }
 .pending-card {
-  background: var(--surface); border: 1px solid rgba(245,158,11,0.35);
-  border-radius: 12px; padding: 10px 12px; display: flex; flex-direction: column; gap: 6px;
+  background: var(--bg); border: 1px solid rgba(245,158,11,0.38);
+  border-radius: 13px; padding: 11px 12px; display: flex; flex-direction: column; gap: 7px;
 }
-.pending-title { font-size: 12.5px; font-weight: 700; color: #fcd34d; }
-.pending-q { font-size: 13.5px; color: var(--text); }
-.choice-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
+.pending-title { font-size: 13px; font-weight: 700; color: #fcd34d; }
+.pending-q { font-size: 13.5px; color: var(--text); white-space: pre-wrap; }
+.choice-row { display: flex; flex-direction: column; gap: 6px; margin-top: 2px; }
 .choice-btn {
   background: var(--accent-soft); color: #ffd4b8;
-  border: 1px solid rgba(255,122,47,0.45); border-radius: 999px;
-  padding: 6px 12px; font-size: 13px; font-weight: 600; cursor: pointer;
+  border: 1px solid rgba(255,122,47,0.45); border-radius: 10px;
+  padding: 8px 12px; font-size: 13px; font-weight: 600; cursor: pointer;
+  text-align: center; width: 100%;
 }
 
 #timeline {
@@ -642,16 +685,6 @@ input:focus { border-color: var(--accent); }
   background: var(--accent); color: #111; border-radius: 999px;
   padding: 1px 6px; font-size: 11px; font-weight: 800; line-height: 1.3;
 }
-#chat-inbox-banner {
-  display: none; align-items: center; justify-content: space-between; gap: 8px;
-  padding: 8px 12px; background: rgba(255, 122, 47, 0.14);
-  border-bottom: 1px solid rgba(255, 122, 47, 0.3);
-  color: var(--text); font-size: 12.5px; font-weight: 600;
-  cursor: pointer; flex-shrink: 0;
-}
-#chat-inbox-banner.show { display: flex; }
-#chat-inbox-banner span.cta { color: #ffad7a; font-weight: 700; }
-
 #inbox-view { display: none; flex: 1; flex-direction: column; min-height: 0; position: relative; }
 #inbox-view.active { display: flex; }
 .reels-topbar {

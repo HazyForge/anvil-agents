@@ -1208,8 +1208,20 @@
     }
   }
 
+  function updateChatNoticesBarVisibility() {
+    const bar = $("chat-notices-bar");
+    if (!bar) return;
+    const hasPending = $("chat-pending-pill")?.classList.contains("show");
+    const hasInbox = $("chat-inbox-banner")?.classList.contains("show");
+    bar.classList.toggle("show", Boolean(hasPending || hasInbox));
+  }
+
   function renderPending() {
     const bar = $("pending-bar");
+    const pill = $("chat-pending-pill");
+    const pillText = $("chat-pending-pill-text");
+    const sheetTitle = $("pending-sheet-title");
+    const backdrop = $("pending-backdrop");
     bar.innerHTML = "";
     const inlineOpenIds = new Set();
     for (const entry of state.entries.values()) {
@@ -1249,10 +1261,30 @@
         !(p.question_prompt && inlineOpenIds.has(p.question_prompt.prompt_id)) &&
         !isCoveredByHandoff(p)
     );
-    bar.classList.toggle("show", open.length > 0);
+    if (pill && pillText) {
+      if (open.length === 1) {
+        const proj = open[0].project_id ? ` · ${open[0].project_id}` : "";
+        pillText.textContent = `1 Question${proj}`;
+      } else {
+        pillText.textContent = `${open.length} Questions`;
+      }
+      pill.classList.toggle("show", open.length > 0);
+    }
+    if (sheetTitle) {
+      sheetTitle.textContent = open.length === 1 ? "1 Question Waiting" : `${open.length} Questions Waiting`;
+    }
+    if (backdrop && open.length === 0) {
+      backdrop.classList.remove("show");
+    }
+    updateChatNoticesBarVisibility();
     for (const p of open) {
       const card = document.createElement("div");
       card.className = "pending-card";
+      if (p.question_prompt) {
+        card.appendChild(renderQuestionPromptNode(p.question_prompt));
+        bar.appendChild(card);
+        continue;
+      }
       const title = document.createElement("div");
       title.className = "pending-title";
       title.textContent = (p.project_id ? `[${p.project_id}] ` : "") + (p.title || p.kind || "Needs reply");
@@ -1281,7 +1313,8 @@
       pAsideBtn.type = "button";
       pAsideBtn.className = "msg-aside-link";
       pAsideBtn.textContent = "Aside";
-      pAsideBtn.onclick = () =>
+      pAsideBtn.onclick = () => {
+        if (backdrop) backdrop.classList.remove("show");
         openMobileAside({
           kind: p.question_prompt ? "question" : "message",
           message_id: p.message_id,
@@ -1290,6 +1323,7 @@
           title: p.title || "Pending question",
           excerpt: String(p.content || p.question || "").slice(0, 700),
         });
+      };
       row.appendChild(pAsideBtn);
       card.appendChild(row);
       bar.appendChild(card);
@@ -2233,6 +2267,29 @@
     $("tab-guidelines-btn").onclick = () => setView("guidelines");
   }
   $("chat-inbox-banner").onclick = () => setView("inbox");
+  if ($("chat-pending-pill")) {
+    $("chat-pending-pill").onclick = () => $("pending-backdrop")?.classList.add("show");
+  }
+  if ($("pending-close-btn")) {
+    $("pending-close-btn").onclick = () => $("pending-backdrop")?.classList.remove("show");
+  }
+  if ($("pending-inbox-btn")) {
+    $("pending-inbox-btn").onclick = () => {
+      $("pending-backdrop")?.classList.remove("show");
+      setView("inbox");
+    };
+  }
+  if ($("pending-backdrop")) {
+    $("pending-backdrop").onclick = (e) => {
+      if (e.target === $("pending-backdrop")) $("pending-backdrop").classList.remove("show");
+    };
+  }
+  $("msg-input").addEventListener("focus", () => {
+    $("chat-view")?.classList.add("composer-focused");
+  });
+  $("msg-input").addEventListener("blur", () => {
+    $("chat-view")?.classList.remove("composer-focused");
+  });
   $("close-sheet").onclick = () => $("sheet-backdrop").classList.remove("show");
   $("sheet-backdrop").onclick = (e) => { if (e.target === $("sheet-backdrop")) $("sheet-backdrop").classList.remove("show"); };
   $("reconnect-btn").onclick = () => { $("sheet-backdrop").classList.remove("show"); hydrateAndConnect(); };
@@ -2308,6 +2365,7 @@
     renderMarkdown,
     inlineMd,
     renderQuestionPromptNode,
+    updateChatNoticesBarVisibility,
     openHandoffModal,
     hydrateAndConnect,
     sendOptimistic,

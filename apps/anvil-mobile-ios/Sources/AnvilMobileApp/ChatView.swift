@@ -5,6 +5,7 @@ struct ChatView: View {
 
     @State private var showInfoSheet = false
     @State private var openAddEndpointOnSheet = false
+    @State private var showPendingRepliesSheet = false
     @FocusState private var composerFocused: Bool
 
     private let bottomAnchorID = "chat-bottom-anchor"
@@ -30,65 +31,21 @@ struct ChatView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                if store.connectionPhase == .connected {
-                    HarnessAuthBannerView(store: store.browserHandoff)
-                }
-
-                if store.inboxTotalCount > 0 {
-                    Button {
-                        composerFocused = false
-                        store.openInboxReels()
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: "rectangle.stack.fill")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(.orange)
-                            Text(
-                                "\(store.inboxTotalCount) Inbox item\(store.inboxTotalCount == 1 ? "" : "s") waiting"
-                            )
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            Spacer()
-                            HStack(spacing: 3) {
-                                Text("Swipe Reels")
-                                    .font(.caption2.weight(.bold))
-                                Image(systemName: "chevron.right")
-                                    .font(.caption2.weight(.bold))
-                            }
-                            .foregroundStyle(.orange)
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(Color.orange.opacity(0.14))
-                        .overlay(alignment: .bottom) {
-                            Rectangle()
-                                .fill(Color.orange.opacity(0.25))
-                                .frame(height: 1)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                if !visiblePendingReplies.isEmpty {
-                    PendingRepliesStripView(
-                        items: visiblePendingReplies,
-                        onChoose: { messageID, choice in
-                            store.replyToPending(messageID: messageID, replyText: choice)
+                if !composerFocused {
+                    ChatNoticesRibbonView(
+                        inboxTotalCount: store.inboxTotalCount,
+                        pendingReplies: visiblePendingReplies,
+                        browserHandoff: store.connectionPhase == .connected ? store.browserHandoff : nil,
+                        onOpenInbox: {
+                            composerFocused = false
+                            store.openInboxReels()
                         },
-                        onDiscussAside: { item in
-                            store.openAside(
-                                anchor: MobileChatAsideAnchor(
-                                    kind: item.questionPrompt != nil ? "question" : "message",
-                                    messageId: item.messageId,
-                                    promptId: item.questionPrompt?.promptId,
-                                    entryId: nil,
-                                    projectId: item.projectId,
-                                    title: item.title ?? item.kind.capitalized,
-                                    excerpt: String((item.question ?? item.content).prefix(320))
-                                )
-                            )
+                        onOpenPending: {
+                            composerFocused = false
+                            showPendingRepliesSheet = true
                         }
                     )
+                    .transition(.move(edge: .top).combined(with: .opacity))
                 }
 
                 if let sync = store.syncProgress, sync.isSyncing {
@@ -216,6 +173,7 @@ struct ChatView: View {
                 )
             }
             .background(Color(red: 0.04, green: 0.055, blue: 0.08))
+            .animation(.snappy(duration: 0.2), value: composerFocused)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
@@ -330,6 +288,69 @@ struct ChatView: View {
                 }
             }
             .navigationBarTitleDisplayMode(.inline)
+            .sheet(isPresented: $showPendingRepliesSheet) {
+                PendingRepliesSheetView(
+                    items: visiblePendingReplies,
+                    onChoose: { messageID, choice in
+                        store.replyToPending(messageID: messageID, replyText: choice)
+                    },
+                    onAnswerQuestion: { promptID, answers in
+                        store.answerQuestion(promptID: promptID, answers: answers)
+                    },
+                    onDismissQuestion: { promptID, reason in
+                        store.dismissQuestion(promptID: promptID, reason: reason)
+                    },
+                    onDiscussQuestionDirect: { prompt, messageID in
+                        showPendingRepliesSheet = false
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(320))
+                            store.openDiscussForQuestionPrompt(
+                                prompt,
+                                messageId: messageID,
+                                mode: .direct
+                            )
+                        }
+                    },
+                    onDiscussQuestionAside: { prompt, messageID in
+                        showPendingRepliesSheet = false
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(320))
+                            store.openDiscussForQuestionPrompt(
+                                prompt,
+                                messageId: messageID,
+                                mode: .aside
+                            )
+                        }
+                    },
+                    onDiscussAside: { item in
+                        showPendingRepliesSheet = false
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(320))
+                            store.openAside(
+                                anchor: MobileChatAsideAnchor(
+                                    kind: item.questionPrompt != nil ? "question" : "message",
+                                    messageId: item.messageId,
+                                    promptId: item.questionPrompt?.promptId,
+                                    entryId: nil,
+                                    projectId: item.projectId,
+                                    title: item.title ?? item.kind.capitalized,
+                                    excerpt: String((item.question ?? item.content).prefix(320))
+                                )
+                            )
+                        }
+                    },
+                    onOpenInboxReels: {
+                        showPendingRepliesSheet = false
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(250))
+                            store.openInboxReels()
+                        }
+                    }
+                )
+                .environment(store.guidelines.productSpec)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+            }
             .sheet(
                 isPresented: Binding(
                     get: { store.showAsideSheet },
@@ -508,67 +529,288 @@ private struct SyncProgressBannerView: View {
     }
 }
 
-private struct PendingRepliesStripView: View {
-    let items: [MobilePendingReply]
-    let onChoose: (String, String) -> Void
-    let onDiscussAside: (MobilePendingReply) -> Void
+/// Unified single-row notice pill bar keeping Chat uncluttered (auto-hidden while typing).
+private struct ChatNoticesRibbonView: View {
+    let inboxTotalCount: Int
+    let pendingReplies: [MobilePendingReply]
+    let browserHandoff: BrowserHandoffStore?
+    let onOpenInbox: () -> Void
+    let onOpenPending: () -> Void
+
+    private var waitingSessions: [MobileBrowserHandoffSession] {
+        browserHandoff?.waitingSessions ?? []
+    }
+
+    private var authIssues: [MobileSubscriptionAuthItem] {
+        browserHandoff?.authIssues ?? []
+    }
+
+    private var hasAnyNotice: Bool {
+        inboxTotalCount > 0 || !pendingReplies.isEmpty || !waitingSessions.isEmpty || !authIssues.isEmpty
+    }
+
+    private var pendingPillTitle: String {
+        if pendingReplies.count == 1 {
+            if let project = pendingReplies[0].projectId, !project.isEmpty {
+                return "1 Question · \(project)"
+            }
+            return "1 Question waiting"
+        }
+        return "\(pendingReplies.count) Questions"
+    }
 
     var body: some View {
-        VStack(spacing: 8) {
-            ForEach(items, id: \.messageId) { item in
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "questionmark.circle.fill")
-                            .foregroundStyle(.orange)
-                            .accessibilityHidden(true)
-                        Text(headerText(for: item))
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.orange)
-                        Spacer()
-                        Button {
-                            onDiscussAside(item)
-                        } label: {
-                            Label("Aside", systemImage: "bubble.left.and.text.bubble.right")
-                                .font(.caption2.weight(.semibold))
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(.cyan)
-                        .controlSize(.mini)
+        if hasAnyNotice {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    if !pendingReplies.isEmpty {
+                        NoticePillButton(
+                            systemImage: "questionmark.circle.fill",
+                            title: pendingPillTitle,
+                            tint: .orange,
+                            prominent: true,
+                            showChevron: true,
+                            accessibilityLabel: "\(pendingReplies.count) pending question\(pendingReplies.count == 1 ? "" : "s") awaiting your reply",
+                            action: onOpenPending
+                        )
                     }
 
-                    Text(item.question ?? item.content)
-                        .font(.subheadline)
-                        .foregroundStyle(.primary)
+                    if let handoff = browserHandoff, !waitingSessions.isEmpty {
+                        let first = waitingSessions[0]
+                        NoticePillButton(
+                            systemImage: "safari.fill",
+                            title: waitingSessions.count == 1
+                                ? "Sign-in ready"
+                                : "\(waitingSessions.count) Sign-ins ready",
+                            tint: .orange,
+                            prominent: true,
+                            showChevron: true,
+                            accessibilityLabel: "Open waiting browser sign-in handoff",
+                            action: {
+                                if waitingSessions.count == 1 {
+                                    handoff.openSession(first)
+                                } else {
+                                    handoff.showAuthSheet = true
+                                }
+                            }
+                        )
+                    }
 
-                    if !item.choices.isEmpty {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                ForEach(item.choices, id: \.self) { choice in
-                                    Button(choice) {
-                                        onChoose(item.messageId, choice)
-                                    }
-                                    .buttonStyle(.borderedProminent)
-                                    .tint(.orange)
-                                    .controlSize(.small)
+                    if inboxTotalCount > 0 {
+                        NoticePillButton(
+                            systemImage: "rectangle.stack.fill",
+                            title: "\(inboxTotalCount) Inbox",
+                            tint: .orange,
+                            prominent: false,
+                            showChevron: true,
+                            accessibilityLabel: "Open Inbox Reels with \(inboxTotalCount) item\(inboxTotalCount == 1 ? "" : "s")",
+                            action: onOpenInbox
+                        )
+                    }
+
+                    if let handoff = browserHandoff, waitingSessions.isEmpty, !authIssues.isEmpty {
+                        NoticePillButton(
+                            systemImage: "person.badge.key.fill",
+                            title: authIssues.count == 1
+                                ? "1 Harness sign-in"
+                                : "\(authIssues.count) Harness sign-ins",
+                            tint: .yellow,
+                            prominent: false,
+                            showChevron: true,
+                            accessibilityLabel: "\(authIssues.count) harness sign-in issue\(authIssues.count == 1 ? "" : "s")",
+                            action: {
+                                handoff.showAuthSheet = true
+                            }
+                        )
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+            }
+            .background(Color(red: 0.06, green: 0.075, blue: 0.11))
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(Color.white.opacity(0.08))
+                    .frame(height: 1)
+            }
+        }
+    }
+}
+
+private struct NoticePillButton: View {
+    let systemImage: String
+    let title: String
+    let tint: Color
+    let prominent: Bool
+    let showChevron: Bool
+    let accessibilityLabel: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: systemImage)
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(tint)
+                    .accessibilityHidden(true)
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(prominent ? tint : .primary)
+                    .lineLimit(1)
+                if showChevron {
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(tint.opacity(0.85))
+                        .accessibilityHidden(true)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(
+                tint.opacity(prominent ? 0.18 : 0.1),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule()
+                    .stroke(tint.opacity(prominent ? 0.45 : 0.24), lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(accessibilityLabel)
+    }
+}
+
+/// Dedicated sheet presenting pending reply prompts without crowding the Chat timeline.
+private struct PendingRepliesSheetView: View {
+    let items: [MobilePendingReply]
+    let onChoose: (String, String) -> Void
+    let onAnswerQuestion: (String, [MobileQuestionAnswer]) -> Void
+    let onDismissQuestion: (String, String?) -> Void
+    let onDiscussQuestionDirect: (MobileQuestionPrompt, String) -> Void
+    let onDiscussQuestionAside: (MobileQuestionPrompt, String) -> Void
+    let onDiscussAside: (MobilePendingReply) -> Void
+    let onOpenInboxReels: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if items.isEmpty {
+                    ContentUnavailableView(
+                        "All Caught Up",
+                        systemImage: "checkmark.circle",
+                        description: Text("No questions are currently waiting for your reply.")
+                    )
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 12) {
+                            ForEach(items, id: \.messageId) { item in
+                                if let prompt = item.questionPrompt {
+                                    QuestionPromptCardView(
+                                        prompt: prompt,
+                                        onAnswer: onAnswerQuestion,
+                                        onDismiss: onDismissQuestion,
+                                        onDiscussDirect: { p in
+                                            onDiscussQuestionDirect(p, item.messageId)
+                                        },
+                                        onDiscussAside: { p in
+                                            onDiscussQuestionAside(p, item.messageId)
+                                        }
+                                    )
+                                } else {
+                                    PlainPendingReplyCard(
+                                        item: item,
+                                        onChoose: { choice in
+                                            onChoose(item.messageId, choice)
+                                        },
+                                        onDiscussAside: {
+                                            onDiscussAside(item)
+                                        }
+                                    )
                                 }
                             }
                         }
+                        .padding(14)
                     }
                 }
-                .padding(10)
-                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12)
-                        .stroke(Color.orange.opacity(0.35), lineWidth: 1)
-                )
+            }
+            .background(Color(red: 0.04, green: 0.055, blue: 0.08))
+            .navigationTitle(items.count == 1 ? "1 Question Waiting" : "\(items.count) Questions Waiting")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Inbox Reels", action: onOpenInboxReels)
+                        .tint(.orange)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+            .onChange(of: items.isEmpty) { _, isEmpty in
+                if isEmpty {
+                    dismiss()
+                }
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(Color.black.opacity(0.25))
+    }
+}
+
+private struct PlainPendingReplyCard: View {
+    let item: MobilePendingReply
+    let onChoose: (String) -> Void
+    let onDiscussAside: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "questionmark.circle.fill")
+                    .foregroundStyle(.orange)
+                    .accessibilityHidden(true)
+                Text(headerText)
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.orange)
+                Spacer(minLength: 6)
+                Button(action: onDiscussAside) {
+                    Label("Aside", systemImage: "bubble.left.and.text.bubble.right")
+                        .font(.caption2.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .tint(.cyan)
+                .controlSize(.mini)
+            }
+
+            Text(item.question ?? item.content)
+                .font(.subheadline)
+                .foregroundStyle(.primary)
+
+            if !item.choices.isEmpty {
+                VStack(spacing: 6) {
+                    ForEach(item.choices, id: \.self) { choice in
+                        Button {
+                            onChoose(choice)
+                        } label: {
+                            Text(choice)
+                                .font(.footnote.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                                .multilineTextAlignment(.center)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                        .controlSize(.small)
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(Color.orange.opacity(0.35), lineWidth: 1)
+        )
     }
 
-    private func headerText(for item: MobilePendingReply) -> String {
+    private var headerText: String {
         let prefix = item.projectId.map { "[\($0)] " } ?? ""
         return prefix + (item.title ?? item.kind.capitalized)
     }
