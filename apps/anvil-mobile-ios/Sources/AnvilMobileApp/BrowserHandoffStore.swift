@@ -139,7 +139,8 @@ final class BrowserHandoffStore {
 
     func dispatchInput(sessionId: String, payload: [String: Any]) async throws -> MobileBrowserHandoffFrame {
         guard let client else { throw MobileBrowserHandoffError(message: "Daemon unavailable.") }
-        return try await client.dispatchInput(sessionId: sessionId, payload: payload)
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        return try await client.dispatchInput(sessionId: sessionId, jsonBody: body)
     }
 
     func relayCallback(sessionId: String, callbackURL: String) async throws -> String {

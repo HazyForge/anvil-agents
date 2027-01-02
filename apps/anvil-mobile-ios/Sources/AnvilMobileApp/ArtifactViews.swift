@@ -38,49 +38,7 @@ struct ArtifactGalleryCardView: View {
 
             VStack(spacing: 6) {
                 ForEach(gallery.artifacts, id: \.artifactId) { item in
-                    let isRead = artifactStore.isViewed(
-                        projectId: item.projectId,
-                        artifactId: item.artifactId,
-                        fallback: item.viewedAt
-                    )
-                    Button {
-                        artifactStore.openArtifact(item)
-                    } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: artifactSymbol(kind: item.artifactKind, mime: item.mimeType))
-                                .font(.title3)
-                                .foregroundStyle(isRead ? .secondary : .orange)
-                                .frame(width: 30)
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(item.title)
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                                HStack(spacing: 6) {
-                                    Text(formatArtifactMeta(sizeBytes: item.sizeBytes, durationMs: item.durationMs, kind: item.artifactKind))
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-
-                            Spacer(minLength: 6)
-
-                            ArtifactReadBadge(isViewed: isRead)
-
-                            Image(systemName: item.artifactKind == "video" ? "play.circle.fill" : "chevron.right")
-                                .font(item.artifactKind == "video" ? .title3 : .caption.weight(.bold))
-                                .foregroundStyle(isRead ? .secondary : .orange)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
-                        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10)
-                                .stroke(isRead ? Color.white.opacity(0.08) : Color.orange.opacity(0.4), lineWidth: 1)
-                        )
-                    }
-                    .buttonStyle(.plain)
+                    ArtifactGalleryRowView(item: item, artifactStore: artifactStore)
                 }
             }
         }
@@ -90,6 +48,70 @@ struct ArtifactGalleryCardView: View {
             RoundedRectangle(cornerRadius: 12)
                 .stroke(Color.white.opacity(0.10), lineWidth: 1)
         )
+    }
+}
+
+private struct ArtifactGalleryRowView: View {
+    let item: MobileArtifactItem
+    let artifactStore: ArtifactStore
+
+    private var isRead: Bool {
+        artifactStore.isViewed(
+            projectId: item.projectId,
+            artifactId: item.artifactId,
+            fallback: item.viewedAt
+        )
+    }
+
+    private var isVideo: Bool {
+        item.artifactKind == "video"
+    }
+
+    private var metaText: String {
+        formatArtifactMeta(
+            sizeBytes: item.sizeBytes,
+            durationMs: item.durationMs,
+            kind: item.artifactKind
+        )
+    }
+
+    var body: some View {
+        Button {
+            artifactStore.openArtifact(item)
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: artifactSymbol(kind: item.artifactKind, mime: item.mimeType))
+                    .font(.title3)
+                    .foregroundStyle(isRead ? Color.secondary : Color.orange)
+                    .frame(width: 30)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.title)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(metaText)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer(minLength: 6)
+
+                ArtifactReadBadge(isViewed: isRead)
+
+                Image(systemName: isVideo ? "play.circle.fill" : "chevron.right")
+                    .font(isVideo ? Font.title3 : Font.caption.weight(.bold))
+                    .foregroundStyle(isRead ? Color.secondary : Color.orange)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .stroke(isRead ? Color.white.opacity(0.08) : Color.orange.opacity(0.4), lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -314,7 +336,7 @@ struct ProjectArtifactsSheetView: View {
                             HStack(spacing: 12) {
                                 Image(systemName: artifactSymbol(kind: item.kind, mime: item.mimeType))
                                     .font(.title3)
-                                    .foregroundStyle(isRead ? .secondary : .orange)
+                                    .foregroundStyle(isRead ? Color.secondary : Color.orange)
                                     .frame(width: 28)
 
                                 VStack(alignment: .leading, spacing: 3) {

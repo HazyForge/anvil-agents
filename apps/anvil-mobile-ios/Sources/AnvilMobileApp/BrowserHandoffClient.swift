@@ -212,10 +212,9 @@ struct BrowserHandoffClient: Equatable, Sendable {
         return try await send(path: "/v1/browser/handoffs/\(enc)/frame", method: "GET", body: nil, timeout: 30)
     }
 
-    func dispatchInput(sessionId: String, payload: [String: Any]) async throws -> MobileBrowserHandoffFrame {
+    func dispatchInput(sessionId: String, jsonBody: Data) async throws -> MobileBrowserHandoffFrame {
         let enc = Self.encodePathSegment(sessionId)
-        let body = try JSONSerialization.data(withJSONObject: payload)
-        return try await send(path: "/v1/browser/handoffs/\(enc)/input", method: "POST", body: body, timeout: 30)
+        return try await send(path: "/v1/browser/handoffs/\(enc)/input", method: "POST", body: jsonBody, timeout: 30)
     }
 
     func relayOAuthCallback(sessionId: String, callbackURL: String) async throws -> String {
