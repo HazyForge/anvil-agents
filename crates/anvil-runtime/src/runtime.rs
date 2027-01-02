@@ -644,6 +644,28 @@ impl Drop for AbortOnDropHandle {
     }
 }
 
+/// RAII guard tracking an active burst on a chat destination so concurrent bursts (e.g. a fast
+/// read-only Q&A finishing while a Project Manager turn is still running) never prematurely clear
+/// `ChatActivityState::Thinking` back to `Idle`.
+struct InFlightBurstGuard {
+    destination: String,
+    burst_id: String,
+    map: Arc<std::sync::RwLock<HashMap<String, Vec<(String, String)>>>>,
+}
+
+impl Drop for InFlightBurstGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.map.write() {
+            if let Some(entries) = guard.get_mut(&self.destination) {
+                entries.retain(|(id, _)| id != &self.burst_id);
+                if entries.is_empty() {
+                    guard.remove(&self.destination);
+                }
+            }
+        }
+    }
+}
+
 /// Canonical headless Anvil Agents runtime engine.
 #[derive(Clone)]
 pub struct AnvilRuntime {
@@ -733,6 +755,7 @@ pub struct AnvilRuntime {
     active_sessions: Arc<std::sync::RwLock<HashMap<String, TrackedActiveSession>>>,
     workspace_sync_conflicts: Arc<std::sync::RwLock<HashMap<String, WorkspaceSyncConflictDto>>>,
     burst_destinations: Arc<std::sync::RwLock<HashMap<String, (String, Vec<String>)>>>,
+    in_flight_bursts: Arc<std::sync::RwLock<HashMap<String, Vec<(String, String)>>>>,
     active_spans: Arc<std::sync::RwLock<HashMap<String, ExecutionSpanDto>>>,
     /// UTC timestamp when this runtime instance booted (used for M2 pre-boot recovery).
     booted_at: chrono::DateTime<Utc>,
@@ -1256,6 +1279,7 @@ impl AnvilRuntime {
             active_sessions: Arc::new(std::sync::RwLock::new(HashMap::new())),
             workspace_sync_conflicts: Arc::new(std::sync::RwLock::new(persisted_sync_conflicts)),
             burst_destinations: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            in_flight_bursts: Arc::new(std::sync::RwLock::new(HashMap::new())),
             active_spans: Arc::new(std::sync::RwLock::new(HashMap::new())),
             booted_at: Utc::now(),
             proj_flush_tx: Arc::new(std::sync::RwLock::new(None)),
@@ -3275,6 +3299,9 @@ impl AnvilRuntime {
         if let Ok(mut cache) = self.chat_activity_cache.write() {
             cache.clear();
         }
+        if let Ok(mut bursts) = self.in_flight_bursts.write() {
+            bursts.clear();
+        }
         if let Ok(mut conflicts) = self.workspace_sync_conflicts.write() {
             conflicts.clear();
         }
@@ -3973,6 +4000,9 @@ impl AnvilRuntime {
         self.browser.clear_handoffs().await;
         if let Ok(mut cache) = self.chat_activity_cache.write() {
             cache.clear();
+        }
+        if let Ok(mut bursts) = self.in_flight_bursts.write() {
+            bursts.clear();
         }
         if let Ok(mut conflicts) = self.workspace_sync_conflicts.write() {
             conflicts.clear();
@@ -27081,11 +27111,7 @@ if context_id == anvil_projects::model_routing::POLICY_ID
                                     });
                                 }
                             }
-                            let _ = rt.emit_event(DaemonEvent::ChatActivityChanged {
-                                destination: dest_key,
-                                project_id: None,
-                                activity: ChatActivityState::Idle,
-                            });
+                            rt.emit_idle_or_remaining_thinking(dest_key, None, None);
                         }
                         OutboundBusEvent::ComposeStarted { batch_id, items, .. } => {
                             let dest = items
@@ -27145,6 +27171,10 @@ if context_id == anvil_projects::model_routing::POLICY_ID
 
         // 7. BurstPipeline consumer + CategorizerEvent forwarder (H15: gated on writable leader,
         //    term, and state_epoch so demoted/reset nodes never process bursts or emit stale events).
+        //    Stage 1 (`categorize_and_route`) runs serially in arrival order so project creation,
+        //    deterministic routing, and per-project FIFO tickets stay ordered; Stage 2
+        //    (`execute_routed_burst`) is spawned onto tracked control-plane tasks so slow PM turns
+        //    on project A never head-of-line block questions or work on project B.
         if let Some(pipe) = pipeline {
             let rt_pipe = self.clone();
             let pipe_runner = pipe.clone();
@@ -27162,44 +27192,38 @@ if context_id == anvil_projects::model_routing::POLICY_ID
                         .unwrap_or_else(|| "local_chat".to_string());
                     let msg_ids: Vec<String> =
                         burst.messages.iter().map(|m| m.id.to_string()).collect();
-                    rt_pipe.record_burst_destination(&burst.id.to_string(), dest.clone(), msg_ids.clone());
-                    let res = pipe_runner.process_burst(&burst).await;
-                    if !rt_pipe.leadership.is_writable_leader()
-                        || rt_pipe.leadership.current_term() != burst_term
-                        || rt_pipe.state_epoch() != burst_epoch
-                    {
-                        continue;
-                    }
-                    match res {
-                        Ok(processed) => {
-                            // If every clause was silent (e.g. DroppedFluff) and nothing was published
-                            // onto OutboundChatBus, explicitly return chat activity to Idle so the
-                            // client never hangs indefinitely in Thinking/Buffering.
-                            if processed.replies.is_empty() {
-                                let _ = rt_pipe.emit_event(DaemonEvent::ChatActivityChanged {
-                                    destination: dest,
-                                    project_id: None,
-                                    activity: ChatActivityState::Idle,
-                                });
-                            }
-                        }
+                    let burst_id_str = burst.id.to_string();
+                    rt_pipe.record_burst_destination(&burst_id_str, dest.clone(), msg_ids.clone());
+                    let initial_summary =
+                        format!("Routing: {}", truncate_chars(&burst.coalesced_text(), 80));
+                    let in_flight_guard = rt_pipe.register_in_flight_burst(
+                        dest.clone(),
+                        burst_id_str.clone(),
+                        initial_summary,
+                    );
+
+                    let routed = match pipe_runner.categorize_and_route(&burst).await {
+                        Ok(routed) => routed,
                         Err(err) => {
-                            // `CategorizationFailed` is emitted inside `process_burst` when the LLM
-                            // call itself fails; handle any pre/post-categorizer error (e.g. store/routing)
-                            // so clients always get Idle + actionable failure feedback.
+                            drop(in_flight_guard);
+                            if !rt_pipe.leadership.is_writable_leader()
+                                || rt_pipe.leadership.current_term() != burst_term
+                                || rt_pipe.state_epoch() != burst_epoch
+                            {
+                                continue;
+                            }
+                            // `CategorizationFailed` is emitted inside `categorize_and_route` when
+                            // the LLM call itself fails; handle any pre/post-categorizer error
+                            // (e.g. store/routing) so clients always get Idle + actionable failure.
                             let err_str = err.to_string();
-                            let _ = rt_pipe.emit_event(DaemonEvent::ChatActivityChanged {
-                                destination: dest.clone(),
-                                project_id: None,
-                                activity: ChatActivityState::Idle,
-                            });
+                            rt_pipe.emit_idle_or_remaining_thinking(dest.clone(), None, None);
                             if !err_str.contains("categoriz")
                                 && !err_str.contains("LLM")
                                 && !err_str.contains("provider")
                             {
                                 let _ = rt_pipe.emit_event(DaemonEvent::MessageProcessingFailed {
                                     message_ids: msg_ids,
-                                    burst_id: Some(burst.id.to_string()),
+                                    burst_id: Some(burst_id_str),
                                     destination: dest,
                                     stage: anvil_protocol::ChatProcessingStage::Routing,
                                     actionable_hint: actionable_hint_for_llm_error(&err_str),
@@ -27208,8 +27232,67 @@ if context_id == anvil_projects::model_routing::POLICY_ID
                                     failed_at: Utc::now(),
                                 });
                             }
+                            continue;
                         }
+                    };
+
+                    if !rt_pipe.leadership.is_writable_leader()
+                        || rt_pipe.leadership.current_term() != burst_term
+                        || rt_pipe.state_epoch() != burst_epoch
+                    {
+                        drop(routed);
+                        drop(in_flight_guard);
+                        continue;
                     }
+
+                    rt_pipe.update_in_flight_burst_summary(
+                        &dest,
+                        &burst_id_str,
+                        routed.activity_summary(),
+                    );
+                    let rt_exec = rt_pipe.clone();
+                    let pipe_exec = pipe_runner.clone();
+                    let is_silent = routed.is_silent();
+                    rt_pipe.spawn_tracked_control_plane_task(async move {
+                        let _guard = in_flight_guard;
+                        let res = pipe_exec.execute_routed_burst(routed).await;
+                        drop(_guard);
+                        if !rt_exec.leadership.is_writable_leader()
+                            || rt_exec.leadership.current_term() != burst_term
+                            || rt_exec.state_epoch() != burst_epoch
+                        {
+                            return;
+                        }
+                        match res {
+                            Ok(processed) => {
+                                // If every clause was silent (e.g. DroppedFluff) or no synchronous
+                                // replies remained, settle back to Idle (or keep Thinking if
+                                // another concurrent burst is still active on this destination).
+                                if is_silent || processed.replies.is_empty() {
+                                    rt_exec.emit_idle_or_remaining_thinking(dest, None, None);
+                                }
+                            }
+                            Err(err) => {
+                                let err_str = err.to_string();
+                                rt_exec.emit_idle_or_remaining_thinking(dest.clone(), None, None);
+                                if !err_str.contains("categoriz")
+                                    && !err_str.contains("LLM")
+                                    && !err_str.contains("provider")
+                                {
+                                    let _ = rt_exec.emit_event(DaemonEvent::MessageProcessingFailed {
+                                        message_ids: msg_ids,
+                                        burst_id: Some(burst_id_str),
+                                        destination: dest,
+                                        stage: anvil_protocol::ChatProcessingStage::Routing,
+                                        actionable_hint: actionable_hint_for_llm_error(&err_str),
+                                        error: err_str,
+                                        retryable: true,
+                                        failed_at: Utc::now(),
+                                    });
+                                }
+                            }
+                        }
+                    });
                 }
             }));
             let mut cat_rx = pipe.subscribe();
@@ -27383,6 +27466,70 @@ if context_id == anvil_projects::model_routing::POLICY_ID
             .cloned()
     }
 
+    fn register_in_flight_burst(
+        &self,
+        destination: String,
+        burst_id: String,
+        summary: String,
+    ) -> InFlightBurstGuard {
+        if let Ok(mut guard) = self.in_flight_bursts.write() {
+            let entries = guard.entry(destination.clone()).or_default();
+            entries.retain(|(id, _)| id != &burst_id);
+            entries.push((burst_id.clone(), summary));
+        }
+        InFlightBurstGuard {
+            destination,
+            burst_id,
+            map: Arc::clone(&self.in_flight_bursts),
+        }
+    }
+
+    fn update_in_flight_burst_summary(&self, destination: &str, burst_id: &str, summary: String) {
+        if let Ok(mut guard) = self.in_flight_bursts.write()
+            && let Some(entries) = guard.get_mut(destination)
+            && let Some((_, s)) = entries.iter_mut().find(|(id, _)| id == burst_id)
+        {
+            *s = summary;
+        }
+    }
+
+    fn other_in_flight_burst_summary(
+        &self,
+        destination: &str,
+        exclude_burst_id: Option<&str>,
+    ) -> Option<String> {
+        self.in_flight_bursts
+            .read()
+            .ok()
+            .and_then(|guard| {
+                guard.get(destination).and_then(|entries| {
+                    entries
+                        .iter()
+                        .rev()
+                        .find(|(id, _)| exclude_burst_id.is_none_or(|ex| id != ex))
+                        .map(|(_, summary)| summary.clone())
+                })
+            })
+    }
+
+    fn emit_idle_or_remaining_thinking(
+        &self,
+        destination: String,
+        project_id: Option<String>,
+        exclude_burst_id: Option<&str>,
+    ) {
+        let activity = match self.other_in_flight_burst_summary(&destination, exclude_burst_id) {
+            Some(summary) => ChatActivityState::Thinking { summary },
+            None => ChatActivityState::Idle,
+        };
+        let is_idle = matches!(activity, ChatActivityState::Idle);
+        let _ = self.emit_event(DaemonEvent::ChatActivityChanged {
+            destination,
+            project_id: if is_idle { project_id } else { None },
+            activity,
+        });
+    }
+
     pub(crate) fn upsert_in_flight_span(&self, key: String, span: ExecutionSpanDto) {
         if let Ok(mut guard) = self.active_spans.write() {
             if guard.len() > 256 {
@@ -27482,11 +27629,11 @@ if context_id == anvil_projects::model_routing::POLICY_ID
                 } else {
                     fallback.map(|(_, ids)| ids).unwrap_or_default()
                 };
-                let _ = self.emit_event(DaemonEvent::ChatActivityChanged {
-                    destination: dest.clone(),
-                    project_id: None,
-                    activity: ChatActivityState::Idle,
-                });
+                self.emit_idle_or_remaining_thinking(
+                    dest.clone(),
+                    None,
+                    Some(&burst_id.to_string()),
+                );
                 if !ids.is_empty() {
                     let _ = self.emit_event(DaemonEvent::MessageProcessingFailed {
                         message_ids: ids,
@@ -27542,11 +27689,11 @@ if context_id == anvil_projects::model_routing::POLICY_ID
                 } else {
                     fallback.map(|(_, ids)| ids).unwrap_or_default()
                 };
-                let _ = self.emit_event(DaemonEvent::ChatActivityChanged {
-                    destination: dest.clone(),
-                    project_id: project_id.clone(),
-                    activity: ChatActivityState::Idle,
-                });
+                self.emit_idle_or_remaining_thinking(
+                    dest.clone(),
+                    project_id.clone(),
+                    Some(&burst_id.to_string()),
+                );
                 // Only emit user-chat `MessageProcessingFailed` when actual user `message_ids`
                 // triggered this responder run. Background checkpoints / feeders (`message_ids: []`)
                 // already record a durable failed `ExecutionSpanRecorded` and must never attach

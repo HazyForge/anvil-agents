@@ -1993,3 +1993,721 @@ async fn cancel_clause_leaves_fenced_claim_untouched() {
             .is_fenced()
     );
 }
+
+#[tokio::test]
+async fn parallel_bursts_answer_project_question_while_other_project_pm_is_blocked() {
+    use anvil_categorizer::{
+        BurstCategorizer, ClauseConfidence, ClauseIntent, ClauseSubject, CutBurst, CutClause,
+        OutboundBatchConfig, OutboundBusEvent, OutboundChatBus, ProjectOrganizeRequest,
+        ProjectOrganizerOutput, ProjectStackOrganizer, ResponseSpeaker, SpeakerOutput,
+    };
+    use anvil_messages::{MessageBurst, StoredMessage};
+    use anvil_projects::GlobalProjectContext;
+    use tokio::sync::{Notify, broadcast};
+
+    struct RoutingCategorizer;
+
+    #[async_trait::async_trait]
+    impl BurstCategorizer for RoutingCategorizer {
+        fn model_name(&self) -> Option<&str> {
+            Some("stub-categorizer")
+        }
+
+        async fn categorize(
+            &self,
+            burst: &MessageBurst,
+            _history_tail: &[StoredMessage],
+            _global_context: &GlobalProjectContext,
+        ) -> anvil_categorizer::Result<CutBurst> {
+            let text = burst.coalesced_text();
+            let msg_ids: Vec<String> = burst.messages.iter().map(|m| m.id.to_string()).collect();
+            let clause = if text.to_ascii_lowercase().contains("client dashboard") {
+                CutClause {
+                    index: 0,
+                    subject: ClauseSubject::Project {
+                        label: "client-dashboard".into(),
+                    },
+                    intent: ClauseIntent::Question,
+                    confidence: ClauseConfidence::Clear,
+                    title: "Check client-dashboard iOS app".into(),
+                    directive: text.clone(),
+                    priority: 0,
+                    target_work_id: None,
+                    source_message_ids: msg_ids,
+                    reasoning: "Direct question about client-dashboard".into(),
+                    clarification_question: None,
+                }
+            } else {
+                CutClause {
+                    index: 0,
+                    subject: ClauseSubject::Project {
+                        label: "hazy-trade".into(),
+                    },
+                    intent: ClauseIntent::NewWork,
+                    confidence: ClauseConfidence::Clear,
+                    title: "Retry Docker test".into(),
+                    directive: text.clone(),
+                    priority: 5,
+                    target_work_id: None,
+                    source_message_ids: msg_ids,
+                    reasoning: "Docker retry routes to hazy-trade".into(),
+                    clarification_question: None,
+                }
+            };
+            Ok(CutBurst {
+                burst_id: burst.id.clone(),
+                clauses: vec![clause],
+                model: "stub-categorizer".into(),
+                input_tokens: 10,
+                output_tokens: 5,
+                cached_input_tokens: 0,
+            })
+        }
+    }
+
+    struct BlockingHazyTradePm {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl ProjectStackOrganizer for BlockingHazyTradePm {
+        fn model_name(&self) -> Option<&str> {
+            Some("stub-pm")
+        }
+
+        async fn organize(
+            &self,
+            req: ProjectOrganizeRequest,
+            _registry: &ProjectRegistry,
+            _events: &broadcast::Sender<CategorizerEvent>,
+        ) -> anvil_categorizer::Result<ProjectOrganizerOutput> {
+            self.entered.notify_waiters();
+            self.release.notified().await;
+            Ok(ProjectOrganizerOutput {
+                summary: format!("Completed {} on {}", req.title, req.project_id),
+                mutated_stack: false,
+                tool_calls_executed: 1,
+                model: Some("stub-pm".into()),
+                input_tokens: 20,
+                output_tokens: 10,
+                cached_input_tokens: 0,
+                uncached_input_tokens: 20,
+                context_report_json: None,
+                published_to_outbound: false,
+                accepted_receipt_hint: None,
+            })
+        }
+    }
+
+    struct InstantQuestionSpeaker;
+
+    #[async_trait::async_trait]
+    impl ResponseSpeaker for InstantQuestionSpeaker {
+        fn model_name(&self) -> Option<&str> {
+            Some("stub-qa")
+        }
+
+        async fn answer_general(
+            &self,
+            q: &str,
+            _ctx: &GlobalProjectContext,
+            _hist: &[StoredMessage],
+        ) -> anvil_categorizer::Result<SpeakerOutput> {
+            Ok(SpeakerOutput {
+                content: format!("General answer: {q}"),
+                model: Some("stub-qa".into()),
+                input_tokens: 10,
+                output_tokens: 5,
+                cached_input_tokens: 0,
+            })
+        }
+
+        async fn answer_project_question(
+            &self,
+            project_id: &str,
+            _project_context: &str,
+            _question: &str,
+            _hist: &[StoredMessage],
+        ) -> anvil_categorizer::Result<SpeakerOutput> {
+            Ok(SpeakerOutput {
+                content: format!("Yes — {project_id} has a native SwiftUI iOS app in apps/ios."),
+                model: Some("stub-qa".into()),
+                input_tokens: 10,
+                output_tokens: 12,
+                cached_input_tokens: 0,
+            })
+        }
+
+        async fn draft_clarification(
+            &self,
+            reason: &str,
+            _directive: &str,
+            _ctx: &GlobalProjectContext,
+            _hist: &[StoredMessage],
+        ) -> anvil_categorizer::Result<SpeakerOutput> {
+            Ok(SpeakerOutput {
+                content: format!("Clarify: {reason}"),
+                model: Some("stub-qa".into()),
+                input_tokens: 10,
+                output_tokens: 5,
+                cached_input_tokens: 0,
+            })
+        }
+    }
+
+    let history: Arc<dyn HistoryStore> = Arc::new(InMemoryHistoryStore::new());
+    let (ingress, burst_rx) = MessageIngress::spawn(
+        Arc::clone(&history),
+        BurstConfig {
+            quiet_window: Duration::from_millis(20),
+            max_window: Duration::from_millis(50),
+            max_messages: 10,
+        },
+    )
+    .unwrap();
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(NoopGitLogReader),
+    );
+    registry
+        .register_project(Project::new("hazy-trade", "Hazy Trade").with_summary("Trading engine"))
+        .await
+        .unwrap();
+    registry
+        .register_project(
+            Project::new("client-dashboard", "Client Dashboard").with_summary("Portal + iOS app"),
+        )
+        .await
+        .unwrap();
+
+    let outbound_bus = OutboundChatBus::spawn(
+        Arc::clone(&history),
+        None,
+        OutboundBatchConfig {
+            quiet_window_ms: 20,
+            max_window_ms: 40,
+            max_items: 8,
+            compose_timeout_ms: 5_000,
+        },
+    )
+    .unwrap();
+    let mut out_rx = outbound_bus.subscribe();
+
+    let pm_entered = Arc::new(Notify::new());
+    let pm_release = Arc::new(Notify::new());
+    let pipe = BurstPipeline::new(
+        Arc::new(RoutingCategorizer),
+        Arc::clone(&history),
+        registry,
+    )
+    .with_outbound_bus(outbound_bus.clone())
+    .with_project_organizer(Arc::new(BlockingHazyTradePm {
+        entered: Arc::clone(&pm_entered),
+        release: Arc::clone(&pm_release),
+    }))
+    .with_responder(Arc::new(InstantQuestionSpeaker));
+
+    let consumer = pipe.spawn_consumer(burst_rx);
+
+    // 1. Send Burst 1 (slow hazy-trade PM) and wait until hazy-trade PM is actively blocked.
+    let pm_wait = pm_entered.notified();
+    ingress
+        .ingest_user("Docker is ready — retry the test")
+        .await
+        .unwrap();
+    ingress.flush_now().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), pm_wait)
+        .await
+        .expect("hazy-trade PM must enter organize()");
+
+    // 2. While hazy-trade PM is STILL BLOCKED, ask a client-dashboard question in Burst 2.
+    ingress
+        .ingest_user("Did client dashboard get an ios app ?")
+        .await
+        .unwrap();
+    ingress.flush_now().await.unwrap();
+
+    // 3. Assert client-dashboard's answer delivers BEFORE hazy-trade PM is ever released!
+    let qa_delivery = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(OutboundBusEvent::BatchDelivered(delivery)) = out_rx.recv().await {
+                if delivery.content.contains("apps/ios") {
+                    return delivery;
+                }
+            }
+        }
+    })
+    .await
+    .expect("client-dashboard question MUST answer in parallel while hazy-trade PM is blocked");
+    assert_eq!(qa_delivery.project_id.as_deref(), Some("client-dashboard"));
+
+    // 4. Now release hazy-trade PM and verify its reply delivers cleanly too.
+    pm_release.notify_waiters();
+    let pm_delivery = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(OutboundBusEvent::BatchDelivered(delivery)) = out_rx.recv().await {
+                if delivery.project_id.as_deref() == Some("hazy-trade") {
+                    return delivery;
+                }
+            }
+        }
+    })
+    .await
+    .expect("hazy-trade PM reply must deliver after release");
+    assert!(pm_delivery.content.contains("Retry Docker test"));
+
+    consumer.abort();
+    let _ = ingress.shutdown().await;
+    let _ = outbound_bus.shutdown().await;
+}
+
+#[tokio::test]
+async fn parallel_bursts_preserve_same_project_fifo_order_and_abort_safety() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use anvil_categorizer::{
+        BurstCategorizer, ClauseConfidence, ClauseIntent, ClauseSubject, CutBurst, CutClause,
+        ProjectOrganizeRequest, ProjectOrganizerOutput, ProjectStackOrganizer,
+    };
+    use anvil_messages::{MessageBurst, StoredMessage};
+    use anvil_projects::GlobalProjectContext;
+    use tokio::sync::{Mutex, Notify, broadcast};
+
+    struct SameProjectCategorizer;
+
+    #[async_trait::async_trait]
+    impl BurstCategorizer for SameProjectCategorizer {
+        async fn categorize(
+            &self,
+            burst: &MessageBurst,
+            _history_tail: &[StoredMessage],
+            _global_context: &GlobalProjectContext,
+        ) -> anvil_categorizer::Result<CutBurst> {
+            let title = burst.coalesced_text();
+            Ok(CutBurst {
+                burst_id: burst.id.clone(),
+                clauses: vec![CutClause {
+                    index: 0,
+                    subject: ClauseSubject::Project {
+                        label: "hazy-trade".into(),
+                    },
+                    intent: ClauseIntent::NewWork,
+                    confidence: ClauseConfidence::Clear,
+                    title: title.clone(),
+                    directive: title,
+                    priority: 5,
+                    target_work_id: None,
+                    source_message_ids: burst.messages.iter().map(|m| m.id.to_string()).collect(),
+                    reasoning: "Same project".into(),
+                    clarification_question: None,
+                }],
+                model: "stub-cat".into(),
+                input_tokens: 1,
+                output_tokens: 1,
+                cached_input_tokens: 0,
+            })
+        }
+    }
+
+    struct GatedOrderPm {
+        gate_title: String,
+        entered_gate: Arc<Notify>,
+        release_gate: Arc<Notify>,
+        active: Arc<AtomicUsize>,
+        overlaps: Arc<AtomicUsize>,
+        log: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ProjectStackOrganizer for GatedOrderPm {
+        async fn organize(
+            &self,
+            req: ProjectOrganizeRequest,
+            _registry: &ProjectRegistry,
+            _events: &broadcast::Sender<CategorizerEvent>,
+        ) -> anvil_categorizer::Result<ProjectOrganizerOutput> {
+            if self.active.fetch_add(1, Ordering::SeqCst) > 0 {
+                self.overlaps.fetch_add(1, Ordering::SeqCst);
+            }
+            self.log.lock().await.push(format!("start:{}", req.title));
+            if req.title == self.gate_title {
+                self.entered_gate.notify_waiters();
+                self.release_gate.notified().await;
+            } else {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            self.log.lock().await.push(format!("end:{}", req.title));
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(ProjectOrganizerOutput {
+                summary: format!("done {}", req.title),
+                mutated_stack: false,
+                tool_calls_executed: 1,
+                model: Some("stub-pm".into()),
+                input_tokens: 1,
+                output_tokens: 1,
+                cached_input_tokens: 0,
+                uncached_input_tokens: 1,
+                context_report_json: None,
+                published_to_outbound: false,
+                accepted_receipt_hint: None,
+            })
+        }
+    }
+
+    async fn make_burst(text: &str, history: Arc<dyn HistoryStore>) -> MessageBurst {
+        let stored = history
+            .append(anvil_messages::InboundMessage::user(text))
+            .await
+            .unwrap();
+        MessageBurst {
+            id: anvil_messages::BurstId::generate(),
+            messages: vec![stored],
+            flush_reason: anvil_messages::FlushReason::QuietWindow,
+            started_at: chrono::Utc::now(),
+            flushed_at: chrono::Utc::now(),
+        }
+    }
+
+    // --- Part A: 3 concurrent bursts targeting the same project execute strictly in FIFO order ---
+    let history: Arc<dyn HistoryStore> = Arc::new(InMemoryHistoryStore::new());
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(NoopGitLogReader),
+    );
+    registry
+        .register_project(Project::new("hazy-trade", "Hazy Trade"))
+        .await
+        .unwrap();
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let overlaps = Arc::new(AtomicUsize::new(0));
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let pipe = BurstPipeline::new(
+        Arc::new(SameProjectCategorizer),
+        Arc::clone(&history),
+        registry.clone(),
+    )
+    .with_project_organizer(Arc::new(GatedOrderPm {
+        gate_title: "B1".into(),
+        entered_gate: Arc::clone(&entered),
+        release_gate: Arc::clone(&release),
+        active: Arc::new(AtomicUsize::new(0)),
+        overlaps: Arc::clone(&overlaps),
+        log: Arc::clone(&log),
+    }));
+
+    let r1 = pipe
+        .categorize_and_route(&make_burst("B1", Arc::clone(&history)).await)
+        .await
+        .unwrap();
+    let r2 = pipe
+        .categorize_and_route(&make_burst("B2", Arc::clone(&history)).await)
+        .await
+        .unwrap();
+    let r3 = pipe
+        .categorize_and_route(&make_burst("B3", Arc::clone(&history)).await)
+        .await
+        .unwrap();
+
+    // Spawn in REVERSE order (B3, B2, B1) to prove FIFO arrival tickets prevent overtaking!
+    let wait_b1 = entered.notified();
+    let t3 = tokio::spawn({
+        let p = pipe.clone();
+        async move { p.execute_routed_burst(r3).await.unwrap() }
+    });
+    let t2 = tokio::spawn({
+        let p = pipe.clone();
+        async move { p.execute_routed_burst(r2).await.unwrap() }
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(
+        log.lock().await.is_empty(),
+        "B2 and B3 must wait for B1 even if spawned first"
+    );
+    let t1 = tokio::spawn({
+        let p = pipe.clone();
+        async move { p.execute_routed_burst(r1).await.unwrap() }
+    });
+    tokio::time::timeout(Duration::from_secs(2), wait_b1)
+        .await
+        .expect("B1 must start first");
+    release.notify_waiters();
+    let _ = tokio::join!(t1, t2, t3);
+
+    assert_eq!(overlaps.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        *log.lock().await,
+        vec![
+            "start:B1", "end:B1", "start:B2", "end:B2", "start:B3", "end:B3"
+        ]
+    );
+
+    // --- Part B: Dropping an intermediate queued burst while B1 is active preserves mutual
+    //             exclusion between B1 and B3 and never deadlocks ---
+    log.lock().await.clear();
+    let r_a = pipe
+        .categorize_and_route(&make_burst("B1", Arc::clone(&history)).await)
+        .await
+        .unwrap();
+    let r_dropped = pipe
+        .categorize_and_route(&make_burst("B_DROPPED", Arc::clone(&history)).await)
+        .await
+        .unwrap();
+    let r_c = pipe
+        .categorize_and_route(&make_burst("B_AFTER_DROP", Arc::clone(&history)).await)
+        .await
+        .unwrap();
+
+    let wait_a = entered.notified();
+    let ta = tokio::spawn({
+        let p = pipe.clone();
+        async move { p.execute_routed_burst(r_a).await.unwrap() }
+    });
+    tokio::time::timeout(Duration::from_secs(2), wait_a)
+        .await
+        .expect("B1 must enter gate");
+
+    // Drop the middle burst while B1 is actively holding the project's mutex, then spawn B_AFTER_DROP.
+    drop(r_dropped);
+    let tc = tokio::spawn({
+        let p = pipe.clone();
+        async move { p.execute_routed_burst(r_c).await.unwrap() }
+    });
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    assert_eq!(
+        *log.lock().await,
+        vec!["start:B1"],
+        "B_AFTER_DROP must still wait for active B1 even after intermediate burst dropped"
+    );
+
+    release.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let _ = tokio::join!(ta, tc);
+    })
+    .await
+    .expect("B_AFTER_DROP must complete without deadlocking after B1 finishes");
+    assert_eq!(overlaps.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        *log.lock().await,
+        vec![
+            "start:B1",
+            "end:B1",
+            "start:B_AFTER_DROP",
+            "end:B_AFTER_DROP"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn mixed_single_burst_runs_project_question_in_parallel_with_blocked_pm_and_publishes_early() {
+    use anvil_categorizer::{
+        OutboundBatchConfig, OutboundBusEvent, OutboundChatBus, ProjectOrganizeRequest,
+        ProjectOrganizerOutput, ProjectStackOrganizer, ResponseSpeaker, SpeakerOutput,
+    };
+    use anvil_messages::StoredMessage;
+    use anvil_projects::GlobalProjectContext;
+    use tokio::sync::{Notify, broadcast};
+
+    struct BlockingPm {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl ProjectStackOrganizer for BlockingPm {
+        async fn organize(
+            &self,
+            req: ProjectOrganizeRequest,
+            _registry: &ProjectRegistry,
+            _events: &broadcast::Sender<CategorizerEvent>,
+        ) -> anvil_categorizer::Result<ProjectOrganizerOutput> {
+            self.entered.notify_waiters();
+            self.release.notified().await;
+            Ok(ProjectOrganizerOutput {
+                summary: format!("PM finished {}", req.project_id),
+                mutated_stack: false,
+                tool_calls_executed: 1,
+                model: Some("stub-pm".into()),
+                input_tokens: 10,
+                output_tokens: 5,
+                cached_input_tokens: 0,
+                uncached_input_tokens: 10,
+                context_report_json: None,
+                published_to_outbound: false,
+                accepted_receipt_hint: None,
+            })
+        }
+    }
+
+    struct FastQaSpeaker;
+
+    #[async_trait::async_trait]
+    impl ResponseSpeaker for FastQaSpeaker {
+        async fn answer_general(
+            &self,
+            q: &str,
+            _ctx: &GlobalProjectContext,
+            _hist: &[StoredMessage],
+        ) -> anvil_categorizer::Result<SpeakerOutput> {
+            Ok(SpeakerOutput {
+                content: q.to_string(),
+                model: Some("stub-qa".into()),
+                input_tokens: 5,
+                output_tokens: 5,
+                cached_input_tokens: 0,
+            })
+        }
+
+        async fn answer_project_question(
+            &self,
+            project_id: &str,
+            _ctx: &str,
+            _question: &str,
+            _hist: &[StoredMessage],
+        ) -> anvil_categorizer::Result<SpeakerOutput> {
+            Ok(SpeakerOutput {
+                content: format!("Early answer for {project_id}: apps/ios exists"),
+                model: Some("stub-qa".into()),
+                input_tokens: 5,
+                output_tokens: 5,
+                cached_input_tokens: 0,
+            })
+        }
+
+        async fn draft_clarification(
+            &self,
+            reason: &str,
+            _directive: &str,
+            _ctx: &GlobalProjectContext,
+            _hist: &[StoredMessage],
+        ) -> anvil_categorizer::Result<SpeakerOutput> {
+            Ok(SpeakerOutput {
+                content: reason.to_string(),
+                model: Some("stub-qa".into()),
+                input_tokens: 5,
+                output_tokens: 5,
+                cached_input_tokens: 0,
+            })
+        }
+    }
+
+    let history: Arc<dyn HistoryStore> = Arc::new(InMemoryHistoryStore::new());
+    let registry = ProjectRegistry::new(
+        Arc::new(InMemoryProjectStore::new()),
+        Arc::new(InMemoryKnowledgeBase::new()),
+        Arc::new(NoopGitLogReader),
+    );
+    registry
+        .register_project(Project::new("hazy-trade", "Hazy Trade"))
+        .await
+        .unwrap();
+    registry
+        .register_project(Project::new("client-dashboard", "Client Dashboard"))
+        .await
+        .unwrap();
+
+    let stored = history
+        .append(anvil_messages::InboundMessage::user(
+            "Retry Docker test on hazy-trade, and did client dashboard get an ios app?",
+        ))
+        .await
+        .unwrap();
+    let burst = anvil_messages::MessageBurst {
+        id: anvil_messages::BurstId::generate(),
+        messages: vec![stored.clone()],
+        flush_reason: anvil_messages::FlushReason::QuietWindow,
+        started_at: chrono::Utc::now(),
+        flushed_at: chrono::Utc::now(),
+    };
+
+    let cut = json!({
+        "clauses": [
+            {
+                "subject_kind": "project",
+                "project_ref": "hazy-trade",
+                "intent": "new_work",
+                "confidence": "clear",
+                "title": "Retry Docker test",
+                "directive": "Retry Docker test on hazy-trade",
+                "priority": 5,
+                "source_message_ids": [stored.id.to_string()],
+                "reasoning": "Docker retry"
+            },
+            {
+                "subject_kind": "project",
+                "project_ref": "client-dashboard",
+                "intent": "question",
+                "confidence": "clear",
+                "title": "Check iOS app",
+                "directive": "Did client dashboard get an ios app?",
+                "priority": 0,
+                "source_message_ids": [stored.id.to_string()],
+                "reasoning": "iOS question"
+            }
+        ]
+    });
+
+    let outbound_bus = OutboundChatBus::spawn(
+        Arc::clone(&history),
+        None,
+        OutboundBatchConfig {
+            quiet_window_ms: 20,
+            max_window_ms: 40,
+            max_items: 8,
+            compose_timeout_ms: 5_000,
+        },
+    )
+    .unwrap();
+    let mut out_rx = outbound_bus.subscribe();
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let pipe = BurstPipeline::new(
+        Arc::new(HarnessCategorizer::new(
+            MockModel::new().with_text(cut.to_string()),
+        )),
+        Arc::clone(&history),
+        registry,
+    )
+    .with_outbound_bus(outbound_bus.clone())
+    .with_project_organizer(Arc::new(BlockingPm {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    }))
+    .with_responder(Arc::new(FastQaSpeaker));
+
+    let pm_wait = entered.notified();
+    let task = tokio::spawn({
+        let p = pipe.clone();
+        async move { p.process_burst(&burst).await.unwrap() }
+    });
+    tokio::time::timeout(Duration::from_secs(2), pm_wait)
+        .await
+        .expect("hazy-trade PM must start");
+
+    // Even inside the SAME burst, client-dashboard's question must publish & deliver while
+    // hazy-trade PM is still blocked!
+    let early = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(OutboundBusEvent::BatchDelivered(d)) = out_rx.recv().await {
+                if d.content.contains("apps/ios exists") {
+                    return d;
+                }
+            }
+        }
+    })
+    .await
+    .expect("client-dashboard question in mixed burst must deliver before hazy-trade PM finishes");
+    assert_eq!(early.project_id.as_deref(), Some("client-dashboard"));
+
+    release.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("mixed burst must complete after PM release")
+        .unwrap();
+    let _ = outbound_bus.shutdown().await;
+}

@@ -2,8 +2,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use anvil_messages::{HistoryStore, MessageBurst, StoredMessage};
-use anvil_projects::{GlobalProjectContext, NewWorkItem, Project, ProjectRegistry, WorkItemId};
-use tokio::sync::{broadcast, mpsc};
+use anvil_projects::{
+    GlobalProjectContext, NewWorkItem, Project, ProjectId, ProjectRegistry, WorkItemId,
+};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::discovery::{ProjectDiscoverer, ProjectDiscoveryCandidate, ProjectDiscoveryRequest};
@@ -42,6 +44,129 @@ pub struct OpenPmQuestion {
     pub explicit_reply: bool,
 }
 
+struct ProjectDelegationTail {
+    turn_lock: Arc<tokio::sync::Mutex<()>>,
+    done_rx: oneshot::Receiver<()>,
+}
+
+/// Pre-reserved FIFO ticket for one project's `DelegatedToProjectAgent` track in a burst.
+/// Combines synchronously-chained arrival-order `oneshot` notifications with a per-project
+/// `tokio::sync::Mutex` so:
+/// - concurrent bursts targeting the SAME project strictly preserve FIFO arrival order and mutual
+///   exclusion even if an intermediate burst is dropped or aborted while waiting, and
+/// - dropping an unused or aborted ticket automatically wakes the next waiter (deadlock-free).
+struct ProjectDelegationTicket {
+    project_id: ProjectId,
+    turn_lock: Arc<tokio::sync::Mutex<()>>,
+    prev_done: Option<oneshot::Receiver<()>>,
+    done_tx: Option<oneshot::Sender<()>>,
+    tails: Arc<std::sync::Mutex<HashMap<ProjectId, ProjectDelegationTail>>>,
+}
+
+impl std::fmt::Debug for ProjectDelegationTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProjectDelegationTicket")
+            .field("project_id", &self.project_id)
+            .finish()
+    }
+}
+
+struct ProjectDelegationGuard {
+    // Declared FIRST so `_mutex_guard` drops and unlocks the mutex BEFORE `_ticket` drops and
+    // signals the next queued burst on this project.
+    _mutex_guard: tokio::sync::OwnedMutexGuard<()>,
+    _ticket: ProjectDelegationTicket,
+}
+
+impl ProjectDelegationTicket {
+    async fn acquire(mut self) -> ProjectDelegationGuard {
+        if let Some(prev) = self.prev_done.take() {
+            let _ = prev.await;
+        }
+        let mutex_guard = self.turn_lock.clone().lock_owned().await;
+        ProjectDelegationGuard {
+            _mutex_guard: mutex_guard,
+            _ticket: self,
+        }
+    }
+}
+
+impl Drop for ProjectDelegationTicket {
+    fn drop(&mut self) {
+        // Wake the next burst waiting on this project first.
+        let _ = self.done_tx.take();
+        // Clean up the tail slot once no other live ticket/guard references this chain's mutex.
+        if let Ok(mut map) = self.tails.lock()
+            && map.get(&self.project_id).is_some_and(|t| {
+                Arc::ptr_eq(&t.turn_lock, &self.turn_lock)
+                    && Arc::strong_count(&t.turn_lock) <= 2
+            })
+        {
+            map.remove(&self.project_id);
+        }
+    }
+}
+
+/// Output of Stage 1 ([`BurstPipeline::categorize_and_route`]): a categorized and deterministically
+/// routed burst carrying pre-reserved per-project FIFO tickets so Stage 2
+/// ([`BurstPipeline::execute_routed_burst`]) can execute concurrently across bursts without
+/// head-of-line blocking independent projects or read-only questions.
+#[derive(Debug)]
+pub struct RoutedBurst {
+    pub burst_id: anvil_messages::BurstId,
+    pub destination: OutboundDestination,
+    pub message_ids: Vec<String>,
+    pub cut_burst: CutBurst,
+    pub actions: Vec<RouteAction>,
+    history_tail: Vec<StoredMessage>,
+    global_context_mid: GlobalProjectContext,
+    delegation_tickets: HashMap<ProjectId, ProjectDelegationTicket>,
+}
+
+impl RoutedBurst {
+    /// Returns `true` when every routed clause is silent (e.g. `DroppedFluff`) and will not
+    /// publish any outbound message.
+    pub fn is_silent(&self) -> bool {
+        self.actions
+            .iter()
+            .all(|a| matches!(a, RouteAction::DroppedFluff { .. }))
+    }
+
+    /// Concise status summary describing the active work of this routed burst for chat activity UI.
+    pub fn activity_summary(&self) -> String {
+        for action in &self.actions {
+            match action {
+                RouteAction::DelegatedToProjectAgent { project_id, .. } => {
+                    return format!("Coordinating {project_id}");
+                }
+                RouteAction::RoutedProjectQuestion { project_id, .. } => {
+                    return format!("Answering question ({project_id})");
+                }
+                RouteAction::HandledSystemOps { topic, .. } => {
+                    return format!("System Ops ({topic})");
+                }
+                RouteAction::HandledGoalDirector { topic, .. } => {
+                    return format!("Goal Director ({topic})");
+                }
+                RouteAction::HandledQuotaStrategist { topic, .. } => {
+                    return format!("Quota Strategist ({topic})");
+                }
+                RouteAction::HandledHumanTrier { topic, .. } => {
+                    return format!("Human Trier ({topic})");
+                }
+                RouteAction::RoutedGeneral { .. } => {
+                    return "Answering question".to_string();
+                }
+                RouteAction::RoutedUnsure { .. } => {
+                    return "Drafting clarification".to_string();
+                }
+                _ => {}
+            }
+        }
+        "Responding".to_string()
+    }
+}
+
 /// End-to-end deterministic Router & ProjectStack Builder wrapping a real [`BurstCategorizer`].
 ///
 /// Connects `anvil-messages` (`MessageBurst` + `HistoryStore`) directly to `anvil-projects`
@@ -68,6 +193,8 @@ pub struct BurstPipeline {
     registry: ProjectRegistry,
     events: broadcast::Sender<CategorizerEvent>,
     history_tail_limit: usize,
+    /// Per-project FIFO serialization chain for `DelegatedToProjectAgent` across concurrent bursts.
+    project_delegation_tails: Arc<std::sync::Mutex<HashMap<ProjectId, ProjectDelegationTail>>>,
 }
 
 impl BurstPipeline {
@@ -107,6 +234,7 @@ impl BurstPipeline {
             registry,
             events,
             history_tail_limit: 12,
+            project_delegation_tails: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -195,21 +323,76 @@ impl BurstPipeline {
     }
 
     /// Spawn a background worker continuously draining `burst_rx` from `MessageIngress::spawn`.
+    ///
+    /// Runs Stage 1 (`categorize_and_route`) sequentially in arrival order so project creation,
+    /// deterministic routing, and per-project FIFO tickets stay ordered, then spawns Stage 2
+    /// (`execute_routed_burst`) concurrently so long-running PM turns never head-of-line block
+    /// unrelated projects or read-only questions.
     pub fn spawn_consumer(
         &self,
         mut burst_rx: mpsc::UnboundedReceiver<MessageBurst>,
     ) -> JoinHandle<()> {
         let pipeline = self.clone();
         tokio::spawn(async move {
-            while let Some(burst) = burst_rx.recv().await {
-                let _ = pipeline.process_burst(&burst).await;
+            let mut in_flight = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    maybe_burst = burst_rx.recv() => {
+                        let Some(burst) = maybe_burst else {
+                            break;
+                        };
+                        if let Ok(routed) = pipeline.categorize_and_route(&burst).await {
+                            let pipe = pipeline.clone();
+                            in_flight.spawn(async move {
+                                let _ = pipe.execute_routed_burst(routed).await;
+                            });
+                        }
+                    }
+                    Some(_) = in_flight.join_next(), if !in_flight.is_empty() => {}
+                }
             }
+            while in_flight.join_next().await.is_some() {}
         })
     }
 
-    /// Run one [`MessageBurst`] through the real LLM Categorizer, then deterministically route
-    /// every extracted clause onto `ProjectRegistry` (building project stacks / todo queues).
-    pub async fn process_burst(&self, burst: &MessageBurst) -> Result<ProcessedBurst> {
+    fn reserve_project_delegation_ticket(
+        &self,
+        project_id: &ProjectId,
+    ) -> ProjectDelegationTicket {
+        let (done_tx, done_rx) = oneshot::channel();
+        let mut map = self
+            .project_delegation_tails
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (turn_lock, prev_done) = match map.remove(project_id) {
+            Some(existing) => (existing.turn_lock, Some(existing.done_rx)),
+            None => (Arc::new(tokio::sync::Mutex::new(())), None),
+        };
+        map.insert(
+            project_id.clone(),
+            ProjectDelegationTail {
+                turn_lock: Arc::clone(&turn_lock),
+                done_rx,
+            },
+        );
+        ProjectDelegationTicket {
+            project_id: project_id.clone(),
+            turn_lock,
+            prev_done,
+            done_tx: Some(done_tx),
+            tails: Arc::clone(&self.project_delegation_tails),
+        }
+    }
+
+    /// Run Stage 1 of burst processing: categorize the [`MessageBurst`] via the LLM Categorizer
+    /// (or deterministic PM reply fast-path), deterministically route every clause onto
+    /// `ProjectRegistry`, and reserve per-project FIFO tickets for any `DelegatedToProjectAgent`
+    /// clauses.
+    ///
+    /// Callers can invoke this sequentially per burst arrival and then spawn
+    /// [`BurstPipeline::execute_routed_burst`] concurrently so unrelated projects and read-only
+    /// questions never block behind an in-flight Project Manager turn.
+    pub async fn categorize_and_route(&self, burst: &MessageBurst) -> Result<RoutedBurst> {
         let categorizer_model = self.categorizer.resolved_model_name();
         let active_dest = burst
             .messages
@@ -322,16 +505,56 @@ impl BurstPipeline {
             global_context_mid.quota_summary = provider.quota_summary().await;
         }
 
+        // Reserve per-project FIFO tickets synchronously before Stage 2 is spawned so concurrent
+        // bursts targeting the SAME project never overtake each other while distinct projects and
+        // read-only questions run fully in parallel.
+        let mut delegation_tickets = HashMap::new();
+        for action in &actions {
+            if let RouteAction::DelegatedToProjectAgent { project_id, .. } = action
+                && !delegation_tickets.contains_key(project_id)
+            {
+                let ticket = self.reserve_project_delegation_ticket(project_id);
+                delegation_tickets.insert(project_id.clone(), ticket);
+            }
+        }
+
+        Ok(RoutedBurst {
+            burst_id: burst.id.clone(),
+            destination: active_dest,
+            message_ids: burst_message_ids,
+            cut_burst,
+            actions,
+            history_tail,
+            global_context_mid,
+            delegation_tickets,
+        })
+    }
+
+    /// Run Stage 2 of burst processing: execute all routed responder / PM / ops / Q&A lanes for
+    /// a [`RoutedBurst`] and publish outbound updates onto `OutboundChatBus`.
+    pub async fn execute_routed_burst(&self, routed: RoutedBurst) -> Result<ProcessedBurst> {
+        let RoutedBurst {
+            burst_id,
+            destination,
+            message_ids,
+            cut_burst,
+            actions,
+            history_tail,
+            global_context_mid,
+            delegation_tickets,
+        } = routed;
+
         // Build real outbound assistant replies / invoke tool-calling Project Organizer & System Ops Agents,
         // and publish onto OutboundChatBus (or persist verbatim to `HistoryStore`).
         let replies = self
             .emit_outbound_replies(
-                &burst.id,
-                &active_dest,
-                &burst_message_ids,
+                &burst_id,
+                &destination,
+                &message_ids,
                 &actions,
                 &history_tail,
                 &global_context_mid,
+                delegation_tickets,
             )
             .await?;
 
@@ -349,6 +572,30 @@ impl BurstPipeline {
         })
     }
 
+    /// Run one [`MessageBurst`] through the real LLM Categorizer, then deterministically route
+    /// every extracted clause onto `ProjectRegistry` (building project stacks / todo queues).
+    pub async fn process_burst(&self, burst: &MessageBurst) -> Result<ProcessedBurst> {
+        let routed = self.categorize_and_route(burst).await?;
+        self.execute_routed_burst(routed).await
+    }
+
+    async fn publish_outbound_item(
+        &self,
+        destination: &OutboundDestination,
+        message_ids: &[String],
+        item: OutboundItem,
+    ) -> Result<()> {
+        let item = if item.source_message_ids.is_empty() && !message_ids.is_empty() {
+            item.with_source_message_ids(message_ids.to_vec())
+        } else {
+            item
+        };
+        self.outbound_bus
+            .publish(item.with_destination(destination.clone()))
+            .await?;
+        Ok(())
+    }
+
     async fn emit_outbound_replies(
         &self,
         burst_id: &anvil_messages::BurstId,
@@ -357,186 +604,221 @@ impl BurstPipeline {
         actions: &[RouteAction],
         history_tail: &[StoredMessage],
         global_context: &GlobalProjectContext,
+        mut delegation_tickets: HashMap<ProjectId, ProjectDelegationTicket>,
     ) -> Result<Vec<AssistantReply>> {
-        let mut outbound_items: Vec<OutboundItem> = Vec::new();
-
-        // AA-013: Execute `DelegatedToProjectAgent` actions in PARALLEL across distinct projects
-        // while strictly preserving FIFO serialization for multiple clauses on the SAME project!
-        let mut delegated_by_project: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        // Group `DelegatedToProjectAgent` actions per project so same-project mutations stay
+        // strictly FIFO-serialized (both within a burst and across concurrent bursts via
+        // `ProjectDelegationTicket`), while distinct projects and ALL read-only / non-mutating
+        // tracks (`RoutedProjectQuestion`, `RoutedGeneral`, `HandledSystemOps`, etc.) execute
+        // in parallel and stream onto `OutboundChatBus` as soon as each track finishes.
+        let mut delegated_by_project: BTreeMap<ProjectId, Vec<usize>> = BTreeMap::new();
+        let mut independent_indices: Vec<usize> = Vec::new();
         for (action_idx, action) in actions.iter().enumerate() {
             if let RouteAction::DelegatedToProjectAgent { project_id, .. } = action {
                 delegated_by_project
-                    .entry(project_id.to_string())
+                    .entry(project_id.clone())
                     .or_default()
                     .push(action_idx);
+            } else {
+                independent_indices.push(action_idx);
             }
         }
-        let mut precomputed_delegations: HashMap<usize, Option<OutboundItem>> = HashMap::new();
-        if delegated_by_project.len() > 1 {
-            let mut join_set = tokio::task::JoinSet::new();
-            for (_proj_key, indices) in delegated_by_project {
-                let registry = self.registry.clone();
-                let events = self.events.clone();
-                let organizer = self.project_organizer.clone();
-                let cluster_provider = self.cluster_context_provider.clone();
+
+        let total_tracks = delegated_by_project.len() + independent_indices.len();
+        if total_tracks == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut collected: Vec<(usize, OutboundItem)> = Vec::new();
+
+        if total_tracks == 1 {
+            if let Some((project_id, indices)) = delegated_by_project.into_iter().next() {
+                let _guard = match delegation_tickets.remove(&project_id) {
+                    Some(ticket) => Some(ticket.acquire().await),
+                    None => None,
+                };
+                for action_idx in indices {
+                    if let Some(item) = self
+                        .execute_action_item(
+                            action_idx,
+                            &actions[action_idx],
+                            burst_id,
+                            destination,
+                            message_ids,
+                            history_tail,
+                            global_context,
+                        )
+                        .await
+                    {
+                        if !self.flush_bus_per_burst {
+                            self.publish_outbound_item(destination, message_ids, item)
+                                .await?;
+                        } else {
+                            collected.push((action_idx, item));
+                        }
+                    }
+                }
+            } else if let Some(action_idx) = independent_indices.into_iter().next() {
+                if let Some(item) = self
+                    .execute_action_item(
+                        action_idx,
+                        &actions[action_idx],
+                        burst_id,
+                        destination,
+                        message_ids,
+                        history_tail,
+                        global_context,
+                    )
+                    .await
+                {
+                    if !self.flush_bus_per_burst {
+                        self.publish_outbound_item(destination, message_ids, item)
+                            .await?;
+                    } else {
+                        collected.push((action_idx, item));
+                    }
+                }
+            }
+        } else {
+            let mut join_set: tokio::task::JoinSet<Result<Vec<(usize, OutboundItem)>>> =
+                tokio::task::JoinSet::new();
+
+            for (project_id, indices) in delegated_by_project {
+                let pipe = self.clone();
+                let ticket = delegation_tickets.remove(&project_id);
                 let burst_id_c = burst_id.clone();
-                let dest_key = destination.key();
+                let dest_c = destination.clone();
                 let msg_ids = message_ids.to_vec();
                 let hist = history_tail.to_vec();
-                let fallback_global = global_context.clone();
+                let global_c = global_context.clone();
                 let slice: Vec<(usize, RouteAction)> = indices
                     .into_iter()
                     .map(|idx| (idx, actions[idx].clone()))
                     .collect();
                 join_set.spawn(async move {
-                    let mut results = Vec::with_capacity(slice.len());
-                    for (action_idx, act) in slice {
-                        let RouteAction::DelegatedToProjectAgent {
-                            project_id,
-                            intent,
-                            title,
-                            directive,
-                            priority,
-                            source_message_ids,
-                            target_work_id,
-                        } = act
-                        else {
-                            continue;
-                        };
-                        let call_id = format!("call-{burst_id_c}-{action_idx}");
-                        let mut live_global = registry
-                            .global_context()
+                    let _guard = match ticket {
+                        Some(t) => Some(t.acquire().await),
+                        None => None,
+                    };
+                    let mut out = Vec::new();
+                    for (action_idx, action) in slice {
+                        if let Some(item) = pipe
+                            .execute_action_item(
+                                action_idx,
+                                &action,
+                                &burst_id_c,
+                                &dest_c,
+                                &msg_ids,
+                                &hist,
+                                &global_c,
+                            )
                             .await
-                            .unwrap_or_else(|_| fallback_global.clone());
-                        if let Some(ref provider) = cluster_provider {
-                            live_global.nodes = provider.cluster_nodes().await;
-                            live_global.quota_summary = provider.quota_summary().await;
-                        } else {
-                            if live_global.nodes.is_empty() {
-                                live_global.nodes = fallback_global.nodes.clone();
-                            }
-                            if live_global.quota_summary.is_none() {
-                                live_global.quota_summary = fallback_global.quota_summary.clone();
+                        {
+                            if !pipe.flush_bus_per_burst {
+                                pipe.publish_outbound_item(&dest_c, &msg_ids, item).await?;
+                            } else {
+                                out.push((action_idx, item));
                             }
                         }
-                        let project_context = match registry.project_plinth(&project_id, 1500, 3).await {
-                            Ok(plinth) => {
-                                let mut s = plinth.snapshot.render_compact();
-                                if !plinth.kb_summary.trim().is_empty() {
-                                    s.push_str("\nKB:\n");
-                                    s.push_str(plinth.kb_summary.trim());
-                                }
-                                s
-                            }
-                            Err(_) => format!("Project `{project_id}`"),
-                        };
-                        let mut already_published = false;
-                        let mut accepted_receipt_hint = None;
-                        let summary_text = if let Some(ref org) = organizer {
-                            let configured_model = org.resolved_model_name(&project_id);
-                            let _ = events.send(CategorizerEvent::ResponderStarted {
-                                call_id: call_id.clone(),
-                                burst_id: burst_id_c.clone(),
-                                lane: "project".to_string(),
-                                project_id: Some(project_id.to_string()),
-                                model: configured_model.clone(),
-                                uses_global_context: true,
-                                input_preview: format!("[{}] {title}: {directive}", intent.as_str()),
-                                context_preview: project_context.clone(),
-                            });
-                            let req = ProjectOrganizeRequest {
-                                call_id: call_id.clone(),
-                                burst_id: burst_id_c.clone(),
-                                project_id: project_id.clone(),
-                                intent,
-                                title: title.clone(),
-                                directive: directive.clone(),
-                                priority,
-                                source_message_ids: source_message_ids.clone(),
-                                target_work_id: target_work_id.clone(),
-                                history_tail: hist.clone(),
-                                global_context: live_global,
-                                project_context,
-                            };
-                            match org.organize(req, &registry, &events).await {
-                                Ok(out) => {
-                                    already_published = out.published_to_outbound;
-                                    accepted_receipt_hint = out.accepted_receipt_hint;
-                                    let _ = events.send(CategorizerEvent::ContextMeasured {
-                                        call_id: call_id.clone(),
-                                        lane: "project".to_string(),
-                                        project_id: Some(project_id.to_string()),
-                                        cached_input_tokens: out.cached_input_tokens,
-                                        uncached_input_tokens: out.uncached_input_tokens,
-                                        context_report_json: out.context_report_json,
-                                        latency_json: None,
-                                    });
-                                    let _ = events.send(CategorizerEvent::ResponderCompleted {
-                                        call_id: call_id.clone(),
-                                        burst_id: burst_id_c.clone(),
-                                        lane: "project".to_string(),
-                                        project_id: Some(project_id.to_string()),
-                                        model: out.model.or(configured_model),
-                                        input_tokens: out.input_tokens,
-                                        output_tokens: out.output_tokens,
-                                        output_preview: out.summary.clone(),
-                                    });
-                                    out.summary
-                                }
-                                Err(e) => {
-                                    let _ = events.send(CategorizerEvent::ResponderFailed {
-                                        call_id: call_id.clone(),
-                                        burst_id: burst_id_c.clone(),
-                                        lane: "project".to_string(),
-                                        project_id: Some(project_id.to_string()),
-                                        model: configured_model,
-                                        error: e.to_string(),
-                                        destination: Some(dest_key.clone()),
-                                        message_ids: msg_ids.clone(),
-                                    });
-                                    format!("Project agent for `{project_id}` failed to update stack: {e}")
-                                }
-                            }
-                        } else {
-                            format!("Delegated {title} to `{project_id}` agent.")
-                        };
-                        let item = if !already_published {
-                            let facts = OutboundFacts::default()
-                                .with_subject(title.clone())
-                                .with_fact(directive.clone());
-                            let mut it = OutboundItem::progress_report(
-                                format!("project:{project_id}"),
-                                summary_text,
-                            )
-                            .with_lane("project")
-                            .with_project(project_id.to_string())
-                            .with_burst(burst_id_c.to_string())
-                            .with_facts(facts)
-                            .with_title(format!("Project Agent ({project_id})"));
-                            if let Some(hint) = accepted_receipt_hint {
-                                it = it.with_receipt_hint(hint);
-                            }
-                            Some(it)
-                        } else {
-                            None
-                        };
-                        results.push((action_idx, item));
                     }
-                    results
+                    Ok(out)
                 });
             }
-            while let Some(joined) = join_set.join_next().await {
-                if let Ok(entries) = joined {
-                    for (idx, item) in entries {
-                        precomputed_delegations.insert(idx, item);
+
+            for action_idx in independent_indices {
+                let pipe = self.clone();
+                let action = actions[action_idx].clone();
+                let burst_id_c = burst_id.clone();
+                let dest_c = destination.clone();
+                let msg_ids = message_ids.to_vec();
+                let hist = history_tail.to_vec();
+                let global_c = global_context.clone();
+                join_set.spawn(async move {
+                    let mut out = Vec::new();
+                    if let Some(item) = pipe
+                        .execute_action_item(
+                            action_idx,
+                            &action,
+                            &burst_id_c,
+                            &dest_c,
+                            &msg_ids,
+                            &hist,
+                            &global_c,
+                        )
+                        .await
+                    {
+                        if !pipe.flush_bus_per_burst {
+                            pipe.publish_outbound_item(&dest_c, &msg_ids, item).await?;
+                        } else {
+                            out.push((action_idx, item));
+                        }
                     }
+                    Ok(out)
+                });
+            }
+
+            while let Some(joined) = join_set.join_next().await {
+                if let Ok(track_res) = joined {
+                    let entries = track_res?;
+                    collected.extend(entries);
                 }
             }
         }
 
-        for (action_idx, action) in actions.iter().enumerate() {
-            let call_id = format!("call-{burst_id}-{action_idx}");
-            match action {
+        if !self.flush_bus_per_burst {
+            return Ok(Vec::new());
+        }
+
+        if collected.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        collected.sort_by_key(|(idx, _)| *idx);
+        for (_, item) in collected {
+            self.publish_outbound_item(destination, message_ids, item)
+                .await?;
+        }
+
+        // Standalone unit-test mode (internal bus with 0ms quiet window): flush through the bus and
+        // surface bus deliveries as `AssistantReply` records.
+        let deliveries = self.outbound_bus.flush_now().await;
+        let mut replies = Vec::with_capacity(deliveries.len());
+        for d in deliveries {
+            let reply = AssistantReply {
+                message_id: d.message_id.clone(),
+                seq: d.seq,
+                lane: d.lane.clone(),
+                project_id: d.project_id.clone(),
+                content: d.content.clone(),
+            };
+            let _ = self.events.send(CategorizerEvent::AssistantReplied {
+                burst_id: burst_id.clone(),
+                message_id: reply.message_id.clone(),
+                seq: reply.seq,
+                lane: reply.lane.clone(),
+                project_id: reply.project_id.clone(),
+                content: reply.content.clone(),
+            });
+            replies.push(reply);
+        }
+
+        Ok(replies)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_action_item(
+        &self,
+        action_idx: usize,
+        action: &RouteAction,
+        burst_id: &anvil_messages::BurstId,
+        destination: &OutboundDestination,
+        message_ids: &[String],
+        history_tail: &[StoredMessage],
+        global_context: &GlobalProjectContext,
+    ) -> Option<OutboundItem> {
+        let mut outbound_items: Vec<OutboundItem> = Vec::with_capacity(1);
+        let call_id = format!("call-{burst_id}-{action_idx}");
+        match action {
                 RouteAction::RegisteredProject {
                     project_id,
                     name,
@@ -761,12 +1043,6 @@ impl BurstPipeline {
                     source_message_ids,
                     target_work_id,
                 } => {
-                    if let Some(maybe_item) = precomputed_delegations.remove(&action_idx) {
-                        if let Some(item) = maybe_item {
-                            outbound_items.push(item);
-                        }
-                        continue;
-                    }
                     let mut live_global = self
                         .registry
                         .global_context()
@@ -1711,54 +1987,8 @@ impl BurstPipeline {
                 RouteAction::DroppedFluff { .. } => {
                     // Pure conversational filler stays quiet rather than spamming the chat.
                 }
-            }
         }
-
-        if outbound_items.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // SINGLE ENFORCED DELIVERY PATH: every outbound update goes exclusively onto `OutboundChatBus`.
-        // `BurstPipeline` has zero direct write access to assistant Chat history.
-        for item in outbound_items {
-            let item = if item.source_message_ids.is_empty() && !message_ids.is_empty() {
-                item.with_source_message_ids(message_ids.to_vec())
-            } else {
-                item
-            };
-            self.outbound_bus
-                .publish(item.with_destination(destination.clone()))
-                .await?;
-        }
-
-        if !self.flush_bus_per_burst {
-            return Ok(Vec::new());
-        }
-
-        // Standalone unit-test mode (internal bus with 0ms quiet window): flush through the bus and
-        // surface bus deliveries as `AssistantReply` records.
-        let deliveries = self.outbound_bus.flush_now().await;
-        let mut replies = Vec::with_capacity(deliveries.len());
-        for d in deliveries {
-            let reply = AssistantReply {
-                message_id: d.message_id.clone(),
-                seq: d.seq,
-                lane: d.lane.clone(),
-                project_id: d.project_id.clone(),
-                content: d.content.clone(),
-            };
-            let _ = self.events.send(CategorizerEvent::AssistantReplied {
-                burst_id: burst_id.clone(),
-                message_id: reply.message_id.clone(),
-                seq: reply.seq,
-                lane: reply.lane.clone(),
-                project_id: reply.project_id.clone(),
-                content: reply.content.clone(),
-            });
-            replies.push(reply);
-        }
-
-        Ok(replies)
+        outbound_items.pop()
     }
 
     /// Route a single clause deterministically.

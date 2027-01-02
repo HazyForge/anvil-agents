@@ -8073,3 +8073,357 @@ async fn wi102_h2_h4_h5_h6_m3_l1_agent_hall_dispatch_delete_validation_wire_erro
     rt.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn concurrent_project_question_burst_executes_in_parallel_with_slow_pm_and_preserves_thinking_activity() {
+    use std::sync::Arc;
+
+    use anvil_categorizer::{
+        BurstCategorizer, CategorizerEvent, ClauseConfidence, ClauseIntent, ClauseSubject,
+        CutBurst, CutClause, OutboundComposer, OutboundItem, ProjectOrganizeRequest,
+        ProjectOrganizerOutput, ProjectStackOrganizer, ResponseSpeaker, SpeakerOutput,
+    };
+    use anvil_messages::{MessageBurst, StoredMessage};
+    use anvil_projects::{GlobalProjectContext, Project};
+    use anvil_protocol::{ChatActivityState, ClientSurface};
+    use anvil_runtime::AnvilRuntimeOverrides;
+    use tokio::sync::{Notify, broadcast};
+
+    struct ParallelTestCategorizer;
+
+    #[async_trait::async_trait]
+    impl BurstCategorizer for ParallelTestCategorizer {
+        fn model_name(&self) -> Option<&str> {
+            Some("test-cat")
+        }
+
+        async fn categorize(
+            &self,
+            burst: &MessageBurst,
+            _history_tail: &[StoredMessage],
+            _global_context: &GlobalProjectContext,
+        ) -> anvil_categorizer::Result<CutBurst> {
+            let text = burst.coalesced_text();
+            let msg_ids: Vec<String> = burst.messages.iter().map(|m| m.id.to_string()).collect();
+            let clause = if text.to_ascii_lowercase().contains("client dashboard") {
+                CutClause {
+                    index: 0,
+                    subject: ClauseSubject::Project {
+                        label: "client-dashboard".into(),
+                    },
+                    intent: ClauseIntent::Question,
+                    confidence: ClauseConfidence::Clear,
+                    title: "Client dashboard iOS app question".into(),
+                    directive: text,
+                    priority: 0,
+                    target_work_id: None,
+                    source_message_ids: msg_ids,
+                    reasoning: "Question targeting client-dashboard".into(),
+                    clarification_question: None,
+                }
+            } else {
+                CutClause {
+                    index: 0,
+                    subject: ClauseSubject::Project {
+                        label: "hazy-trade".into(),
+                    },
+                    intent: ClauseIntent::NewWork,
+                    confidence: ClauseConfidence::Clear,
+                    title: "Retry Docker test".into(),
+                    directive: text,
+                    priority: 5,
+                    target_work_id: None,
+                    source_message_ids: msg_ids,
+                    reasoning: "Docker retry targeting hazy-trade".into(),
+                    clarification_question: None,
+                }
+            };
+            Ok(CutBurst {
+                burst_id: burst.id.clone(),
+                clauses: vec![clause],
+                model: "test-cat".into(),
+                input_tokens: 10,
+                output_tokens: 5,
+                cached_input_tokens: 0,
+            })
+        }
+    }
+
+    struct BlockingRuntimePm {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl ProjectStackOrganizer for BlockingRuntimePm {
+        fn model_name(&self) -> Option<&str> {
+            Some("test-pm")
+        }
+
+        async fn organize(
+            &self,
+            req: ProjectOrganizeRequest,
+            _registry: &anvil_projects::ProjectRegistry,
+            _events: &broadcast::Sender<CategorizerEvent>,
+        ) -> anvil_categorizer::Result<ProjectOrganizerOutput> {
+            self.entered.notify_waiters();
+            self.release.notified().await;
+            Ok(ProjectOrganizerOutput {
+                summary: format!("hazy-trade PM completed: {}", req.title),
+                mutated_stack: false,
+                tool_calls_executed: 1,
+                model: Some("test-pm".into()),
+                input_tokens: 10,
+                output_tokens: 5,
+                cached_input_tokens: 0,
+                uncached_input_tokens: 10,
+                context_report_json: None,
+                published_to_outbound: false,
+                accepted_receipt_hint: None,
+            })
+        }
+    }
+
+    struct FastRuntimeSpeaker;
+
+    #[async_trait::async_trait]
+    impl ResponseSpeaker for FastRuntimeSpeaker {
+        fn model_name(&self) -> Option<&str> {
+            Some("test-qa")
+        }
+
+        async fn answer_general(
+            &self,
+            q: &str,
+            _ctx: &GlobalProjectContext,
+            _hist: &[StoredMessage],
+        ) -> anvil_categorizer::Result<SpeakerOutput> {
+            Ok(SpeakerOutput {
+                content: q.to_string(),
+                model: Some("test-qa".into()),
+                input_tokens: 5,
+                output_tokens: 5,
+                cached_input_tokens: 0,
+            })
+        }
+
+        async fn answer_project_question(
+            &self,
+            project_id: &str,
+            _ctx: &str,
+            _question: &str,
+            _hist: &[StoredMessage],
+        ) -> anvil_categorizer::Result<SpeakerOutput> {
+            Ok(SpeakerOutput {
+                content: format!("Yes, {project_id} has a SwiftUI iOS app in apps/ios."),
+                model: Some("test-qa".into()),
+                input_tokens: 5,
+                output_tokens: 5,
+                cached_input_tokens: 0,
+            })
+        }
+
+        async fn draft_clarification(
+            &self,
+            reason: &str,
+            _directive: &str,
+            _ctx: &GlobalProjectContext,
+            _hist: &[StoredMessage],
+        ) -> anvil_categorizer::Result<SpeakerOutput> {
+            Ok(SpeakerOutput {
+                content: reason.to_string(),
+                model: Some("test-qa".into()),
+                input_tokens: 5,
+                output_tokens: 5,
+                cached_input_tokens: 0,
+            })
+        }
+    }
+
+    struct PassthroughComposer;
+
+    #[async_trait::async_trait]
+    impl OutboundComposer for PassthroughComposer {
+        fn model_name(&self) -> Option<&str> {
+            Some("test-composer")
+        }
+
+        async fn compose(
+            &self,
+            items: &[OutboundItem],
+            _history_tail: &[StoredMessage],
+        ) -> anvil_categorizer::Result<SpeakerOutput> {
+            let text = items
+                .iter()
+                .map(|i| i.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            Ok(SpeakerOutput {
+                content: text,
+                model: Some("test-composer".into()),
+                input_tokens: 5,
+                output_tokens: 5,
+                cached_input_tokens: 0,
+            })
+        }
+    }
+
+    let dir = temp_dir("parallel-burst-qa");
+    let mut cfg = test_config(Some(dir.clone()), "node-parallel-qa");
+    cfg.enable_live_llm = false;
+    cfg.burst_config.quiet_window = Duration::from_millis(25);
+    cfg.burst_config.max_window = Duration::from_millis(60);
+    cfg.outbound_batch_config.quiet_window_ms = 20;
+    cfg.outbound_batch_config.max_window_ms = 40;
+
+    let pm_entered = Arc::new(Notify::new());
+    let pm_release = Arc::new(Notify::new());
+    let rt = AnvilRuntime::start_with_overrides(
+        cfg,
+        AnvilRuntimeOverrides {
+            categorizer: Some(Arc::new(ParallelTestCategorizer)),
+            organizer: Some(Arc::new(BlockingRuntimePm {
+                entered: Arc::clone(&pm_entered),
+                release: Arc::clone(&pm_release),
+            })),
+            responder: Some(Arc::new(FastRuntimeSpeaker)),
+            composer: Some(Arc::new(PassthroughComposer)),
+            ..AnvilRuntimeOverrides::default()
+        },
+    )
+    .await
+    .expect("start runtime");
+
+    rt.registry()
+        .register_project(Project::new("hazy-trade", "Hazy Trade"))
+        .await
+        .unwrap();
+    rt.registry()
+        .register_project(Project::new("client-dashboard", "Client Dashboard"))
+        .await
+        .unwrap();
+
+    let mut ev_rx = rt.subscribe();
+
+    // 1. Send Burst 1 targeting hazy-trade PM and wait until hazy-trade PM is actively blocked.
+    let pm_wait = pm_entered.notified();
+    rt.execute_request(
+        ClientRequestFrame {
+            request_id: "par-1".into(),
+            idempotency_key: Some("par-idem-1".into()),
+            request: ClientRequest::SendMessage {
+                content: "Docker is ready — retry the test".into(),
+                sender: None,
+                destination: Some("local_chat".into()),
+                source_surface: Some(ClientSurface::Mobile),
+                target_worker: None,
+                reply_context: None,
+            },
+        },
+        true,
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(3), pm_wait)
+        .await
+        .expect("hazy-trade PM must enter organize()");
+
+    // 2. While hazy-trade PM is STILL BLOCKED, ask a client-dashboard question in Burst 2.
+    rt.execute_request(
+        ClientRequestFrame {
+            request_id: "par-2".into(),
+            idempotency_key: Some("par-idem-2".into()),
+            request: ClientRequest::SendMessage {
+                content: "Did client dashboard get an ios app ?".into(),
+                sender: None,
+                destination: Some("local_chat".into()),
+                source_surface: Some(ClientSurface::Mobile),
+                target_worker: None,
+                reply_context: None,
+            },
+        },
+        true,
+    )
+    .await;
+
+    // 3. Assert client-dashboard's answer delivers BEFORE hazy-trade PM is released, AND that
+    //    local_chat stays Thinking (for hazy-trade) instead of clearing to Idle prematurely!
+    let mut saw_qa_delivered = false;
+    let mut saw_thinking_after_qa = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline && !(saw_qa_delivered && saw_thinking_after_qa) {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if let Ok(Ok(env)) = tokio::time::timeout(rem, ev_rx.recv()).await {
+            match env.event {
+                DaemonEvent::OutboundDelivered { content, .. } if content.contains("apps/ios") => {
+                    saw_qa_delivered = true;
+                }
+                DaemonEvent::ChatActivityChanged {
+                    destination,
+                    activity: ChatActivityState::Thinking { summary },
+                    ..
+                } if saw_qa_delivered
+                    && destination == "local_chat"
+                    && summary.contains("hazy-trade") =>
+                {
+                    saw_thinking_after_qa = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        saw_qa_delivered,
+        "client-dashboard question MUST deliver while hazy-trade PM is still blocked"
+    );
+    assert!(
+        saw_thinking_after_qa,
+        "local_chat must remain Thinking for still-running hazy-trade PM after client-dashboard Q&A delivers"
+    );
+    assert!(
+        rt.active_chat_activities().iter().any(|a| {
+            a.destination == "local_chat"
+                && matches!(a.activity, ChatActivityState::Thinking { .. })
+        }),
+        "chat_activity_cache must still show Thinking while hazy-trade PM is active"
+    );
+
+    // 4. Release hazy-trade PM -> verify its reply delivers and chat activity settles to Idle!
+    pm_release.notify_waiters();
+    let mut saw_pm_delivered = false;
+    let mut saw_final_idle = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline && !(saw_pm_delivered && saw_final_idle) {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if let Ok(Ok(env)) = tokio::time::timeout(rem, ev_rx.recv()).await {
+            match env.event {
+                DaemonEvent::OutboundDelivered { content, .. }
+                    if content.contains("hazy-trade PM completed") =>
+                {
+                    saw_pm_delivered = true;
+                }
+                DaemonEvent::ChatActivityChanged {
+                    destination,
+                    activity: ChatActivityState::Idle,
+                    ..
+                } if saw_pm_delivered && destination == "local_chat" => {
+                    saw_final_idle = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_pm_delivered, "hazy-trade PM reply must deliver after release");
+    assert!(
+        saw_final_idle,
+        "local_chat must settle to Idle once all concurrent bursts finish"
+    );
+    assert!(
+        rt.active_chat_activities()
+            .iter()
+            .all(|a| a.destination != "local_chat"),
+        "chat_activity_cache must clear local_chat once idle"
+    );
+
+    rt.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

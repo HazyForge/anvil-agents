@@ -82,7 +82,7 @@ pub use outbound::{
     StrictReceiptDraft, StructuredQuestionWidget, VerifiedProjectStackInfo, VerifiedReceiptAnchor,
     sanitize_plain_text, take_outbound_batch_cached_tokens,
 };
-pub use pipeline::{BurstPipeline, OpenPmQuestion, detect_open_pm_question};
+pub use pipeline::{BurstPipeline, OpenPmQuestion, RoutedBurst, detect_open_pm_question};
 pub use ports::{
     AdoptedRepoReport, BurstCategorizer, ClusterContextProvider, InitializedScratchReport,
     ResponseSpeaker, SpeakerOutput, WorkspaceAdopter,
